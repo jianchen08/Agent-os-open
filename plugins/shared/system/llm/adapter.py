@@ -619,7 +619,7 @@ class _BaseLiteLLMAdapter:
 
         # provider 适配：按 provider 规则裁剪/转换消息（如 DeepSeek 采样保留 rc）
         # 透传 **kwargs（即 default_params），adapter 按需读取自身配置
-        from provider_adapters import get_provider_adapter  # noqa: PLC0415
+        from llm.provider_adapters import get_provider_adapter  # noqa: PLC0415
 
         adapter = get_provider_adapter(model)
         messages = adapter.adapt_messages_before_send(messages, **kwargs)
