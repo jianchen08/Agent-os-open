@@ -92,6 +92,7 @@ func _process(_delta: float) -> void:
 		if not (c is StreamPeerTCP):
 			continue
 		var conn: StreamPeerTCP = c as StreamPeerTCP
+		conn.poll()
 		var status := conn.get_status()
 		if status == StreamPeerTCP.STATUS_NONE or status == StreamPeerTCP.STATUS_ERROR:
 			conn.disconnect_from_host()
@@ -114,36 +115,40 @@ func _try_handle(conn: StreamPeerTCP) -> bool:
 	if avail <= 0:
 		return false
 
-	# 读取至多 MAX_HEADER_BYTES 的原始数据
-	var raw := conn.get_partial(mini(avail, MAX_HEADER_BYTES))
+	# 读取至多 MAX_HEADER_BYTES 的原始数据（Godot 4.4+ 起 StreamPeer.get_partial 更名为 get_partial_data，
+	# 返回 [错误码, 数据] 两元素数组）
+	var got := conn.get_partial_data(mini(avail, MAX_HEADER_BYTES))
+	if got.size() < 2 or not got[1] is PackedByteArray:
+		return false
+	var raw: PackedByteArray = got[1]
 	if raw.size() == 0:
 		return false
-	var text := raw.get_string_from_utf8()
+	var text: String = raw.get_string_from_utf8()
 
 	# 必须读到头部结束符 \r\n\r\n 才能处理；否则等待更多数据
-	var header_end := text.find("\r\n\r\n")
+	var header_end: int = text.find("\r\n\r\n")
 	if header_end == -1:
 		return false
 
-	var header_part := text.substr(0, header_end)
-	var body := text.substr(header_end + 4)
+	var header_part: String = text.substr(0, header_end)
+	var body: String = text.substr(header_end + 4)
 
-	var lines := header_part.split("\r\n")
+	var lines: PackedStringArray = header_part.split("\r\n")
 	if lines.size() == 0:
 		_respond(conn, 400, {"error": "bad request"})
 		return true
 
 	# 解析请求行：METHOD PATH HTTP/1.1
-	var request_line := lines[0]
-	var parts := request_line.split(" ")
+	var request_line: String = lines[0]
+	var parts: PackedStringArray = request_line.split(" ")
 	if parts.size() < 2:
 		_respond(conn, 400, {"error": "bad request line"})
 		return true
-	var method := parts[0]
-	var raw_target := parts[1]
+	var method: String = parts[0]
+	var raw_target: String = parts[1]
 	var path := raw_target
 	var query := ""
-	var q_idx := raw_target.find("?")
+	var q_idx: int = raw_target.find("?")
 	if q_idx != -1:
 		path = raw_target.substr(0, q_idx)
 		query = raw_target.substr(q_idx + 1)
@@ -240,7 +245,7 @@ func _capabilities() -> PackedStringArray:
 
 ## 取当前编辑的场景信息（路径 / 名称 / 根节点 / 节点数）。
 func _current_scene_info() -> Dictionary:
-	var edt := get_editor_interface() if has_method("get_editor_interface") else null
+	var edt: EditorInterface = get_editor_interface() if has_method("get_editor_interface") else null
 	var edited_scene_root: Node = null
 	if edt != null:
 		edited_scene_root = edt.get_edited_scene_root()
@@ -259,7 +264,7 @@ func _current_scene_info() -> Dictionary:
 ## 取编辑器当前选中节点的名称列表。
 func _editor_selection_names() -> PackedStringArray:
 	var names := PackedStringArray()
-	var edt := get_editor_interface() if has_method("get_editor_interface") else null
+	var edt: EditorInterface = get_editor_interface() if has_method("get_editor_interface") else null
 	if edt == null:
 		return names
 	var esel := edt.get_selection()
