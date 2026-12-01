@@ -157,6 +157,7 @@ dynamic_vars:
   items:
   - '{{timestamp:%Y-%m-%d %H:%M:%S}}'
   - '{{path:config/rules/execution_review_rules.md}}'
+  - '任务ID: {{state:context.task_id}}'
 tool_ids:
 - file_read
 - file_write

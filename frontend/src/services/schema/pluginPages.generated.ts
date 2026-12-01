@@ -89,9 +89,6 @@ export const PLUGIN_DECLARED_PAGES = {
     todo_badge: { pluginId: 'pipeline_todo_track', pageId: 'todo_badge' },
     todo_plan: { pluginId: 'pipeline_todo_track', pageId: 'todo_plan', path: '/p/todo_plan' },
   },
-  snippet_box: {
-    snippet_box: { pluginId: 'snippet_box', pageId: 'snippet_box', path: '/p/snippet_box' },
-  },
   trigger_setup_tool: {
     triggers: { pluginId: 'trigger_setup_tool', pageId: 'triggers', path: '/triggers' },
   },

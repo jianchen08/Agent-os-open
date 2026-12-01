@@ -64,7 +64,7 @@ class FakeHi:
 
     async def call(self, method: str, params: dict) -> dict:
         self.calls.append((method, params))
-        if method == "create_choice":
+        if method == "create":
             return self._create
         if method == "wait_for_choice":
             return self._wait
@@ -120,6 +120,12 @@ def test_create_choice_emits_approval_created() -> None:
     assert payload["mode"] == "choice"
     assert payload["run_id"] == "run-42"
     assert params["thread_id"] == "run-42"
+    # M2a 修复轮（用户裁定）：blocking 按 category 派生——本 emit 仅决策审批
+    # 阻塞挂起路径（approval.create_choice 工具），category 恒 decision → blocking 恒 False
+    # （决策=非阻塞队列，用户可走开稍后批）；权限审批不经此事件（走 inbox
+    # 对账 + approval_inbox_changed）
+    assert payload["category"] == "decision"
+    assert payload["blocking"] is False
 
 
 def test_emit_skipped_when_no_event_bus() -> None:
@@ -207,7 +213,7 @@ def test_emit_payload_origin_degrades_in_service_context(tmp_path, monkeypatch) 
 
     assert result.get("status") == "resolved"
     # 服务上下文无凭证：db-read 来源反查 401 降级，建卡来源四元组为空
-    hi_call = next(p for m, p in hi.calls if m == "create_choice")
+    hi_call = next(p for m, p in hi.calls if m == "create")
     for key in ("agent_id", "agent_level", "pipeline_id", "agent_name"):
         assert hi_call[key] == ""
     # 创建者 user_id 随单透传 human 记录（记录归因回退的信任锚）
@@ -280,7 +286,8 @@ def test_submit_success_emits_approval_taken() -> None:
 
     result = _run(mod.submit(request_id="req-take", result="批准"))
 
-    assert result.get("status") == "resolved" and result.get("resumed") is True
+    assert result.get("status") == "resolved"
+    assert result.get("resumed") is True
     taken = [p for _m, p in bus.emits if p["event"] == "approval.taken"]
     assert len(taken) == 1, "submit 成功路径必须广播一次 approval.taken"
     params = taken[0]
@@ -306,7 +313,8 @@ def test_submit_no_handle_emits_approval_taken() -> None:
 
     result = _run(mod.submit(request_id="req-nohandle", result="拒绝"))
 
-    assert result.get("status") == "resolved" and result.get("resumed") is False
+    assert result.get("status") == "resolved"
+    assert result.get("resumed") is False
     taken = [p for _m, p in bus.emits if p["event"] == "approval.taken"]
     assert len(taken) == 1
     assert taken[0]["payload"]["request_id"] == "req-nohandle"

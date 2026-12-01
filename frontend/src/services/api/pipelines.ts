@@ -9,6 +9,12 @@ export interface PipelineRunsResponse {
   items: PipelineRunInfo[]
 }
 
+/** runs 快照单次拉取上限 = 内核 GET /api/v1/pipelines/runs 的服务端上限
+ *  （kernel/crates/api/src/routes.rs pipelines_runs_handler：limit 超限即截断，
+ *  端点无分页参数；契约测试对账）。超出窗口的管道由 state 摘要承接（面板
+ *  state 独有行），不丢行 */
+export const PIPELINE_RUNS_MAX_LIMIT = 500
+
 /** 获取管道运行快照（按开始时间倒序；status 可选过滤） */
 export async function fetchPipelineRuns(params?: {
   status?: PipelineStatus
@@ -411,4 +417,45 @@ export async function deletePendingInput(pipelineId: string, inputId: string): P
 /** 清空某管道全部 pending 输入 */
 export async function clearPendingInputs(pipelineId: string): Promise<void> {
   await apiClient.delete(API_ENDPOINTS.PIPELINES.PENDING_INPUTS(pipelineId))
+}
+
+// ============================================================================
+// 管道行管理动作（任务管理面板行级操作；task_service 插件 pipelines 域端点）
+// 会话管道等无任务面行走此通道（任务行走 tasks 域既有链路，同一内核能力背书）
+// ============================================================================
+
+export interface PipelineActionResponse {
+  success: boolean
+  pipeline_id: string
+  message: string
+}
+
+/** 删除管道（任意形态行含会话管道，内核级联清理执行数据）。
+ *  失败上抛（含后端 detail），由调用方 catch 透传 toast——不静默吞错 */
+export async function deletePipeline(pipelineId: string): Promise<boolean> {
+  try {
+    await apiClient.delete(API_ENDPOINTS.PIPELINES.DELETE(pipelineId))
+    return true
+  } catch (e) {
+    // 后端 detail 透传（_http_exc_response 形状 {detail}）：toast 显示内核原因，
+    // 不退化为 axios 通用文案（审查问题 4：错误原因用户可感知）
+    const detail = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail
+    throw new Error(detail || (e as { message?: string })?.message || '删除失败，请稍后重试')
+  }
+}
+
+/** 暂停管道（suspend_pipeline；终态管道内核幂等处理） */
+export async function pausePipeline(pipelineId: string): Promise<PipelineActionResponse> {
+  const response = await apiClient.post<PipelineActionResponse>(
+    API_ENDPOINTS.PIPELINES.PAUSE(pipelineId),
+  )
+  return response.data
+}
+
+/** 恢复管道（resume_pipeline；孤儿/伪造 id 被内核拒绝时后端转 409） */
+export async function resumePipeline(pipelineId: string): Promise<PipelineActionResponse> {
+  const response = await apiClient.post<PipelineActionResponse>(
+    API_ENDPOINTS.PIPELINES.RESUME(pipelineId),
+  )
+  return response.data
 }

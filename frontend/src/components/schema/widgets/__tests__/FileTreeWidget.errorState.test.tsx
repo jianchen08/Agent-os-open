@@ -4,7 +4,7 @@
  * - 失败 → 显式错误态 + 重试按钮（对齐 FormWidget setDsError 先例）
  * - 重试成功 → 恢复树渲染
  *
- * 宽域回退（会话空 → 全局树）为产品决策，源码内已有注释与 console.debug，
+ * 宽域回退（会话空 → 全局树）为产品决策，源码内已有注释与 console.warn，
  * 其行为由本测试第二例一并覆盖（空会话结果触发第二次宽域请求）。
  */
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
@@ -59,7 +59,7 @@ describe('FileTreeWidget 远程加载失败错误态（FE8）', () => {
   })
 
   it('会话域空结果回退宽域请求（产品决策）并渲染全局树', async () => {
-    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {})
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
       mockGet.mockResolvedValueOnce({ data: { children: [] } })
         .mockResolvedValueOnce({ data: { children: TREE } })
@@ -68,15 +68,15 @@ describe('FileTreeWidget 远程加载失败错误态（FE8）', () => {
       await waitFor(() => {
         expect(screen.getByText('任务A')).toBeInTheDocument()
       })
-      // 宽域回退发生时 debug 留痕一次
-      expect(debugSpy).toHaveBeenCalledWith(
+      // 宽域回退发生时 warn 留痕一次（lint 快车道只放行 warn/error）
+      expect(warnSpy).toHaveBeenCalledWith(
         expect.stringContaining('回退全局树'),
         'sess-1',
       )
       // 第二次请求不带 session_id（宽域）
       expect(mockGet).toHaveBeenNthCalledWith(2, 'task://tree', { params: {} })
     } finally {
-      debugSpy.mockRestore()
+      warnSpy.mockRestore()
     }
   })
 

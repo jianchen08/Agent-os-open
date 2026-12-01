@@ -61,7 +61,7 @@ class _RecordingHICap:
         self.cards: list[dict[str, Any]] = []
 
     async def call(self, method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
-        if method == "create_choice":
+        if method == "create":
             self.cards.append(dict(params))
             return {"request_id": "req-1"}
         if method == "wait_for_choice":

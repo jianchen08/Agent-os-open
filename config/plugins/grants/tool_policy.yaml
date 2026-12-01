@@ -31,6 +31,10 @@ tools:
   memory.get_context:
     effect: read
     verdict: auto
+  hindsight.recall:
+    effect: read
+    verdict: auto
+    notes: Hindsight 记忆库只读召回（与 memory.retrieve 同级）
   file_read:
     effect: read
     verdict: auto

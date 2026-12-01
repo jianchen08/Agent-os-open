@@ -15,13 +15,45 @@
         "input_schema": {
           "type": "object",
           "properties": {
-            "path": { "type": "string" },
-            "method": { "type": "string" },
-            "plugin_id": { "type": "string" },
-            "raw_body": { "type": "string" },
-            "headers": { "type": "object" },
-            "query": { "type": "object" }
+            "path": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string"
+            },
+            "plugin_id": {
+              "type": "string"
+            },
+            "raw_body": {
+              "type": "string"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "query": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
           }
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "integer"
+            },
+            "body": {
+              "type": "object"
+            }
+          }
+        },
+        "render": {
+          "card": "generic"
         }
       }
     ]
@@ -43,8 +75,14 @@
       {
         "id": "table_viewer",
         "label": "表格查看器",
-        "extensions": [".csv", ".tsv"],
-        "mimes": ["text/csv", "text/tab-separated-values"],
+        "extensions": [
+          ".csv",
+          ".tsv"
+        ],
+        "mimes": [
+          "text/csv",
+          "text/tab-separated-values"
+        ],
         "render": {
           "widget": "webview",
           "props": {

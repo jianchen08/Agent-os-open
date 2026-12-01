@@ -108,7 +108,7 @@ class IHumanInteractionService(ABC):
         ...
 
     @abstractmethod
-    async def create_choice_request(
+    async def create_interaction_request(
         self,
         session_id: str,
         thread_id: str,
@@ -122,30 +122,20 @@ class IHumanInteractionService(ABC):
         agent_id: str | None = None,
         file_paths: list[str] | None = None,
         agent_level: str | None = None,
+        pipeline_id: str | None = None,
+        agent_name: str | None = None,
         memory_key: str | None = None,
-    ) -> str:
-        """创建选择模式请求（memory_key：拒绝记忆作用域，工具+指纹精确键）"""
-        ...
-
-    @abstractmethod
-    async def create_conversation_request(
-        self,
-        session_id: str,
-        thread_id: str,
-        tab_id: str,
-        title: str,
-        description: str = "",
+        category: str | None = None,
+        presentation: str = "choice",
         initial_message: str | None = None,
         suggestions: list[str] | None = None,
-        options: list[dict[str, Any]] | None = None,
-        timeout_seconds: int | None = None,
-        priority: Priority = Priority.NORMAL,
-        user_id: str | None = None,
-        agent_id: str | None = None,
-        file_paths: list[str] | None = None,
-        agent_level: str | None = None,
     ) -> str:
-        """创建统一交互请求（options 点选 / 文本 / 进入对话）"""
+        """创建交互请求（统一入口）：问题 + 可选 options。
+
+        blocking 由实现按 category 单点派生（SDK derive_blocking），签名无
+        blocking 参数；presentation 只承载呈现面（choice/conversation），
+        与阻塞语义无关。
+        """
         ...
 
     @abstractmethod

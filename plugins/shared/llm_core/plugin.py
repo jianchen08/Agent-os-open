@@ -23,7 +23,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import sys
 import uuid
 from collections.abc import Callable
@@ -42,6 +41,7 @@ if _SHARED_ROOT not in sys.path:
 import llm_adapter  # noqa: E402
 
 # LLMResponse：聚合响应结构归属地（llm_core 不直连 LLM API；调用经适配面→网关）。
+from _libs.outbound_history import SYSTEM_NOTIFY_MARKER, project_outbound_history  # noqa: E402
 from _libs.pipeline_base.plugin import ICorePlugin, PluginContext  # noqa: E402
 from _libs.pipeline_base.types import StateKeys  # noqa: E402
 from _root_api import resolve_uploads_url  # noqa: E402
@@ -133,14 +133,12 @@ _OUTBOUND_INTERNAL_FIELDS = frozenset(
     }
 )
 
-# ── 系统通知衰减（编排上下文瘦身）────────────────────────────────────
-# 缺陷实证（2026-09-29/30 夜）：triggers_ext 自动父通知经 chat.send_message
-# 进入编排上下文后永不衰减，同一失败通知单请求内三连（MSG[212/214/216]），
-# 一晚 payload_diag 38263 行，上下文膨胀 → 请求超时 → 429 加剧。
-# 通知文本契约在 triggers_ext/triggers/manager.py："[系统通知] "前缀 +
-# "(ID: <task_id>)" 锚。衰减只裁出站请求视图，state["messages"] 持久层不动。
-_SYSTEM_NOTIFY_MARKER = "[系统通知]"
-_SYSTEM_NOTIFY_ID_RE = re.compile(r"\(ID:\s*([^)\s]+)\s*\)")
+# ── 出站历史投影（编排上下文瘦身）────────────────────────────────────
+# 执行请求的历史段与上下文压缩 fork 的历史前缀必须走同一投影
+# （_libs.outbound_history 单源：裁剪已衰减的系统通知 + 剔除合成失败终态
+# 消息）——两侧分叉即 token 前缀分叉，压缩 fork 命不中供应商前缀缓存。
+# 投影只裁出站请求视图，state["messages"] 持久层不动。通知文本契约在
+# triggers_ext/triggers/manager.py："[系统通知] "前缀 + "(ID: <task_id>)" 锚。
 
 # ── 注入文本工具引用对账（卡4②，出站构造期拦截）────────────────────
 # 事故形态（2026-10-17 装机）：工具数组缩水后，注入的触发器指令仍在指挥
@@ -150,7 +148,7 @@ _SYSTEM_NOTIFY_ID_RE = re.compile(r"\(ID:\s*([^)\s]+)\s*\)")
 # 选「标注」不选「剔除」：自由文本里引用片段的边界不可确定解析，剔除有
 # 截断用户原文/留下半截指令的风险；标注保留原文、每请求幂等（state 持久
 # 层不动）、与 tool_surface.unavailable 全局通告互补（通告报面、标注点位）。
-_INJECTED_MSG_MARKERS = ("[触发器通知]", _SYSTEM_NOTIFY_MARKER, "【系统纪律】")
+_INJECTED_MSG_MARKERS = ("[触发器通知]", SYSTEM_NOTIFY_MARKER, "【系统纪律】")
 _RECON_ANNOTATION_PREFIX = "[系统对账]"
 
 # ── 模型绑定快照（run 启动时的模型解析结果）────────────────────────
@@ -225,49 +223,6 @@ MODEL_UNAVAILABLE_MARKER = "MODEL_UNAVAILABLE"
 
 # 显式改名映射的跟随上限（防映射环 a→b→a）
 _MIGRATION_MAX_HOPS = 5
-
-
-def _system_notify_task_id(msg: dict[str, Any]) -> str | None:
-    """系统通知识别：user 纯文本消息带 "[系统通知]" 前缀且可提取 task 锚。
-
-    Returns:
-        通知所属 task_id；非系统通知（含 list 形态 content / 无 ID 锚）返回 None。
-    """
-    if msg.get("role") != "user":
-        return None
-    content = msg.get("content")
-    if not isinstance(content, str) or not content.startswith(_SYSTEM_NOTIFY_MARKER):
-        return None
-    matched = _SYSTEM_NOTIFY_ID_RE.search(content)
-    return matched.group(1) if matched else None
-
-
-def _decay_system_notifications(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """裁剪已取代/已消费的历史系统通知（保留每 task_id 最后一条未消费通知）。
-
-    通知 i（task T）出站裁剪当且仅当：
-    - 被取代：其后存在同 task_id 的更新通知（每 task_id 至多存活末条），或
-    - 已消费：其后编排器已产出过工具调用（assistant.tool_calls 非空——通知
-      的唤醒目的已达成）。
-
-    只移除 user 角色纯文本通知，assistant/tool 消息一概不动，工具对完整性
-    不受影响。入参列表与其中的 dict 均不被修改。
-    """
-    last_idx: dict[str, int] = {}
-    for i, m in enumerate(messages):
-        tid = _system_notify_task_id(m)
-        if tid is not None:
-            last_idx[tid] = i
-    consumed_after = [False] * (len(messages) + 1)
-    for i in range(len(messages) - 1, -1, -1):
-        acted = messages[i].get("role") == "assistant" and bool(messages[i].get("tool_calls"))
-        consumed_after[i] = consumed_after[i + 1] or acted
-    return [
-        m
-        for i, m in enumerate(messages)
-        if (tid := _system_notify_task_id(m)) is None
-        or (last_idx[tid] == i and not consumed_after[i + 1])
-    ]
 
 
 def _dangling_tool_names(state: dict[str, Any]) -> set[str]:
@@ -979,6 +934,37 @@ class LLMCore(ICorePlugin):
             self._apply_empty_retry_policy(
                 ctx, result, result_text, tool_calls, max_empty_retries
             )
+            # 输出收敛早信号（任务 ffdb6d087487）：会话纯文本轮（有实际文本产出）
+            # 完成即发 generation_settled（早于 post 链）——前端生成观感先行消除
+            # （≤1s），run 级终态照旧随后回填（值不变无闪烁）。工具轮不发（须保持
+            # 执行中，等 tool_result/后续轮）；空文本轮不发（空回复重试路径，误发
+            # 会让重试期间执行中被误灭）；任务管道不发（纯文本轮回 loop 续跑，轮间
+            # 闪烁由 run 终态收口，读点 task.id 已在 manifest state.reads 声明）。
+            # 观测出口：服务未注入/发射失败留痕跳过，不阻断本轮结果返回。
+            if not tool_calls and result_text and not ctx.state.get("task.id"):
+                # _resolve_service 同款最小替身兼容：ctx 无服务面（单测
+                # SimpleNamespace）→ None；已注册但未注入（KeyError）→ debug 留痕。
+                getter = getattr(ctx, "get_service", None)
+                frontend = None
+                if getter is not None:
+                    try:
+                        frontend = getter("frontend")
+                    except KeyError:
+                        logger.debug("[%s] frontend 服务未注册（观测出口跳过）", self.name)
+                if frontend is not None:
+                    try:
+                        await frontend.emit("generation_settled", {
+                            "thread_id": ctx.state.get("session_id") or ctx.state.get("thread_id", "") or "",
+                            "pipeline_id": ctx.state.get("pipeline_id", "") or "",
+                            "message_id": ctx.state.get("message_id", "") or "",
+                        })
+                    except Exception:
+                        logger.warning(
+                            "[%s] generation_settled 发射失败（观测出口降级，本轮结果照常返回）",
+                            self.name,
+                            exc_info=True,
+                        )
+
             # 每轮 token / 耗时统计（原 pipeline/output/track 插件，2026-09-15
             # 并入——本插件产出的 llm_usage 就是该统计的输入，同一步骤内累加
             # 免去跨插件边界重读 state；见 ADR 2026-09-15-track-merged-into-llm-core）。
@@ -1484,18 +1470,11 @@ class LLMCore(ICorePlugin):
                 cm = {k: v for k, v in cm.items() if k not in _OUTBOUND_INTERNAL_FIELDS}  # noqa: PLW2901
             messages.append(cm)
 
-        # 3. 历史消息（管道维护的对话历史——压缩后只含最近消息）。
-        #    出站前衰减系统通知（已取代/已消费的自动父通知不再全量携带，
-        #    state 持久层不动——见 _decay_system_notifications）。
-        history = _decay_system_notifications(state.get("messages", []))
-        for m in history:
-            # 引擎合成的失败终态消息（stage_finalize 失败直写，synthetic 标记）
-            # 整条剔除：失败原因是给人看的不是给模型看的——LLM 供应商层错误
-            # （认证/限流/网络）模型无任何处置能力，回灌历史只会污染上下文
-            # 并诱导模型对基础设施错误做无意义解释（2026-10-16 用户报告）。
-            # 合成消息恒无 tool_calls，剔除不产生配对孤儿。
-            if m.get("role") == "assistant" and m.get("synthetic"):
-                continue
+        # 3. 历史消息（管道维护的对话历史——压缩后只含最近消息）。出站历史
+        #    投影单源（_libs.outbound_history，与上下文压缩 fork 同一投影：
+        #    裁剪已取代/已消费的系统通知 + 剔除引擎合成的失败终态消息；state
+        #    持久层不动）。
+        for m in project_outbound_history(state.get("messages", [])):
             # 清理管道内部字段，不发给 LLM（_OUTBOUND_INTERNAL_FIELDS，严格
             # provider 如 zhipu 对 messages 内未知字段整请求拒绝——1210 实锤
             # 2026-09-03）：seq 槽位号；tool_result 持久化信封；_context_form

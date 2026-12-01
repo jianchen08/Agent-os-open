@@ -44,6 +44,7 @@ for _d in (_SYSTEM_LLM_DIR, _SHARED_DIR, _LLM_CORE_DIR):
     sys.path.insert(0, str(_d))
 
 import llm_adapter  # noqa: E402  适配服务面（剥噪助手批 5 迁至此处）
+from _libs.outbound_history import project_outbound_history, system_notify_task_id  # noqa: E402
 
 _MOD_NAME = "llm_core_execute_paths_under_test"
 
@@ -788,7 +789,7 @@ def test_build_messages_decay_property_at_most_one_notification_per_task() -> No
     assert len(msgs) <= len(history)
     per_task: dict[str, int] = {}
     for m in msgs:
-        tid = _mod._system_notify_task_id(m)  # noqa: SLF001
+        tid = system_notify_task_id(m)
         if tid is not None:
             per_task[tid] = per_task.get(tid, 0) + 1
     assert all(v <= 1 for v in per_task.values()), "每 task_id 至多存活 1 条通知"
@@ -809,6 +810,12 @@ def test_build_messages_decay_view_only_state_untouched() -> None:
     assert history[1]["content"].startswith("[系统通知]")
     assert "失败 #1" in history[1]["content"]
     assert history[0].get("seq") == 1
+
+
+def test_build_messages_binds_shared_outbound_projection() -> None:
+    """执行请求历史段与上下文压缩 fork 同源：出站投影是 _libs.outbound_history
+    的同一函数对象（防再复制漂移——两侧分叉即 token 前缀分叉）。"""
+    assert _mod.project_outbound_history is project_outbound_history  # noqa: SLF001
 
 
 # ─────────────────── 成功路径组装分支 ───────────────────
@@ -1382,7 +1389,8 @@ async def test_interrupted_with_partial_text_still_persists_message() -> None:
     result = plugin._build_partial_failure_result(
         partial, status="interrupted", error_info=None, identity=_test_identity()
     )
-    assert "messages" in result and result["messages"]["_ops"], "半截文本保留落库"
+    assert "messages" in result, "半截文本保留落库"
+    assert result["messages"]["_ops"], "半截文本保留落库"
 
     whitespace = plugin._build_partial_failure_result(
         {**partial, "text": "   "},

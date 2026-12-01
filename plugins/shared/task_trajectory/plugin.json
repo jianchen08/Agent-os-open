@@ -1,0 +1,50 @@
+{
+  "id": "task_trajectory",
+  "name": "TaskTrajectory",
+  "description": "任务轨迹时间线读面：任务范围、区间分类、轮次记录与汇总（只读，经内核库读契约）",
+  "version": "1.0.0",
+  "plugin_type": "system",
+  "language": "python",
+  "host_type": "sidecar",
+  "entry": "python server.py",
+  "requires_services": ["db-read"],
+  "capabilities": {
+    "tools": [],
+    "lifecycle_hooks": ["on_load"]
+  },
+  "http_endpoints": [
+    {
+      "route_id": "task_trajectory_overview",
+      "method": "GET",
+      "path": "/ext/task_trajectory/overview",
+      "auth": "user",
+      "handler_capability": "http.handle",
+      "timeout_ms": 60000,
+      "max_concurrency": 4,
+      "description": "任务范围、骨架、区间分类、runs 与汇总（带游标短路）"
+    },
+    {
+      "route_id": "task_trajectory_rounds",
+      "method": "GET",
+      "path": "/ext/task_trajectory/rounds",
+      "auth": "user",
+      "handler_capability": "http.handle",
+      "timeout_ms": 30000,
+      "max_concurrency": 4,
+      "description": "一个管道的轮记录（按轮倒序分页）"
+    },
+    {
+      "route_id": "task_trajectory_round",
+      "method": "GET",
+      "path": "/ext/task_trajectory/round",
+      "auth": "user",
+      "handler_capability": "http.handle",
+      "timeout_ms": 30000,
+      "max_concurrency": 4,
+      "description": "一条轮记录的详情（参数与返回文本用详情态截断上限）"
+    }
+  ],
+  "permissions": {},
+  "priority": 50,
+  "host_group": "light"
+}

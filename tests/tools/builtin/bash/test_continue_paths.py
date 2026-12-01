@@ -16,9 +16,17 @@ from pathlib import Path
 import pytest
 from tool import BashTool, encode_handle
 
-from agentos_plugin_sdk.process_runtime import ProcessInfo, ProcessManager
+from agentos_plugin_sdk.process_runtime import ProcessInfo, ProcessManager, ProcessRef
 
 pytestmark = pytest.mark.unit
+
+# 合成命令的命令身份：句柄、进程表键、日志文件名三处同源
+_RUN = "run-x"
+_NO_OWNER = ProcessManager._NO_OWNER_DIR
+
+
+def _ref(pid: int) -> ProcessRef:
+    return ProcessRef(pid, _RUN)
 
 
 @pytest.fixture
@@ -29,8 +37,10 @@ def tool(tmp_path):
 
 
 def _write_log_file(log_dir: Path, pid: int, command: str, content: str) -> Path:
+    """按生产格式在该命令的落点写日志（owner 缺失 → <根>/_no_owner/，文件名带命令身份）。"""
+    log_dir = log_dir / _NO_OWNER
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = log_dir / f"bash_{pid}.log"
+    log_file = log_dir / f"bash_{pid}_{_RUN}.log"
     header = (
         f"# Bash Command Log\n# Command: {command}\n# PID: {pid}\n"
         f"# Started: 2026-01-01T00:00:00\n# Platform: Linux\n"
@@ -55,10 +65,10 @@ async def test_block_true_completed_includes_output(tool, tmp_path):
         status="completed",
         exit_code=0,
     )
-    tool.process_manager.active_processes[300] = info
+    tool.process_manager.active_processes[_ref(300)] = info
 
     # 等待上限内第一拍即发现进程已完成（status != running 直接返回）
-    result = await tool.read_log({"handle": encode_handle(300, None), "block": True})
+    result = await tool.read_log({"handle": encode_handle(300, None, _RUN), "block": True})
 
     assert result.success
     assert result.output["status"] == "completed"
@@ -77,21 +87,25 @@ async def test_block_true_cleared_pid_falls_back_to_disk(tool, tmp_path):
         tmp_path / "logs", pid=301, command="some completed cmd",
         content="final output line 1\nfinal output line 2\n",
     )
-    # 确保 active_processes 里没有这个 pid（模拟已即时清理）
-    assert 301 not in tool.process_manager.active_processes
+    # 确保进程表里没有这条命令（模拟已即时清理）
+    assert _ref(301) not in tool.process_manager.active_processes
 
-    result = await tool.read_log({"handle": encode_handle(301, None), "block": True})
+    result = await tool.read_log({"handle": encode_handle(301, None, _RUN), "block": True})
 
     assert result.success, "应降级成功，而非失败"
     assert result.output["status"] == "completed"
     assert "final output line 1" in result.output["output"]
     assert result.metadata["source"] == "file"
+    # 更强：同 pid、仅命令身份不同的句柄读不到这份日志（定位不凭 pid）
+    stranger = await tool.read_log({"handle": encode_handle(301, None, "run-other"), "block": True})
+    assert not stranger.success
+    assert stranger.error_code == "PROCESS_NOT_FOUND"
 
 
 @pytest.mark.asyncio
 async def test_block_true_no_handle_no_file_returns_failure(tool):
     """handle 无对应进程且无磁盘日志 → PROCESS_NOT_FOUND 失败。"""
-    result = await tool.read_log({"handle": encode_handle(99998, None), "block": True})
+    result = await tool.read_log({"handle": encode_handle(99998, None, _RUN), "block": True})
 
     assert not result.success
     assert result.error_code == "PROCESS_NOT_FOUND"

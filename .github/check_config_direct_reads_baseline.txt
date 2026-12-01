@@ -218,7 +218,7 @@ plugins/shared/security_check/test_default_rules_fallback.py: 1
 plugins/shared/db_read.py: 1
 plugins/shared/acp_quota_pool/acp_gateway.py: 1
 plugins/shared/acp_quota_pool/tests/test_acp_manifest.py: 1
-plugins/shared/agent_manager/test_server.py: 12
+plugins/shared/agent_manager/test_server.py: 13
 plugins/shared/project_manager/project_create_tool.py: 5
 plugins/shared/project_manager/project_registry.py: 2
 plugins/shared/project_manager/test_project_create.py: 1
@@ -275,5 +275,27 @@ plugins/shared/security_check/test_security_check_state_reads_slice.py: 3
 plugins/shared/sync_agent/remote_fs.py: 1
 plugins/shared/sync_agent/server.py: 1
 plugins/shared/grants/test_grants_policy.py: 1
-plugins/shared/grants/policy.py: 1
+plugins/shared/grants/policy.py: 2
 plugins/shared/security_check/test_security_grants_wiring.py: 2
+
+# 2026-11-29 归因（发布轮补登）：test_grants_action_default = 测试以仓内真实
+# 策略表为分级真源（Path(_REPO_ROOT)/"config"/... 拼装 + docstring 字面量），
+# 与同插件既有条目 test_security_grants_wiring.py: 2 同型（真实 PolicyEngine
+# 消费面），非插件运行时直读语义。
+plugins/shared/security_check/test_grants_action_default.py: 2
+
+# 2026-11-23 归因（推送前审查批）：llm_provider_gateway 三件 = user_root
+# 注入根 + "config" 段拼接（用户空间配置面写位，非仓 config/ 直读语义）+
+# 测试夹具路径拼装；agent_manager/test_server +1 与 grants/policy +1 为
+# 同型追加（夹具 / trust_profile 注入根拼接），非新增仓配置直读。
+plugins/shared/llm_provider_gateway/gateway_manager.py: 1
+plugins/shared/llm_provider_gateway/tests/test_gateway_manager.py: 4
+plugins/shared/llm_provider_gateway/tests/test_server_wiring.py: 3
+
+# 2026-12-02 归因（CI 门禁补登）：_libs/verification_tier_gate.py 2 处 = 目标任务
+# 工作空间探测尾 _CONFIG_TAIL=("config","verification-tier.yaml") + docstring
+# 契约描述，探测对象是被开发项目的 config/verification-tier.yaml（跨项目工作区
+# 配置文件，非插件自身 config_files 注入面），与 _libs/evaluation_metrics_path.py: 2
+# 同款合法布局探测通道。
+plugins/shared/_libs/verification_tier_gate.py: 2
+

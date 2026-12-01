@@ -9,8 +9,8 @@
 
   角色 2：交互服务（interaction.* 工具 + provides: human-interaction）
     其他插件（approval/security_check 等）或前端响应回路经 capability 调：
-      其他插件 → cap.call("human-interaction","create_choice") → 内核 McpBridge
-      → invoke_tool(本插件, "interaction.create_choice") → 进程内 service
+      其他插件 → cap.call("human-interaction","create") → 内核 McpBridge
+      → invoke_tool(本插件, "interaction.create") → 进程内 service
 
 链路（notification，3 跳）：
     LLM 调 human_interaction 工具
@@ -52,12 +52,16 @@ from agentos_plugin_sdk.approval_contract import InteractionErrorCode, is_valid_
 # :1101）永远走不到，消息无限期滞留。解析失败一律降级为「不启用」——
 # 看门狗是增强能力，缺它不改变交互本体行为。
 try:  # 生产：bootstrap 已把插件目录加入 sys.path（与 bash 同款解析）
-    from run_stop_watch import race_with_stop as _race_with_stop  # noqa: E402
-    from run_stop_watch import start_watcher as _start_run_stop_watch  # noqa: E402
+    from run_stop_watch import (
+        race_with_stop as _race_with_stop,  # noqa: E402
+        start_watcher as _start_run_stop_watch,  # noqa: E402
+    )
 except ImportError:  # 测试装载/包布局：插件目录不在 sys.path，按包名解析
     try:
-        from human.run_stop_watch import race_with_stop as _race_with_stop  # noqa: E402
-        from human.run_stop_watch import start_watcher as _start_run_stop_watch  # noqa: E402
+        from human.run_stop_watch import (
+            race_with_stop as _race_with_stop,  # noqa: E402
+            start_watcher as _start_run_stop_watch,  # noqa: E402
+        )
     except ImportError:  # pragma: no cover —— 模块缺失即关闭（缺一环不影响工具本体）
         _race_with_stop = None  # type: ignore[assignment]
         _start_run_stop_watch = None  # type: ignore[assignment]
@@ -202,7 +206,40 @@ async def _on_load(params: dict[str, Any]) -> None:
         async def _write_ticket_state(pipeline_id: str, fields: dict[str, Any]) -> None:
             await state_cap.call("update", {"pipeline_id": pipeline_id, "fields": fields})
 
-        _service.set_state_writer(_write_ticket_state)
+        async def _write_ticket_state_and_notify(pipeline_id: str, fields: dict[str, Any]) -> None:
+            # 先持久化（state 主链），成功后广播 ticket 写面变更（M2a 审查 MF-3，
+            # 设计 §5.8.4：创建/决策回写/超时统一经 _persist_ticket 到达此写面）——
+            # 订阅方（审批面板）据此重拉对账，挂载后新建的审批不再只能靠挂载时
+            # 的一次性 inbox 拉取。通知 fire-and-forget：失败不影响持久化主链。
+            await _write_ticket_state(pipeline_id, fields)
+            try:
+                ticket_key = next(
+                    (k for k in fields if k.startswith("approval.tickets.")), None
+                )
+                if ticket_key is None:
+                    return
+                ticket = fields.get(ticket_key) or {}
+                bus = plugin.get_capability("event-bus")
+                await bus.notify("emit", {
+                    "event": "approval_inbox_changed",
+                    "payload": {
+                        "ticket_id": ticket_key.rsplit(".", 1)[-1],
+                        "status": ticket.get("status", "pending"),
+                        "inbox_rev": fields.get("approval.inbox_rev", 0),
+                        "pipeline_id": pipeline_id,
+                        # M2a审查回归 MF-1：内核透传腿（forward_unmatched_event）
+                        # 只从 params.payload 读路由坐标——thread_id 必须在
+                        # payload 内，否则事件被判「无路由坐标」整条丢弃，
+                        # 前端定点移除/重拉对账永不触发
+                        "thread_id": str(ticket.get("thread_id") or ""),
+                    },
+                })
+            except Exception:
+                logger.exception(
+                    "[HumanInteraction] approval_inbox_changed emit failed（state 已持久化）"
+                )
+
+        _service.set_state_writer(_write_ticket_state_and_notify)
     except KeyError:
         logger.info("[HumanInteraction] pipeline-state 未注入，ticket 持久化停用（writer=None）")
     logger.info("Human interaction service initialized (dual-role: tool + service)")
@@ -301,7 +338,7 @@ def _resolved_file_paths(kwargs: dict[str, Any]) -> list[str] | None:
                             },
                         },
                     },
-                    'description': '选项列表。必须是 JSON 数组，例如 ["批准","拒绝"] 或 [{"id":"1","label":"批准"},{"id":"2","label":"拒绝"}]。禁止包一层对象（如 {"item":[...]})。有 options=阻塞交互卡（点选/自由回复/进入对话）；无 options=非阻塞通知',
+                    'description': '选项列表。必须是 JSON 数组，例如 ["批准","拒绝"] 或 [{"id":"1","label":"批准"},{"id":"2","label":"拒绝"}]。禁止包一层对象（如 {"item":[...]})。有 options=交互卡（点选/自由回复/进入对话；阻塞性按 category 派生：permission 阻塞当场作答，decision/generic 提交即返回）；无 options=非阻塞通知',
                 },
                 'timeout_seconds': {
                     'type': 'number',
@@ -311,7 +348,7 @@ def _resolved_file_paths(kwargs: dict[str, Any]) -> list[str] | None:
                 'mode': {
                     'type': 'string',
                     'enum': ['async'],
-                    'description': '仅在带 options 的审批场景使用：mode="async" 提交后立即返回（status=submitted + ticket_id），不阻塞等待用户——用户稍后在审批页决定，决定内容下一轮经审批注入面送达。缺省（不带 mode）保持阻塞等待用户作答',
+                    'description': '兼容保留：mode="async" 显式强制非阻塞提交（status=submitted + ticket_id，用户稍后在审批页决定，决定内容下一轮经审批注入面送达）。缺省即按 category 派生（权限类阻塞、决策/generic 类非阻塞），通常无需传此参数',
                 },
                 'priority': {
                     'type': 'string',
@@ -340,7 +377,7 @@ def _resolved_file_paths(kwargs: dict[str, Any]) -> list[str] | None:
                 'title',
             ],
         },
-    description="与用户交互（双态，无需选模式）：带 options=阻塞等待用户作答（点选选项、输入框自由回复，或点「进入对话」转到对话页继续聊——此时返回 user_arrived，等待用户下一条消息），把要问的问题写进 title/description、候选答案写进 options；不带 options=非阻塞通知，一次性送达（返回 status: sent 即已送达）；决策类审批可再带 mode=\"async\"：提交即返回不阻塞，用户稍后在审批页决定。一个回合至多调用一次，不要重复调用确认、不要换措辞重发",
+    description="与用户交互（双态，无需选模式）：带 options=交互卡（点选选项、输入框自由回复，或点「进入对话」转到对话页继续聊——此时返回 user_arrived，等待用户下一条消息），把要问的问题写进 title/description、候选答案写进 options；阻塞性按 category 派生——权限类（category=\"permission\"）阻塞等待当场作答，决策类（decision/缺省 generic）提交即返回不阻塞、用户稍后在审批页决定且决定下一轮经审批注入面送达；不带 options=非阻塞通知，一次性送达（返回 status: sent 即已送达）。一个回合至多调用一次，不要重复调用确认、不要换措辞重发",
 )
 async def human_interaction(**kwargs: Any) -> dict[str, Any]:
     """LLM 工具入口——进程内直接调 service，零跨进程中转。"""
@@ -357,8 +394,8 @@ async def human_interaction(**kwargs: Any) -> dict[str, Any]:
         return {"success": False, "error": "service not initialized (on_load not finished in 10s)"}
 
     # 兼容 LLM 偶发的参数别名（message→title），避免参数名错配。
-    # type 等历史参数已废（双态推断），传入即忽略不再误分派；mode 仅认
-    # "async"（审批非阻塞 M1），其余历史值照旧忽略。
+    # type 等历史参数已废（双态推断），传入即忽略不再误分派；mode="async"
+    # 为兼容保留的显式非阻塞通道（M2b 起缺省即按 category 派生，通常无需传）。
     if not kwargs.get("title") and kwargs.get("message"):
         kwargs["title"] = kwargs["message"]
 
@@ -374,11 +411,14 @@ async def human_interaction(**kwargs: Any) -> dict[str, Any]:
     try:
         if mode == InteractionMode.NOTIFICATION.value:
             return await _do_notification(kwargs, session_id)
-        # 审批非阻塞 M1（设计 §三 ①/G1）：mode=async 且有 options → 提交即返回，
-        # 决定经审批页写回 state、下一轮 approval.fold 注入（无 options 的 async
-        # 无票可提交，按历史忽略口径走 notification）。
-        if kwargs.get("mode") == "async" and kwargs.get("options"):
-            return await _do_conversation(kwargs, session_id, pipeline_id, timeout, blocking=False)
+        # 审批非阻塞 M2b（SR-01/SR-02 行为面强制化）+ 统一交互入口（2026-12-01
+        # 用户裁定）：阻塞性由服务层按 category 单点派生（SDK derive_blocking，
+        # RQ-APV-01 约束 1：单一派生规则）——本入口不再自判（原
+        # ``blocking=category == "permission"`` 漂移站点已删），创建后读
+        # record 数据面同一结论决定是否阻塞等待。
+        # mode=async 旧显式通道保持兼容：decision/generic 本就非阻塞，语义收敛
+        # 为冗余无害；不再作为非阻塞的唯一闸门——LLM 未传 mode 的生产实态
+        # （2026-11-30 装机实测 b5be9bdd 挂起根因）从此非阻塞。
         return await _do_conversation(kwargs, session_id, pipeline_id, timeout)
     except InteractionTimeoutError as e:
         return {
@@ -508,20 +548,20 @@ async def _await_choice_or_run_stop(
 
 async def _do_conversation(
     kwargs: dict[str, Any], session_id: str, pipeline_id: str, timeout: int,
-    blocking: bool = True,
 ) -> dict[str, Any]:
-    """统一交互卡——创建请求 + 阻塞等待用户作答（点选/自由回复/进入对话）。
+    """统一交互卡——创建请求 + 按服务层派生结论决定是否阻塞等待。
 
     2026-10-19 用户裁定「选择=对话，没有两种交互态」：对话模式即超集
     （options + 文本 + 进入对话），LLM 工具的选择分支删除，收敛到本函数。
 
-    审批非阻塞 M1（设计 §三 ①）：``blocking=False``（mode=async）= 创建后
-    立即返回 ``{status: submitted, ticket_id}``，不等待用户——决定经审批页
-    写回 state，下一轮 approval.fold 注入（G1/G3）；ticket/category/blocking
-    语义与 choice 路径同契约。
+    统一交互入口（2026-12-01 用户裁定）：``blocking`` 不再由调用方传入——
+    服务层建卡时按 category 单点派生（SDK derive_blocking），本函数创建后读
+    record 数据面同一结论决定是否阻塞等待；非阻塞时创建后立即返回
+    ``{status: submitted, ticket_id}``，决定经审批页写回 state，下一轮
+    approval.fold 注入（G1/G3）。
     """
     assert _service is not None, "human_interaction 入口已保证 _service 初始化"
-    rid = await _service.create_conversation_request(
+    rid = await _service.create_interaction_request(
         session_id=session_id,
         thread_id=session_id,
         tab_id=pipeline_id,
@@ -538,9 +578,12 @@ async def _do_conversation(
         user_id=kwargs.get("user_id") or None,
         agent_level=_agent_level_from_kwargs(kwargs),
         category=kwargs.get("category"),
-        blocking=blocking,
+        presentation=InteractionMode.CONVERSATION.value,
     )
-    if not blocking:
+    # 行为面消费单点结论：blocking 判定唯一来源 = 服务层数据面（record 里
+    # derive_blocking 的派生结果）——本函数不重复判 category（防第二站点漂移）。
+    record = await _service.get_request(rid) or {}
+    if not bool((record.get("message_data") or {}).get("blocking", False)):
         return {"status": "submitted", "ticket_id": rid, "request_id": rid}
     response = await _await_choice_or_run_stop(rid, timeout, pipeline_id)
     resp_type = response.get("response_type", "")
@@ -573,6 +616,11 @@ async def _do_conversation(
 # mode=async 提交的审批不阻塞工具——下一 LLM 轮由此步把待决项与已决结果
 # 并入 prompt.dynamic_vars 消息尾部（todo_fold 同款降级契约：dynamic_vars
 # 缺失零动作、能力缺席 warning 直通、任何异常不阻断管道）。
+#
+# 本管道 state 的读取路径 = 引擎投喂（manifest state.reads 声明
+# `approval.tickets.*` 与 `prompt.dynamic_vars`）。票的写者只有本插件交互
+# 服务，写入经 pipeline-state.update——内核落库后投递托盘、引擎在步边界
+# 并入运行中工作态；本步不调任何读面。
 # ════════════════════════════════════════════════════════════════════
 
 _TICKET_KEY_PREFIX = "approval.tickets."
@@ -586,43 +634,36 @@ _DECISION_WORDS = {
 
 
 async def _approval_fold_impl(state: dict[str, Any]) -> dict[str, Any]:
-    """fold 实现：读 pipeline-state 收集本管道 ticket → 注入 + 两阶段清理。"""
+    """fold 实现：收集投喂 state 里的本管道 ticket → 注入 + 两阶段清理。"""
     dvm = state.get("prompt.dynamic_vars")
     if not isinstance(dvm, dict) or "content" not in dvm:
         return {}  # dynamic_vars 缺失：零动作直通（todo_fold 同款降级契约）
     pipeline_id = str(state.get("pipeline_id") or "")
     try:
         state_cap = plugin.get_capability("pipeline-state")
-        if state_cap is None:
-            raise KeyError("pipeline-state")
-        rows = await state_cap.call("list", {})
     except KeyError:
+        # 清理写面缺席即零动作：注入而无从标记消费，已决票会逐轮重复注入（破 G7）。
         logger.warning("[approval_fold] pipeline-state 未注入，零写入直通")
-        return {}
-    if not isinstance(rows, list):
         return {}
 
     pending: list[dict[str, Any]] = []
     decided: list[tuple[str, dict[str, Any]]] = []
     consumed_keys: list[str] = []
     consumed_markers: list[str] = []  # 兄弟标记键（fold 置位形态），随批删除
-    for row in rows:
-        if not isinstance(row, dict) or str(row.get("pipeline_id") or "") != pipeline_id:
-            continue
-        for key, ticket in row.items():
-            if not key.startswith(_TICKET_KEY_PREFIX) or not isinstance(ticket, dict):
-                continue  # 兄弟 consumed_at 标记键非 dict，自然跳过
-            marker = f"{key}.consumed_at"
-            if ticket.get("consumed_at") or row.get(marker):
-                # 已消费双形态：ticket 字典内置位 / fold 兄弟键置位——
-                # 只补删，绝不重复注入（G7）
-                consumed_keys.append(key)
-                if row.get(marker):
-                    consumed_markers.append(marker)
-            elif ticket.get("status") == "pending":
-                pending.append(ticket)
-            elif isinstance(ticket.get("decision"), dict):
-                decided.append((key, ticket))
+    for key, ticket in state.items():
+        if not key.startswith(_TICKET_KEY_PREFIX) or not isinstance(ticket, dict):
+            continue  # 兄弟 consumed_at 标记键非 dict，自然跳过
+        marker = f"{key}.consumed_at"
+        if ticket.get("consumed_at") or state.get(marker):
+            # 已消费双形态：ticket 字典内置位 / fold 兄弟键置位——
+            # 只补删，绝不重复注入（G7）
+            consumed_keys.append(key)
+            if state.get(marker):
+                consumed_markers.append(marker)
+        elif ticket.get("status") == "pending":
+            pending.append(ticket)
+        elif isinstance(ticket.get("decision"), dict):
+            decided.append((key, ticket))
     if not pending and not decided and not consumed_keys:
         return {}  # 无审批 ticket：零写入
 
@@ -717,7 +758,7 @@ async def interaction_send_notification(
 
 
 @plugin.tool(
-    name="interaction.create_choice",
+    name="interaction.create",
     schema={
         "type": "object",
         "properties": {
@@ -760,9 +801,9 @@ async def interaction_send_notification(
         },
         "required": ["session_id", "thread_id", "tab_id", "title"],
     },
-    description="创建选择模式交互请求（服务能力）",
+    description="创建交互请求（统一入口，服务能力）——问题 + 可选 options；阻塞性由服务层按 category 单点派生（permission 阻塞、decision/generic 缺省非阻塞），调用方不得自行判断",
 )
-async def interaction_create_choice(
+async def interaction_create(
     session_id: str, thread_id: str, tab_id: str, title: str, description: str = "",
     options: list[dict[str, Any]] | None = None,
     timeout_seconds: int = 86400, priority: str = "normal", user_id: str = "",
@@ -771,7 +812,7 @@ async def interaction_create_choice(
 ) -> dict[str, Any]:
     if _service is None:
         return {"error": "service not initialized"}
-    rid = await _service.create_choice_request(
+    rid = await _service.create_interaction_request(
         session_id=session_id, thread_id=thread_id, tab_id=tab_id, title=title,
         description=description, options=options,
         timeout_seconds=timeout_seconds, priority=Priority(priority),

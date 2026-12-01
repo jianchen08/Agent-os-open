@@ -14,13 +14,28 @@
 import { toast } from '@/components/ui/sonner'
 import { commandDispatcher } from '@/services/schema/commandDispatcher'
 import { contributionRegistry } from '@/services/schema/ContributionRegistry'
-import { getGlobalImagePreviewCallback, getGlobalOpenFileCallback, safeParseResult } from '@/utils/toolCardRegistry'
+import {
+  getGlobalImagePreviewCallback,
+  getGlobalOpenFileCallback,
+  safeParseResult,
+} from '@/utils/toolCardRegistry'
 import type { ActivityAction, ActivityDetailBlock, DetailContentType } from '@/types/activity'
 import type { ErrorEnvelope } from '@/types/api'
 
 /** 卡片内容块声明（type 与 ActivityCard 现有 contentType 对齐） */
 export interface ChatCardBlockDecl {
-  type: 'text' | 'code' | 'json' | 'markdown' | 'diff' | 'kv' | 'file' | 'image' | 'link' | 'log' | 'form'
+  type:
+    | 'text'
+    | 'code'
+    | 'json'
+    | 'markdown'
+    | 'diff'
+    | 'kv'
+    | 'file'
+    | 'image'
+    | 'link'
+    | 'log'
+    | 'form'
   /** 区块 ID（透传到 ActivityDetailBlock.id，供测试/外部按 id 定位） */
   id?: string
   label?: string
@@ -141,7 +156,7 @@ const FILTERS: Record<string, Filter> = {
       return v
     }
   },
-  default: (v, d) => (v === '' || v === 'undefined' || v === 'null' ? d ?? '' : v),
+  default: (v, d) => (v === '' || v === 'undefined' || v === 'null' ? (d ?? '') : v),
 }
 
 /** 沿单条点路径取值（result/output 经 safeParse） */
@@ -159,8 +174,11 @@ function evalSinglePath(ctx: ToolCallContext, path: string): unknown {
         typeof ctx.result === 'string' ? (safeParseResult(ctx.result) ?? ctx.result) : ctx.result
       break
     case 'output':
-      current =
-        (typeof ctx.result === 'string' ? safeParseResult(ctx.result) : (ctx.result as Record<string, unknown> | null | undefined))?.output
+      current = (
+        typeof ctx.result === 'string'
+          ? safeParseResult(ctx.result)
+          : (ctx.result as Record<string, unknown> | null | undefined)
+      )?.output
       break
     case 'error':
       current = ctx.error
@@ -278,7 +296,13 @@ function translateBlock(decl: ChatCardBlockDecl, ctx: ToolCallContext): Activity
     case 'image': {
       const path = toStr(evalPath(ctx, decl.source))
       if (!path) return null
-      return { ...base, contentType: decl.type as DetailContentType, path, content: '' }
+      return {
+        ...base,
+        contentType: decl.type as DetailContentType,
+        path,
+        content: '',
+        ...(ctx.container_task_id ? { containerTaskId: ctx.container_task_id } : {}),
+      }
     }
     case 'link': {
       const url = toStr(evalPath(ctx, decl.source))
@@ -300,7 +324,11 @@ function translateBlock(decl: ChatCardBlockDecl, ctx: ToolCallContext): Activity
     case 'json': {
       const raw = evalPath(ctx, decl.source)
       if (raw == null) return null
-      return { ...base, contentType: 'json' as DetailContentType, content: raw as Record<string, unknown> }
+      return {
+        ...base,
+        contentType: 'json' as DetailContentType,
+        content: raw as Record<string, unknown>,
+      }
     }
     case 'diff': {
       const diffOld = toStr(evalPath(ctx, decl.diffOldSource))
@@ -322,9 +350,10 @@ function translateBlock(decl: ChatCardBlockDecl, ctx: ToolCallContext): Activity
           formFields: form.fields,
           endpoint: form.endpoint,
           submitLabel: form.submitLabel,
-          values: values && typeof values === 'object' && !Array.isArray(values)
-            ? (values as Record<string, unknown>)
-            : undefined,
+          values:
+            values && typeof values === 'object' && !Array.isArray(values)
+              ? (values as Record<string, unknown>)
+              : undefined,
         },
       }
     }
@@ -420,9 +449,18 @@ function buildActionHandler(
 
   switch (action) {
     case 'open_file': {
-      if (typeof value !== 'string' || value === '') return null
+      let target = value
+      if (typeof target !== 'string' || target === '') {
+        // 声明 value 求值落空（result 侧字段随大结果截断/缺字段丢失）→
+        // args.path 兜底：卡片 open_file 的目标就是本卡对应文件，参数侧
+        // 路径是最贴近的真值（截断态 file_write 的 result.file 必丢，
+        // args.path 恒在；两者皆缺才保持禁用）
+        const fallback = evalPath(ctx, 'args.path')
+        target = fallback == null ? '' : String(fallback)
+      }
+      if (typeof target !== 'string' || target === '') return null
       return () => {
-        void getGlobalOpenFileCallback()(value, ctx.container_task_id)
+        void getGlobalOpenFileCallback()(target, ctx.container_task_id)
       }
     }
     case 'open_url': {
@@ -439,7 +477,11 @@ function buildActionHandler(
     }
     case 'copy': {
       const text =
-        value == null ? '' : typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value)
+        value == null
+          ? ''
+          : typeof value === 'object'
+            ? JSON.stringify(value, null, 2)
+            : String(value)
       return async () => {
         try {
           await navigator.clipboard?.writeText(text)
@@ -475,7 +517,10 @@ function buildActionHandler(
  * - actions 经 on_click 协议接线（open_file/open_url/preview_image/copy/
  *   run_action；无协议/求值缺失 → 按钮禁用）
  */
-export function interpretChatCard(decl: ChatCardDeclaration, ctx: ToolCallContext): InterpretedChatCard {
+export function interpretChatCard(
+  decl: ChatCardDeclaration,
+  ctx: ToolCallContext,
+): InterpretedChatCard {
   const details: ActivityDetailBlock[] = []
   for (const block of decl.blocks ?? []) {
     // when（falsy 跳过）与 unless（truthy 跳过）互补，支持 if/else 互斥分支

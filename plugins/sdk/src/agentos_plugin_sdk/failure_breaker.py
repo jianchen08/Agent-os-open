@@ -16,7 +16,10 @@ llm.complete_stream 同签名失败 91 次（每分钟重试烧轮次与配额�
   默认；sidecar 进程启动时定型）。
 
 消费方 = server.py 工具分发失败出口（异常 / 参数绑定 / 业务 ``success:
-False``），三出口共用同一计数面。
+False``），三出口共用同一计数面。豁免：业务信封 metadata 带 int
+``exit_code``（命令进程已跑完、退出码非零）不计连败——失败语义在命令
+本身（duplicate_check 2026-11-11 裁定；2026-11-24 同信号一并豁免
+env_face 增强，信封原样透传）。
 """
 
 from __future__ import annotations

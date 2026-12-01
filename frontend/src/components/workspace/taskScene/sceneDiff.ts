@@ -8,6 +8,10 @@
  * - 按 path 归并多轮写入：**首轮 old_content = 文件初始内容**（空串 = 新增），
  *   **末轮 new_content = 文件终态**，中间轮次折叠为「历史 N 轮」
  * - 状态判定：`old_content === ''` → 新增；否则 → 修改
+ * - 状态摘要契约：file_write 返回体不带 old/new 全文，
+ *   只有 file/action/added/removed/size/delta_bytes/created——有状态字段即保留
+ *   轮次（写入条目不静默丢弃，保证任务现场保留修改记录）；
+ *   `created===true` → 新增（firstOldContent 视作空串），`false` → 修改，缺失 → unknown
  * - `delete_file` → 删除（**只有路径**，无 old_content —— 数据面固有局限 G6，
  *   如实降级为「仅路径」，不造假 diff）
  * - `copy_file` / `move_file` → **不产生 diff 条目**（无内容，避免假 diff）
@@ -19,10 +23,11 @@
 
 import { computeDiff } from '@/utils/diffLcs'
 import { describeToolAction } from '@/utils/toolCategory'
+import { isTruncatedToolResult } from '@/utils/toolResultTruncate'
 import type { SceneActivity } from './sceneActivities'
 
 /** 文件变更状态 */
-export type SceneFileChangeStatus = 'added' | 'modified' | 'deleted'
+export type SceneFileChangeStatus = 'added' | 'modified' | 'deleted' | 'unknown'
 
 /** 单轮写入（工具上报的原始一轮） */
 export interface SceneWriteRound {
@@ -36,6 +41,8 @@ export interface SceneWriteRound {
   removed?: number
   /** 该轮写后文件字节数 */
   size?: number
+  /** 该轮是否新建（写入前文件不存在；状态摘要契约携带，缺省=未知） */
+  created?: boolean
   /** 该轮的调用 id（定位"谁改的"） */
   callId: string
   /** 该轮的现场摘要（工具动作一行文案） */
@@ -70,11 +77,39 @@ export const LARGE_FILE_BYTES = 5 * 1024 * 1024
 
 /** 可内嵌预览的扩展名白名单（方案 §3.5 条件 2：图片/PDF/代码文本类） */
 const INLINE_PREVIEW_EXTENSIONS: ReadonlySet<string> = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.bmp', '.ico',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.svg',
+  '.webp',
+  '.bmp',
+  '.ico',
   '.pdf',
-  '.json', '.yaml', '.yml', '.md', '.txt', '.log', '.csv', '.tsv',
-  '.ts', '.tsx', '.js', '.jsx', '.py', '.rs', '.go', '.java', '.sql',
-  '.html', '.htm', '.css', '.sh', '.toml', '.ini', '.xml',
+  '.json',
+  '.yaml',
+  '.yml',
+  '.md',
+  '.txt',
+  '.log',
+  '.csv',
+  '.tsv',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.py',
+  '.rs',
+  '.go',
+  '.java',
+  '.sql',
+  '.html',
+  '.htm',
+  '.css',
+  '.sh',
+  '.toml',
+  '.ini',
+  '.xml',
 ])
 
 /** 取扩展名（小写含点；无扩展名返回空串） */
@@ -97,6 +132,7 @@ export const SCENE_CHANGE_LABELS: Record<SceneFileChangeStatus, string> = {
   added: '新增',
   modified: '修改',
   deleted: '删除',
+  unknown: '未知',
 }
 
 /**
@@ -120,9 +156,21 @@ export function buildFileChanges(activities: readonly SceneActivity[]): SceneFil
       } else {
         byPath.set(write.path, {
           path: write.path,
-          status: write.round.oldContent === '' ? 'added' : 'modified',
+          status:
+            write.round.oldContent === ''
+              ? 'added'
+              : write.round.oldContent === null
+                ? write.round.created === true
+                  ? 'added'
+                  : write.round.created === false
+                    ? 'modified'
+                    : 'unknown'
+                : 'modified',
           rounds: [write.round],
-          firstOldContent: write.round.oldContent,
+          firstOldContent:
+            write.round.created === true && write.round.oldContent === null
+              ? ''
+              : write.round.oldContent,
           lastNewContent: write.round.newContent,
           ...(write.round.added !== undefined ? { added: write.round.added } : {}),
           ...(write.round.removed !== undefined ? { removed: write.round.removed } : {}),
@@ -166,20 +214,38 @@ function writeRoundOf(
 ): { path: string; round: SceneWriteRound } | undefined {
   if (activity.toolName !== 'file_write') return undefined
   const data = record(activity.resultData) ?? record(activity.result)
-  if (!data) return undefined
-  const path = str(data.file) ?? str(activity.args.path) ?? str(activity.args.file_path)
+  // 截断标记（超 8KB 结果被写入面替换为「预览+标记」，file_write 结果含
+  // old/new 双份全文几乎必然超限）：全文已不在数据面，但**条目仍要保留**——
+  // path 从 args 兜底、内容如实标未知（不造假 diff）。旧行为在此整条丢弃，
+  // 是任务现场静默丢修改记录的主根因（2026-11-24 任务 7c32285ce6a3）。
+  const truncated = data !== undefined && isTruncatedToolResult(data)
+  const path =
+    (data !== undefined && !truncated ? str(data.file) : undefined) ??
+    str(activity.args.path) ??
+    str(activity.args.file_path)
   if (!path) return undefined
-  const oldContent = nullableStr(data.old_content)
-  const newContent = nullableStr(data.new_content)
-  if (oldContent === null && newContent === null) return undefined
+  const oldContent = data !== undefined && !truncated ? nullableStr(data.old_content) : null
+  const newContent = data !== undefined && !truncated ? nullableStr(data.new_content) : null
+  const created =
+    data !== undefined && !truncated && typeof data.created === 'boolean' ? data.created : undefined
+  // 状态摘要契约（2026-12-01 回显瘦身）：只要带任一状态字段就保留轮次，内容如实标未知（不造假 diff）
+  const hasStatusSummary =
+    data !== undefined &&
+    (typeof data.added === 'number' ||
+      typeof data.removed === 'number' ||
+      typeof data.size === 'number' ||
+      typeof data.delta_bytes === 'number' ||
+      typeof data.created === 'boolean')
+  if (!truncated && !hasStatusSummary && oldContent === null && newContent === null) return undefined
   return {
     path,
     round: {
       oldContent,
       newContent,
-      ...(typeof data.added === 'number' ? { added: data.added } : {}),
-      ...(typeof data.removed === 'number' ? { removed: data.removed } : {}),
-      ...(typeof data.size === 'number' ? { size: data.size } : {}),
+      created,
+      ...(data !== undefined && typeof data.added === 'number' ? { added: data.added } : {}),
+      ...(data !== undefined && typeof data.removed === 'number' ? { removed: data.removed } : {}),
+      ...(data !== undefined && typeof data.size === 'number' ? { size: data.size } : {}),
       callId: activity.callId,
       summary: describeToolAction(activity.toolName, activity.args),
     },
@@ -194,7 +260,9 @@ function deletedPathsOf(activity: SceneActivity): string[] {
   if (Array.isArray(results)) {
     return results
       .map((item) => record(item))
-      .filter((item): item is Record<string, unknown> => item !== undefined && item.deleted === true)
+      .filter(
+        (item): item is Record<string, unknown> => item !== undefined && item.deleted === true,
+      )
       .map((item) => str(item.path))
       .filter((path): path is string => path !== undefined)
   }
@@ -228,14 +296,18 @@ export function computeFileNetStat(
 }
 
 /** 变更清单分组统计（头部汇总：新增 x / 修改 y / 删除 z） */
-export function summarizeChanges(changes: readonly SceneFileChange[]): Record<SceneFileChangeStatus, number> {
-  const out: Record<SceneFileChangeStatus, number> = { added: 0, modified: 0, deleted: 0 }
+export function summarizeChanges(
+  changes: readonly SceneFileChange[],
+): Record<SceneFileChangeStatus, number> {
+  const out: Record<SceneFileChangeStatus, number> = { added: 0, modified: 0, deleted: 0, unknown: 0 }
   for (const change of changes) out[change.status] += 1
   return out
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : undefined
+  return typeof value === 'object' && value !== null
+    ? (value as Record<string, unknown>)
+    : undefined
 }
 
 function str(value: unknown): string | undefined {

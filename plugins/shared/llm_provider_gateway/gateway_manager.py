@@ -315,7 +315,7 @@ class GatewayProcessManager:
         self._spawner = spawner
         self._killer = killer
         self._sleep = sleep
-        self._proc: Any | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
         self._watcher: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._stopping = False
@@ -374,7 +374,7 @@ class GatewayProcessManager:
                 ),
                 "owned": False,
             }
-        if not self._config.binary_path.is_file():
+        if not await asyncio.to_thread(self._config.binary_path.is_file):
             return {
                 "action": "binary_missing",
                 "running": False,

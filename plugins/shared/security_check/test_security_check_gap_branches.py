@@ -151,7 +151,7 @@ class _ScriptedApprovalCap:
         self.wait_calls: list[dict[str, Any]] = []
 
     async def call(self, name: str, params: dict[str, Any], **kwargs: Any) -> Any:  # noqa: ARG002
-        if name == "create_choice":
+        if name == "create":
             self.requests.append(dict(params))
             if self.create_result is not None:
                 return self.create_result

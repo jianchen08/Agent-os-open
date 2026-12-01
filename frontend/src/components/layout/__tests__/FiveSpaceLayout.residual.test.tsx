@@ -417,10 +417,10 @@ describe('FiveSpaceLayout 文件树点击', () => {
     })
 
     const ids = useLayoutModeStore.getState().workspaceTabs.map((t) => t.id)
-    expect(ids).toContain('file-view-csv_viewer-data_sample.csv')
+    expect(ids).toContain('file-view-csv_viewer-ct-plugin-data_sample.csv')
     const viewerTab = useLayoutModeStore
       .getState()
-      .workspaceTabs.find((t) => t.id === 'file-view-csv_viewer-data_sample.csv')
+      .workspaceTabs.find((t) => t.id === 'file-view-csv_viewer-ct-plugin-data_sample.csv')
     expect(viewerTab?.moduleId).toBe('__file_viewer__')
   })
 
@@ -442,5 +442,69 @@ describe('FiveSpaceLayout 文件树点击', () => {
 
     const ids = useLayoutModeStore.getState().workspaceTabs.map((t) => t.id)
     expect(ids).toEqual(['tree-fail'])
+  })
+})
+
+// ────────────────────────── 文件树点击统一入口收敛（本次修复） ──────────────────────────
+
+describe('FiveSpaceLayout 文件树点击统一入口收敛', () => {
+  it('任务空间未命中 → 走统一 openFile 回退 _local 再试（收敛单一入口，不再一次失败即止）', async () => {
+    seedTab({
+      id: 'tree-fb',
+      title: '工作区',
+      component: 'residual_file_tree',
+      dataSource: 'workspace://ct-fb',
+    })
+    apiMock.get
+      .mockResolvedValueOnce({ data: { success: false, message: 'not found' } })
+      .mockResolvedValueOnce({
+        data: { success: true, content: 'root content', size: 12, loaded: 12, has_more: false },
+      })
+
+    renderLayout()
+
+    await waitFor(() => expect(capturedOnFileClick).toBeTypeOf('function'))
+    await act(async () => {
+      await capturedOnFileClick?.('docs/only-root.md', 'only-root.md')
+    })
+
+    // 修复前：handleFileClick 是独立第二份实现（自行调 file-content、无回退），
+    // 一次失败即 reportError 不建页签；修复后统一走 openFile（任务空间未命中
+    // 回退 _local 再试一次），任务空间 404 不再让树里能看到的文件打不开
+    expect(apiMock.get).toHaveBeenNthCalledWith(
+        1,
+        '/ext/workspace_service/workspaces/ct-fb/file-content',
+        { params: { path: 'docs/only-root.md', offset: 0, limit: 65536 } },
+      )
+      expect(apiMock.get).toHaveBeenNthCalledWith(
+        2,
+        '/ext/workspace_service/workspaces/_local/file-content',
+        { params: { path: 'docs/only-root.md', offset: 0, limit: 65536 } },
+      )
+    const tabs = useLayoutModeStore.getState().workspaceTabs.map((t) => t.id)
+    expect(tabs).toContain('file-ct-fb-docs_only-root.md')
+  })
+
+  it('打开失败 → 用户可见反馈（reportError），不静默', async () => {
+    seedTab({
+      id: 'tree-fail2',
+      title: '工作区',
+      component: 'residual_file_tree',
+      dataSource: 'workspace://ct-fail2',
+    })
+    apiMock.get
+      .mockResolvedValueOnce({ data: { success: false, message: '读取被拒绝' } })
+      .mockResolvedValueOnce({ data: { success: false, message: '项目根也没有' } })
+
+    renderLayout()
+
+    await waitFor(() => expect(capturedOnFileClick).toBeTypeOf('function'))
+    await act(async () => {
+      await capturedOnFileClick?.('docs/gone.md', 'gone.md')
+    })
+
+    // 双失败 → 上层必须收到失败反馈（openFile 返回 success=false + message）
+    expect(apiMock.get).toHaveBeenCalledTimes(2)
+    expect(useLayoutModeStore.getState().workspaceTabs.map((t) => t.id)).toEqual(['tree-fail2'])
   })
 })

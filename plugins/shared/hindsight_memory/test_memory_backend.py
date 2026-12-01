@@ -45,7 +45,8 @@ def _load_module() -> Any:
     module_path = _PLUGIN_DIR / "memory_backend.py"
     assert module_path.exists(), f"memory_backend.py missing at {module_path}"
     spec = importlib.util.spec_from_file_location(mod_name, module_path)
-    assert spec is not None and spec.loader is not None, "Cannot load memory_backend.py"
+    assert spec is not None, "Cannot load memory_backend.py"
+    assert spec.loader is not None, "Cannot load memory_backend.py"
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
     spec.loader.exec_module(module)
@@ -279,7 +280,8 @@ class TestAddAutoDocumentAnchor:
         first = await backend.add(user_id="u", content="a")
         second = await backend.add(user_id="u", content="b")
 
-        assert first.startswith("mem-") and second.startswith("mem-")
+        assert first.startswith("mem-")
+        assert second.startswith("mem-")
         assert first != second
 
     async def test_add_with_document_id_keeps_caller_anchor(
@@ -513,7 +515,7 @@ class TestFactory:
 
     def test_factory_requires_caller(self, mod: Any) -> None:
         """capability_caller=None 时抛 ValueError。"""
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="capability_caller 必须注入"):
             mod.get_memory_backend(capability_caller=None)
 
 
@@ -574,3 +576,65 @@ class TestSearchFilters:
         _, params = caller.call_args.args
         assert params["args"]["document_id"] == "mem-doc-1"
         assert mem_id == "mem-doc-1"
+
+# ═════════════════════════════════════════════════════════════
+# 10. add 直存透传（压缩即抽取，压缩后直存）
+# ═════════════════════════════════════════════════════════════
+
+
+class TestDirectStore:
+    """HindsightBackend.add(extract=False)（2026-11-24 用户裁定：压缩即抽取，
+    压缩后直存）。
+
+    extract=False → wire args 携带 extract=False（hindsight.retain 直存通道，
+    落库不再过 LLM 事实抽取）；缺省与显式 True 不携带该键（既有调用方 wire
+    形态不变）；直存被拒是错误而非假成功。
+    """
+
+    async def test_extract_false_is_forwarded_on_the_wire(
+        self, mod: Any, caller: AsyncMock
+    ) -> None:
+        caller.return_value = {"id": "mem-1", "stored": True}
+        backend = mod.HindsightBackend(caller)
+
+        mem_id = await backend.add(
+            user_id="user-1",
+            content="L1 摘要",
+            memory_type="chunk",
+            tags=["L1", "pipeline:p1"],
+            source="compression",
+            extract=False,
+        )
+
+        assert mem_id == "mem-1"
+        _method, params = caller.call_args.args
+        assert params["tool_name"] == "hindsight.retain"
+        assert params["args"]["extract"] is False
+        assert params["args"]["memory_type"] == "chunk"
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [{}, {"extract": True}],
+        ids=["default", "explicit-true"],
+    )
+    async def test_default_wire_shape_has_no_extract_key(
+        self, mod: Any, caller: AsyncMock, kwargs: dict[str, Any]
+    ) -> None:
+        caller.return_value = {"id": "mem-1", "stored": True}
+
+        await mod.HindsightBackend(caller).add(user_id="user-1", content="c", **kwargs)
+
+        _method, params = caller.call_args.args
+        assert "extract" not in params["args"]
+
+    async def test_direct_store_rejection_is_not_a_fake_success(
+        self, mod: Any, caller: AsyncMock
+    ) -> None:
+        """直存通道被拒（stored=False、无 id）→ 上抛，不返回空串假成功。"""
+        caller.return_value = {"id": "", "stored": False, "error": ""}
+
+        backend = mod.HindsightBackend(caller)
+
+        with pytest.raises(RuntimeError, match="未返回 memory id"):
+            await backend.add(user_id="user-1", content="c", extract=False)
+

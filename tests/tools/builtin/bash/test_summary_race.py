@@ -21,9 +21,16 @@ from pathlib import Path
 import pytest
 from tool import BashTool
 
-from agentos_plugin_sdk.process_runtime import ProcessInfo, ProcessManager
+from agentos_plugin_sdk.process_runtime import ProcessInfo, ProcessManager, ProcessRef
 
 pytestmark = pytest.mark.unit
+
+# 合成命令的命令身份：日志文件名与降级读取入参同源
+_RUN = "run-x"
+
+
+def _ref(pid: int) -> ProcessRef:
+    return ProcessRef(pid, _RUN)
 
 
 @pytest.fixture
@@ -39,8 +46,8 @@ def pm(tmp_path):
 def test_get_summary_cleared_pid_falls_back_to_disk(pm, tmp_path):
     """get_summary 在 pid 已清时应降级走磁盘，不再返回 None（触发 SUMMARY_ERROR）。"""
     # 构造一个已写完的日志文件（含 exit code 尾标记）
-    log_file = pm.log_dir / "bash_500.log"
-    pm.log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = pm.log_dir / "_no_owner" / f"bash_500_{_RUN}.log"  # 无身份命令的落点
+    log_file.parent.mkdir(parents=True, exist_ok=True)
     log_file.write_text(
         "# Bash Command Log\n# Command: echo alive\n# PID: 500\n"
         "# Started: 2026-01-01T00:00:00\n# Platform: Linux\n# ===\n\n"
@@ -48,28 +55,32 @@ def test_get_summary_cleared_pid_falls_back_to_disk(pm, tmp_path):
         "\n# Process ended with exit code: 0\n",
         encoding="utf-8",
     )
-    # pid 500 不在 active_processes（模拟已被即时清理）
-    assert 500 not in pm.active_processes
+    # 该命令不在进程表（模拟已被即时清理）
+    assert _ref(500) not in pm.active_processes
 
-    summary = pm.get_summary(500)
+    summary = pm.get_summary(_ref(500))
 
-    assert summary is not None, "pid 已清时应降级走磁盘，不应返回 None"
+    assert summary is not None, "条目已清时应降级走磁盘，不应返回 None"
+    assert summary["log_file"] == str(log_file), "降级读到的必须就是这条命令自己的日志"
     assert summary["status"] == "completed"
     assert summary["exit_code"] == 0
     assert "alive" in "\n".join(summary["summary"]) or summary["exit_code"] == 0
 
 
 def test_get_summary_cleared_nonexistent_pid_returns_none(pm):
-    """pid 已清且无磁盘日志 → 返回 None（read_log 层会转 LOG_FILE_NOT_FOUND）。"""
-    summary = pm.get_summary(999999)
+    """条目已清且无磁盘日志 → 返回 None（read_log 层会转 LOG_FILE_NOT_FOUND）。"""
+    summary = pm.get_summary(ProcessRef(999999, _RUN))
+    assert summary is None
+    # 更强：同 pid、仅命令身份不同 → 查无此命令（定位不凭 pid）
+    assert pm.get_summary(ProcessRef(500, "run-other")) is None
     # 既不在内存也无磁盘文件
     assert summary is None
 
 
 def test_get_summary_cleared_pid_parses_exit_code_from_log_tail(pm, tmp_path):
     """降级读磁盘时，exit_code 应从日志尾部 # Process ended with exit code: N 解析。"""
-    log_file = pm.log_dir / "bash_501.log"
-    pm.log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = pm.log_dir / "_no_owner" / f"bash_501_{_RUN}.log"
+    log_file.parent.mkdir(parents=True, exist_ok=True)
     log_file.write_text(
         "# Bash Command Log\n# Command: false\n# PID: 501\n"
         "# ===\n\n"
@@ -77,9 +88,9 @@ def test_get_summary_cleared_pid_parses_exit_code_from_log_tail(pm, tmp_path):
         "\n# Process ended with exit code: 1\n",
         encoding="utf-8",
     )
-    assert 501 not in pm.active_processes
+    assert _ref(501) not in pm.active_processes
 
-    summary = pm.get_summary(501)
+    summary = pm.get_summary(_ref(501))
 
     assert summary is not None
     assert summary["exit_code"] == 1, "应从日志尾部解析 exit_code=1"
@@ -152,7 +163,7 @@ class _SummaryMissingPM:
     log_dir = Path("/nonexistent-logs")  # 仅作 metadata 现场快照
 
     async def start_process(self, **kwargs):
-        return 4100, None
+        return ProcessRef(4100, _RUN), None
 
     def get_process_info(self, pid):
         return None  # 记录已被即时清理 → 轮询循环立即 break

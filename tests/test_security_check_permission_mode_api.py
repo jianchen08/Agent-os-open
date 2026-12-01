@@ -55,7 +55,7 @@ def _fake_hi_cap(selected: str) -> AsyncMock:
     fake = AsyncMock()
 
     async def _call(name: str, params: dict[str, Any]) -> dict[str, Any]:
-        if name == "create_choice":
+        if name == "create":
             return {"request_id": "req-1", "error": None}
         if name == "wait_for_choice":
             return {"selected_option": selected, "error": None}
@@ -121,7 +121,7 @@ class TestHighRiskSwitch:
         assert result == {"switched": True, "mode": "auto"}
         assert sc_mod._PERMISSION_MODES.get("thread-s1") == "auto"
         calls = [c.args[0] for c in fake.call.await_args_list]
-        assert "create_choice" in calls
+        assert "create" in calls
         assert "wait_for_choice" in calls
 
     @pytest.mark.asyncio
@@ -454,7 +454,7 @@ class TestConfirmSwitchFailureBranches:
         fake = AsyncMock()
 
         async def _call(name: str, params: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-            assert name == "create_choice", f"create 失败后不得再调用 {name}"
+            assert name == "create", f"create 失败后不得再调用 {name}"
             return {"error": "capacity full"}
 
         fake.call.side_effect = _call
@@ -473,7 +473,7 @@ class TestConfirmSwitchFailureBranches:
         fake = AsyncMock()
 
         async def _call(name: str, params: dict[str, Any], **kwargs: Any) -> Any:
-            if name == "create_choice":
+            if name == "create":
                 return {"request_id": "r-9"}
             if name == "wait_for_choice":
                 return "not-a-dict"

@@ -721,13 +721,15 @@ fn serde_json_to_sql(v: &Value) -> Box<dyn rusqlite::ToSql> {
 ///
 /// 清理面与 engine store 的 `delete_pipelines_cascade` 删除面保持同集：
 /// `message_segments`（段行残留 = 孤儿内容留存）与 `pipeline_pending_inputs`
-/// （队列残留会在重启后被消费，令已清任务复活）必须同清。
+/// （队列残留会在重启后被消费，令已清任务复活）必须同清；`blob_gc_candidates`
+/// 是 blobs 的派生清扫簿记，与 blobs 同清（清后不留指向已删 blob 的候选行）。
 ///
 /// 走专用方法而非 SQL 执行器：execute 的"全表 DELETE 一律 403"是泛化防线，
 /// 本方法以白名单常量显式声明"清什么"，与 engine store.rs 的 DDL 同仓演进。
-pub const EXECUTION_DATA_TABLES: [&str; 9] = [
+pub const EXECUTION_DATA_TABLES: [&str; 10] = [
     "traces",
     "blobs",
+    "blob_gc_candidates",
     "sessions",
     "pipeline_sessions",
     "pipeline_state",

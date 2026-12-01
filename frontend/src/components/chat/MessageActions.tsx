@@ -85,8 +85,8 @@ export const MessageActions: FC<MessageActionsProps> = ({
   /** 是否为用户消息（决定回退/编辑入口归属） */
   const isUser = message.role === 'user'
   // 移动端动作收纳（P1-5，MuMu 实测 shots/09 每条消息一份 4 图标行）：图标组
-  // 收进「⋯」菜单（触控条目 ≥44px），时间戳/分支切换器不动；桌面维持 hover
-  // 显隐平铺组
+  // 收进「⋯」菜单（触控条目 ≥44px），时间戳/分支切换器不动；桌面平铺组常驻
+  // 显示（用户需求 2026-11-22：复制/分享等所有时候可见，不依赖 hover）
   const isMobile = useIsMobileViewport()
   /** 动作组锚点（菜单路径分享卡取卡用：菜单条目无事件 currentTarget，
    *  经本 ref 所在元素向上找 [data-testid="message-item"] 卡片） */
@@ -242,8 +242,9 @@ export const MessageActions: FC<MessageActionsProps> = ({
         </div>
       ) : (
         <>
-          {/* 次要动作组：hover 才显形（不打扰阅读） */}
-          <div className="flex items-center gap-0.5 opacity-100 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
+          {/* 次要动作组：常驻显示（用户需求 2026-11-22：所有时候可见，不依赖
+              hover；按钮始终占位渲染，无显隐塌陷） */}
+          <div className="flex items-center gap-0.5">
             <Button
               variant="ghost"
               size="sm"

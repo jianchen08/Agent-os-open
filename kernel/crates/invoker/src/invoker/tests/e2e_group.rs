@@ -416,7 +416,10 @@ async fn get_or_create_respawns_stale_solo_host_kills_old_process() {
         .insert(host_key.clone(), Arc::clone(&live_arc));
     invoker.fingerprints.write().insert(
         host_key.clone(),
-        (12345u64, Instant::now() - Duration::from_secs(2)),
+        (
+            12345u64,
+            Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
+        ),
     );
 
     let result = invoker.get_or_create_mcp_client(&manifest).await;

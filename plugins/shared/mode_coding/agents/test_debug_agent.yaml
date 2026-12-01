@@ -31,13 +31,17 @@ tags:
 static_vars:
   enabled: true
   items:
+  # 执行报告模板随报告结构到达执行者（活性通道 = {{path:}} 注入；deliverables
+  # 声明面无运行时消费方，模板内容经此注入生效——功能验证 76e97b922d7d U2 取证）
   - '{{path:config/templates/test_code_template.md}}'
+  - '{{path:config/templates/execution_report_template.md}}'
 dynamic_vars:
   enabled: true
   items:
   - '{{timestamp:%Y-%m-%d %H:%M:%S}}'
   - '{{path:config/rules/execution_review_rules.md}}'
   - '{{path:config/rules/per_agent/state_machine_test_design.md}}'
+  - '任务ID: {{state:context.task_id}}'
 system_prompt: |-
   {{path:config/rules/information_integrity_rules.md}}
   {{path:config/rules/document_context_rules.md}}
@@ -165,6 +169,7 @@ hard_constraints:
 - 必须先搜索现有测试文件，有现成测试时优先复用和补充，禁止跳过现有测试另起炉灶
 - API 端点测试必须覆盖 2xx 和 4xx 场景，必须进行 Schema 校验
 - 同一模块 bug 反复修复超过 3 次仍未解决时，必须触发修复熔断：停止调试，将熔断报告写入 docs/working/ 并调用 task_evaluate 标记
+- 执行报告「执行结论」章节必须按模板固定四块填写（做了什么/验证到什么程度/遗留什么/达成度）：验证逐项给证据（✅已验证/⚠️部分验证/❌未验证）、遗留写明影响面、达成度逐条 AC 判定；禁止只说「已完成」不给证据、禁止把计划当结果、禁止把写了代码当功能可用
 soft_constraints:
 - 测试命名应清晰表达测试意图
 - 建议覆盖正常、边界、异常三类场景
@@ -187,9 +192,11 @@ deliverables:
   type: markdown
   required: false
 - name: bugfix_report
-  description: Bug 修复报告（Bug 修复任务必须产出，含问题定位/根因/修复方案/回归测试结果）
+  description: Bug 修复报告（Bug 修复任务必须产出，结论段固定四块：做了什么（文件/函数级改动）/验证到什么程度（逐项✅⚠️❌+证据）/遗留什么（含影响面）/达成度（逐 AC 判定）；正文含问题定位/根因/修复方案/回归测试结果）
   output_path: '{{workspace}}/docs/working/{title}_bugfix_report.md'
   type: markdown
+  template_source: knowledge
+  template_name: config/templates/execution_report_template.md
   required: false
 recommended_metrics:
 - metric_id: file_check

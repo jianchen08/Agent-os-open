@@ -140,13 +140,15 @@ class TimerManager:
         "timeout": {
             # 任务总执行时间硬墙（独立于 idle，活跃也强制 fail）。按 agent_level 分级：
             #   L1 (主 Agent)：不限制（None 表示不创建总超时计时器）
-            #   L2 (子任务 Agent)：9000s = 2.5h
-            #   L3 (原子工具 Agent)：3600s = 1h
-            # 由 _arm_total_timer 在任务启动时按 task.agent_level 选取。
+            #   L2/L3 (子任务/原子工具 Agent)：86400s = 24h（人类介入量级）——
+            #     仅作进展检测（task_reminder stall）失效后的最终兜底，声明值
+            #     曾为 9000/3600 但从未接线执法（f9e86ac54f7c 设计报告 §1.3）。
+            # 由 events.arm_task_hard_timeout 在 run.started 挂载（幂等不重置，
+            # 总墙钟跨 run 累计）。
             "task_max_duration_by_level": {
                 "L1": None,
-                "L2": 9000,
-                "L3": 3600,
+                "L2": 86400,
+                "L3": 86400,
             },
             # 兼容兜底：未知 agent_level 或未传时使用此值
             "task_max_duration": 3600,

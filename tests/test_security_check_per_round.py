@@ -400,11 +400,11 @@ class TestApprovalServiceErrorContract:
 
     @pytest.mark.asyncio
     async def test_create_choice_error_soft_blocks(self) -> None:
-        """create_choice 返回 error dict → 请求未创建即软拦截，不再等待。"""
+        """interaction.create 返回 error dict → 请求未创建即软拦截，不再等待。"""
 
         class _CreateFailingCap:
             async def call(self, name: str, params: dict, **kwargs: object) -> object:
-                assert name == "create_choice", f"create 失败后不得再调用 {name}"
+                assert name == "create", f"create 失败后不得再调用 {name}"
                 return {"error": "capacity full"}
 
         sc_mod.set_human_interaction_cap(_CreateFailingCap())
@@ -414,7 +414,7 @@ class TestApprovalServiceErrorContract:
 
         decision = _decision_view(result)
         assert "审批服务异常" in decision.get("reason", "")
-        assert "create_choice failed" in decision.get("reason", "")
+        assert "interaction.create failed" in decision.get("reason", "")
 
 
 class TestApprovalDescriptionPreview:
@@ -426,7 +426,7 @@ class TestApprovalDescriptionPreview:
         requests: list[dict] = []
 
         async def _call(name: str, params: dict, **kwargs: object) -> object:
-            if name == "create_choice":
+            if name == "create":
                 requests.append(dict(params))
                 return {"request_id": "req-desc-1"}
             if name == "wait_for_choice":
@@ -488,7 +488,7 @@ class TestApprovalFormatsStringArgsToolCalls:
         requests: list[dict] = []
 
         async def _call(name: str, params: dict, **kwargs: object) -> object:
-            if name == "create_choice":
+            if name == "create":
                 requests.append(dict(params))
                 return {"request_id": "req-str-args"}
             if name == "wait_for_choice":

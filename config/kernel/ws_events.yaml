@@ -34,8 +34,8 @@ ws_events:
     - approval.created
 
   # 前端 WS_SERVER_EVENTS 全量名单（键 = 前端常量词汇表，值 = 事件名契约）。
-  # task_status_update / task_status_changed：后端推送路径暂静默跳过，
-  # 待 SDK frontend.emit 落地恢复（前端订阅保留）。
+  # task_status_update：tasks 插件中间态推送腿（server.py make_task_status_pusher
+  # 经 frontend.emit 出帧）；task_status_changed 仍无发射源（订阅保留）。
   server_events:
     # 连接确认
     CONNECTION_CONFIRMATION: connection_confirmation
@@ -46,9 +46,9 @@ ws_events:
     # 任务失败（P-129 失败通知：tasks 插件派生面随 run.failed /
     # 评估改判 failed 经 frontend.emit 出帧，负载含任务标识与失败归因）
     TASK_FAILED: task_failed
-    # 任务状态实时更新（后端推送路径暂静默跳过，待 SDK frontend.emit 落地恢复）
+    # 任务状态实时更新（tasks 插件中间态推送腿经 frontend.emit 出帧）
     TASK_STATUS_UPDATE: task_status_update
-    # 任务状态变更（实时推送，同上待后端恢复）
+    # 任务状态变更（仍无后端发射源，订阅保留）
     TASK_STATUS_CHANGED: task_status_changed
     # 任务删除
     TASK_DELETED: task_deleted
@@ -81,6 +81,9 @@ ws_events:
     STREAM_END: stream_end
     # run 级收尾：一次用户输入触发的整次执行结束（生成态终止信号）
     PIPELINE_ROUND_FINISHED: pipeline_round_finished
+    # 输出收敛（ffdb6d087487）：llm_core 纯文本轮完成即发（早于 post 链）——
+    # 生成观感先行消除（≤1s），run 级终态照旧随后回填（值不变无闪烁）
+    GENERATION_SETTLED: generation_settled
     # run 级失败终态（run.failed 域事件前端镜像：引擎 Err / stop_reason 署名失败，
     # 通知中心弹「管道运行失败」卡片；ADR 2026-09-28-run-failure-frontend-notification）
     RUN_FAILED: run_failed

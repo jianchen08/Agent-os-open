@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agentos-plugin-sdk"
-version = "0.2.2"
+version = "0.3.0"
 description = "Lingxi AgentOS 0.2 Plugin SDK — Python plugin development toolkit"
 requires-python = ">=3.11"
 license = {text = "MIT"}

@@ -209,6 +209,18 @@ function envValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
 }
 
 /**
+ * 装机形态用户根（刀5：venv 登记处 `<userRoot>/plugin-venvs` 的解析源，与
+ * 内核 spawn 注入的 AGENTOS_USER_ROOT 同源同值）：ambient 显式生效，否则回落
+ * `<appData>/agentos`——与内核 user_root() 的 dirs 回落同源。
+ */
+export function resolvePackagedUserRoot(
+  env: NodeJS.ProcessEnv,
+  appDataDir: string,
+): string {
+  return envValue(env, "AGENTOS_USER_ROOT") ?? path.join(appDataDir, "agentos");
+}
+
+/**
  * 装机形态默认库位置（BUG-85）：`AGENTOS_USER_ROOT` 显式生效，否则回落
  * `<appData>/agentos`——与内核 user_root() 的 dirs 回落（%APPDATA%\agentos）
  * 同源同值；库文件名与内核 DB_FILENAME 同名。默认落在用户根而非安装目录
@@ -218,9 +230,7 @@ export function resolvePackagedDbPath(
   env: NodeJS.ProcessEnv,
   appDataDir: string,
 ): string {
-  const userRoot =
-    envValue(env, "AGENTOS_USER_ROOT") ?? path.join(appDataDir, "agentos");
-  return path.join(userRoot, DB_FILENAME);
+  return path.join(resolvePackagedUserRoot(env, appDataDir), DB_FILENAME);
 }
 
 /**
@@ -447,9 +457,6 @@ function versionStrictlyGreater(user: number[], pkg: number[]): boolean {
  * - AGENTOS_CONFIG_USERS_DIR：授权名单真值钉用户空间（ADR 2026-09-24 决策5，
  *   恒为 `<userRoot>/config/users`）——经 seedConfigTree 随配置树首次播种，
  *   授权卡永久项写用户空间，升级不丢；ambient 显式设置优先；
- * - AGENTOS_PLUGIN_VENV_AUTOPROVISION=1：boot 后台对缺 .venv 的 Python sidecar
- *   跑 `uv sync` 自愈（打包资源排除 .venv 且装机链没有 dev launcher；同 ADR
- *   决策②；uv 缺席/失败仅 warn 降级）；
  * - AGENTOS_PLUGIN_IDLE_TIMEOUT_SECS=300：硬设（打包件行为固定）；
  * - AGENTOS_ADMIN_PASSWORD：不注入——ambient 值经原样继承直达内核（ADR
  *   2026-10-02-packaged-auto-login-env-only：env 是自动登录口令唯一事实源，
@@ -478,15 +485,14 @@ export function buildKernelEnv(
       : {}),
     // 用户根显式注入（2026-11-08 装机实证缺口）：分级单副本模型刀 1 起内核
     // user_root() 只认本 env（零回落），缺注入 → 用户空间整链死——插件 venv
-    // 登记处（plugin-venvs/，spawn 兜底 + autoprovision 落点 + 合宿共享 venv
-    // 回退）恒 None，装机 sidecar 在平版胜者落用户目录时全线
+    // 登记处（plugin-venvs/，spawn 兜底 + uv_provision 供给落点 + 合宿共享
+    // venv 回退）恒 None，装机 sidecar 在平版胜者落用户目录时全线
     // VENV_INTERPRETER_MISSING。解析真源 = dbPath 的父目录（dbPath 即
     // resolvePackagedDbPath 的 `<userRoot>/agentos_kernel.db`，单一推导点）。
     ...(dbPath && !envValue(base, "AGENTOS_USER_ROOT")
       ? { AGENTOS_USER_ROOT: path.dirname(dbPath) }
       : {}),
     AGENTOS_CONFIG_ROOT: envValue(base, "AGENTOS_CONFIG_ROOT") ?? configRoot ?? paths.configRoot,
-    AGENTOS_PLUGIN_VENV_AUTOPROVISION: "1",
     AGENTOS_PLUGIN_IDLE_TIMEOUT_SECS: PLUGIN_IDLE_TIMEOUT_SECS,
     // token 签名密钥持久化（每安装身份一份）：不注入时内核每进程随机签名，
     // 重启后全部 token 失效=每次打开应用都要重新登录
@@ -1018,30 +1024,12 @@ export function shutdownManagedKernel(): void {
   killKernelTree(pid);
 }
 
-// ── 插件 venv 健康巡检（boot 后台；launcher venv 自愈三犯缺陷的装机侧断言面）──
+// ── 插件 venv 供给（刀5 供给归一，ADR 2026-11-28-plugin-uv-provision-decouple-kernel）──
 //
-// 背景（装机 2026-10-18 三犯实证）：venv「重建成功」不等于「可用」——部分完成
-// 的 uv sync 会留下缺 agentos_plugin_sdk editable 的残缺 venv，门控只看目录/
-// 解释器存在就跳过，坏态不可见地传播到装机（合宿组全灭 50 分钟零断言）。内核
-// autoprovision（boot 后台 uv sync 重建）的选形同样只认解释器存在。本巡检是
-// launcher 侧的补充断言面：内核就绪后逐目标断言「解释器在 + SDK 可 import」，
-// 不健康即补装并再断言（有界两轮），坏态必然留日志。uv 缺席/失败仅 warn 降级
-// （与内核 autoprovision 同语义，不阻断、不重试风暴）。
-
-/** venv 内 SDK 模块名（import 断言对象）。 */
-export const VENV_SDK_MODULE = "agentos_plugin_sdk";
-/** pyproject 依赖声明名（声明扫描对象）。 */
-export const VENV_SDK_DIST = "agentos-plugin-sdk";
-
-/** 单插件巡检目标（`_host` 共享宿主 + 独立 sidecar）。 */
-export interface VenvHealthTarget {
-  /** 插件 id 或 "_host"（日志/上报键）。 */
-  key: string;
-  /** `uv sync --project` 的工程目录。 */
-  projectDir: string;
-  /** pyproject 声明了 SDK → 做 import 断言；未声明 → 仅解释器存在性。 */
-  requiresSdk: boolean;
-}
+// 历史面（供考古）：本节曾承载 electron 侧 venv 健康巡逻 patrolPluginVenvs
+// （自跑 `uv sync` 补装）——刀5 已退役：venv 构建唯一主体=uv_provision 插件
+// （D1），electron 只做触发与屏障，见 ./plugin-venv-provision.ts。本文件仅
+// 保留解释器路径纯函数（供给触发器与自愈巡检共用）。
 
 /** venv 目录下的解释器路径（Windows `Scripts\python.exe`，其余 `bin/python`）。 */
 export function venvInterpreterPath(
@@ -1050,199 +1038,6 @@ export function venvInterpreterPath(
 ): string {
   const exe = platform === "win32" ? "python.exe" : "python";
   return path.join(venvDir, platform === "win32" ? "Scripts" : "bin", exe);
-}
-
-/**
- * 枚举巡检目标（与 dev 侧 scripts/ensure_plugin_venvs.py 同规则）：
- * `_host` 恒首个（合宿全体 spawn 的前置）；host_group 成员跳过（运行期零消费）；
- * 有 plugin.json + pyproject.toml 的独立 sidecar 入选。定深一级——dsh_adapter
- * 存在自嵌套 node_modules junction，递归会挂死。
- */
-export function enumerateVenvHealthTargets(
-  pluginsDir: string,
-  fsMod: Pick<
-    typeof fs,
-    "existsSync" | "readdirSync" | "readFileSync" | "statSync"
-  > = fs,
-): VenvHealthTarget[] {
-  let entries: string[];
-  try {
-    entries = fsMod.readdirSync(pluginsDir);
-  } catch {
-    return [];
-  }
-  const isCohostMember = (dir: string): boolean => {
-    try {
-      const meta = JSON.parse(
-        fsMod.readFileSync(path.join(dir, "plugin.json"), "utf-8"),
-      ) as { host_group?: string };
-      return Boolean(meta.host_group);
-    } catch {
-      return false;
-    }
-  };
-  const targets: VenvHealthTarget[] = [];
-  for (const name of entries) {
-    const dir = path.join(pluginsDir, name);
-    try {
-      if (!fsMod.statSync(dir).isDirectory()) {
-        continue;
-      }
-    } catch {
-      continue;
-    }
-    if (name !== "_host") {
-      if (!fsMod.existsSync(path.join(dir, "plugin.json"))) {
-        continue;
-      }
-      if (isCohostMember(dir)) {
-        continue;
-      }
-    }
-    let declaresSdk = false;
-    try {
-      declaresSdk = fsMod
-        .readFileSync(path.join(dir, "pyproject.toml"), "utf-8")
-        .includes(VENV_SDK_DIST);
-    } catch {
-      continue; // 无 pyproject：重建无从谈起（与选形三件套同判）
-    }
-    targets.push({ key: name, projectDir: dir, requiresSdk: declaresSdk });
-  }
-  targets.sort((a, b) =>
-    a.key === "_host" ? -1 : b.key === "_host" ? 1 : a.key < b.key ? -1 : 1,
-  );
-  return targets;
-}
-
-/** 补装执行体（生产=uv sync 子进程；测试注入假 runner）。 */
-export type VenvSyncRunner = (
-  projectDir: string,
-) => Promise<{ ok: boolean; error?: string }>;
-/** SDK import 探测体（生产=venv 解释器子进程；测试注入假 runner）。 */
-export type VenvImportRunner = (interpreter: string) => Promise<boolean>;
-
-function awaitProcessClose(child: ChildProcess): Promise<{ code: number | null }> {
-  return new Promise((resolve) => {
-    child.once("close", (code) => resolve({ code }));
-    child.once("error", () => resolve({ code: null }));
-  });
-}
-
-/** 生产补装：`uv sync --project <dir>`（launcher 完整同步语义，不加 frozen/inexact）。 */
-export const uvSyncRunner: VenvSyncRunner = async (projectDir) => {
-  try {
-    const args = ["sync", "--project", projectDir];
-    // 离线依赖库（与内核 venv_provision UV_WHEELHOUSE_ENV 同源）：随包 wheels
-    // 在场时只吃本地 wheel，绝不触网（2026-10-26 离线发行裁定）。
-    const wheelhouse = process.env.AGENTOS_UV_WHEELHOUSE;
-    if (wheelhouse !== undefined && wheelhouse.trim() !== "") {
-      // 离线模式锁文件即真相（frozen 禁锁重解析/回写，与内核 sync_args 同语义）
-      args.push("--frozen", "--no-index", "--find-links", wheelhouse);
-    }
-    const child = spawn("uv", args, {
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    const timer = setTimeout(() => child.kill(), 300_000);
-    timer.unref();
-    const { code } = await awaitProcessClose(child);
-    return code === 0 ? { ok: true } : { ok: false, error: `uv sync 退出码 ${code}` };
-  } catch (err) {
-    return { ok: false, error: `uv 拉起失败（是否在 PATH）: ${String(err)}` };
-  }
-};
-
-/** 生产探测：venv 解释器 `-c "import agentos_plugin_sdk"`，exit 0 = 可用。 */
-export const venvImportRunner: VenvImportRunner = async (interpreter) => {
-  try {
-    const child = spawn(interpreter, ["-c", `import ${VENV_SDK_MODULE}`], {
-      stdio: "ignore",
-      windowsHide: true,
-    });
-    const timer = setTimeout(() => child.kill(), 60_000);
-    timer.unref();
-    const { code } = await awaitProcessClose(child);
-    return code === 0;
-  } catch {
-    return false;
-  }
-};
-
-/**
- * 一轮 venv 健康巡检：逐目标断言（解释器在 + 声明了 SDK 则 import 必须过），
- * 不健康即补装并再断言（有界两轮），坏态必进日志。单目标失败不牵连其余；
- * 全程无异常抛出（观测面不反噬主流程）。
- *
- * `onSynced` 钩子供测试在假 runner 下建模「补装生效」（真实 uv sync 自带该
- * 副作用，无需钩子）。
- */
-export async function patrolPluginVenvs(opts: {
-  pluginsDir: string;
-  syncRunner?: VenvSyncRunner;
-  importRunner?: VenvImportRunner;
-  log?: (message: string) => void;
-  onSynced?: (projectDir: string) => void;
-  fsMod?: Pick<
-    typeof fs,
-    "existsSync" | "readdirSync" | "readFileSync" | "statSync"
-  >;
-}): Promise<{
-  ok: string[];
-  repaired: string[];
-  broken: Array<{ key: string; error: string }>;
-}> {
-  const log = opts.log ?? ((message: string) => console.warn(message));
-  const sync = opts.syncRunner ?? uvSyncRunner;
-  const probe = opts.importRunner ?? venvImportRunner;
-  const fsMod = opts.fsMod ?? fs;
-  const report = {
-    ok: [] as string[],
-    repaired: [] as string[],
-    broken: [] as Array<{ key: string; error: string }>,
-  };
-
-  const healthy = async (target: VenvHealthTarget): Promise<boolean> => {
-    const interpreter = venvInterpreterPath(path.join(target.projectDir, ".venv"));
-    if (!fsMod.existsSync(interpreter)) {
-      return false;
-    }
-    if (!target.requiresSdk) {
-      return true;
-    }
-    return probe(interpreter);
-  };
-
-  for (const target of enumerateVenvHealthTargets(opts.pluginsDir, fsMod)) {
-    if (await healthy(target)) {
-      report.ok.push(target.key);
-      continue;
-    }
-    let error = "";
-    let fixed = false;
-    for (let round = 1; round <= 2 && !fixed; round += 1) {
-      const result = await sync(target.projectDir);
-      opts.onSynced?.(target.projectDir);
-      if (await healthy(target)) {
-        fixed = true;
-        log(
-          `[VenvPatrol] ${target.key} venv 不健康，补装后断言通过（第 ${round} 轮）` +
-            (result.ok ? "" : `；sync 自身报错: ${result.error ?? "未知"}`),
-        );
-        report.repaired.push(target.key);
-      } else {
-        error = result.error ?? "补装后断言仍未通过";
-      }
-    }
-    if (!fixed) {
-      log(
-        `[VenvPatrol] ${target.key} venv 两轮补装后仍不可用（${error}）——` +
-          "对应工具/合宿组将 502，请检查 uv 输出或网络后重启应用重试",
-      );
-      report.broken.push({ key: target.key, error });
-    }
-  }
-  return report;
 }
 
 // ── uv 引导（2026-10-26 用户裁定「安装上就能用」）────────────────────────────

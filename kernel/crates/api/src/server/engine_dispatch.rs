@@ -153,6 +153,11 @@ pub(crate) async fn process_via_engine_inner(
         .filter_map(|m| m.state.as_ref())
         .flat_map(|s| s.volatile_keys.iter().cloned())
         .collect();
+    // 外部写信托盘开窗（须早于下方 stage_recover_history 读取 registry 快照）：
+    // 本 run 期间到达的 pipeline-state.update 写入由引擎在步骤边界并入工作态。
+    // 守卫随本轮派发作用域 drop 即关窗（含前置失败的提前返回）。
+    let _live_writes =
+        agentos_engine::live_writes::LiveWriteWindow::open(&tenant_id, effective_pipeline_id);
     // B3：user 消息落库失败（重试耗尽）在此上抛终止本轮发送——不进入引擎执行，
     // failed outcome 经既有 WS 错误通道（run_pipeline_round → stream_error）回显。
     let initial_state = match stage_recover_history(

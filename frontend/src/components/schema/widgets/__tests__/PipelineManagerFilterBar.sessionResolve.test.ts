@@ -46,7 +46,6 @@ describe('resolveEntrySessionId — 会话归属解析', () => {
 
 describe('matchesEntryFilters — 管道 ID 搜索（用户实测 2026-11-19）', () => {
   const base = {
-    kindFilters: new Set<'task' | 'session'>(),
     statusFilters: new Set<string>(['running']),
     sessionFilter: null,
     keyword: '',

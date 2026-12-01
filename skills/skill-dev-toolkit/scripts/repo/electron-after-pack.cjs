@@ -82,6 +82,27 @@ function stripPackagedVenvs(resourcesDir, python) {
 }
 
 /**
+ * 包内 external MCP 受管生成目录剥离（fail-closed：剥离失败即中止出包）。
+ *
+ * 带 .mcp-managed 标记的 mcp_* 目录是内核 discover 从 config/mcp.json 派生的
+ * 生成物（非源码），dev 侧内核跑过即落进仓内插件树、extraResources 整目录照
+ * 搬把它打进安装包——升级把陈旧派生副本带回装机 tier1，与用户根副本构成同
+ * id 双源抖动（2026-11-20 mcp_windows_mcp 启动复活链实证）。必须在清单生成
+ * 之前剥离（清单哈希的是「用户安装位上应有的字节」）。
+ */
+function stripPackagedExternalMcpDirs(resourcesDir, python) {
+  const stripper = path.join(REPO_ROOT, "scripts", "strip_packaged_external_mcp.py");
+  if (!fs.existsSync(stripper)) {
+    throw new Error(`[mcp-strip] 剥离脚本缺失: ${stripper}`);
+  }
+  try {
+    execFileSync(python, [stripper, resourcesDir], { cwd: REPO_ROOT, stdio: "inherit" });
+  } catch (err) {
+    throw new Error(`[mcp-strip] external MCP 受管目录剥离失败：${err && err.message}`);
+  }
+}
+
+/**
  * 包内 editable 安装重定位（fail-closed：无法重定位即中止出包）。
  *
  * 仓内 venv 整目录照搬进包，``__editable__*`` 里仍是开发机绝对路径；
@@ -118,10 +139,11 @@ module.exports = async function afterPack(context) {
     throw new Error("[deploy-manifest] 找不到 python 解释器（清单生成必需；CI 需 setup-python）");
   }
   // 随包 venv 剥离必须在 editable 重定位之前（venv 剥离后其 site-packages 内
-  // editable 载体一并消失，重定位只需处理随包解释器侧）；两者都必须在清单
-  // 生成之前——清单哈希的是「用户安装位上应有的字节」，改写/剥离后的形态
-  // 才是最终态。
+  // editable 载体一并消失，重定位只需处理随包解释器侧）；external MCP 受管
+  // 目录剥离与之同律；三者都必须在清单生成之前——清单哈希的是「用户安装位上
+  // 应有的字节」，改写/剥离后的形态才是最终态。
   stripPackagedVenvs(resourcesDir, python);
+  stripPackagedExternalMcpDirs(resourcesDir, python);
   relocateEditable(resourcesDir, python);
   const version = context.packager?.appInfo?.version || "";
   if (!version) {

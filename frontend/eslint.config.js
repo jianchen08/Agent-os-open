@@ -5,12 +5,17 @@ import reactHooks from 'eslint-plugin-react-hooks'
 import reactRefresh from 'eslint-plugin-react-refresh'
 import importX from 'eslint-plugin-import-x'
 import localRules from './eslint-rules/local-rules.mjs'
+import {
+  GLOBAL_IGNORES,
+  SRC_RULES,
+  PAGES_RULES,
+  WIDGETS_RULES,
+  TEST_RULES,
+} from './eslint-rules/rule-sets.mjs'
 
 export default tseslint.config(
   // Global ignores
-  {
-    ignores: ['dist', 'node_modules', 'coverage', 'test-results', 'playwright-report', '*.config.js', '*.config.ts', '**/*.cjs'],
-  },
+  { ignores: GLOBAL_IGNORES },
 
   // Base JS + TS recommended rules
   js.configs.recommended,
@@ -46,96 +51,7 @@ export default tseslint.config(
         node: true,
       },
     },
-    rules: {
-      // 2026-11-16 lint 执法强度升级（ADR 2026-11-16-lint-error-ratchet-
-      // electron-boundary-gate）：src 块全部 warn 规则升 error——warn 可被
-      // 无声新增（不拦合并），纠偏规则必须 error 级 + 基线吸收存量
-      // （.github/frontend-baseline.txt eslint_errors 棘轮只减不增，
-      // eslint_warnings 收 0）。存量豁免仍走 eslint-disable + HACK 登记。
-      // React Hooks - recommended rules (excludes extra-strict compiler rules
-      // that produce false positives with React 19)
-      'react-hooks/rules-of-hooks': 'error',
-      'react-hooks/exhaustive-deps': 'error',
-
-      // React Refresh - only for component files
-      'react-refresh/only-export-components': [
-        'error',
-        { allowConstantExport: true },
-      ],
-
-      // Import ordering: React -> third-party -> internal (@/) -> relative
-      'import-x/order': [
-        'error',
-        {
-          groups: [
-            'builtin',
-            'external',
-            'internal',
-            ['parent', 'sibling', 'index'],
-            'type',
-          ],
-          'newlines-between': 'never',
-          alphabetize: { order: 'asc', caseInsensitive: true },
-          distinctGroup: false,
-        },
-      ],
-      'import-x/no-duplicates': 'error',
-      'import-x/no-unresolved': 'off',
-
-      // TypeScript rules
-      '@typescript-eslint/no-explicit-any': 'error',
-      '@typescript-eslint/no-unused-vars': [
-        'error',
-        {
-          argsIgnorePattern: '^_',
-          varsIgnorePattern: '^_',
-          caughtErrorsIgnorePattern: '^_',
-        },
-      ],
-      '@typescript-eslint/consistent-type-imports': [
-        'error',
-        { prefer: 'type-imports', fixStyle: 'inline-type-imports' },
-      ],
-      '@typescript-eslint/no-empty-interface': 'off',
-      '@typescript-eslint/no-empty-object-type': 'off',
-      '@typescript-eslint/no-non-null-assertion': 'error',
-
-      // General code quality
-      'no-console': ['error', { allow: ['warn', 'error'] }],
-      'no-restricted-syntax': [
-        'error',
-        {
-          selector: 'JSXAttribute[name.name="style"] > JSXExpressionContainer',
-          message:
-            'Avoid inline styles. Use Tailwind CSS classes or a CSS module instead. If necessary, add an eslint-disable comment.',
-        },
-        // 统一审查 §一 / §3.3 P3：getStatusStyle 重复定义，统一到 shared/StatusBadge
-        {
-          selector: "FunctionDeclaration[id.name='getStatusStyle']",
-          message:
-            '禁止定义 getStatusStyle：使用 shared/StatusBadge（前端设计统一审查 §一）。',
-        },
-        {
-          selector: "VariableDeclarator[id.name='getStatusStyle']",
-          message:
-            '禁止定义 getStatusStyle：使用 shared/StatusBadge（前端设计统一审查 §一）。',
-        },
-        // 统一审查 §二 N1：<a href="/..."> 导致整页刷新，统一到 useNavigate / PageShell
-        {
-          selector:
-            "JSXOpeningElement[name.name='a'] > JSXAttribute[name.name='href'] > Literal[value=/^\\//]",
-          message:
-            '禁止 <a href="/..."> 做 SPA 内部导航（整页刷新）：使用 useNavigate 或 shared/PageShell（前端设计统一审查 N1）。',
-        },
-      ],
-
-      // Relax overly strict defaults for React projects
-      '@typescript-eslint/no-require-imports': 'off',
-
-      // OBS-R258-1：禁吞错误（空 catch / 只 console 的 catch / .catch 静默兜底）。
-      // 豁免登记 = catch 块/处理函数体内 `// HACK: <原因>` 注释。
-      'local-rules/no-swallowed-errors': 'error',
-    },
+    rules: SRC_RULES,
   },
 
   // OBS-R258-1 四态约定（先窄后宽，试点 pages 目录）：页面数据面禁裸用
@@ -148,9 +64,7 @@ export default tseslint.config(
     plugins: {
       'local-rules': localRules,
     },
-    rules: {
-      'local-rules/no-bare-usequery-in-pages': 'error',
-    },
+    rules: PAGES_RULES,
   },
 
   // widget Action Bus 闸（ADR 2026-10-10-widget-action-bus）：widgets 目录禁
@@ -164,9 +78,7 @@ export default tseslint.config(
     plugins: {
       'local-rules': localRules,
     },
-    rules: {
-      'local-rules/no-widget-store-imports': 'error',
-    },
+    rules: WIDGETS_RULES,
   },
 
   // Test files - relaxed rules
@@ -176,17 +88,7 @@ export default tseslint.config(
       'src/**/__tests__/**/*.{ts,tsx}',
       'src/test/**/*.{ts,tsx}',
     ],
-    rules: {
-      '@typescript-eslint/no-explicit-any': 'off',
-      '@typescript-eslint/no-non-null-assertion': 'off',
-      'no-console': 'off',
-      'react-refresh/only-export-components': 'off',
-      // 测试断言错误路径属正常（mock 拒绝/catch 断言），两条 OBS-R258-1 规则只在生产面执法；
-      // widget store 闸同豁免（mock store 属测试正当依赖）
-      'local-rules/no-swallowed-errors': 'off',
-      'local-rules/no-bare-usequery-in-pages': 'off',
-      'local-rules/no-widget-store-imports': 'off',
-    },
+    rules: TEST_RULES,
   },
 
   // Disable type-checked rules for JS files (config files, scripts, etc.)

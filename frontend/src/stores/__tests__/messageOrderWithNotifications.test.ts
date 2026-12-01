@@ -1,3 +1,4 @@
+// @feature: FP-0.2.〇 管道引擎 | @ci: frontend-test
 /**
  * 系统通知 + 注入消息 + 刷新复杂场景的消息顺序测试。
  *
@@ -63,10 +64,10 @@ beforeEach(async () => {
 /** user-1/ai-1 API 基线（withParts=true 时 ai-1 携带 text parts）——initFromAPI 播种用 */
 function apiUser1Ai1(withParts = false) {
   return [
-    makeMsg('user-1', { role: 'user', content: '问1', sequence: 1 }),
+    makeMsg('user-1', { role: 'user', content: '问1', sequence: 1, timestamp: new Date(Date.now() - 120_000).toISOString() }),
     withParts
-      ? makeMsg('ai-1', { role: 'assistant', content: '答1', sequence: 2, parts: [{ type: 'text', content: '答1', sequence: 1 } as any] })
-      : makeMsg('ai-1', { role: 'assistant', content: '答1', sequence: 2 }),
+      ? makeMsg('ai-1', { role: 'assistant', content: '答1', sequence: 2, parts: [{ type: 'text', content: '答1', sequence: 1 } as any], timestamp: new Date(Date.now() - 120_000).toISOString() })
+      : makeMsg('ai-1', { role: 'assistant', content: '答1', sequence: 2, timestamp: new Date(Date.now() - 120_000).toISOString() }),
   ]
 }
 
@@ -83,15 +84,17 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
     expect(ids()).toContain(MSG) // 流式期间占位存在
 
     // 此时刷新（initFromAPI，API 权威 + 飞行中保留语义）
-    // 后端真实时序：ai1 之后注入了一条「上级」user 消息（seq=3），流式占位后端还没落库
+    // 后端真实时序：ai1 之后注入了一条「上级」user 消息（seq=3，注入发生在
+    // 本页流式活动之前 → 时间戳用历史时刻，混合 seq 排序按真实时序落位），
+    // 流式占位后端还没落库
     // → API 返回 user-injected(seq=3)，占位不在 API 列表里
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
       ...apiUser1Ai1(true),
-      makeMsg('user-injected', { role: 'user', content: '[上级]继续', sequence: 3 }),
+      makeMsg('user-injected', { role: 'user', content: '[上级]继续', sequence: 3, timestamp: new Date(Date.now() - 60_000).toISOString() }),
     ])
 
-    // 契约：API 权威消息按 seq 排序；流式占位（新鲜 _lastUpdated、无权威 seq）
-    // 保留且排末尾——快照发起早于本页流式活动，全量替换不得抹掉正在输出的气泡
+    // 契约：API 权威消息按 seq 排序（落库历史时刻早于本页流式活动）；流式占位
+    //（无权威 seq）按 timestamp 晚于全部 API 历史排末尾——全量替换不得抹掉正在输出的气泡
     expect(ids()).toEqual(['user-1', 'ai-1', 'user-injected', MSG])
   })
 
@@ -99,7 +102,7 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
     const MSG = 'msg_streaming_b000000'
 
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
-      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1 }),
+      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1, timestamp: new Date(Date.now() - 120_000).toISOString() }),
     ])
 
     // 流式占位先到
@@ -119,7 +122,7 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
     // 契约：system 通知（role=system）不在飞行中保护范围，API 未返回即丢弃；
     // 流式占位（新鲜 _lastUpdated）保留。
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
-      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1 }),
+      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1, timestamp: new Date(Date.now() - 120_000).toISOString() }),
     ])
 
     // 期望：API 的 user-1 + 保留的占位；系统通知丢弃
@@ -145,12 +148,12 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
     // 流式占位后端 seq=5 尚未落库 → API 返回到 seq=4
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
       ...apiUser1Ai1(),
-      makeMsg('user-2', { role: 'user', content: '问2', sequence: 3, clientMessageId: 'user-2' }),
-      makeMsg('user-injected', { role: 'user', content: '[上级]补充', sequence: 4 }),
+      makeMsg('user-2', { role: 'user', content: '问2', sequence: 3, clientMessageId: 'user-2', timestamp: new Date(Date.now() - 120_000).toISOString() }),
+      makeMsg('user-injected', { role: 'user', content: '[上级]补充', sequence: 4, timestamp: new Date(Date.now() - 60_000).toISOString() }),
     ])
 
-    // 契约：API 四条按 sequence 排序；乐观 user-2 被 API 版对账覆盖让位（cmid
-    // 命中不并存）；流式占位保留（新鲜 _lastUpdated、无权威 seq → 排末尾）
+    // 契约：API 四条按 sequence 排序（历史时刻）；乐观 user-2 被 API 版对账覆盖让位（cmid
+    // 命中不并存）；流式占位保留（无权威 seq，timestamp 晚于 API 历史排末尾）
     expect(ids()).toEqual(['user-1', 'ai-1', 'user-2', 'user-injected', MSG])
   })
 
@@ -196,9 +199,9 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
     // 空本地态，直接冷启动
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
       makeMsg('user-3', { role: 'user', content: '问3', sequence: 3 }),
-      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1 }),
+      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1, timestamp: new Date(Date.now() - 120_000).toISOString() }),
       makeMsg('ai-2', { role: 'assistant', content: '答2', sequence: 4 }),
-      makeMsg('ai-1', { role: 'assistant', content: '答1', sequence: 2 }),
+      makeMsg('ai-1', { role: 'assistant', content: '答1', sequence: 2, timestamp: new Date(Date.now() - 120_000).toISOString() }),
     ])
 
     // API 返回顺序被打乱，冷启动应按 sequence 升序排好（localOnly 为空，纯走 dedupedSorted）
@@ -248,8 +251,8 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
     // 切 Tab 触发 initFromAPI（全量替换语义）：API 只返回落库的 user-1/ai-1 + AI 回复(seq=12)
     // 系统通知未落库 → 新语义下被丢弃，store 恰好等于 API 数据
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
-      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1 }),
-      makeMsg('ai-1', { role: 'assistant', content: '答1', sequence: 2 }),
+      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1, timestamp: new Date(Date.now() - 120_000).toISOString() }),
+      makeMsg('ai-1', { role: 'assistant', content: '答1', sequence: 2, timestamp: new Date(Date.now() - 120_000).toISOString() }),
       makeMsg(AI_MSG, { role: 'assistant', content: '查报告', sequence: 12, status: 'completed' }),
     ])
 
@@ -288,8 +291,8 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
     // 切 Tab 触发 initFromAPI（全量替换语义）：API 返回落库的 user-1/ai-1 + AI 主回复(seq=12)
     // 系统通知 localOnly 不在 API 列表 → 新语义下被丢弃
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
-      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1 }),
-      makeMsg('ai-1', { role: 'assistant', content: '答1', sequence: 2 }),
+      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1, timestamp: new Date(Date.now() - 120_000).toISOString() }),
+      makeMsg('ai-1', { role: 'assistant', content: '答1', sequence: 2, timestamp: new Date(Date.now() - 120_000).toISOString() }),
       makeMsg(AI_MAIN, { role: 'assistant', content: '先看报告', sequence: 12, status: 'completed' }),
     ])
 
@@ -311,7 +314,7 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
 
     // 冷启动历史
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
-      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1 }),
+      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1, timestamp: new Date(Date.now() - 120_000).toISOString() }),
     ])
 
     // AI_A 流式开始（还在 streaming，未结束）
@@ -380,7 +383,7 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
     const AI_NEW = 'msg_ai_new_after_notif'
 
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
-      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1 }),
+      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1, timestamp: new Date(Date.now() - 120_000).toISOString() }),
     ])
 
     // 1. AI_old 流式开始（未结束）
@@ -491,7 +494,7 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
   it('场景12: 流式 system + 刷新返回同 record_id 的 system 记录 → 只剩 API 版（不重复）', () => {
     // 冷启动历史
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
-      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1 }),
+      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1, timestamp: new Date(Date.now() - 120_000).toISOString() }),
     ])
 
     // 触发器通知到达：事件带 record_id（后端 emit_notification 生成）
@@ -505,7 +508,7 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
 
     // 刷新：后端已落库 system 记录，API 返回它（id = 同一个 record_id, seq=18）
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
-      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1 }),
+      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1, timestamp: new Date(Date.now() - 120_000).toISOString() }),
       makeMsg(notifRecordId, {
         role: 'system',
         content: '[触发器通知] 延迟测试已触发',
@@ -525,7 +528,7 @@ describe('系统通知 + 注入消息 + 刷新的消息顺序', () => {
   // ── record_id 缺失直接拒绝（暴露后端 bug，不做兜底）─────────────────────
   it('场景13: 事件缺 record_id → 拒绝创建气泡（强制后端 emit_notification 生成 id）', () => {
     pipelineStore.getState().initFromAPI(PIPELINE_ID, [
-      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1 }),
+      makeMsg('user-1', { role: 'user', content: '问1', sequence: 1, timestamp: new Date(Date.now() - 120_000).toISOString() }),
     ])
 
     // 故意构造不带 record_id 的事件（模拟后端 bug）

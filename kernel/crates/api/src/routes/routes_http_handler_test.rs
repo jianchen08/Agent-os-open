@@ -2285,6 +2285,7 @@ async fn plugins_status_surfaces_verify_failure_reason() {
         drift: false,
         soft_drift: false,
         spawn_failed: true,
+        observe_awaiting_provision: false,
         smoke_failed: false,
         stub_armed: false,
     };
@@ -2299,6 +2300,7 @@ async fn plugins_status_surfaces_verify_failure_reason() {
         drift: true,
         soft_drift: false,
         spawn_failed: false,
+        observe_awaiting_provision: false,
         smoke_failed: false,
         stub_armed: false,
     };

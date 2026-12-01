@@ -377,7 +377,7 @@ class TestContainerTransport:
         assert r == {
             "ok": False,
             "status": 0,
-            "body": {"error": "容器内客户端无输出（连接状态不可判，未自动重试以免重复执行）"},
+            "body": {"error": "容器内客户端无输出（连接状态不可判，未自动重试，以免重复执行）"},
         }
 
     def test_connect_failure_auto_starts_gateway_and_retries_once(self, monkeypatch):

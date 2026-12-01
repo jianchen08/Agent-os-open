@@ -34,8 +34,8 @@ const FILE_WRITE_DECL: ChatCardDeclaration = {
     {
       type: 'diff',
       label: '差异对比',
-      diffOldSource: 'output.old_content || result.old_content',
-      diffNewSource: 'output.new_content || result.new_content',
+      diffOldSource: 'args.old_str || output.old_content || result.old_content',
+      diffNewSource: 'args.new_str || output.new_content || result.new_content',
       collapsible: true,
       defaultExpanded: true,
     },
@@ -44,7 +44,7 @@ const FILE_WRITE_DECL: ChatCardDeclaration = {
       id: 'content',
       label: '写入内容',
       source: 'args.content',
-      unless: 'output.old_content || result.old_content',
+      unless: 'args.old_str || output.old_content || result.old_content',
       collapsible: true,
       defaultExpanded: false,
     },
@@ -215,5 +215,77 @@ describe('file_write diff（后端真实 output 包装结构）', () => {
     const contentBlock = enhanced.details?.find((d) => d.id === 'content')
     expect(contentBlock).toBeDefined()
     expect(contentBlock?.content).toBe('appended\n')
+  })
+})
+
+describe('file_write diff 入参绑定（回显瘦身 R2 契约，2026-12-01）', () => {
+  it('search_replace 仅凭 args 生成 diff 块（新契约返回体无全文）', () => {
+    const toolCall: MessageToolCall = {
+      call_id: 'call_args',
+      tool_name: 'file_write',
+      tool_args: { action: 'search_replace', path: '/app/s.py', old_str: 'world', new_str: 'Rust' },
+      status: 'completed',
+      resultData: {
+        file: '/app/s.py',
+        action: 'search_replace',
+        added: 1,
+        removed: 1,
+        size: 11,
+        delta_bytes: -1,
+        created: false,
+      },
+    }
+
+    const enhanced = enhanceActivityWithToolConfig(makeBaseActivity('file_write'), toolCall)
+    const diffBlock = enhanced.details?.find((d) => d.contentType === 'diff')
+
+    expect(diffBlock).toBeDefined()
+    expect(diffBlock?.diffOld).toBe('world')
+    expect(diffBlock?.diffNew).toBe('Rust')
+  })
+
+  it('unless 恢复（双源链）：有 old 侧（历史全文）→ 写入内容块隐藏（diff 已覆盖）', () => {
+    const toolCall: MessageToolCall = {
+      call_id: 'call_unless',
+      tool_name: 'file_write',
+      tool_args: { action: 'write', path: '/app/h.txt', content: 'new text' },
+      status: 'completed',
+      resultData: {
+        file: '/app/h.txt',
+        added: 1,
+        removed: 0,
+        old_content: 'old text',
+        new_content: 'new text',
+      },
+    }
+
+    const enhanced = enhanceActivityWithToolConfig(makeBaseActivity('file_write'), toolCall)
+
+    expect(enhanced.details?.find((d) => d.contentType === 'diff')).toBeDefined()
+    expect(enhanced.details?.find((d) => d.id === 'content')).toBeUndefined()
+  })
+
+  it('新契约 write（无 old 侧）→ 无 diff 块；写入内容块保留，diffStat 照常', () => {
+    const toolCall: MessageToolCall = {
+      call_id: 'call_new_write',
+      tool_name: 'file_write',
+      tool_args: { action: 'write', path: '/app/n.txt', content: 'brand' },
+      status: 'completed',
+      resultData: {
+        file: '/app/n.txt',
+        action: 'write',
+        added: 1,
+        removed: 0,
+        size: 5,
+        delta_bytes: 5,
+        created: true,
+      },
+    }
+
+    const enhanced = enhanceActivityWithToolConfig(makeBaseActivity('file_write'), toolCall)
+
+    expect(enhanced.diffStat).toEqual({ added: 1, removed: 0 })
+    expect(enhanced.details?.find((d) => d.contentType === 'diff')).toBeUndefined()
+    expect(enhanced.details?.find((d) => d.id === 'content')?.content).toBe('brand')
   })
 })

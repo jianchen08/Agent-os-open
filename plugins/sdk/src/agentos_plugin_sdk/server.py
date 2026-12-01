@@ -96,7 +96,7 @@ def _object_output_schema(output_schema: dict[str, Any] | None) -> dict[str, Any
 
 
 # 反向 capability 调用等待内核响应的超时：86400s=24h（BUG-60 审批族统一值，
-# 与内核 mcp client 默认及 human create_choice 声明对齐）。本值经 meta 随请求
+# 与内核 mcp client 默认及 human interaction.create 声明对齐）。本值经 meta 随请求
 # 传递、仅作提示（内核不读 meta.timeout），实际等待界在内核侧；长等待方法
 # （human-interaction.wait_for_choice 等）历史上靠显式传大值避免 30s 误断。
 CAPABILITY_CALL_TIMEOUT_S = 86400.0
@@ -468,9 +468,20 @@ class McpServer:
         env_face）+ 熔断计数（与异常出口同签名同阈值；91 连败事故形态正是
         业务级失败——工具执行返回失败信封而非抛异常）。
 
+        豁免（2026-11-24 裁定，承接 duplicate_check 2026-11-11 同一信号）：
+        信封 metadata 带 int ``exit_code`` = 命令进程已跑完且退出码非零——
+        失败语义在命令本身（grep 无匹配、目录不存在、测试失败），不是工具
+        可用性问题：信封原样透传，不过 env_face 增强、不计熔断连败。
+        spawn/依赖类失败（SPAWN_NO_FIRST_LINE/BACKEND_UNHEALTHY 等无
+        exit_code）保持全能力：增强 + 计数 + 达阈值带 retryable=False。
+
         不改 is_error（保持 False）：内核 normalize 按 success 字段判失败，
         结构化增强字段（retryable/聚合诊断）随 dict 原样透传到 agent。
         """
+        metadata = result.get("metadata")
+        exit_code = metadata.get("exit_code") if isinstance(metadata, dict) else None
+        if isinstance(exit_code, int) and not isinstance(exit_code, bool):
+            return result
         breaker = self._breaker()
         breaker_open = breaker.breaker_open(name)
         error_val = result.get("error")

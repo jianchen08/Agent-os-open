@@ -18,7 +18,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from pydantic import BaseModel
 
@@ -78,6 +78,18 @@ class OutputSummary:
     # 错误行原文列表（去重后），供失败路径直接回传给 LLM。
     # 与 errors（计数）区分：errors 是"有几条"，error_lines 是"具体哪几条"。
     error_lines: list[str] = field(default_factory=list)
+
+
+class ProcessRef(NamedTuple):
+    """一条命令的全局唯一引用（进程句柄，进程表与磁盘日志的定位键）。
+
+    pid 是宿主 OS pid（击杀 / 排障用）；run_id 是命令身份，由日志文件名派生。
+    pid 在任何 pid 空间里都会被复用（Windows 宿主分钟级即复用），不能单独
+    当身份；(pid, run_id) 恒唯一——同 pid 复用出的两条命令是两个不同的引用。
+    """
+
+    pid: int
+    run_id: str
 
 
 @dataclass

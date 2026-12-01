@@ -3,7 +3,7 @@
  * MessageItem 扮演气泡呈现测试：
  * - presenter 命中（emoji 头像）：徽标显示卡名+emoji、头像位渲染 emoji；
  * - presenter 命中（{fg,bg} 色对）：头像位渲染名字首字+fg 字色 bg 底，徽标仅卡名；
- * - presenter 未命中：回退注册表徽标/默认头像（非扮演消息布局零变化）；
+ * - presenter 未命中：无徽标（2026-11-26 裁定：注册表 agent 名回退退役）、默认头像；
  * - 各消息态（流式）同样按 presenter 切换；用户消息不受 presenter 影响；
  * - 附身激活（无 agentId）：assistant 气泡按 possessed 档切换（emoji/色对），
  *   有 agentId 卡键则 presenter 优先，作用域限活跃管道会话，解除回退基线；
@@ -12,7 +12,8 @@
  *   原样直出（零变化）；
  * - AI 消息编辑保存：诚实 toast「消息编辑通道未接线」，不走 user 编辑重发链路。
  */
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, screen } from '@testing-library/react'
+import { toast } from 'sonner'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { usePersonaPossessStore } from '@/stores/personaPossessStore'
 import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
@@ -72,8 +73,6 @@ vi.mock('@/components/chat/hooks/useMessageRender', () => ({
     displayContent: args.versionContent ?? args.message.content,
   }),
 }))
-
-import { toast } from 'sonner'
 
 function makeMessage(partial: Partial<Message>): Message {
   return {
@@ -157,14 +156,12 @@ describe('MessageItem 呈现徽标与头像位', () => {
     expect(screen.getByText('月见').parentElement?.textContent).toBe('月见')
   })
 
-  it('presenter 未命中：回退注册表徽标（Sparkles+agent 名）与默认头像，无头像位', () => {
+  it('presenter 未命中：无徽标（注册表 agent 名不显示——2026-11-26 用户裁定：时有时无且无明确用途），默认头像', () => {
     agentsState.list = [{ id: 'agentos', name: '总控' }]
     const { container } = renderWithProviders(
       <MessageItem message={makeMessage({ agentId: 'agentos' })} />,
     )
-    const badge = screen.getByText('总控').parentElement as HTMLElement
-    expect(badge.className).toContain('badge-info-bg')
-    expect(badge.querySelector('svg')).not.toBeNull()
+    expect(screen.queryByText('总控')).toBeNull()
     expect(screen.queryByTestId('presenter-avatar')).toBeNull()
     // 默认头像回落（rounded-xl 阴影 Avatar 仍在布局中）
     expect(container.querySelector('.rounded-xl.shadow-sm')).not.toBeNull()

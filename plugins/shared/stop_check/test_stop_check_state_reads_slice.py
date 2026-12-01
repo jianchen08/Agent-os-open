@@ -1,15 +1,18 @@
 # @feature: FP-0.2.〇 管道引擎与插件执行模型 | @ci: python-coverage
-"""stop_check `state.reads` 切片投喂回归（轮次预算锚 + 任务终态缓存键）。
+"""stop_check `state.reads` 切片投喂回归（轮次预算锚 + 任务终态键）。
 
-两处静默降级（2026-11-12 修复）：
-1. **轮次预算锚失效**：`track.llm_usage` 未声明 → 切片后恒读不到 → 轮次锚
-   退回引擎 `iteration`（拆分管道形态下该锚把预算隐式减半/失效），
-   「按 LLM 调用计」的用户裁定（2026-10-17）在切片投喂下不存在。
-2. **任务终态缓存读失效**：`task_status`（裸下划线缓存键，恢复链 overlay
-   写入）未声明 → 切片后恒空 → `_cached_terminal_hit` 恒假，终态判据只剩
-   聚合读一条腿（诊断打点 source 也永远报 aggregated）。
+三处静默降级：
+1. **轮次预算锚失效**（2026-11-12 修复）：`track.llm_usage` 未声明 → 切片后
+   恒读不到 → 轮次锚退回引擎 `iteration`（拆分管道形态下该锚把预算隐式
+   减半/失效），「按 LLM 调用计」的用户裁定（2026-10-17）在切片投喂下不存在。
+2. **任务终态缓存读失效**（2026-11-12 修复）：`task_status`（恢复链 overlay
+   写入的缓存键）未声明 → 切片后恒空 → 该键的终态判据失效。
+3. **本管道任务终态读失效**（2026-11-25）：外部终态写入（task_evaluate 经
+   pipeline-state.update 写 task.status）由内核在步边界并入运行中工作态，
+   本插件只读引擎投喂的 state、不调任何聚合读面——`task.status` 未声明则
+   切片后恒读不到，「任务终态当轮停止」在切片投喂下不存在。
 
-本用例按 manifest 声明切片投喂（与生产 invoker 同形）断言两条行为成立。
+本用例按 manifest 声明切片投喂（与生产 invoker 同形）断言行为成立。
 """
 
 from __future__ import annotations
@@ -127,3 +130,37 @@ class TestCachedTerminalStatusUnderSliceFeed:
         updates = _run(_task_state(task_status="running"))
 
         assert "ended" not in updates
+
+
+class TestOwnTaskStatusUnderSliceFeed:
+    """本管道任务终态：外部写入并入工作态后，只经投喂切片里的 task.status 读。"""
+
+    def test_task_status_declared_in_reads(self) -> None:
+        # 插件不再读聚合面，终态的唯一读点就是投喂切片里的 task.status
+        assert "task.status" in visible_keys(MANIFEST_READS)
+
+    @pytest.mark.parametrize(
+        ("status", "reason"),
+        [("completed", "task_completed"), ("failed", "task_failed")],
+    )
+    def test_external_terminal_status_ends_same_round(self, status: str, reason: str) -> None:
+        updates = _run(_task_state(**{"task.status": status}))
+
+        assert updates.get("ended") is True, f"task.status={status} 应当轮收束"
+        assert updates.get("router.stop_reason") == reason
+        assert "task.status" not in updates, "终态分支不反写任务状态（裁决权归任务域）"
+
+    @pytest.mark.parametrize("status", ["running", "pending", "stopped"])
+    def test_non_terminal_status_does_not_end(self, status: str) -> None:
+        updates = _run(_task_state(**{"task.status": status}))
+
+        assert "ended" not in updates, f"task.status={status} 非终态，不得收束"
+        assert updates.get("router.stop_reason", "") == ""
+
+    def test_absent_task_status_does_not_end(self) -> None:
+        state = _task_state()
+        del state["task.status"]
+
+        updates = _run(state)
+
+        assert "ended" not in updates, "键缺席不得伪造终态"

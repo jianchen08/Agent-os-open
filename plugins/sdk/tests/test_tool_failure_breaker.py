@@ -186,8 +186,13 @@ async def test_env_threshold_lower_moves_breaker_point(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
-async def test_invalid_arguments_exit_enriched_and_counted() -> None:
-    """参数绑定失败出口：env_face 增强 + 计入熔断（确定性失败）。"""
+async def test_invalid_arguments_exit_counted_error_preserved() -> None:
+    """参数绑定失败出口：计入熔断；错误原文保留（未知症状不附环境诊断）。
+
+    2026-11-24 裁定：env_face 增强只按症状定向——「参数不匹配: missing a
+    required argument」未命中任何症状模式 → 原文返回，不套环境诊断；
+    熔断计数语义不变（确定性失败必计入）。
+    """
     srv = _make_server(_boom_handler, tool_name="strict")
     srv._tools["strict"].schema = {
         "type": "object",
@@ -199,13 +204,13 @@ async def test_invalid_arguments_exit_enriched_and_counted() -> None:
         return {"success": True}
 
     srv._tools["strict"].handler = need_must
-    # 缺必参 → INVALID_ARGUMENTS 结构化失败，过 env_face（兜底诊断）。
+    # 缺必参 → INVALID_ARGUMENTS 结构化失败；未命中症状表 → 原文保留。
     payload = _payload(await srv._handle_tools_call({"name": "strict", "arguments": {}}))
     assert payload["success"] is False
     assert payload["error_code"] == "INVALID_ARGUMENTS"
-    assert payload["error"].startswith("原错误: "), "结构化失败出口必须过 env_face 增强"
-    assert "DIAGNOSIS:" in payload["error"]
-    # 连续 3 次同签名参数失败 → 第 4 次带熔断标记（同出口计数）。
+    assert payload["error"].startswith("参数不匹配: "), "未知症状原样返回（无『原错误:』包装）"
+    assert "DIAGNOSIS:" not in payload["error"], "未命中症状表不得附环境诊断（2026-11-24 裁定）"
+    # 连续 3 次同签名参数失败 → 第 4 次带熔断标记（同出口计数，语义不变）。
     for _ in range(3):
         payload = _payload(await srv._handle_tools_call({"name": "strict", "arguments": {}}))
     assert payload.get("retryable") is False
@@ -248,3 +253,91 @@ async def test_success_path_unmodified_by_breaker() -> None:
         payload = _payload(result)
         assert payload == {"success": True, "output": "ok"}, "成功信封逐字节不变"
     assert srv._breaker().streak("boom") == 0
+
+
+# ═══════════════ 业务失败 exit_code 豁免（2026-11-24 误报修复）═══════════════
+#
+# 背景：bash 命令正常执行但非零退出（grep 无匹配、目录不存在）返回业务失败
+# 信封（COMMAND_FAILED + metadata.exit_code），此前被套「未命中已知症状表」
+# 环境诊断并计入熔断——误导排查方向（诊断质量问题，非文案问题）。
+# 修复：metadata 带 int exit_code = 命令进程已跑完 → 信封原样透传
+# （不过 env_face 增强、不计熔断）；spawn/依赖类失败保持全能力。
+
+
+def _bash_style_envelope(exit_code: int = 1) -> dict[str, Any]:
+    """bash 插件 _failure_envelope 的同构业务失败信封（COMMAND_FAILED 形态）。"""
+    return {
+        "success": False,
+        "error": (
+            "实际执行的命令：\ngrep foo /dev/null\n"
+            "命令执行失败，退出码: 1\n输出：\n"
+        ),
+        "error_code": "COMMAND_FAILED",
+        "metadata": {
+            "exit_code": exit_code,
+            "command": "grep foo /dev/null",
+            "stdout": "",
+            "stderr": "",
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_code", [1, 2, 127, 137])
+async def test_business_exit_code_envelope_passthrough_untouched(exit_code: int) -> None:
+    """命令跑了、退出码非零：信封逐字节透传，无诊断、无熔断计数。"""
+
+    def bash_like(state: Any = None) -> Any:
+        return _bash_style_envelope(exit_code)
+
+    srv = _make_server(bash_like)
+    for _ in range(5):
+        result = await srv._handle_tools_call({"name": "boom", "arguments": {}})
+        assert result.is_error is False, "业务失败信封保持 is_error=False"
+        payload = _payload(result)
+        assert payload["success"] is False
+        # 信封原样透传：error 不得被改写（无「原错误:」包装、无任何 DIAGNOSIS）
+        assert payload["error"] == _bash_style_envelope(exit_code)["error"]
+        assert payload["error_code"] == "COMMAND_FAILED"
+        assert payload["metadata"]["exit_code"] == exit_code
+        assert "原错误:" not in payload["error"]
+        assert "DIAGNOSIS" not in json.dumps(payload), "命令非零退出不得附环境诊断"
+        assert "核对" not in payload["error"], "不得输出「核对执行面/供给」误导段"
+        assert "retryable" not in payload
+    assert srv._breaker().streak("boom") == 0, "exit_code 豁免不计熔断连败"
+
+
+@pytest.mark.asyncio
+async def test_business_exit_code_bool_not_exempt() -> None:
+    """bool 是 int 子类：exit_code=True/False 不构成豁免信号（防御性锁定）。"""
+
+    def bad_bool(state: Any = None) -> Any:
+        envelope = _bash_style_envelope(1)
+        envelope["metadata"]["exit_code"] = True
+        envelope["error"] = "connection refused"
+        return envelope
+
+    srv = _make_server(bad_bool)
+    payload = _payload(await srv._handle_tools_call({"name": "boom", "arguments": {}}))
+    assert payload["error"].startswith("原错误: "), "bool 不豁免：仍过 env_face 增强"
+    assert srv._breaker().streak("boom") == 1, "bool 不豁免：仍计熔断"
+
+
+@pytest.mark.asyncio
+async def test_spawn_like_failure_still_enriched_and_counted() -> None:
+    """无 exit_code 的工具级失败（spawn/依赖类形态）：增强 + 计数保持全能力。"""
+
+    def spawn_fail(state: Any = None) -> Any:
+        return {
+            "success": False,
+            "error": "执行后端不可用：spawn channel blocked",
+            "error_code": "BACKEND_UNHEALTHY",
+        }
+
+    srv = _make_server(spawn_fail)
+    for _ in range(4):
+        payload = _payload(await srv._handle_tools_call({"name": "boom", "arguments": {}}))
+    # 达阈值：第 4 次失败带熔断标记（豁免逻辑未误伤工具级失败路径）
+    assert payload.get("retryable") is False
+    assert "BREAKER: 工具 boom" in payload["error"]
+    assert payload["error_code"] == "BACKEND_UNHEALTHY"

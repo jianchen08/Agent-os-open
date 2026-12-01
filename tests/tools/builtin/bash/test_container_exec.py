@@ -22,7 +22,7 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from agentos_plugin_sdk.process_runtime import WorkUnit
+from agentos_plugin_sdk.process_runtime import ProcessRef, WorkUnit
 from agentos_plugin_sdk.process_runtime import (
     ContainerProcessBackend,
     LocalProcessBackend,
@@ -154,11 +154,12 @@ async def test_start_process_with_container_id_uses_docker_exec(tmp_path):
         "agentos_plugin_sdk.process_runtime.manager.asyncio.create_subprocess_exec",
         side_effect=fake_create_subprocess_exec,
     ):
-        pid, _ = await pm.start_process(
+        ref, _ = await pm.start_process(
             command="echo hello",
             working_dir="/workspace",
             container_id="abc123",
         )
+        assert ref.run_id, "返回值必须携带命令身份"
 
     # 必须是 docker exec -w <workdir> <container> sh -c <cmd>
     assert captured_args[0] == "docker"
@@ -219,15 +220,17 @@ async def test_start_process_container_stores_container_pid_in_metadata(tmp_path
         "agentos_plugin_sdk.process_runtime.manager.asyncio.create_subprocess_exec",
         return_value=fake_proc,
     ):
-        pid, _ = await pm.start_process(
+        ref, _ = await pm.start_process(
             command="sleep 1",
             container_id="cid",
         )
 
-    # 返回的 pid 仍是宿主机视角的 key（用于 active_processes 索引）
-    assert pid == 42
-    info = pm.get_process_info(42)
+    # 返回的命令引用携带宿主机视角的 pid（asyncio 句柄 pid）；进程表以该引用为键
+    assert ref.pid == 42
+    assert ref.run_id, "返回值必须携带命令身份"
+    info = pm.get_process_info(ref)
     assert info is not None
+    assert info.pid == 42, "条目的宿主 pid 与命令引用一致"
     assert info.metadata.get("container_pid") == 100, (
         "容器内 pid 必须存在 metadata，否则 kill 时杀错对象"
     )
@@ -235,8 +238,12 @@ async def test_start_process_container_stores_container_pid_in_metadata(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_start_process_container_returns_host_pid_as_key(tmp_path):
-    """active_processes 的 key 用宿主机 pid（asyncio 句柄的 pid），方便 _read_output/wait。"""
+async def test_start_process_container_returns_host_pid_in_command_ref(tmp_path):
+    """active_processes 的 key = 命令引用（宿主机 pid + run_id）；宿主 pid 取自 asyncio 句柄。
+
+    宿主 pid 会被复用，不能单独当键（ADR 2026-11-25）：同 pid 的另一条命令是另一个键，
+    裸 pid 不是任何条目的键。
+    """
     pm = ProcessManager(log_dir=tmp_path / "logs")
     fake_proc = _make_fake_process(host_pid=999, container_pid=1)
 
@@ -244,10 +251,14 @@ async def test_start_process_container_returns_host_pid_as_key(tmp_path):
         "agentos_plugin_sdk.process_runtime.manager.asyncio.create_subprocess_exec",
         return_value=fake_proc,
     ):
-        pid, _ = await pm.start_process(command="x", container_id="cid")
+        ref, _ = await pm.start_process(command="x", container_id="cid")
 
-    assert pid == 999
-    assert 999 in pm.active_processes
+    assert ref.pid == 999, "命令引用携带宿主机 pid（asyncio 句柄的 pid）"
+    assert ref.run_id, "返回值必须携带命令身份"
+    assert ref in pm.active_processes, "进程表以命令引用为键"
+    assert pm.active_processes[ref].pid == 999
+    assert 999 not in pm.active_processes, "裸宿主 pid 不再是键"
+    assert ProcessRef(999, "run-other") not in pm.active_processes, "同 pid 的另一条命令是另一个键"
 
 
 @pytest.mark.asyncio
@@ -419,9 +430,10 @@ async def test_start_process_container_assigns_container_backend(tmp_path):
         "agentos_plugin_sdk.process_runtime.manager.asyncio.create_subprocess_exec",
         return_value=fake_proc,
     ):
-        await pm.start_process(command="x", container_id="cid")
+        ref, _ = await pm.start_process(command="x", container_id="cid")
 
-    info = pm.get_process_info(42)
+    assert ref.pid == 42
+    info = pm.get_process_info(ref)
     assert info is not None
     assert isinstance(info.backend, ContainerProcessBackend)
 
@@ -439,9 +451,10 @@ async def test_start_process_local_assigns_local_backend(tmp_path):
         "agentos_plugin_sdk.process_runtime.manager.asyncio.create_subprocess_shell",
         return_value=fake_proc,
     ):
-        await pm.start_process(command="x")
+        ref, _ = await pm.start_process(command="x")
 
-    info = pm.get_process_info(8)
+    assert ref.pid == 8
+    info = pm.get_process_info(ref)
     assert info is not None
     assert isinstance(info.backend, LocalProcessBackend)
 
@@ -464,14 +477,15 @@ async def test_terminate_container_process_calls_docker_kill(tmp_path):
         "agentos_plugin_sdk.process_runtime.manager.asyncio.create_subprocess_exec",
         return_value=fake_proc,
     ):
-        await pm.start_process(command="x", container_id="cid")
+        ref, _ = await pm.start_process(command="x", container_id="cid")
 
-    info = pm.get_process_info(42)
+    assert ref.pid == 42
+    info = pm.get_process_info(ref)
     assert info is not None
     assert isinstance(info.backend, ContainerProcessBackend)
     info.backend._run_cmd = fake_run_cmd  # type: ignore[attr-defined]
 
-    await pm.terminate_process(42, force=True)
+    await pm.terminate_process(ref, force=True)
 
     assert kill_called, "应通过 docker exec kill 杀容器进程"
     args = kill_called[0]
@@ -582,7 +596,7 @@ async def test_bashtool_execute_with_container_id_skips_security_check(tmp_path)
 
     async def fake_start_process(command, working_dir=None, env=None, log_dir=None, container_id=None, provider_kind=None, bwrap_pid=None, owner=None, on_output=None, exec_backend=None):
         start_called.append(command)
-        return 1, tmp_path / "fake.log"
+        return ProcessRef(1, "run-1"), tmp_path / "fake.log"
 
     tool2.process_manager.start_process = fake_start_process  # type: ignore[assignment]
     from agentos_plugin_sdk.process_runtime import ProcessInfo
@@ -634,11 +648,14 @@ async def test_container_execute_running_continue_completed_cycle(tmp_path):
     data1 = result1.output
     assert data1["status"] == "running", f"第一次应返回 running，实际: {data1['status']}"
     handle = data1["handle"]
-    pid = decode_handle(handle)[0]
-    assert pid == 42, f"handle 解码 pid 应是 host pid 42，实际: {pid}"
+    decoded = decode_handle(handle)
+    assert decoded is not None
+    assert decoded.pid == 42, f"handle 解码 pid 应是 host pid 42，实际: {decoded.pid}"
+    assert decoded.run_id, "handle 必须携带命令身份"
+    ref = ProcessRef(decoded.pid, decoded.run_id)
 
     # 2) 模拟进程在 log 等待期间结束：手动改 status
-    info = tool.process_manager.get_process_info(pid)
+    info = tool.process_manager.get_process_info(ref)
     assert info is not None
     assert isinstance(info.backend, ContainerProcessBackend)
     assert info.metadata.get("container_pid") == 100
@@ -687,12 +704,18 @@ async def test_container_execute_timeout_does_not_kill_process(tmp_path):
             "timeout": 0.1,
         })
     assert result.output["status"] == "running"
+    decoded = decode_handle(result.output["handle"])
+    assert decoded is not None
+    ref = ProcessRef(decoded.pid, decoded.run_id)
+    assert ref.pid == 42
 
     # 注入 mock _run_cmd 到 backend
-    info = tool.process_manager.get_process_info(42)
+    info = tool.process_manager.get_process_info(ref)
     assert info is not None
     assert isinstance(info.backend, ContainerProcessBackend)
     info.backend._run_cmd = fake_run_cmd  # type: ignore[attr-defined]
+    # 更强：同宿主 pid、仅命令身份不同的引用定位不到这条命令
+    assert tool.process_manager.get_process_info(ProcessRef(42, "run-other")) is None
 
     # 前台超时期间不应有任何 kill 调用（"kill" 现在在 sh -c 字符串里）
     def _is_kill_call(c: list) -> bool:

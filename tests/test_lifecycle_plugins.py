@@ -781,61 +781,74 @@ async def test_main_phase_noop(plugins):
 
 
 @pytest.mark.asyncio
-async def test_refresh_state_rows_populates_cache_for_sync_reader(plugins):
-    """sync reader：refresh 直接调用并落缓存，_read_rows 读到。"""
+async def test_prefetch_parent_row_populates_cache_for_sync_reader(plugins):
+    """sync reader（返回 dict 的普通函数）：prefetch 直接消费并落缓存。
+
+    契约随 1.1.5 演进（ADR 2026-11-26-cross-pipeline-state-read-by-id）：全量
+    聚合快照退役，跨管道读取只允许按 id 单行点查——缓存形态从行列表改为
+    (父管道 id, 行)，且 id 绑定（get_task 只认同坐标缓存，防串管道）。
+    """
     ws_mod = plugins["ws_mod"]
-    ws_mod.set_state_reader(lambda: [{"pipeline_id": "p1", "task.scope": "container"}])
+    ws_mod.set_parent_row_reader(lambda pid: {"pipeline_id": pid, "task.scope": "container"})
     try:
-        await ws_mod.refresh_state_rows()
+        await ws_mod.prefetch_parent_row({"lineage.parent_pipeline_id": "p0"})
+        cached = ws_mod._parent_row.get()
+        assert cached == ("p0", {"pipeline_id": "p0", "task.scope": "container"})
         tree = ws_mod._ExecutionContextTaskTree(plugins["ws"])
-        rows = tree._read_rows()
-        assert rows == [{"pipeline_id": "p1", "task.scope": "container"}]
+        task = tree.get_task("p0")
+        assert task is not None
+        assert task.metadata["ws_meta"] is None, "父行无坐标键 → metadata.ws_meta 为 None"
     finally:
-        ws_mod.set_state_reader(None)
+        ws_mod.set_parent_row_reader(None)
+        ws_mod._parent_row.set(None)
 
 
 @pytest.mark.asyncio
-async def test_refresh_state_rows_awaits_async_reader_no_warning(plugins):
-    """async reader：refresh await 后落缓存——sync 读路径不再产生永不 await 的协程。"""
+async def test_prefetch_parent_row_awaits_async_reader_no_warning(plugins):
+    """async reader：prefetch await 后落缓存——sync 读路径不产生永不 await 的协程。"""
     import asyncio as _asyncio  # noqa: PLC0415
     import warnings  # noqa: PLC0415
 
     ws_mod = plugins["ws_mod"]
 
-    async def _reader() -> list[dict]:
+    async def _reader(pid: str) -> dict:
         await _asyncio.sleep(0)
-        return [{"pipeline_id": "p2", "lineage.parent_pipeline_id": "p0"}]
+        return {"pipeline_id": pid, "lineage.parent_pipeline_id": "p0"}
 
-    ws_mod.set_state_reader(_reader)
+    ws_mod.set_parent_row_reader(_reader)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error")  # RuntimeWarning（coroutine never awaited）即失败
-            await ws_mod.refresh_state_rows()
-        tree = ws_mod._ExecutionContextTaskTree(plugins["ws"])
-        assert tree._read_rows() == [{"pipeline_id": "p2", "lineage.parent_pipeline_id": "p0"}]
+            await ws_mod.prefetch_parent_row({"lineage.parent_pipeline_id": "p1"})
+        assert ws_mod._parent_row.get() == (
+            "p1",
+            {"pipeline_id": "p1", "lineage.parent_pipeline_id": "p0"},
+        )
     finally:
-        ws_mod.set_state_reader(None)
+        ws_mod.set_parent_row_reader(None)
+        ws_mod._parent_row.set(None)
 
 
 @pytest.mark.asyncio
-async def test_read_rows_without_refresh_returns_empty(plugins):
-    """未刷新（缓存空）→ sync 读路径安全返回空，且绝不调用 reader（零协程）。"""
+async def test_parent_lookup_without_prefetch_returns_none(plugins):
+    """未预取（缓存空）→ 父 id 查找安全返回 None，且绝不调用 reader（零协程）。"""
     import warnings  # noqa: PLC0415
 
     ws_mod = plugins["ws_mod"]
 
-    async def _never_called() -> list[dict]:
+    async def _never_called(pid: str) -> dict:
         raise AssertionError("sync 读路径不得调用 async reader")
 
-    ws_mod._state_rows_cache = []  # 重置模块级缓存（隔离前序用例污染）
-    ws_mod.set_state_reader(_never_called)
+    ws_mod._parent_row.set(None)  # 重置缓存（隔离前序用例污染）
+    ws_mod.set_parent_row_reader(_never_called)
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error")  # 若产生协程必报 RuntimeWarning
             tree = ws_mod._ExecutionContextTaskTree(plugins["ws"])
-            assert tree._read_rows() == []
+            assert tree.get_task("p-any") is None
     finally:
-        ws_mod.set_state_reader(None)
+        ws_mod.set_parent_row_reader(None)
+        ws_mod._parent_row.set(None)
 
 
 # ── 子任务父链工作空间坐标：出生契约继承（2026-08-29 时序窗口根治）──
@@ -911,24 +924,27 @@ async def test_workspace_init_task_inherited_parent_ws_meta_json_string_restored
 
 
 @pytest.mark.asyncio
-async def test_refresh_state_rows_failure_keeps_cache_and_warns(plugins, monkeypatch, caplog):
-    """聚合读失败：沿用上次快照（不清空）且 WARN 留痕——失败必须可观测，
-    否则父链查找失败时无从排障。"""
+async def test_prefetch_parent_row_failure_sets_none_and_warns(plugins, caplog):
+    """点查失败：缓存置 None（缺失降级）且 WARN 留痕——失败必须可观测。
+
+    行为随 1.1.5 演进（ADR 2026-11-26-cross-pipeline-state-read-by-id）：不再
+    沿用旧快照——缓存按坐标绑定，旧管道的父行对本次是脏数据（可能给错工作
+    空间坐标），比「无坐标 fail-closed」更危险，故显式置 None。
+    """
     import logging as _logging  # noqa: PLC0415
 
     ws_mod = plugins["ws_mod"]
-    ws_mod._state_rows_cache = [{"pipeline_id": "stale"}]  # 预置旧快照
-    ws_mod.set_state_reader(None)
+    ws_mod._parent_row.set(("stale", {"pipeline_id": "stale"}))  # 预置旧缓存
 
-    def _boom():
-        raise RuntimeError("聚合读故障")
+    def _boom(pid: str) -> dict:
+        raise RuntimeError("点查故障")
 
-    ws_mod.set_state_reader(_boom)
+    ws_mod.set_parent_row_reader(_boom)
     try:
         with caplog.at_level(_logging.WARNING):
-            await ws_mod.refresh_state_rows()
-        assert ws_mod._state_rows_cache == [{"pipeline_id": "stale"}], "失败不清空旧快照"
-        assert "state 聚合行刷新失败" in caplog.text
+            await ws_mod.prefetch_parent_row({"lineage.parent_pipeline_id": "p1"})
+        assert ws_mod._parent_row.get() is None, "失败置 None（不保留旧管道的父行）"
+        assert "父管道行点查失败" in caplog.text
     finally:
-        ws_mod.set_state_reader(None)
-        ws_mod._state_rows_cache = []
+        ws_mod.set_parent_row_reader(None)
+        ws_mod._parent_row.set(None)

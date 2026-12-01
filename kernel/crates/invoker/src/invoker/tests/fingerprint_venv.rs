@@ -3,6 +3,21 @@
 
 use super::*;
 #[test]
+fn plugin_fingerprint_ttl_must_exceed_steady_state_request_floor() {
+    // 稳态单请求（fast path + MCP stdio 往返 + 宿主分发）实测地板 ≈1.4s
+    // （2026-11-30 任务 c0718c8a00b1 对时实验：内核 permission log → 插件
+    // ENTER +1.38s，插件处理 1ms）。固定窗 TTL ≤ 请求地板时，串行访问每次
+    // 都落在 TTL 窗外 → 每请求重算全组并集指纹（46 成员组 ≈1s）→ 自我延续
+    // 成恒定慢地板（实测热态 1.5s/请求、展开一次目录即此形态）。
+    // watcher push 是热加载主通道，TTL 只是 push 失明时的 pull 兜底上限——
+    // ≥30s 仍有界，且远大于请求地板。
+    assert!(
+        PLUGIN_FINGERPRINT_TTL >= Duration::from_secs(30),
+        "固定窗 TTL 必须 ≥30s：小于稳态单请求耗时会自我延续成每请求重算指纹的恒定慢地板"
+    );
+}
+
+#[test]
 fn test_compute_plugin_fingerprint_stable_for_unchanged_dir() {
     // 同一目录两次计算指纹应相同（mtime 不变）
     let dir = std::env::temp_dir().join("invoker_fp_test_stable");
@@ -34,7 +49,7 @@ fn test_compute_plugin_fingerprint_changes_on_file_edit() {
 }
 #[tokio::test]
 async fn test_is_plugin_stale_ttl_short_circuits() {
-    // TTL 内（1s）重复检测不应过期：首次记录后立即再查应返回 false
+    // TTL 窗内重复检测不应过期：首次记录后立即再查应返回 false
     let loader = Arc::new(MockLoader::new());
     let invoker = PluginInvokerImpl::new(loader.clone());
     let manifest = make_sidecar_manifest("stale_ttl", "python server.py");
@@ -348,7 +363,7 @@ fn test_venv_direct_interpreter_for_spawn_passthrough_all_platforms() {
 #[test]
 fn test_resolve_sidecar_command_falls_back_to_user_space_venv() {
     // 解析序②：插件目录 .venv 缺席（装机态打包排除）+ 登记处有解释器
-    //（autoprovision 重定向产物）→ command = 登记处解释器绝对路径。
+    //（uv_provision 插件供给落盘）→ command = 登记处解释器绝对路径。
     let plugin_dir = tempfile::tempdir().unwrap();
     std::fs::write(plugin_dir.path().join("pyproject.toml"), b"[project]\n").unwrap();
     let user_root = tempfile::tempdir().unwrap();

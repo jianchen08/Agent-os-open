@@ -1,0 +1,84 @@
+{
+  "id": "uv_provision",
+  "name": "UV Provision",
+  "description": "插件 venv 供给唯一主体（方案 D1）：消费目标插件 manifest 的可选 provision 字段（uv=缓存键化构建；shared-host=合宿免建，只校验 _host 共享 venv；缺省=零动作）。构建契约=目标插件目录 uv.lock 唯一依赖契约 + uv --frozen 离线 sync（wheelhouse 载荷 AGENTOS_UV_WHEELHOUSE）+ 登记处缓存键化 <USER_ROOT>/plugin-venvs/<id>/<sha256(uv.lock)>，命中实体拷贝零构建，hash 漂移重建+旧键清理，全程零 junction、产物经配方 §4⑥ 口径自包含校验（pyvenv.cfg home/SDK editable/junction 归零）。失败=结构化上报（含插件 id 与原因）+ 指数退避防轰炸。形态假设：选服务形态（plugin_type=system + capabilities.services），非管道步骤——venv 供给是基础设施动作，不消费管道 state，消费方经服务通道按名调用。刀5 起 boot 屏障消费方=electron 子进程直调同目录 uv_provision_batch.py（stdlib-only，与服务面共用 ProvisionService 本体；内核未起时服务通道不可达，批量面是同一供给主体的 CLI 形态）。设计真值：docs/working/插件venv供给归层uv插件方案_20261128.md（D1/D3/D4）。注意：目标插件携带 provision 字段需内核 manifest 结构增补该键（deny_unknown_fields），属刀2 内核面；本插件只按裸 JSON 消费字段语义（批量面在 manifest 无该字段的过渡期按事实派生声明）。",
+  "version": "0.1.0",
+  "plugin_type": "system",
+  "language": "python",
+  "host_type": "sidecar",
+  "entry": "python server.py",
+  "requires_services": [],
+  "capabilities": {
+    "tools": [],
+    "route_signals": [],
+    "lifecycle_hooks": [],
+    "services": [
+      {
+        "name": "uv_provision.provision",
+        "description": "供给一个插件的 venv：读 plugin_dir/plugin.json 的 provision 字段驱动（uv=构建/命中；shared-host=校验 _host 免建；缺省=noop）。返回结构化结果 {outcome, plugin_id, cache_key, venv_dir, containment?, error?}，outcome ∈ built/hit/present/noop/shared_host_ok/failed。",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "plugin_id": {
+              "type": "string",
+              "description": "目标插件 id（登记处缓存键的插件维度）"
+            },
+            "plugin_dir": {
+              "type": "string",
+              "description": "目标插件目录绝对路径（含 plugin.json 与 uv.lock）"
+            }
+          },
+          "required": ["plugin_id", "plugin_dir"]
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "outcome": { "type": "string" },
+            "plugin_id": { "type": "string" },
+            "cache_key": { "type": "string" },
+            "venv_dir": { "type": "string" },
+            "source": { "type": "string" },
+            "host_dir": { "type": "string" },
+            "containment": { "type": "object" },
+            "error": { "type": "string" }
+          },
+          "required": ["outcome", "plugin_id"]
+        }
+      },
+      {
+        "name": "uv_provision.status",
+        "description": "查询供给四态（building/copying/hit/failed）账本：带 plugin_id 查单插件（states+events 可重放），缺省查全量。",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "plugin_id": {
+              "type": "string",
+              "description": "可选；缺省返回全部已记录插件"
+            }
+          }
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "plugin_id": { "type": "string" },
+            "states": { "type": "array", "items": { "type": "string" } },
+            "events": { "type": "array", "items": { "type": "object" } }
+          }
+        }
+      }
+    ]
+  },
+  "permissions": {
+    "filesystem": {
+      "read_paths": ["*"],
+      "write_paths": ["*"]
+    },
+    "env_vars": [
+      "AGENTOS_PLUGIN_VENVS_DIR",
+      "AGENTOS_USER_ROOT",
+      "AGENTOS_UV_WHEELHOUSE",
+      "UV_PYTHON"
+    ]
+  },
+  "priority": 50
+}

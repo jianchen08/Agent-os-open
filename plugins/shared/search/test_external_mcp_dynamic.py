@@ -56,6 +56,16 @@ _EXTERNAL_MANIFEST: dict[str, Any] = {
 }
 
 
+def _isolate_scan_roots(monkeypatch: pytest.MonkeyPatch) -> None:
+    """摘掉双源根 env，令扫描面只由用例自己的 ``_PROJECT_ROOT`` 决定。
+
+    扫描根解析优先取内核钉值 env（``AGENTOS_PLUGINS_DIR`` / 用户根），测试进程
+    若继承到真实交付值就会扫到真插件根——用例必须显式摘除，杜绝对外部环境的依赖。
+    """
+    for name in ("AGENTOS_PLUGINS_DIR", "AGENTOS_USER_PLUGINS_DIR", "AGENTOS_USER_ROOT"):
+        monkeypatch.delenv(name, raising=False)
+
+
 def _load_tool_cls() -> Any:
     if _SERVER_MOD in sys.modules:
         del sys.modules[_SERVER_MOD]
@@ -132,6 +142,7 @@ def _install_schemas(catalog: dict[str, dict[str, Any]]) -> list[list[str]]:
 @pytest.fixture
 def sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     """沙箱：一个零声明 external MCP 目录 + 一个声明式工具插件（两类并存）。"""
+    _isolate_scan_roots(monkeypatch)
     mcp_dir = tmp_path / "plugins" / "mcp_demo"
     mcp_dir.mkdir(parents=True)
     (mcp_dir / ".mcp-managed").write_text("generated from config/mcp.json", encoding="utf-8")
@@ -310,3 +321,163 @@ class TestExternalMcpDefinitions:
         out = _run(rs, resource_type="tool", query="mcp_", mode="detailed")
 
         assert out == {}
+
+
+class TestPluginScanRoots:
+    """清单扫描面 = 内置根 ∪ 用户插件根（回归：外部 MCP 工具检索面缺口）。
+
+    锁的可观察契约：
+
+    - external MCP 受管目录按配置落**任一**根（``loader.rs``
+      ``sync_external_mcp_plugins``：内置条目落 builtin_root、用户条目落
+      user_root）。只扫内置根时，落在用户根的受管目录整个从检索面消失——
+      dev 布局下用户 ``mcp.json`` 与内置同文件，条目全落用户根，故这类工具
+      在 dev 恒不可检索（2026-11-20 缺口实证）。
+    - 同 id 双源按 BuiltinFirst 裁决（ADR 2026-09-20）：内置副本胜出，用户
+      副本仅 semver **严格大于**才接管——检索面须与内核实际装载副本一致。
+    """
+
+    @staticmethod
+    def _manifest(
+        plugin_id: str,
+        *,
+        entry: str | None = None,
+        version: str = "1.0.0",
+        description: str = "",
+        tools: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        manifest: dict[str, Any] = {
+            "id": plugin_id,
+            "name": plugin_id,
+            "description": description,
+            "version": version,
+            "plugin_type": "tool",
+            "capabilities": {"tools": tools or []},
+        }
+        if entry:
+            manifest["entry"] = entry
+            manifest["language"] = "external"
+        return manifest
+
+    @classmethod
+    def _write(cls, root: Path, dirname: str, manifest: dict[str, Any]) -> None:
+        target = root / dirname
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def _two_roots(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        builtin: dict[str, dict[str, Any]],
+        user: dict[str, dict[str, Any]],
+    ) -> tuple[Path, Path]:
+        """建两个插件根并经内核同款 env 交付：返回 (内置根, 用户插件根)。"""
+        builtin_root = tmp_path / "builtin_plugins"
+        user_plugins = tmp_path / "user_root" / "plugins"
+        builtin_root.mkdir(parents=True, exist_ok=True)
+        user_plugins.mkdir(parents=True, exist_ok=True)
+        for dirname, manifest in builtin.items():
+            self._write(builtin_root, dirname, manifest)
+        for dirname, manifest in user.items():
+            self._write(user_plugins, dirname, manifest)
+        monkeypatch.setenv("AGENTOS_PLUGINS_DIR", str(builtin_root))
+        monkeypatch.setenv("AGENTOS_USER_ROOT", str(tmp_path / "user_root"))
+        monkeypatch.delenv("AGENTOS_USER_PLUGINS_DIR", raising=False)
+        return builtin_root, user_plugins
+
+    def test_scan_roots_builtin_first_and_deduped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """扫描根：内置根在前、用户根在后；同路径只出现一次；不存在根不出现。"""
+        builtin_root, user_plugins = self._two_roots(tmp_path, monkeypatch, builtin={}, user={})
+        _load_tool_cls()
+        impl = sys.modules["resource_search_tool_impl"]
+        assert impl.ResourceSearchTool._scan_roots() == [
+            (builtin_root.resolve(), False),
+            (user_plugins.resolve(), True),
+        ]
+
+        # 同路径双角色（内置根 == 用户插件根）只保留先到的内置身份，不重复扫描
+        monkeypatch.setenv("AGENTOS_PLUGINS_DIR", str(user_plugins))
+        assert impl.ResourceSearchTool._scan_roots() == [(user_plugins.resolve(), False)]
+
+        # 用户根 env 未交付 = 无用户根（零回落）；不存在目录跳过
+        monkeypatch.delenv("AGENTOS_USER_ROOT", raising=False)
+        monkeypatch.setenv("AGENTOS_PLUGINS_DIR", str(tmp_path / "missing"))
+        assert impl.ResourceSearchTool._scan_roots() == []
+
+    def test_user_root_managed_mcp_dir_becomes_searchable(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """受管 external MCP 目录在用户根：工具行与 tool_defs 都必须检索得到。
+
+        这就是缺口本体：内置根没有任何 mcp_* 目录时，运行时已注册的外部 MCP
+        工具此前整类缺席（``tool_c`` 不含、``tool_defs`` 不含）。
+        """
+        self._two_roots(
+            tmp_path,
+            monkeypatch,
+            builtin={},
+            user={"mcp_demo": self._manifest("mcp_demo", entry="mcp:external")},
+        )
+        tool = _load_tool_cls()()
+        impl = sys.modules["resource_search_tool_impl"]
+        _install_surface([
+            _live("mcp_fetch", "mcp_demo", "fetch a url via MCP"),
+            _live("mcp_query", "mcp_demo", "query a store via MCP"),
+        ])
+        _install_schemas({
+            "mcp_fetch": {
+                "description": "fetch a url via MCP",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {"url": {"type": "string"}},
+                    "required": ["url"],
+                },
+            },
+            "mcp_query": {
+                "description": "query a store via MCP",
+                "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}},
+            },
+        })
+
+        out = _run(tool, resource_type="tool", query="mcp_", mode="detailed")
+
+        assert out["tool_c"] == 2
+        defs = {d["name"]: d for d in out["tool_defs"]}
+        assert set(defs) == {"mcp_fetch", "mcp_query"}
+        assert defs["mcp_fetch"]["plugin_id"] == "mcp_demo"
+        assert defs["mcp_fetch"]["source"] == impl.MCP_SOURCE
+        # 性质断言：schema 保真来自 schemas 通道，不是空占位
+        assert defs["mcp_fetch"]["input_schema"]["required"] == ["url"]
+        assert out["tool_defs_errors"] == []
+
+    def test_same_id_builtin_wins_unless_user_version_strictly_greater(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """同 id 双源：内置胜出；用户副本只有 semver 严格更大才接管（BuiltinFirst）。"""
+        declared = [{"name": "declared_tool", "description": "d", "input_schema": {"type": "object"}}]
+        self._two_roots(
+            tmp_path,
+            monkeypatch,
+            builtin={"declared": self._manifest("declared_plugin", version="1.2.0",
+                                               description="内置副本", tools=declared)},
+            user={"declared": self._manifest("declared_plugin", version="1.1.0",
+                                            description="用户旧副本", tools=declared)},
+        )
+        _load_tool_cls()
+        impl = sys.modules["resource_search_tool_impl"]
+        collected = {str(m.get("id")): m for _, m in impl.ResourceSearchTool._collect_all_tool_manifests()}
+        assert collected["declared_plugin"]["description"] == "内置副本"
+
+        # 用户副本 semver 严格更大 → 接管（与内核装载裁决同口径）
+        self._write(
+            tmp_path / "user_root" / "plugins",
+            "declared",
+            self._manifest("declared_plugin", version="1.3.0",
+                           description="用户新副本", tools=declared),
+        )
+        collected = {str(m.get("id")): m for _, m in impl.ResourceSearchTool._collect_all_tool_manifests()}
+        assert collected["declared_plugin"]["description"] == "用户新副本"

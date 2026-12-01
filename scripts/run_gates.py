@@ -87,6 +87,7 @@ def _cleanup_gate_tmp() -> None:
 
 
 import coverage_exempt  # noqa: E402 —— 豁免名单单一名单点，防两侧漂移
+from gate_neighborhood import FULL_ONLY_GATES  # noqa: E402 —— 必须全量车道单源（档位过滤分流）
 
 # 本地易用性：存在 .venv 时自动前置到 PATH（ruff/mypy/pytest 等门禁依赖）。
 # CI 各 job 无 .venv（依赖由 setup 步骤装入系统 Python）→ 本行为无操作。
@@ -481,6 +482,49 @@ GATES: list[Gate] = [
         paths=("config/kernel/plugin_tiers.yaml", "plugins/shared/"),
     ),
     Gate(
+        # 插件交付完整性闸（ADR 2026-11-22-plugin-uv-lock-delivery-gate）：
+        # 含 pyproject.toml 的插件目录必须带 uv.lock——装机首启 venv 自愈
+        # `uv sync --frozen` 无 lock 必败（exit 2 fail-closed），2026-11-22
+        # 装机首启实证（llm_provider_gateway 交付缺口：venv 永久重建失败 +
+        # G2 每 30s 复验空转）。该路径只在真实装机首启暴露，CI 车道此前
+        # 零覆盖——故进 ALWAYS_FILTERS 恒跑面（本地 PACKAGE-FAST + ci.yml
+        # 恒跑 job 双落点，打包链首即拦）。stdlib-only。
+        id="plugin-uv-lock",
+        label="插件交付完整性（pyproject.toml 面 ⇆ uv.lock 同目录对账）",
+        domain="plugins",
+        command=(sys.executable, "scripts/check_plugin_uv_lock.py"),
+        paths=("plugins/", "scripts/check_plugin_uv_lock.py"),
+    ),
+    Gate(
+        # 任务书 task_id 动态变量注入面闸（efea45e40b 产出检查器后补接线）：
+        # agent 配置含 {{task_id}} 模板消费却未声明 {{state:context.task_id}}
+        # → 执行侧落盘按字面量抄任务 ID（2026-11-11 function_verify_report
+        # 三轮覆盖事故根因面）。stdlib+yaml 静态检查；config/agents 面变更
+        # 不点亮 python_full，恒跑 job 是无盲区落点（同 plugin-uv-lock 形态）。
+        id="taskid-dynamic-vars",
+        label="task_id 动态变量注入面（agent yaml {{task_id}} 消费 ⇆ 声明对账）",
+        domain="plugins",
+        command=(sys.executable, "scripts/check_taskid_dynamic_vars.py"),
+        paths=("config/agents/", "plugins/shared/"),
+    ),
+    Gate(
+        # 管道步骤插件存储读取机械闸（ADR 2026-11-25-pipeline-step-io-on-demand-gate，
+        # 用户裁定 2026-11-25）：步骤提供方读本管道 state 只走 manifest state.reads
+        # 声明 + 引擎切片投喂——经 capability 面读存储（无参全量聚合与带 id 的点查
+        # 一律算）即红。stop_check 为读自己一行 task.status 每轮全库聚合、在单连接
+        # 存储上与其它管道排队，是任务管道后处理中位上百秒的主因。AST 值流连通
+        # 直接调用 / SDK 与共享库读取函数 / setter-getter 注入链三种形态；显式豁免
+        # 两类（非每轮路径 / 跨管道按 id 点查，字段可判定）；基线双向棘轮。
+        # 不进 fast 档（fast 预算满额 144/144，同 plugin-uv-lock 先例）；挂恒跑 job：
+        # config/pipelines 把步骤接进每轮路径时插件目录可能零改动，只有恒跑无盲区。
+        # 实测真仓 ~2.5s（Windows；评估面 = HEAD + git 索引）。
+        id="pipeline-step-io",
+        label="管道步骤存储读取守卫（步骤插件绕过投喂读存储，注入链连通 + 豁免可判定 + 基线双向棘轮）",
+        domain="plugins",
+        command=(sys.executable, "scripts/check_pipeline_step_io.py"),
+        paths=("plugins/shared/", "scripts/check_pipeline_step_io.py"),
+    ),
+    Gate(
         # 关键链 venv 健康闸（2026-10-23 用户令「打包 CI 之前必须保证所有插件
         # 关键链路完整、能够运行、至少一轮 LLM」）：「.venv 目录存在」≠「可用」
         # ——llm_core 陈旧 editable 实证（在场 spawn 即 ModuleNotFoundError，
@@ -738,18 +782,44 @@ GATES: list[Gate] = [
         paths=("frontend/", "plugins/"),
     ),
     Gate(
+        # 双模式（ADR 2026-11-30-frontend-lint-two-tier-fast-lane）：检查集旋钮
+        # 已设（提交通道）→ eslint_commit_face 快车道只 lint 检查集内 frontend
+        # 面、索引面文件（无 project 秒级，零容忍）；旋钮未设（CI / --full /
+        # 手动）→ eslint_commit_face 退出 3 不代跑，分流走原样 npm run lint +
+        # 基线锁（一条不删）。ESLINT_EXIT=<code> 末行标记：eslint 零违规时无
+        # 输出，基线解析器靠该标记区分"干净通过"与"eslint 崩溃/配置错"
+        # （2026-11-16 修复 fail-open 假绿）。PIPESTATUS[0] 取 npm 真实退出码
+        # （tee 恒 0 不算）；改标记协议须同步 check_frontend_baseline.parse_eslint_errors。
         id="frontend-lint",
-        label="eslint + 基线锁（只减不增）",
+        label="eslint 提交面快车道（检查集零容忍）/ 全量基线锁（只减不增）",
         domain="frontend",
         cwd="frontend",
-        # ESLINT_EXIT=<code> 末行标记：eslint 零违规时无输出，基线解析器靠
-        # 该标记区分"干净通过"与"eslint 崩溃/配置错"（2026-11-16 修复
-        # fail-open 假绿）。PIPESTATUS[0] 取 npm 真实退出码（tee 恒 0 不算）；
-        # 改标记协议须同步 check_frontend_baseline.parse_eslint_errors。
         shell=(
-            'D=.zctmp/gates/$AGENTOS_GATE_RUN_ID; mkdir -p $D; T=$(mktemp $D/gate_tmp.XXXXXXXXXX); ( npm run lint 2>&1 ) | tee "$T"; '
+            'D=.zctmp/gates/$AGENTOS_GATE_RUN_ID; mkdir -p $D; T=$(mktemp $D/gate_tmp.XXXXXXXXXX); '
+            'python ../scripts/eslint_commit_face.py >"$T" 2>&1; RC=$?; cat "$T"; '
+            'if [ "$RC" -eq 0 ]; then exit 0; fi; '
+            'if [ "$RC" -ne 3 ]; then exit "$RC"; fi; '
+            '( npm run lint 2>&1 ) | tee "$T"; '
             'echo "ESLINT_EXIT=${PIPESTATUS[0]}" >>"$T"; '
             'python ../scripts/check_frontend_baseline.py --eslint-file "$T"'
+        ),
+    ),
+    Gate(
+        # 慢车道 type-aware（ADR 2026-11-30-frontend-lint-two-tier-fast-lane）：
+        # recommendedTypeChecked 升档规则（no-floating-promises / no-misused-promises
+        # 等）全量执法——构建 TS Program 成本 ∝ 项目规模，不进提交通道；CI
+        # frontend-test 车道 --filter + nightly（workflow_dispatch 全车道）承载。
+        # 基线 eslint_type_errors 只减不增（.github/frontend-baseline.txt，
+        # 2026-11-30 按共享工作树在途面校准；首夜 CI 干净面实测后可 --init 收紧）。
+        # ESLINT_EXIT 标记协议同 frontend-lint。
+        id="frontend-lint-type",
+        label="eslint type-aware 慢车道全量 + 基线锁（recommendedTypeChecked，只减不增）",
+        domain="frontend",
+        cwd="frontend",
+        shell=(
+            'D=.zctmp/gates/$AGENTOS_GATE_RUN_ID; mkdir -p $D; T=$(mktemp $D/gate_tmp.XXXXXXXXXX); ( npm run lint:type 2>&1 ) | tee "$T"; '
+            'echo "ESLINT_EXIT=${PIPESTATUS[0]}" >>"$T"; '
+            'python ../scripts/check_frontend_baseline.py --eslint-type-file "$T"'
         ),
     ),
     Gate(
@@ -835,11 +905,11 @@ GATES: list[Gate] = [
     ),
     Gate(
         id="frontend-e2e-smoke",
-        label="playwright 冒烟（vite preview + ci-smoke + design_tokens，零后端依赖）",
+        label="playwright 冒烟（vite preview + ci-smoke + design_tokens + scene_layout，零后端依赖）",
         domain="frontend",
         cwd="frontend",
         shell=(
-            "npm run build && {\n"
+            "npm run build:harness && {\n"
             # preview 后台进程必须重定向脱离 stdout 管道：kill npm 不一定杀透
             # node 层，残留 node 持有管道会让 run_gate 的 subprocess.run 等
             # EOF 永久阻塞（CI 实证挂死 80min+，2026-09-01）。
@@ -856,7 +926,7 @@ GATES: list[Gate] = [
             "  if ! curl -sf http://localhost:5188 >/dev/null; then\n"
             '    echo "preview 服务未就绪"; kill $PREVIEW_PID || true; exit 1\n'
             "  fi\n"
-            "  npx playwright test e2e/specs/ci-smoke.spec.ts e2e/specs/design_tokens.spec.ts\n"
+            "  npx playwright test e2e/specs/ci-smoke.spec.ts e2e/specs/design_tokens.spec.ts e2e/specs/scene_layout.spec.ts\n"
             "  RC=$?\n"
             "  kill $PREVIEW_PID || true\n"
             '  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)\n'
@@ -1208,6 +1278,24 @@ GATES: list[Gate] = [
         paths=("docs/",),
     ),
     Gate(
+        # 引用闭包门禁（任务 55ce96a6bacb，gate-change ADR
+        # docs/decisions/2026-12-01-ref-closure-gate.md）：受管文件零引用孤儿
+        # （R1/R2 基线棘轮只减不增，首扫冻结 2157）+ 决策点声明唯一（R3 棘轮，
+        # 取代链/需求枢纽扇入豁免）+ 需求引用测试载体（R4 硬阻断）。判据真值 =
+        # docs/guides/引用闭包门禁通用规则.md（项目无关判据，本仓配置
+        # config/ref_closure.yaml 仅为示例）；引用源 = 全仓跟踪文本（受管面
+        # 只约束入边不约束出处）——任何位置新增文件都可能破坏闭包，故不设
+        # paths（cross-cutting 恒跑，与 gate-wiring 同口径）。不入 fast 档：
+        # fast 预算满额 144/144（async-blocking 先例），CI 由恒跑 filter
+        # 车道承载。豁免/基线账本经配置间接消费（V7 消费方证据登记在
+        # check_ref_closure.py docstring）。
+        id="ref-closure",
+        label="引用闭包（孤儿棘轮/决策点声明唯一/需求引用测试硬阻断）",
+        domain="cross",
+        command=(sys.executable, "scripts/check_ref_closure.py"),
+        est_seconds=5,
+    ),
+    Gate(
         # docs/working/INDEX.md 新鲜度闸（F3①，gate-change ADR
         # docs/decisions/2026-11-04-gate-surface-hardening-index-freshness-
         # and-schema-dual-source.md）：INDEX 是快照、无自动再生成触发（复核件
@@ -1224,6 +1312,22 @@ GATES: list[Gate] = [
         # （本闸 ADR 批改动面外），移交后续 gate-change 随门禁面增长同前例处理。
         est_seconds=0,
         fast=True,
+        paths=("docs/",),
+    ),
+    Gate(
+        # 开发产物卫生闸（gate-change ADR docs/decisions/2026-11-30-dev-artifacts-
+        # gate.md）：docs/working tracked 面垃圾/超期产物入库即红——.bak 变体/
+        # {{...}} 字面名兜底/.backup = JUNK 立即清；顶层散落非 md 产物 git 最后
+        # 触碰 > 90 天 = EXPIRE 归档 archive/ 或删。untracked 磁盘面（tmp/logs/
+        # private 缓存）CI 干净检出下不存在、不执法——归 clean_dev_artifacts.py
+        # 本地清理（dry-run 前置 + tracked 跳过）。
+        id="dev-artifacts",
+        label="开发产物卫生（docs/working tracked 面垃圾/超期）",
+        domain="docs",
+        command=(sys.executable, "scripts/check_dev_artifacts.py"),
+        # est 10 = 实测 9.7s（git log 全 docs/working 历史扫描）；fast 预算已满
+        # 140/140，不入 fast 档（同 working-index-fresh 注释口径）。
+        est_seconds=10,
         paths=("docs/",),
     ),
     Gate(
@@ -1549,6 +1653,12 @@ def main() -> int:
         help="变更文件列表（pre-commit staged 变更集；fast 档仅跑变更模块的门禁）",
     )
     parser.add_argument("--dry-run", action="store_true", help="只打印选中的门禁 id，不执行")
+    parser.add_argument(
+        "--tier",
+        choices=("T0", "T1", "T2"),
+        help="验证档位修饰符：T0 剔除必须全量车道（FULL_ONLY_GATES 五件重型门禁不占 T0 通道）；"
+        "T1/T2 恒全量——不提供任何低档少跑门禁的降强度选项（档位只能升不能降）",
+    )
     ns = parser.parse_args()
 
     if ns.list:
@@ -1570,6 +1680,13 @@ def main() -> int:
     # fast 档变更模块过滤（pre-commit 提交即闸路径；CI / 既有用法传 None 不变）
     if ns.changed_files is not None:
         selected = filter_by_changed(selected, ns.changed_files)
+
+    # 验证档位过滤（--tier 修饰符）：T0 剔除必须全量车道；T1/T2 恒全量。
+    # 档位过滤方向安全：只缩 T0 的执行面（重型件本来就属 CI/nightly 车道），
+    # 不提供任何"低档少跑"的降强度选项。
+    if ns.tier == "T0":
+        full_only = set(FULL_ONLY_GATES)
+        selected = [g for g in selected if g.id not in full_only]
 
     if not selected:
         print("run_gates: 未选中任何门禁", file=sys.stderr)

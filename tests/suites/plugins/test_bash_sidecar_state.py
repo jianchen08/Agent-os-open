@@ -209,7 +209,7 @@ class TestStateLifecycle:
         """
         import tool as tool_mod  # noqa: PLC0415  与 server.py 同一裸名模块实例
 
-        handle = tool_mod.encode_handle(999999, "sess-1")
+        handle = tool_mod.encode_handle(999999, "sess-1", "run-none")
         result = await bash_handler.log(handle=handle, block=True, _owner="sess-1")
         assert result.get("error_code") == "PROCESS_NOT_FOUND", result
         result = await bash_handler.kill(handle=handle, _owner="sess-1")
@@ -310,13 +310,16 @@ class TestLogSecurity:
         assert result["status"] == "completed", result
         import tool as tool_mod  # noqa: PLC0415
 
-        pid = tool_mod.decode_handle(result["handle"])[0]
+        decoded = tool_mod.decode_handle(result["handle"])
+        assert decoded is not None
+        assert decoded.run_id, "句柄必须携带命令身份（日志文件名由它定位，ADR 2026-11-25）"
 
         # 日志按会话键子目录组织（ADR 2026-11-07 捕获契约）：_owner="sess-1"
-        # → <根>/sess-1/bash_<pid>.log，经 manager 同款解析函数定位
+        # → <根>/sess-1/bash_<pid>_<run_id>.log；命令身份取自句柄，经 manager 同款
+        # 落点函数定位（ADR 2026-11-25：文件名含命令身份，不由 pid 拼出）
         log_file = (
             tool.process_manager._session_log_dir(tool.process_manager.log_dir, "sess-1")
-            / f"bash_{pid}.log"
+            / f"bash_{decoded.pid}_{decoded.run_id}.log"
         )
         assert log_file.exists(), f"日志文件缺失: {log_file}"
         lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -344,14 +347,16 @@ class TestLogSecurity:
         assert result["status"] == "running", result
         import tool as tool_mod  # noqa: PLC0415
 
-        pid = tool_mod.decode_handle(result["handle"])[0]
+        decoded = tool_mod.decode_handle(result["handle"])
+        assert decoded is not None
+        assert decoded.run_id, "句柄必须携带命令身份（日志文件名由它定位，ADR 2026-11-25）"
         await bash_handler.input(handle=result["handle"], text="my-password-123", _owner="sess-1")
         # 等输入处理落盘
         time.sleep(0.5)
         # 会话键子目录解析（ADR 2026-11-07 捕获契约），同上
         log_file = (
             tool.process_manager._session_log_dir(tool.process_manager.log_dir, "sess-1")
-            / f"bash_{pid}.log"
+            / f"bash_{decoded.pid}_{decoded.run_id}.log"
         )
         content = log_file.read_text(encoding="utf-8", errors="replace")
         assert "my-password-123" not in content, "敏感输入明文落盘"
@@ -380,12 +385,19 @@ class TestTailSummary:
         assert result["status"] == "completed", result
         import tool as tool_mod  # noqa: PLC0415
 
-        pid = tool_mod.decode_handle(result["handle"])[0]
+        decoded = tool_mod.decode_handle(result["handle"])
+        assert decoded is not None
+        assert decoded.run_id, "句柄必须携带命令身份（日志文件名由它定位，ADR 2026-11-25）"
         assert result["exit_code"] == 0
 
-        # 进程已结束被清理 → 磁盘降级路径
-        file_data = tool.process_manager.read_log_by_pid(pid)
+        # 进程已结束被清理 → 磁盘降级路径（凭命令引用 + owner 落点，等价于 sidecar 重启后读取）
+        from agentos_plugin_sdk.process_runtime import ProcessRef  # noqa: PLC0415
+
+        file_data = tool.process_manager.read_log(
+            ProcessRef(decoded.pid, decoded.run_id), owner="sess-1"
+        )
         assert file_data is not None
+        assert file_data["log_file"].endswith(f"bash_{decoded.pid}_{decoded.run_id}.log")
         # total_lines 是完整行数（seq 6000 + 可能的 WSL stderr 噪音行）
         assert file_data["total_lines"] >= 6000, file_data["total_lines"]
         # 完整输出可读（log 契约不变：至少含 6000 个 seq 行）
@@ -398,7 +410,7 @@ class TestTailSummary:
         # _read_tail_lines 返回 ≤ 窗口行数（会话键子目录定位，同捕获契约）
         tail_lines = tool.process_manager._read_tail_lines(
             tool.process_manager._session_log_dir(tool.process_manager.log_dir, "sess-1")
-            / f"bash_{pid}.log",
+            / f"bash_{decoded.pid}_{decoded.run_id}.log",
             max_lines=5000,
         )
         assert len(tail_lines) <= 5000

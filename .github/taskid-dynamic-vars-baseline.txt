@@ -1,0 +1,16 @@
+# 已声明 {{state:context.task_id}} 的 agent 配置棘轮基线（只增不减：防回归删除声明）
+config/agents/executor/environment/environment_setup_agent.yaml
+config/agents/executor/general_agent.yaml
+config/agents/executor/generation/research_agent.yaml
+config/agents/system/evaluator_agent.yaml
+config/agents/system/function_verifier_agent.yaml
+config/agents/system/review_agent.yaml
+config/agents/task/container_verification_agent.yaml
+plugins/shared/mode_coding/agents/code_reviewer_agent.yaml
+plugins/shared/mode_coding/agents/code_writer.yaml
+plugins/shared/mode_coding/agents/programming_orchestrator_agent_v2.yaml
+plugins/shared/mode_coding/agents/test_debug_agent.yaml
+plugins/shared/mode_evolution/agents/resource_manager_agent.yaml
+plugins/shared/mode_godot/agents/godot_expert.yaml
+plugins/shared/mode_godot/agents/godot_orchestrator_agent.yaml
+plugins/shared/mode_research/agents/research_reviewer_agent.yaml

@@ -2,21 +2,21 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Save, AlertTriangle, FileText, Eye, Pencil, RefreshCw, Loader2 } from '@/assets/icons'
-import { CitationFloatBar } from '@/components/chat/CitationFloatBar'
 import { codeHighlightStyle } from '@/components/shared/markdown/codeHighlightStyle'
 import {
   extractExtension,
   getLanguageForFileName,
   PrismSyntaxHighlighter,
 } from '@/components/shared/markdown/prismLanguages'
+import {
+  useFileCitationEnhancer,
+  type FileCitationEnhanceContext,
+  type FileCitationEnhancement,
+} from '@/components/workspace/useFileCitationEnhancer'
 import { cn } from '@/lib/utils'
 import { markdownLinkInterceptor } from '@/services/fileLoaderRegistry'
 import { EDITABLE_FILE_MAX_BYTES as LARGE_FILE_THRESHOLD } from '@/services/fileOpener'
-import { useAgentTabStore } from '@/stores/agentTabStore'
-import { useChatInputStore } from '@/stores/chatInputStore'
 import { subscribeFileChange, unsubscribeFileChange } from '@/stores/fileEditorRegistry'
-import { useSessionStore } from '@/stores/sessionStore'
-import { classifyCitationKind } from '@/utils/citationKind'
 import { formatFileSize } from '@/utils/format'
 import { LobeChatMarkdown } from '../chat/LobeChatMarkdown'
 
@@ -85,8 +85,8 @@ export interface CodeEditorProps {
 }
 
 // ────────────────────────────────────────────
-// 选中引用浮动条：辅助工具（浮条 UI=共通组件 components/chat/CitationFloatBar，
-// R4 件③上移；本文件只保留选区检测/行号回算/内容组装等容器侧逻辑）
+// 引用增强（容器级浮条机制协议位）：浮条 UI 与交互在 FileCitationContainer，
+// 本文件只保留行号回算/函数名检测/内容组装等 enhancer 输入
 // ────────────────────────────────────────────
 
 /** 从代码内容中检测选中文字所在的函数名 从选中起始行向上逐行扫描，匹配常见函数/类定义模式（JS/TS/Python/Go/Rust 等）。 */
@@ -110,21 +110,6 @@ function detectFunctionName(code: string, targetLine: number): string | null {
     }
   }
   return null
-}
-
-/** 浮动按钮状态 */
-interface FloatingQuoteState {
-  visible: boolean
-  selectedText: string
-  lineRange: { start: number; end: number } | null
-  position: { x: number; y: number }
-}
-
-const FLOATING_QUOTE_INITIAL: FloatingQuoteState = {
-  visible: false,
-  selectedText: '',
-  lineRange: null,
-  position: { x: 0, y: 0 },
 }
 
 /** 从文件名提取扩展名 / 语言解析：与 FilePreview 共用真值源（prismLanguages） */
@@ -212,150 +197,86 @@ export function CodeEditor({
   const contentContainerRef = useRef<HTMLDivElement>(null)
 
   // ────────────────────────────────────────────
-  // 选中引用浮动按钮
+  // 引用增强协议位（向容器 FileCitationContainer 注册行号/函数名增强）
   // ────────────────────────────────────────────
-  // 用户在预览模式 / 只读模式下选中文字时，弹出「引用」浮条；
-  // R5 落点卡片化：动作产 CitationItem 入列（draftKey 与 ChatContainer 接线同构
-  // = activeTabId || activeSessionId），markdown 块引用合成移到发送装配期
-  // （composeSendParams），发送产物不变。
-  // 注意：编辑模式（textarea）使用浏览器原生选择/复制，不挂浮动按钮，避免遮挡编辑光标。
-  const addCitation = useChatInputStore((s) => s.addCitation)
-  const activeTabId = useAgentTabStore((s) => s.activeTabId)
-  const activeSessionId = useSessionStore((s) => s.activeSessionId)
-  const citationDraftKey = activeTabId || activeSessionId || ''
-  const [floatingQuote, setFloatingQuote] = useState<FloatingQuoteState>(FLOATING_QUOTE_INITIAL)
-  const justSelectedRef = useRef(false)
-
-  /** 处理预览区文字选中，计算行号范围并弹出浮动按钮 */
-  const handlePreviewMouseUp = useCallback(() => {
-    const selection = window.getSelection()
-    if (!selection || selection.isCollapsed) return
-    const selectedText = selection.toString().trim()
-    if (!selectedText) return
-    const container = contentContainerRef.current
-    if (!container) return
-    const range = selection.getRangeAt(0)
-    const rect = range.getBoundingClientRect()
-    const containerRect = container.getBoundingClientRect()
-
-    // 1) 优先用 DOM 选区计算行号（适用于 SyntaxHighlighter 多 span 的结构）
-    let lineRange: { start: number; end: number } | null = null
-    try {
-      const preRange = document.createRange()
-      preRange.selectNodeContents(container)
-      preRange.setEnd(range.startContainer, range.startOffset)
-      const textBefore = preRange.toString()
-      const startLine = (textBefore.match(/\n/g) || []).length + 1
-      const fullText = textBefore + selectedText
-      const endLine = (fullText.match(/\n/g) || []).length + 1
-      lineRange = { start: startLine, end: endLine }
-    } catch {
-      /* DOM 异常，fallback 到文本匹配 */
-    }
-
-    // 2) DOM 选区失败时，用 indexOf 在 localContent 中定位
-    if (!lineRange) {
-      const sourceIndex = localContent.indexOf(selectedText)
-      if (sourceIndex >= 0) {
-        const before = localContent.substring(0, sourceIndex)
-        const startLine = (before.match(/\n/g) || []).length + 1
-        const including = localContent.substring(0, sourceIndex + selectedText.length)
-        const endLine = (including.match(/\n/g) || []).length + 1
-        lineRange = { start: startLine, end: endLine }
+  // 选区检测、浮条渲染与入列由容器级 FileCitationContainer 统一承担；编辑态
+  // textarea 的原生选择语义由容器的可编辑元素豁免保障。本组件仅通过 enhancer
+  // 协议基于 localContent 与内容区 DOM 回算行号与函数名；容器外渲染时注册静默忽略。
+  const buildCitationEnhancement = useCallback(
+    (ctx: FileCitationEnhanceContext): FileCitationEnhancement | null => {
+      const container = contentContainerRef.current
+      // range 缺失、容器未挂或选区落在内容区之外（如工具栏/底栏）→ null 走容器默认快照
+      if (
+        !container ||
+        !ctx.range ||
+        !container.contains(ctx.range.startContainer) ||
+        !container.contains(ctx.range.endContainer)
+      ) {
+        return null
       }
-    }
 
-    justSelectedRef.current = true
-    setFloatingQuote({
-      visible: true,
-      selectedText,
-      lineRange,
-      position: {
-        x: rect.left - containerRect.left + rect.width / 2 + container.scrollLeft,
-        y: rect.top - containerRect.top - 8 + container.scrollTop,
-      },
-    })
-  }, [localContent])
+      // 1) 优先用 DOM 选区计算行号（适用于 SyntaxHighlighter 多 span 的结构）
+      let lineRange: { start: number; end: number } | null = null
+      try {
+        const preRange = document.createRange()
+        preRange.selectNodeContents(container)
+        preRange.setEnd(ctx.range.startContainer, ctx.range.startOffset)
+        const textBefore = preRange.toString()
+        const startLine = (textBefore.match(/\n/g) || []).length + 1
+        const fullText = textBefore + ctx.selectedText
+        const endLine = (fullText.match(/\n/g) || []).length + 1
+        lineRange = { start: startLine, end: endLine }
+      } catch {
+        /* DOM 异常，fallback 到文本匹配 */
+      }
 
-  /** 点击预览区空白处关闭浮动按钮（但跳过刚刚的选中事件，避免选中后立即被关闭） */
-  const handlePreviewClick = useCallback(() => {
-    if (justSelectedRef.current) {
-      justSelectedRef.current = false
-      return
-    }
-    if (floatingQuote.visible) {
-      setFloatingQuote((prev) => ({ ...prev, visible: false }))
-    }
-  }, [floatingQuote.visible])
+      // 2) DOM 选区失败时，用 indexOf 在 localContent 中定位
+      if (!lineRange) {
+        const sourceIndex = localContent.indexOf(ctx.selectedText)
+        if (sourceIndex >= 0) {
+          const before = localContent.substring(0, sourceIndex)
+          const startLine = (before.match(/\n/g) || []).length + 1
+          const including = localContent.substring(0, sourceIndex + ctx.selectedText.length)
+          const endLine = (including.match(/\n/g) || []).length + 1
+          lineRange = { start: startLine, end: endLine }
+        }
+      }
 
-  /** 由当前浮动选区构建引用片段（「引用」与「评审」共用，禁复制）：
-   *  quotedFileInfo=来源注记（文件:函数(行号)），formattedQuotedText=行号定格快照 */
-  const buildQuotedFragment = useCallback(() => {
-    const lineRange = floatingQuote.lineRange
-    const funcName = lineRange ? detectFunctionName(localContent, lineRange.start) : null
-    const lineInfo = lineRange
-      ? lineRange.start === lineRange.end
-        ? `L${lineRange.start}`
-        : `L${lineRange.start}-${lineRange.end}`
-      : ''
+      const funcName = lineRange ? detectFunctionName(localContent, lineRange.start) : null
+      const lineInfo = lineRange
+        ? lineRange.start === lineRange.end
+          ? `L${lineRange.start}`
+          : `L${lineRange.start}-${lineRange.end}`
+        : ''
 
-    let quotedFileInfo: string
-    if (funcName && lineInfo) {
-      quotedFileInfo = `${filePath}:${funcName}(${lineInfo})`
-    } else if (funcName) {
-      quotedFileInfo = `${filePath}:${funcName}`
-    } else if (lineInfo) {
-      quotedFileInfo = `${filePath}:${lineInfo}`
-    } else {
-      quotedFileInfo = filePath
-    }
+      let title: string
+      if (funcName && lineInfo) {
+        title = `${filePath}:${funcName}(${lineInfo})`
+      } else if (funcName) {
+        title = `${filePath}:${funcName}`
+      } else if (lineInfo) {
+        title = `${filePath}:${lineInfo}`
+      } else {
+        title = filePath
+      }
 
-    let formattedQuotedText = floatingQuote.selectedText
-    if (lineRange) {
-      formattedQuotedText = floatingQuote.selectedText
-        .split('\n')
-        .map((line, i) => `L${lineRange.start + i}: ${line}`)
-        .join('\n')
-    }
-    return { quotedFileInfo, formattedQuotedText }
-  }, [floatingQuote.selectedText, floatingQuote.lineRange, filePath, localContent])
-
-  /** 引用选中文字到 Chat 输入框（结构化条目入列，kind 按文件扩展名判定） */
-  const handleQuote = useCallback(() => {
-    if (!floatingQuote.selectedText) return
-    const { quotedFileInfo, formattedQuotedText } = buildQuotedFragment()
-
-    addCitation(citationDraftKey, {
-      kind: classifyCitationKind(filePath),
-      title: quotedFileInfo,
-      excerpt: formattedQuotedText,
-    })
-    setFloatingQuote((prev) => ({ ...prev, visible: false }))
-    window.getSelection()?.removeAllRanges()
-  }, [floatingQuote.selectedText, buildQuotedFragment, addCitation, citationDraftKey, filePath])
-
-  /** 评审：同引用入列 + 评语（发送装配期经 composeCitationEntry 合成块引用+意见，
-   *  组装真源与消息流同源） */
-  const handleReview = useCallback(
-    (comment: string) => {
-      if (!floatingQuote.selectedText) return
-      const { quotedFileInfo, formattedQuotedText } = buildQuotedFragment()
-      addCitation(citationDraftKey, {
-        kind: classifyCitationKind(filePath),
-        title: quotedFileInfo,
-        excerpt: formattedQuotedText,
-        comment,
-      })
-      setFloatingQuote((prev) => ({ ...prev, visible: false }))
-      window.getSelection()?.removeAllRanges()
+      let excerpt = ctx.selectedText
+      if (lineRange) {
+        const { start } = lineRange
+        excerpt = ctx.selectedText
+          .split('\n')
+          .map((line, idx) => `L${start + idx}: ${line}`)
+          .join('\n')
+      }
+      return { title, excerpt }
     },
-    [floatingQuote.selectedText, buildQuotedFragment, addCitation, citationDraftKey, filePath],
+    [filePath, localContent],
   )
-
-  /** 当切换文件时重置浮动按钮 */
-  useEffect(() => {
-    setFloatingQuote(FLOATING_QUOTE_INITIAL)
-  }, [filePath])
+  const citationEnhancer = useMemo(
+    () => ({ enhance: buildCitationEnhancement }),
+    [buildCitationEnhancement],
+  )
+  useFileCitationEnhancer(citationEnhancer)
 
   /** 当外部 content 变化时同步（如文件重新加载） */
   useEffect(() => {
@@ -484,6 +405,7 @@ export function CodeEditor({
   const codeHighlighter = (
     <PrismSyntaxHighlighter
       language={language}
+      // eslint-disable-next-line no-restricted-syntax -- react-syntax-highlighter 官方 API style prop（主题配色对象直传），非 DOM 内联样式
       style={codeHighlightStyle}
       showLineNumbers={true}
       wrapLongLines={true}
@@ -543,27 +465,13 @@ export function CodeEditor({
             {isPartial ? `（只读预览 · 按需加载）` : '（只读预览）'}
           </span>
         </div>
-        <div
-          ref={contentContainerRef}
-          className="relative min-h-0 flex-1 overflow-auto"
-          onMouseUp={handlePreviewMouseUp}
-          onClick={handlePreviewClick}
-        >
+        <div ref={contentContainerRef} className="relative min-h-0 flex-1 overflow-auto">
           {codeHighlighter}
-          {floatingQuote.visible && (
-            <CitationFloatBar
-              positioning="absolute"
-              position={floatingQuote.position}
-              onQuote={handleQuote}
-              onReview={handleReview}
-              onClose={() => setFloatingQuote((prev) => ({ ...prev, visible: false }))}
-            />
-          )}
         </div>
         {isPartial && onLoadMore && (
           <div className="border-border bg-muted/30 flex flex-wrap items-center justify-center gap-3 border-t px-4 py-2.5">
             <span className="text-muted-foreground text-xs">
-              已加载 {formatFileSize(loadedBytes!)}
+              已加载 {loadedBytes !== undefined ? formatFileSize(loadedBytes) : ''}
               {size !== undefined ? ` / 共 ${formatFileSize(size)}` : ''}
               （大文件按需加载，编辑需先加载全部）
             </span>
@@ -694,37 +602,12 @@ export function CodeEditor({
           <div
             ref={contentContainerRef}
             className="prose prose-sm dark:prose-invert max-w-none min-h-0 flex-1 overflow-auto p-4 relative"
-            onMouseUp={handlePreviewMouseUp}
-            onClick={handlePreviewClick}
           >
             <LobeChatMarkdown content={localContent} onLinkClick={attachmentLinkInterceptor} />
-            {floatingQuote.visible && (
-              <CitationFloatBar
-                positioning="absolute"
-                position={floatingQuote.position}
-                onQuote={handleQuote}
-                onReview={handleReview}
-                onClose={() => setFloatingQuote((prev) => ({ ...prev, visible: false }))}
-              />
-            )}
           </div>
         ) : (
-          <div
-            ref={contentContainerRef}
-            className="relative min-h-0 flex-1 overflow-auto"
-            onMouseUp={handlePreviewMouseUp}
-            onClick={handlePreviewClick}
-          >
+          <div ref={contentContainerRef} className="relative min-h-0 flex-1 overflow-auto">
             {codeHighlighter}
-            {floatingQuote.visible && (
-              <CitationFloatBar
-                positioning="absolute"
-                position={floatingQuote.position}
-                onQuote={handleQuote}
-                onReview={handleReview}
-                onClose={() => setFloatingQuote((prev) => ({ ...prev, visible: false }))}
-              />
-            )}
           </div>
         )
       ) : (
@@ -734,6 +617,7 @@ export function CodeEditor({
           <pre
             ref={preRef}
             className="pointer-events-none absolute inset-0 scrollbar-transparent p-4 text-sm"
+            // eslint-disable-next-line no-restricted-syntax -- 主题变量 + 与 textarea 编辑层逐项同步的层叠契约（字体/行高/tabSize），非任意内联样式
             style={{
               background: 'var(--code-bg)',
               color: 'var(--code-text)',
@@ -759,6 +643,7 @@ export function CodeEditor({
             onChange={handleChange}
             onScroll={handleScroll}
             className="absolute inset-0 h-full w-full resize-none p-4 text-sm"
+            // eslint-disable-next-line no-restricted-syntax -- 透明文字+caret 主题色+与下层 pre 高亮层逐项同步，语法高亮由 pre 承载的层叠契约
             style={{
               background: 'transparent',
               color: 'transparent',

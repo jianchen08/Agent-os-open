@@ -25,9 +25,13 @@ import asyncio
 import time
 from types import TracebackType
 
-#: 心跳观测阈值：宿主 watchdog 判停滞 30s 太宽（单测不可等），取 0.1s 作
-#: 「事件循环未被饿死」的机械判据——假身阻塞量级 0.2-0.3s 必破此界。
-MAX_TICK_GAP = 0.1
+#: 心跳观测阈值：宿主 watchdog 判停滞 30s 太宽（单测不可等），取「事件循环
+#: 未被饿死」的机械判据。Windows 定时器抖动实测（20 轮健康循环探针）：p50
+#: 0.090s / 最大 0.168s（0.1s 阈值实测 25% 假红，同族先例见
+#: test_fs_loop_heartbeat「Windows 定时器下抖动 ~0.11s」本地判据 0.5s）——
+#: 取 0.2s = 抖动余量 1.19x；最小检测假身 0.25s（真阻塞判据间距 ≥0.25s）
+#: 检测余量 1.25x，红绿区分度两向保住。
+MAX_TICK_GAP = 0.2
 
 
 class LoopTicker:

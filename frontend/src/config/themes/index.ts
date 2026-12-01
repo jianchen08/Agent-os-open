@@ -13,14 +13,11 @@ import { oceanBreezeTheme } from './presets/ocean-breeze'
 import { pixelArtTheme } from './presets/pixel-art'
 import type { ThemeInfo, ThemeConfig } from '@/types/theme'
 
-// 重新导出主题对象，方便直接导入
+// 重新导出主题对象，方便直接导入（仅保留有消费面的导出；其余主题对象
+// 经下方 presetThemes 映射表按 ID 消费，不再二次导出）
 export { darkTheme } from './presets/dark'
 export { lightTheme } from './presets/light'
 export { deepSpaceTheme } from './presets/deep-space'
-export { oceanBreezeTheme } from './presets/ocean-breeze'
-export { highContrastTheme } from './presets/high-contrast'
-export { pixelArtTheme } from './presets/pixel-art'
-export { moeSoftTheme } from './presets/moe-soft'
 
 /**
  * 预设主题映射表

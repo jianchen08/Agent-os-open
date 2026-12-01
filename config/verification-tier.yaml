@@ -1,0 +1,52 @@
+# verification-tier.yaml —— 验证流程分级映射配置（本仓配置面实例）
+# 通用规则（维度/推导算法/四安全性质）：docs/working/5468ab852d03_验证分级普适化_通用规则.md
+# 本文件只填「路径→类别」映射参数；规则改动不落这里（规则 vs 配置分离，
+# 见 docs/working/ce42b83ebd6f_通用治理体系规范_20261130.md §3.0）。
+version: 1
+
+mapping:                                  # 有序规则表：先匹配先得，具体规则在前
+  - match: "**/plugin.json"               # 具体规则排宽规则前（顺序纪律）
+    category: contract
+    note: "插件清单声明即承诺：能力/工具/服务元数据被引擎按结构消费"
+  - match: "config/**, config/kernel/env_keys.yaml"
+    category: contract
+    note: "运行配置被内核/插件按结构读取，字段即行为承诺"
+  - match: ".github/workflows/**, .pre-commit-config.yaml"
+    category: contract
+    note: "CI 门禁工作流 = 验收契约"
+  - match: "kernel/**"
+    category: contract
+    radius: cross
+    note: "微内核：一切上层能力跑在其上"
+  - match: "**/*.proto"
+    category: contract
+    note: "协议定义 = 跨进程契约"
+  - match: "docs/**, **/*.md"
+    category: content
+    note: "文档与说明性内容"
+  - match: "plugins/**, frontend/src/**, scripts/**, tests/**, skills/**, electron/**"
+    category: behavior
+    note: "运行时行为面，版本控制内可回滚"
+  - match: "migrations/**, data/**"
+    category: data_safety
+    note: "已执行/已落盘不可逆"
+
+defaults:
+  category: behavior                      # 未命中兜底保守值（禁止 content）
+
+radius_rules:
+  mode: declared
+  modules:
+    - {name: kernel, paths: ["kernel/**"]}
+    - {name: plugins, paths: ["plugins/**"]}
+    - {name: frontend, paths: ["frontend/**", "electron/**"]}
+    - {name: scripts, paths: ["scripts/**"]}
+    - {name: docs, paths: ["docs/**"]}
+
+magnitude:
+  ratio_threshold: 0.30
+
+tier_floor:                               # 升档钉子（只升不降）
+  - match: "tests/gates/**, scripts/check_gate_protected.py"
+    floor: T1
+    note: "门禁执法面改动 = 验收契约邻近面，至少常规档"

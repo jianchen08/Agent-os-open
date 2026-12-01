@@ -54,6 +54,11 @@ pub const VOLATILE_RUN_KEYS: &[&str] = &[
     // 「终态未落库」补偿标记（B5）：update_run_status 重试耗尽后的观测键，
     // 只做 G8 排空兜底的补写识别面——残留进下一轮 state 无意义且误导消费方。
     "terminal_persist_failed",
+    // 真删型 run 簿记键（run_ended_at / suspended_reason）：表行是唯一真值，
+    // state 副本是陈旧快照——不入档、不回流新 run（起步真删表行后旧副本会
+    // 顶回上一轮终点/归因）。run_stop_reason 不在本表：表行空串压得住副本。
+    "run_ended_at",
+    "suspended_reason",
 ];
 
 use std::sync::Arc;
@@ -108,6 +113,16 @@ use schema::{
 /// 无防护。5000ms 与 db-admin 查询车道 5s 安全超时口径对齐。db-admin 只读
 /// 连接（read_faces）经 engine 再导出消费同一常量，值不漂移。
 pub const SQLITE_BUSY_TIMEOUT_MS: i64 = 5000;
+
+/// 孤儿 blob 清扫临时表命名序号：同一共享连接上并发的清扫互不撞名。
+static BLOB_GC_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 孤儿 blob 单批复核上限：批间释放连接锁（单连接互斥），其它查询不被长事务
+/// 饿死。
+const BLOB_GC_BATCH: usize = 500;
+
+/// traces 保留清扫单批删除行数：批间释放连接锁，长清扫不独占唯一连接。
+const TRACE_PURGE_BATCH: usize = 1000;
 
 /// SQLite 四表存储实现。
 ///
@@ -483,6 +498,88 @@ fn decode_state_value(kind: &str, raw: &str) -> serde_json::Value {
     }
 }
 
+/// 将请求键集拆分并去重为 `(exact, prefixes)`：
+/// - 以 `.` 结尾且去尾点后非空的条目归入 `prefixes`（保留尾点以锁段边界）；
+/// - 裸 `"."`（去尾点后为空）忽略，避免退化为全表通配；
+/// - 其余条目归入 `exact` 精确匹配。
+fn partition_state_keys(keys: &[String]) -> (Vec<&str>, Vec<&str>) {
+    let mut exact = Vec::new();
+    let mut exact_seen = std::collections::HashSet::new();
+    let mut prefixes = Vec::new();
+    let mut prefix_seen = std::collections::HashSet::new();
+    for k in keys {
+        if let Some(stem) = k.strip_suffix('.') {
+            if !stem.is_empty() && prefix_seen.insert(k.as_str()) {
+                prefixes.push(k.as_str());
+            }
+        } else if exact_seen.insert(k.as_str()) {
+            exact.push(k.as_str());
+        }
+    }
+    (exact, prefixes)
+}
+
+/// 将去重后的 `(exact, prefixes)` 拼为参数化 SQL 谓词并追加绑定值：
+/// 精确键走 `IN (...)`，尾点前缀走 `substr(col, 1, length(?)) = ?`
+/// （SQLite 二进制比较，严格区分大小写且无通配符转义面）。
+fn append_key_filter_predicates(
+    column: &str,
+    exact: &[&str],
+    prefixes: &[&str],
+    conds: &mut Vec<String>,
+    binds: &mut Vec<rusqlite::types::Value>,
+) {
+    if !exact.is_empty() {
+        let base = binds.len();
+        let placeholders: Vec<String> = (0..exact.len())
+            .map(|i| format!("?{}", base + i + 1))
+            .collect();
+        conds.push(format!("{column} IN ({})", placeholders.join(",")));
+        binds.extend(
+            exact
+                .iter()
+                .map(|k| rusqlite::types::Value::Text((*k).to_string())),
+        );
+    }
+    for p in prefixes {
+        let idx = binds.len() + 1;
+        conds.push(format!("substr({column}, 1, length(?{idx})) = ?{idx}"));
+        binds.push(rusqlite::types::Value::Text((*p).to_string()));
+    }
+}
+
+/// 将 `json_each` 的 `(type, CAST(value AS TEXT))` 行保真还原为 `serde_json::Value`。
+/// `null` 类型直接返回 `Value::Null`，其余类型按 `jtype` 转换。
+fn decode_checkpoint_json_each_value(
+    key: &str,
+    jtype: &str,
+    jval: Option<&str>,
+) -> Result<serde_json::Value, StorageError> {
+    if jtype == "null" {
+        return Ok(serde_json::Value::Null);
+    }
+    let text = jval.unwrap_or_default();
+    let v = match jtype {
+        "object" | "array" => serde_json::from_str(text).map_err(|e| {
+            StorageError::Serialization(format!("checkpoint 裁剪行键 {key} 值解析失败: {e}"))
+        })?,
+        "integer" => text
+            .parse::<i64>()
+            .map(|i| serde_json::json!(i))
+            .unwrap_or_else(|_| serde_json::json!(text)),
+        "real" => text
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(serde_json::Value::Number)
+            .unwrap_or_else(|| serde_json::json!(text)),
+        "true" => serde_json::json!(true),
+        "false" => serde_json::json!(false),
+        _ => serde_json::json!(text),
+    };
+    Ok(v)
+}
+
 /// 运行簿记投影：pipeline_state 运行键聚合读取的中间结构（runs 表退役后的
 /// RunRecord 合成源）。
 struct RunProjection {
@@ -673,13 +770,20 @@ impl SqliteStore {
     // ── 运行簿记（runs 表退役后 = pipeline_state 运行键，ADR 2026-09-18）──────
 
     /// 运行开始簿记：写 state 运行键（run_id / run_status='running' /
-    /// run_started_at），单事务批量 upsert。`config_hash` 形参已退役
-    /// （ADR 2026-11-02-state-key-governance：零决策读点，纯 RunRecord 外形
-    /// 兼容；trait 签名清理另刀），实现不再落库。
+    /// run_started_at / run_stop_reason=未署名空串），单事务批量 upsert。
+    /// `config_hash` 形参已退役（ADR 2026-11-02-state-key-governance：零决策
+    /// 读点，纯 RunRecord 外形兼容；trait 签名清理另刀），实现不再落库。
     ///
     /// 单写者契约（刀5）：`started_at` 由引擎 run_init 显式传入（state 运行键
     /// 的唯一值 origin），本方法只持久化同一字符串——在此自产 `Utc::now()` 会
     /// 造成双写值差（毫秒级），插件层字符串相等 renewal 判定每轮误判新 run。
+    ///
+    /// 上一轮逐 run 簿记同事务清键（新 run 起步即陈旧）：
+    /// - `run_ended_at` / `suspended_reason` / `suspend_request_id`（上一轮
+    ///   的审批挂起凭据，残留会让 resume_pipeline 把停泊挂起误判为审批挂起
+    ///   在飞）真删：行缺席即「未发生」，不写墓碑（空串/null 会被读成在位）。
+    /// - `run_stop_reason` 落空串而非真删（「未署名」的既有编码）：存量
+    ///   checkpoint 副本会在冷读合并顶替缺席表行，让陈旧署名复活。
     pub fn record_run_start(
         &self,
         pipeline_id: &str,
@@ -692,7 +796,16 @@ impl SqliteStore {
         fields.insert("run_id".into(), serde_json::json!(run_id));
         fields.insert("run_status".into(), serde_json::json!("running"));
         fields.insert("run_started_at".into(), serde_json::json!(started_at));
-        self.upsert_state_fields(pipeline_id, tenant_id, &fields)
+        fields.insert("run_stop_reason".into(), serde_json::json!(""));
+        self.with_tx(|tx| {
+            Self::upsert_state_fields_tx(
+                tx,
+                pipeline_id,
+                tenant_id,
+                &fields,
+                &["run_ended_at", "suspended_reason", "suspend_request_id"],
+            )
+        })
     }
 
     /// 消费管道级待取消标记（首 token 前取消收口）：`pending_cancel=true` →
@@ -1130,6 +1243,11 @@ impl SqliteStore {
                             now
                         ],
                     )?;
+                    // 段引用面重新持有这些 blob：清候选，避免清扫按旧快照误删。
+                    Self::clear_blob_gc_candidate(conn, Some(members_blob_id.as_str()))?;
+                    for member_blob_id in &member_blob_ids {
+                        Self::clear_blob_gc_candidate(conn, Some(member_blob_id.as_str()))?;
+                    }
                 }
                 _ => {
                     // 未知 op 忽略（前向兼容）。
@@ -1163,6 +1281,17 @@ impl SqliteStore {
         let msg_json =
             serde_json::to_string(msg).expect("serde_json Value serialization is infallible");
         let (blob_id, _) = self.ensure_blob_locked(conn, &msg_json)?;
+        // 覆盖写：旧 blob 的引用在这一刻断掉（进孤儿候选），新 blob 重新被引用
+        // （出候选）——同槽位改写/压缩重排都会走到这里。
+        let old_blob_id: Option<String> = conn
+            .query_row(
+                "SELECT blob_id FROM message_slots \
+                 WHERE tenant_id=?1 AND pipeline_id=?2 AND seq=?3",
+                rusqlite::params![tenant_id, pid, seq],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
         // A1：内核注入的流式 message_id 优先（流式占位与 DB record_id 对齐），
         // 缺省回退内容指纹。preferred_id 只影响 record_id，blob 全文不含它。
         let message_id = preferred_id
@@ -1178,6 +1307,10 @@ impl SqliteStore {
                run_id=excluded.run_id, created_at=excluded.created_at",
             rusqlite::params![tenant_id, pid, seq, message_id, blob_id, run_id, now,],
         )?;
+        if old_blob_id.as_deref() != blob_id.as_deref() {
+            Self::mark_blob_gc_candidate(conn, old_blob_id.as_deref())?;
+        }
+        Self::clear_blob_gc_candidate(conn, blob_id.as_deref())?;
         Ok(())
     }
 
@@ -1227,7 +1360,7 @@ impl SqliteStore {
         // 前先 CAST 成 TEXT。run_id 三值逻辑：NULL（无归属）≠ 当前 run，一并
         // 收口。
         let mut stmt = conn.prepare(
-            "SELECT s.seq, b.data \
+            "SELECT s.seq, s.blob_id, b.data \
              FROM message_slots s JOIN blobs b ON s.blob_id = b.blob_id \
              WHERE s.pipeline_id = ?1 AND s.tenant_id = ?2 \
                AND json_extract(CAST(b.data AS TEXT), '$.status') = 'streaming' \
@@ -1235,14 +1368,20 @@ impl SqliteStore {
         )?;
         let rows = stmt.query_map(
             rusqlite::params![pipeline_id, tenant_id, current_run_id],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            },
         )?;
-        let mut stale: Vec<(i64, Vec<u8>)> = Vec::new();
+        let mut stale: Vec<(i64, Option<String>, Vec<u8>)> = Vec::new();
         for row in rows {
             stale.push(row?);
         }
         drop(stmt);
-        for (seq, data) in stale {
+        for (seq, old_blob_id, data) in stale {
             let blob_str = String::from_utf8(data)
                 .map_err(|e| StorageError::Database(format!("占位 blob 非 UTF-8: {e}")))?;
             let mut msg: serde_json::Value = serde_json::from_str(&blob_str)
@@ -1253,6 +1392,7 @@ impl SqliteStore {
                      WHERE tenant_id=?1 AND pipeline_id=?2 AND seq=?3",
                     rusqlite::params![tenant_id, pipeline_id, seq],
                 )?;
+                Self::mark_blob_gc_candidate(conn, old_blob_id.as_deref())?;
                 summary.deleted_empty += 1;
             } else {
                 // 有内容：改写 status=interrupted（blob 其余字段逐字节保留，
@@ -1271,6 +1411,10 @@ impl SqliteStore {
                      WHERE tenant_id=?2 AND pipeline_id=?3 AND seq=?4",
                     rusqlite::params![new_blob_id, tenant_id, pipeline_id, seq],
                 )?;
+                if old_blob_id.as_deref() != Some(new_blob_id.as_str()) {
+                    Self::mark_blob_gc_candidate(conn, old_blob_id.as_deref())?;
+                }
+                Self::clear_blob_gc_candidate(conn, Some(new_blob_id.as_str()))?;
                 summary.marked_interrupted += 1;
             }
         }
@@ -1288,11 +1432,23 @@ impl SqliteStore {
         message_id: &str,
     ) -> Result<bool, StorageError> {
         let conn = self.conn.lock();
+        let old_blob_id: Option<String> = conn
+            .query_row(
+                "SELECT blob_id FROM message_slots \
+                 WHERE tenant_id=?1 AND pipeline_id=?2 AND seq=?3 AND message_id=?4",
+                rusqlite::params![tenant_id, pipeline_id, seq, message_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
         let affected = conn.execute(
             "DELETE FROM message_slots \
              WHERE tenant_id=?1 AND pipeline_id=?2 AND seq=?3 AND message_id=?4",
             rusqlite::params![tenant_id, pipeline_id, seq, message_id],
         )?;
+        if affected > 0 {
+            Self::mark_blob_gc_candidate(&conn, old_blob_id.as_deref())?;
+        }
         Ok(affected > 0)
     }
 
@@ -1579,6 +1735,25 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// 锁内单事务执行 `write`：全成才 commit，任一失败随 tx Drop 整批回滚
+    /// （[`Self::with_conn`] 的事务形态）。
+    fn with_tx<F>(&self, write: F) -> Result<(), StorageError>
+    where
+        F: FnOnce(&rusqlite::Transaction<'_>) -> Result<(), StorageError>,
+    {
+        let mut conn = self.conn.lock();
+        let tx = conn
+            .transaction()
+            .map_err(|e| StorageError::Database(format!("begin tx: {e}")))?;
+        match write(&tx) {
+            Ok(()) => tx
+                .commit()
+                .map(|_| ())
+                .map_err(|e| StorageError::Database(format!("commit: {e}"))),
+            Err(e) => Err(e),
+        }
+    }
+
     /// upsert 一批 state 字段到 pipeline_state 表（B6 批量事务版）。
     ///
     /// 单事务包 N 个 upsert：任一失败整体回滚（全成才 commit）——消灭
@@ -1590,25 +1765,17 @@ impl SqliteStore {
         tenant_id: &str,
         fields: &serde_json::Map<String, serde_json::Value>,
     ) -> Result<(), StorageError> {
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| StorageError::Database(format!("begin tx: {e}")))?;
-        match Self::upsert_state_fields_tx(&tx, pipeline_id, tenant_id, fields) {
-            Ok(()) => tx
-                .commit()
-                .map(|_| ())
-                .map_err(|e| StorageError::Database(format!("commit: {e}"))),
-            Err(e) => Err(e),
-        }
+        self.with_tx(|tx| Self::upsert_state_fields_tx(tx, pipeline_id, tenant_id, fields, &[]))
     }
 
-    /// [`Self::upsert_state_fields`] 的事务体（tx 由调用方开启并提交/回滚）。
+    /// 批量 upsert 的事务体（tx 由调用方开启并提交/回滚）。`clear_keys` =
+    /// 同事务真删的键：行缺席即该键「未发生」，读面按行在位判定，不写墓碑。
     fn upsert_state_fields_tx(
         tx: &rusqlite::Transaction<'_>,
         pipeline_id: &str,
         tenant_id: &str,
         fields: &serde_json::Map<String, serde_json::Value>,
+        clear_keys: &[&str],
     ) -> Result<(), StorageError> {
         // 已删除管道写屏障：删除事务提交后，在途 run 的迟到 state 回写一律
         // 丢弃（否则整份快照会把删掉的管道重新写回库，管理页现孤儿）。
@@ -1623,6 +1790,12 @@ impl SqliteStore {
                  VALUES (?1,?2,?3,?4,?5,?6) \
                  ON CONFLICT(pipeline_id, field_key, tenant_id) DO UPDATE SET value=?3, value_kind=?4, updated_at=?6",
                 rusqlite::params![pipeline_id, key, value_text, value_kind, tenant_id, now],
+            )?;
+        }
+        for key in clear_keys {
+            tx.execute(
+                "DELETE FROM pipeline_state WHERE pipeline_id=?1 AND tenant_id=?2 AND field_key=?3",
+                rusqlite::params![pipeline_id, tenant_id, key],
             )?;
         }
         Ok(())
@@ -1680,6 +1853,50 @@ impl SqliteStore {
             map.insert(k, decode_state_value(&kind, &v));
         }
         Ok(map)
+    }
+
+    /// 按键集拉取持久化标量字段（列裁剪下推 SQL）：
+    /// - 以 `.` 结尾且去尾点后非空的条目按区分大小写的尾点前缀匹配；
+    /// - 裸 `"."` 忽略；
+    /// - 其余条目精确匹配。
+    ///
+    /// 返回键集 ⊆ 请求键集，缺键不造；空键集或无有效键时零查询直返空 map。
+    pub fn load_pipeline_state_keys(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+        keys: &[String],
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, StorageError> {
+        let mut out = std::collections::HashMap::new();
+        let (exact, prefixes) = partition_state_keys(keys);
+        if exact.is_empty() && prefixes.is_empty() {
+            return Ok(out);
+        }
+        let mut conds: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = vec![
+            rusqlite::types::Value::Text(pipeline_id.to_string()),
+            rusqlite::types::Value::Text(tenant_id.to_string()),
+        ];
+        append_key_filter_predicates("field_key", &exact, &prefixes, &mut conds, &mut binds);
+        let sql = format!(
+            "SELECT field_key, value, value_kind FROM pipeline_state \
+             WHERE pipeline_id=?1 AND tenant_id=?2 AND ({})",
+            conds.join(" OR ")
+        );
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(binds), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for r in rows {
+            let (k, v, kind) = r?;
+            out.insert(k, decode_state_value(&kind, &v));
+        }
+        Ok(out)
     }
 
     // ── 域11：pending 输入队列（ADR-2026-08-26 / ADR-2026-11-17）─────────
@@ -1953,10 +2170,7 @@ impl SqliteStore {
         let conn = self.conn.lock();
         let checkpoint_id = format!("cp_{pipeline_id}_{step_no}");
         // 瘦身副本：剥离 messages + 易变 per-run 键（内核自有 ∪ 插件声明），
-        // 写 ckpt_max_seq 水位（原 state 不动）。易变键（GAP-3）：
-        // message/input/message_id/suspended 等属于"本轮运行"，不是管道累计
-        // 状态——若残留，冷恢复时会覆盖下一轮的新输入，重启后旧 user 消息
-        // 被重放消费。
+        // 写 ckpt_max_seq 水位（原 state 不动）。
         let mut slim = state.clone();
         if let Some(obj) = slim.as_object_mut() {
             let max_seq = obj
@@ -2036,6 +2250,64 @@ impl SqliteStore {
         }
     }
 
+    /// 取最近 checkpoint 并在 SQL 层按键集裁剪顶层 state 键：
+    /// - 经 `json_each` 按主键锁定的单行逐键过滤（精确 IN + 区分大小写尾点前缀，
+    ///   裸 `"."` 忽略），仅命中键的 `(key, type, value)` 跨出存储层；
+    /// - Rust 侧按 `je.type` 保真重建 JSON 值（过滤后 JSON subtype 不保留；
+    ///   `null` 值的 `CAST(je.value AS TEXT)` 为 SQL NULL，按 `Option<String>`
+    ///   读取直返 `Value::Null`）；
+    /// - 请求键全不在时仍返回 `Some((step, {}))`（保留 checkpoint 在场语义）；
+    /// - `state_json` 损坏时 `json_each` 显式报错，不静默当无档。
+    pub fn load_latest_checkpoint_keys(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+        keys: &[String],
+    ) -> Result<Option<(i64, serde_json::Value)>, StorageError> {
+        let conn = self.conn.lock();
+        let (checkpoint_id, step): (String, i64) = match conn
+            .query_row(
+                "SELECT checkpoint_id, step_no FROM pipeline_checkpoints \
+                 WHERE pipeline_id=?1 AND tenant_id=?2 \
+                 ORDER BY step_no DESC LIMIT 1",
+                rusqlite::params![pipeline_id, tenant_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+        {
+            Some(pair) => pair,
+            None => return Ok(None),
+        };
+        let (exact, prefixes) = partition_state_keys(keys);
+        let mut out = serde_json::Map::new();
+        if !exact.is_empty() || !prefixes.is_empty() {
+            let mut conds: Vec<String> = Vec::new();
+            let mut binds: Vec<rusqlite::types::Value> =
+                vec![rusqlite::types::Value::Text(checkpoint_id)];
+            append_key_filter_predicates("je.key", &exact, &prefixes, &mut conds, &mut binds);
+            let sql = format!(
+                "SELECT je.key, je.type, CAST(je.value AS TEXT) AS value_text \
+                 FROM pipeline_checkpoints ck, json_each(ck.state_json) je \
+                 WHERE ck.checkpoint_id=?1 AND ({})",
+                conds.join(" OR ")
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(binds), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
+            })?;
+            for r in rows {
+                let (k, jtype, jval) = r?;
+                let v = decode_checkpoint_json_each_value(&k, &jtype, jval.as_deref())?;
+                out.insert(k, v);
+            }
+        }
+        Ok(Some((step, serde_json::Value::Object(out))))
+    }
+
     /// 取目标消息序号之前最近的一份 checkpoint（step_no 最大且
     /// `ckpt_max_seq < seq_exclusive`）。
     ///
@@ -2088,21 +2360,13 @@ impl SqliteStore {
         if crate::deleted_pipelines::is_deleted(pipeline_id) {
             return Ok(());
         }
-        let mut conn = self.conn.lock();
-        let tx = conn
-            .transaction()
-            .map_err(|e| StorageError::Database(format!("begin tx: {e}")))?;
-        tx.execute(
-            "DELETE FROM pipeline_state WHERE pipeline_id=?1 AND tenant_id=?2",
-            rusqlite::params![pipeline_id, tenant_id],
-        )?;
-        match Self::upsert_state_fields_tx(&tx, pipeline_id, tenant_id, fields) {
-            Ok(()) => tx
-                .commit()
-                .map(|_| ())
-                .map_err(|e| StorageError::Database(format!("commit: {e}"))),
-            Err(e) => Err(e),
-        }
+        self.with_tx(|tx| {
+            tx.execute(
+                "DELETE FROM pipeline_state WHERE pipeline_id=?1 AND tenant_id=?2",
+                rusqlite::params![pipeline_id, tenant_id],
+            )?;
+            Self::upsert_state_fields_tx(tx, pipeline_id, tenant_id, fields, &[])
+        })
     }
 
     /// 枚举租户内带持久化 state 的管道 (pipeline_id, thread_id)（冷读 DB 兜底）。
@@ -2160,6 +2424,37 @@ impl SqliteStore {
             )?;
         }
         Ok((Some(blob_id), "text/plain"))
+    }
+
+    /// 登记孤儿候选（幂等）：引用被删除/覆盖时记账，清扫只复核候选集。
+    fn mark_blob_gc_candidate(
+        conn: &Connection,
+        blob_id: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let Some(blob_id) = blob_id.filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO blob_gc_candidates (blob_id, marked_at) VALUES (?1, ?2)",
+            rusqlite::params![blob_id, chrono::Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// 清除孤儿候选（幂等）：blob 重新被引用（内容寻址去重下同一 blob 可再
+    /// 被写入）时调用，避免清扫按旧快照误删。
+    fn clear_blob_gc_candidate(
+        conn: &Connection,
+        blob_id: Option<&str>,
+    ) -> Result<(), StorageError> {
+        let Some(blob_id) = blob_id.filter(|id| !id.is_empty()) else {
+            return Ok(());
+        };
+        conn.execute(
+            "DELETE FROM blob_gc_candidates WHERE blob_id = ?1",
+            rusqlite::params![blob_id],
+        )?;
+        Ok(())
     }
 
     // ── 域2：session 标签夹内部方法 ──────────────
@@ -2380,14 +2675,33 @@ impl SqliteStore {
     /// pipeline_pending_inputs / pipeline_sessions。
     /// state 与 pending 队列不清会留幽灵任务：任务列表从 pipeline_state
     /// 的 `task.*` 键派生；pending 队列重启后会被消费续跑，令已删任务复活。
-    /// `blobs` 是内容寻址去重存储、无管道外键，不入级联（仅 clear-all 清；
-    /// 段行删除后的孤儿 blob 由 purge_orphan_blobs 周期回收）。
+    /// `blobs` 是内容寻址去重存储、无管道外键，不入级联；被断掉的引用先登记
+    /// 进孤儿候选，由 purge_orphan_blobs 复核回收（共享 blob 复核后不删）。
     /// 事务由调用方开启；`pipeline_ids` 须非空（空 IN 列表非法）。
     fn delete_pipelines_cascade(
         tx: &rusqlite::Transaction<'_>,
         pipeline_ids: &[String],
         tenant_id: &str,
     ) -> Result<(), StorageError> {
+        // 引用面删除前先把被断掉的 blob 登记进孤儿候选（清扫只复核候选）：
+        // 槽位全文、段本体、段成员 JSON 三面一次登记。
+        for sql in [
+            "INSERT OR IGNORE INTO blob_gc_candidates (blob_id, marked_at) \
+             SELECT blob_id, strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM message_slots \
+             WHERE pipeline_id IN ({placeholders}) AND tenant_id = ? AND blob_id IS NOT NULL",
+            "INSERT OR IGNORE INTO blob_gc_candidates (blob_id, marked_at) \
+             SELECT members_blob_id, strftime('%Y-%m-%dT%H:%M:%fZ','now') \
+             FROM message_segments \
+             WHERE pipeline_id IN ({placeholders}) AND tenant_id = ?",
+            "INSERT OR IGNORE INTO blob_gc_candidates (blob_id, marked_at) \
+             SELECT je.value, strftime('%Y-%m-%dT%H:%M:%fZ','now') \
+             FROM message_segments ms \
+             JOIN blobs mb ON mb.blob_id = ms.members_blob_id \
+             JOIN json_each(CAST(mb.data AS TEXT)) je \
+             WHERE ms.pipeline_id IN ({placeholders}) AND ms.tenant_id = ?",
+        ] {
+            Self::exec_in_clause(tx, sql, pipeline_ids, tenant_id)?;
+        }
         for sql in [
             "DELETE FROM traces WHERE pipeline_id IN ({placeholders}) AND tenant_id = ?",
             "DELETE FROM message_slots WHERE pipeline_id IN ({placeholders}) AND tenant_id = ?",
@@ -2397,14 +2711,14 @@ impl SqliteStore {
             "DELETE FROM pipeline_pending_inputs WHERE pipeline_id IN ({placeholders}) AND tenant_id = ?",
             "DELETE FROM pipeline_sessions WHERE pipeline_id IN ({placeholders}) AND tenant_id = ?",
         ] {
-            Self::delete_in_clause(tx, sql, pipeline_ids, tenant_id)?;
+            Self::exec_in_clause(tx, sql, pipeline_ids, tenant_id)?;
         }
         Ok(())
     }
 
-    /// 辅助：按 IN (?, ?, ...) 占位符执行 DELETE。
+    /// 辅助：按 IN (?, ?, ...) 占位符执行语句（DELETE / INSERT…SELECT 通用）。
     /// `sql_template` 中用 `{placeholders}` 标记占位符位置；`extra` 为可选的额外参数（如 tenant_id）。
-    fn delete_in_clause(
+    fn exec_in_clause(
         tx: &rusqlite::Transaction<'_>,
         sql_template: &str,
         values: &[String],
@@ -2884,7 +3198,10 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// 运行状态簿记（pipeline 键）：写 run_status 投影，终态补 run_ended_at。
+    /// 运行状态簿记（pipeline 键）：写 run_status 投影，终态补 run_ended_at
+    /// （非终态不写该键）。簿记不变量：running/suspended 行无 run_ended_at、
+    /// 无本轮 run_stop_reason 署名——新 run 起步由 [`Self::record_run_start`]
+    /// 清上一轮终点与署名，终态由收尾写面补写。
     ///
     /// api 挂起/恢复/停止/防御失败共用；引擎收尾走同一键（upsert_state_fields），
     /// 单键单写面——runs 表退役后不存在第二真值。
@@ -2987,48 +3304,149 @@ impl SqliteStore {
     ///
     /// created_at 由写入方统一以 `chrono::Utc::now().to_rfc3339()`（UTC
     /// RFC3339）落库，cutoff 同格式化后字典序 = 时间序，无需日期解析函数。
-    /// 单条 DELETE 自成原子事务；traces 无 created_at 索引（热路径写免维护），
-    /// 清扫是周期批处理，全表扫描代价可接受。
+    /// 按租户走 `idx_traces_tenant_created(tenant_id, created_at DESC)` 索引范围，
+    /// 再按 `TRACE_PURGE_BATCH` 分批 DELETE、批间释放连接锁——无 tenant 前缀的
+    /// 全局 `created_at < ?` 谓词用不上该索引，单条 DELETE 在千 MB 库上实测全表
+    /// 扫描持锁 127s（2026-11-25 装机），认证/WS 等查询全排队。
     pub async fn purge_traces_older_than(
         &self,
         cutoff: chrono::DateTime<chrono::Utc>,
     ) -> Result<u64, StorageError> {
         let cutoff = cutoff.to_rfc3339();
-        self.blocking(move |this| {
-            let conn = this.conn.lock();
-            let deleted = conn.execute(
-                "DELETE FROM traces WHERE created_at < ?1",
-                rusqlite::params![cutoff],
-            )?;
-            Ok(deleted as u64)
-        })
-        .await
+        // 租户清单：索引前导列扫描，代价 O(租户数)。
+        let tenants: Vec<String> = self
+            .blocking(|this| {
+                let conn = this.conn.lock();
+                let mut stmt = conn.prepare("SELECT DISTINCT tenant_id FROM traces")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row?);
+                }
+                Ok(out)
+            })
+            .await?;
+        let mut total = 0u64;
+        for tenant_id in tenants {
+            loop {
+                let tenant_batch = tenant_id.clone();
+                let cutoff_batch = cutoff.clone();
+                let deleted = self
+                    .blocking(move |this| {
+                        let conn = this.conn.lock();
+                        let tx = conn.unchecked_transaction()?;
+                        let deleted = tx.execute(
+                            "DELETE FROM traces WHERE trace_id IN \
+                             (SELECT trace_id FROM traces \
+                              WHERE tenant_id = ?1 AND created_at < ?2 LIMIT ?3)",
+                            rusqlite::params![tenant_batch, cutoff_batch, TRACE_PURGE_BATCH as i64],
+                        )?;
+                        tx.commit()?;
+                        Ok(deleted as u64)
+                    })
+                    .await?;
+                total += deleted;
+                if deleted < TRACE_PURGE_BATCH as u64 {
+                    break;
+                }
+            }
+        }
+        Ok(total)
     }
 
-    /// 清扫孤儿 blobs：删除不被任何消息引用面持有的 blob，返回删除行数。
+    /// 清扫孤儿 blobs：只复核候选集（引用删除点增量登记），删除确认无人引用
+    /// 的 blob，返回删除行数。
     ///
     /// 活引用集 = message_slots.blob_id（消息全文）∪ message_segments.members_blob_id
     /// （段引用列表本体）∪ 各段 members_blob 解析出的成员 blob_id 集合（段成员与
-    /// 槽位同 blob 去重，但槽位删除后段是唯一持有方）。第三个 NOT EXISTS 经
-    /// json_each 现场解析引用列表——清扫是离线家政，解析成本可接受（消息段
-    /// 模型 §4 清扫联动）。单条 DELETE 自成原子事务。
+    /// 槽位同 blob 去重，但槽位删除后段是唯一持有方）。三面一次性物化进临时表
+    /// （成员 JSON 每段只解析一次），候选复核只做主键查找；候选按批删除、批间
+    /// 释放连接锁（单连接互斥），启动就绪/认证等其它查询不被饿死。
     pub async fn purge_orphan_blobs(&self) -> Result<u64, StorageError> {
-        self.blocking(move |this| {
-            let conn = this.conn.lock();
-            let deleted = conn.execute(
-                "DELETE FROM blobs WHERE NOT EXISTS \
-                 (SELECT 1 FROM message_slots WHERE message_slots.blob_id = blobs.blob_id) \
-                 AND NOT EXISTS \
-                 (SELECT 1 FROM message_segments WHERE message_segments.members_blob_id = blobs.blob_id) \
-                 AND NOT EXISTS \
-                 (SELECT 1 FROM message_segments ms \
-                  JOIN blobs mb ON mb.blob_id = ms.members_blob_id \
-                  JOIN json_each(CAST(mb.data AS TEXT)) je ON je.value = blobs.blob_id)",
-                [],
-            )?;
-            Ok(deleted as u64)
-        })
-        .await
+        let live = format!(
+            "tmp_blob_gc_live_{}_{}",
+            std::process::id(),
+            BLOB_GC_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let build = live.clone();
+        let built = self
+            .blocking(move |this| {
+                let conn = this.conn.lock();
+                conn.execute_batch(&format!(
+                    "CREATE TEMP TABLE {build} (blob_id TEXT PRIMARY KEY);\
+                     INSERT OR IGNORE INTO {build} (blob_id) \
+                       SELECT blob_id FROM message_slots WHERE blob_id IS NOT NULL;\
+                     INSERT OR IGNORE INTO {build} (blob_id) \
+                       SELECT members_blob_id FROM message_segments \
+                       WHERE members_blob_id IS NOT NULL;\
+                     INSERT OR IGNORE INTO {build} (blob_id) \
+                       SELECT je.value FROM message_segments ms \
+                       JOIN blobs mb ON mb.blob_id = ms.members_blob_id \
+                       JOIN json_each(CAST(mb.data AS TEXT)) je \
+                       WHERE je.value IS NOT NULL;"
+                ))?;
+                Ok(())
+            })
+            .await;
+        let result = match built {
+            Ok(()) => self.purge_blob_candidates_batched(&live).await,
+            Err(e) => Err(e),
+        };
+        // 失败也必须收回临时表（连接是长生命周期的共享句柄）。
+        let cleanup = live;
+        let _ = self
+            .blocking(move |this| {
+                let conn = this.conn.lock();
+                conn.execute_batch(&format!("DROP TABLE IF EXISTS {cleanup};"))?;
+                Ok(())
+            })
+            .await;
+        result
+    }
+
+    /// 按批复核并删除候选孤儿，批间释放连接锁；返回实删行数。
+    async fn purge_blob_candidates_batched(&self, live_table: &str) -> Result<u64, StorageError> {
+        let mut total = 0u64;
+        loop {
+            let live = live_table.to_string();
+            let (taken, deleted) = self
+                .blocking(move |this| {
+                    let conn = this.conn.lock();
+                    let tx = conn.unchecked_transaction()?;
+                    tx.execute_batch(
+                        "CREATE TEMP TABLE IF NOT EXISTS tmp_blob_gc_batch \
+                           (blob_id TEXT PRIMARY KEY);\
+                         DELETE FROM tmp_blob_gc_batch;",
+                    )?;
+                    let taken = tx.execute(
+                        "INSERT OR IGNORE INTO tmp_blob_gc_batch (blob_id) \
+                         SELECT blob_id FROM blob_gc_candidates LIMIT ?1",
+                        rusqlite::params![BLOB_GC_BATCH as i64],
+                    )?;
+                    let deleted = tx.execute(
+                        &format!(
+                            "DELETE FROM blobs WHERE blob_id IN (\
+                               SELECT b.blob_id FROM tmp_blob_gc_batch b \
+                               WHERE NOT EXISTS \
+                                 (SELECT 1 FROM {live} l WHERE l.blob_id = b.blob_id))"
+                        ),
+                        [],
+                    )?;
+                    tx.execute(
+                        "DELETE FROM blob_gc_candidates WHERE blob_id IN \
+                           (SELECT blob_id FROM tmp_blob_gc_batch)",
+                        [],
+                    )?;
+                    tx.commit()?;
+                    Ok((taken as u64, deleted as u64))
+                })
+                .await?;
+            total += deleted;
+            if taken < BLOB_GC_BATCH as u64 {
+                break;
+            }
+        }
+        Ok(total)
     }
 }
 
@@ -3445,6 +3863,19 @@ impl StorageBackend for SqliteStore {
             .await
     }
 
+    async fn load_pipeline_state_keys(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+        keys: &[String],
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, StorageError> {
+        let pipeline_id = pipeline_id.to_string();
+        let tenant_id = tenant_id.to_string();
+        let keys = keys.to_vec();
+        self.blocking(move |this| this.load_pipeline_state_keys(&pipeline_id, &tenant_id, &keys))
+            .await
+    }
+
     fn set_declared_volatile_keys(&self, keys: &[String]) {
         *self.declared_volatile_keys.write() = keys.iter().cloned().collect();
     }
@@ -3471,6 +3902,19 @@ impl StorageBackend for SqliteStore {
         let pipeline_id = pipeline_id.to_string();
         let tenant_id = tenant_id.to_string();
         self.blocking(move |this| this.load_latest_checkpoint(&pipeline_id, &tenant_id))
+            .await
+    }
+
+    async fn load_latest_checkpoint_keys(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+        keys: &[String],
+    ) -> Result<Option<(i64, serde_json::Value)>, StorageError> {
+        let pipeline_id = pipeline_id.to_string();
+        let tenant_id = tenant_id.to_string();
+        let keys = keys.to_vec();
+        self.blocking(move |this| this.load_latest_checkpoint_keys(&pipeline_id, &tenant_id, &keys))
             .await
     }
 
@@ -3846,6 +4290,154 @@ mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, SCHEMA_VERSION, "打开即盖版本章");
+    }
+
+    /// 覆盖写：旧 blob 进孤儿候选、新引用清候选；清扫删除旧 blob。
+    #[tokio::test]
+    async fn test_blob_gc_candidate_on_slot_overwrite_and_purge() {
+        let store = SqliteStore::open_memory().unwrap();
+        let now = "2026-01-01T00:00:00+00:00";
+        {
+            let conn = store.conn.lock();
+            store
+                .write_slot_to_table_locked(
+                    &conn,
+                    "default",
+                    "pipe-1",
+                    0,
+                    &json!({"role":"user","content":"a"}),
+                    None,
+                    None,
+                    now,
+                )
+                .unwrap();
+            let first: Option<String> = conn
+                .query_row(
+                    "SELECT blob_id FROM message_slots \
+                     WHERE tenant_id='default' AND pipeline_id='pipe-1' AND seq=0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            store
+                .write_slot_to_table_locked(
+                    &conn,
+                    "default",
+                    "pipe-1",
+                    0,
+                    &json!({"role":"user","content":"b"}),
+                    None,
+                    None,
+                    now,
+                )
+                .unwrap();
+            let marked: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM blob_gc_candidates WHERE blob_id = ?1",
+                    rusqlite::params![first],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(marked, 1, "覆盖写把旧 blob 登记为孤儿候选");
+            let marked_total: i64 = conn
+                .query_row("SELECT COUNT(*) FROM blob_gc_candidates", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(marked_total, 1, "新 blob 被引用，不留候选");
+        }
+        let purged = store.purge_orphan_blobs().await.unwrap();
+        assert_eq!(purged, 1, "旧 blob 无人引用，清扫删除");
+        assert_eq!(
+            store
+                .conn
+                .lock()
+                .query_row("SELECT COUNT(*) FROM blobs", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "新 blob 保留"
+        );
+    }
+
+    /// 删占位行：被删槽位的 blob 进孤儿候选。
+    #[tokio::test]
+    async fn test_blob_gc_candidate_on_streaming_placeholder_delete() {
+        let store = SqliteStore::open_memory().unwrap();
+        {
+            let conn = store.conn.lock();
+            conn.execute(
+                "INSERT INTO blobs (blob_id, mime_type, size_bytes, data, created_at) \
+                 VALUES ('b-ph', 'text/plain', 2, ?1, '2026-01-01T00:00:00+00:00')",
+                rusqlite::params![b"{}".as_slice()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_slots (tenant_id, pipeline_id, seq, message_id, blob_id, \
+                 run_id, created_at) VALUES ('default','pipe-1',0,'a_1','b-ph',NULL, \
+                 '2026-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .delete_streaming_placeholder("pipe-1", "default", 0, "a_1")
+                .unwrap(),
+            "占位行命中删除"
+        );
+        let marked: i64 = store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT COUNT(*) FROM blob_gc_candidates WHERE blob_id='b-ph'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(marked, 1, "删行断掉的引用登记为候选");
+    }
+
+    /// 管道级联删：槽位全文、段本体、段成员 JSON 三面一次登记；清扫全删。
+    #[tokio::test]
+    async fn test_blob_gc_candidates_on_pipeline_cascade() {
+        let store = SqliteStore::open_memory().unwrap();
+        {
+            let mut conn = store.conn.lock();
+            for (id, data) in [
+                ("b-slot", br#"{"role":"user","content":"hi"}"#.as_slice()),
+                ("b-members", br#"["b-m1"]"#.as_slice()),
+                ("b-m1", br#"{"role":"user","content":"m1"}"#.as_slice()),
+            ] {
+                conn.execute(
+                    "INSERT INTO blobs (blob_id, mime_type, size_bytes, data, created_at) \
+                     VALUES (?1, 'text/plain', ?2, ?3, '2026-01-01T00:00:00+00:00')",
+                    rusqlite::params![id, data.len() as i64, data],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO message_slots (tenant_id, pipeline_id, seq, message_id, blob_id, \
+                 run_id, created_at) VALUES ('default','pipe-1',0,'m-1','b-slot',NULL, \
+                 '2026-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO message_segments (id, tenant_id, pipeline_id, base_seq, base_len, \
+                 members_blob_id, visible_to, preview, created_at) \
+                 VALUES ('seg-1','default','pipe-1',0,1,'b-members','',NULL, \
+                 '2026-01-01T00:00:00+00:00')",
+                [],
+            )
+            .unwrap();
+            let tx = conn.transaction().unwrap();
+            SqliteStore::delete_pipelines_cascade(&tx, &["pipe-1".to_string()], "default").unwrap();
+            tx.commit().unwrap();
+            let marked: i64 = conn
+                .query_row("SELECT COUNT(*) FROM blob_gc_candidates", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(marked, 3, "三个引用面全部登记为候选");
+        }
+        let purged = store.purge_orphan_blobs().await.unwrap();
+        assert_eq!(purged, 3, "级联删后无人引用，清扫全删");
     }
 
     #[test]
@@ -4716,7 +5308,7 @@ mod tests {
              WHERE pipeline_id = 'pipe_tx' AND tenant_id = 'tenant-1'";
         {
             let tx = conn.transaction().unwrap();
-            SqliteStore::upsert_state_fields_tx(&tx, "pipe_tx", "tenant-1", &fields).unwrap();
+            SqliteStore::upsert_state_fields_tx(&tx, "pipe_tx", "tenant-1", &fields, &[]).unwrap();
             let n: i64 = tx.query_row(count_sql, [], |r| r.get(0)).unwrap();
             assert_eq!(n, 3, "事务内三个运行键必须同时可见");
             tx.rollback().unwrap();

@@ -10,7 +10,8 @@ use tracing::{error, info, warn};
 
 /// SQLite schema 版本（PRAGMA user_version）。结构变更新增 MIGRATIONS 条目并递增。
 /// v2 = pending 输入行收敛为「信封 + DispatchRequest」（ADR-2026-11-17）。
-pub(super) const SCHEMA_VERSION: i64 = 2;
+/// v3 = 孤儿 blob 清扫改「候选登记 + 复核」（blob_gc_candidates）。
+pub(super) const SCHEMA_VERSION: i64 = 3;
 
 /// 单条迁移函数类型：把 schema 从版本 i 升到 i+1。
 type MigrationFn = fn(&Connection) -> Result<(), StorageError>;
@@ -19,6 +20,19 @@ type MigrationFn = fn(&Connection) -> Result<(), StorageError>;
 /// 补列存在性守护 / 退役表 DROP）收敛到 v1 形状，本条目无动作——占位保证
 /// 迁移链索引与版本号一一对应。
 fn migrate_v1_baseline(_conn: &Connection) -> Result<(), StorageError> {
+    Ok(())
+}
+
+/// v2 → v3：存量 blobs 一次性投递为孤儿候选（候选表由 DDL 幂等建出）。
+///
+/// 此后新孤儿只由引用删除点增量登记；本轮清扫按候选逐批复核（活引用集一次
+/// 物化），不再全表反查——旧实现在六万级库上实测阻塞启动十余分钟。
+fn migrate_blob_gc_candidates(conn: &Connection) -> Result<(), StorageError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO blob_gc_candidates (blob_id, marked_at) \
+         SELECT blob_id, strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM blobs",
+        [],
+    )?;
     Ok(())
 }
 
@@ -34,6 +48,7 @@ pub(super) const MIGRATIONS: &[(&str, MigrationFn)] = &[
         "pending_input_dispatch_request",
         migrate_pending_input_dispatch_request,
     ),
+    ("blob_gc_candidates", migrate_blob_gc_candidates),
 ];
 
 /// SQLite 存储表 DDL（建表脚本）。
@@ -103,6 +118,13 @@ CREATE TABLE IF NOT EXISTS blobs (
     size_bytes INTEGER NOT NULL,
     data       BLOB NOT NULL,
     created_at TEXT NOT NULL
+);
+-- 孤儿 blob 清扫候选（引用删除点增量登记；清扫只复核候选，不扫全表）。
+-- 候选在任意引用面重新持有该 blob 时清除（内容寻址去重下同一 blob 可再被
+-- 写入）；清扫复核仍活着的候选直接出队，不误删共享 blob。
+CREATE TABLE IF NOT EXISTS blob_gc_candidates (
+    blob_id   TEXT PRIMARY KEY,
+    marked_at TEXT NOT NULL
 );
 -- 域2：session 标签夹层（对齐 0.1 SessionModel）。
 -- 两域解耦：sessions 只持 pipeline_ids JSON 引用列表，不反向 join messages。

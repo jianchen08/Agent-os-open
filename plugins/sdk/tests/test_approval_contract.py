@@ -13,6 +13,7 @@ import pytest
 from agentos_plugin_sdk.approval_contract import (
     InteractionErrorCode,
     OptionSemantics,
+    derive_blocking,
     is_valid_semantics,
     semantics_values,
 )
@@ -73,3 +74,26 @@ def test_interaction_error_codes_complete() -> None:
         "INTERACTION_DENIED",
         "INTERACTION_CANCELLED",
     }
+
+
+class TestDeriveBlocking:
+    """blocking 派生单点（统一交互入口 2026-12-01 用户裁定）。
+
+    全仓唯一派生站点（SDK approval_contract.derive_blocking）的契约表：
+    permission 阻塞当场作答；decision/generic/缺省入非阻塞队列；未知词形
+    fail-open 到非阻塞（不得把未知分类静默升级为阻塞卡死工具调用）。
+    """
+
+    @pytest.mark.parametrize(
+        ("category", "expected"),
+        [
+            ("permission", True),
+            ("decision", False),
+            ("generic", False),
+            (None, False),
+            ("", False),
+            ("unknown_kind", False),
+        ],
+    )
+    def test_derive_blocking_by_category(self, category: str | None, expected: bool) -> None:
+        assert derive_blocking(category) is expected

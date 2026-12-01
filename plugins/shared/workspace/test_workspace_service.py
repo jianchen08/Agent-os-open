@@ -57,6 +57,7 @@ def _load_workspace_modules() -> dict[str, Any]:
 
 _MODS = _load_workspace_modules()
 WorkspaceService = _MODS["workspace_service"].WorkspaceService
+WorktreeRelocateHintMissingError = _MODS["workspace_service"].WorktreeRelocateHintMissingError
 Workspace = _MODS["models"].Workspace
 get_workspace_service = _MODS["workspace_service"].get_workspace_service
 reset_workspace_service = _MODS["workspace_service"].reset_workspace_service
@@ -276,7 +277,7 @@ class TestWorkspaceFileTree:
         assert result["entries"] == []
         assert result["truncated"] is False
 
-    def test_get_file_tree_现扫不落模型_详情与专树同源(self, tmp_path: Path) -> None:
+    def test_get_file_tree_live_scan_no_model_frozen_snapshot(self, tmp_path: Path) -> None:
         """get_file_tree 每次现列且不写 Workspace 模型（B11-S7）：
         详情端点 to_dict 不含 file_tree 冻结镜像，目录变化即时反映。"""
         svc = WorkspaceService()
@@ -389,7 +390,7 @@ class TestWorkspaceFileTree:
         """
         real = tmp_path / "real"
         real.mkdir()
-        os.symlink(real, tmp_path / "linked", target_is_directory=True)
+        (tmp_path / "linked").symlink_to(real, target_is_directory=True)
         svc = WorkspaceService()
         result = _run(svc.get_file_tree("t1", base_path=str(tmp_path)))
         assert {n["name"]: n["type"] for n in result["entries"]} == {
@@ -433,8 +434,10 @@ class TestProjectChildAggregation:
 
 
 def _reset_state_reader() -> None:
-    """清掉模块级 state reader（防跨测试串扰）。"""
+    """清掉模块级 state 读面（聚合 + 点查，防跨测试串扰）。"""
     _MODS["workspace_service"].set_state_reader(None)
+    _MODS["workspace_service"].set_state_point_reader(None)
+_MODS["workspace_service"].set_state_reader(None)
 
 
 class TestResolveWorkspaceFromState:
@@ -647,103 +650,130 @@ class TestResolveMetaWorkspacePath:
 
 
 class TestResolveMergedWorktreeTarget:
+    """resolve_merged_worktree_target 点查单源契约（hint 行为唯一判定依据，
+    全量兜底已删 2026-12-01 用户裁定）。"""
+
     def test_dead_worktree_path_maps_to_project_root(self, tmp_path: Path) -> None:
         """worktree 副本内死路径 → project_root + 相对后缀（合并后副本即删的补偿）。"""
         project = tmp_path / "proj"
         wt = tmp_path / "proj__wt_deadbeef"
         target = wt / "sub" / "out.txt"
-        rows = [
-            {"pipeline_id": "other"},
-            {
-                "pipeline_id": "p1",
-                "task.ws_meta": {
-                    "mode": "worktree",
-                    "path": str(wt),
-                    "project_root": str(project),
+
+        async def _point(pid: str, keys: list[str]) -> list[dict]:
+            assert pid == "p1"
+            return [
+                {
+                    "pipeline_id": "p1",
+                    "task.ws_meta": {
+                        "mode": "worktree",
+                        "path": str(wt),
+                        "project_root": str(project),
+                    },
                 },
-            },
-        ]
-        _MODS["workspace_service"].set_state_reader(lambda: rows)
+            ]
+
+        _MODS["workspace_service"].set_state_point_reader(_point)
         svc = WorkspaceService()
-        assert _run(svc.resolve_merged_worktree_target(str(target))) == str(
-            project / "sub" / "out.txt"
-        )
+        assert _run(
+            svc.resolve_merged_worktree_target(str(target), hint_pipeline_id="p1")
+        ) == str(project / "sub" / "out.txt")
         _reset_state_reader()
 
     def test_task_ws_meta_single_key_hits(self, tmp_path: Path) -> None:
-        """坐标单键 task.ws_meta（出生/创建时一次写全）命中重定位。"""
+        """坐标单键 task.ws_meta（出生/创建时一次写全）命中重定位（点查单源）。"""
         project = tmp_path / "proj"
         wt = tmp_path / "proj__wt_cafe01"
-        rows = [
-            {
-                "pipeline_id": "p1",
-                "task.ws_meta": {
-                    "mode": "worktree",
-                    "path": str(wt),
-                    "project_root": str(project),
-                },
-            }
-        ]
-        _MODS["workspace_service"].set_state_reader(lambda: rows)
+
+        async def _point(pid: str, keys: list[str]) -> list[dict]:
+            return [
+                {
+                    "pipeline_id": "p1",
+                    "task.ws_meta": {
+                        "mode": "worktree",
+                        "path": str(wt),
+                        "project_root": str(project),
+                    },
+                }
+            ]
+
+        _MODS["workspace_service"].set_state_point_reader(_point)
         svc = WorkspaceService()
-        assert _run(svc.resolve_merged_worktree_target(str(wt / "a.txt"))) == str(
-            project / "a.txt"
-        )
+        assert _run(
+            svc.resolve_merged_worktree_target(str(wt / "a.txt"), hint_pipeline_id="p1")
+        ) == str(project / "a.txt")
         _reset_state_reader()
 
     def test_target_equal_to_worktree_root_returns_none(self, tmp_path: Path) -> None:
-        """请求路径恰为 worktree 根本身（目录，非文件产物）→ 不映射。"""
+        """请求路径恰为 worktree 根本身（目录，非文件产物）→ 行可判定 → None。"""
         project = tmp_path / "proj"
         wt = tmp_path / "proj__wt_equal1"
-        rows = [
-            {
-                "pipeline_id": "p1",
-                "ws_meta": {
-                    "mode": "worktree",
-                    "path": str(wt),
-                    "project_root": str(project),
-                },
-            }
-        ]
-        _MODS["workspace_service"].set_state_reader(lambda: rows)
+
+        async def _point(pid: str, keys: list[str]) -> list[dict]:
+            return [
+                {
+                    "pipeline_id": "p1",
+                    "ws_meta": {
+                        "mode": "worktree",
+                        "path": str(wt),
+                        "project_root": str(project),
+                    },
+                }
+            ]
+
+        _MODS["workspace_service"].set_state_point_reader(_point)
         svc = WorkspaceService()
-        assert _run(svc.resolve_merged_worktree_target(str(wt))) is None
+        assert _run(svc.resolve_merged_worktree_target(str(wt), hint_pipeline_id="p1")) is None
         _reset_state_reader()
 
     def test_path_outside_all_worktrees_returns_none(self, tmp_path: Path) -> None:
-        """路径不在任何已登记 worktree 之内 → None（含子串撞车场景：__wt_ 出现在
-        文件名但路径前缀不匹配）。"""
+        """路径不在 hint 行副本内 → 行可判定 → 确定性 None（子串撞车不误映射）。"""
         project = tmp_path / "proj"
         wt = tmp_path / "proj__wt_deadbeef"
-        rows = [
-            {
-                "pipeline_id": "p1",
-                "ws_meta": {
-                    "mode": "worktree",
-                    "path": str(wt),
-                    "project_root": str(project),
-                },
-            }
-        ]
-        _MODS["workspace_service"].set_state_reader(lambda: rows)
+
+        async def _point(pid: str, keys: list[str]) -> list[dict]:
+            return [
+                {
+                    "pipeline_id": "p1",
+                    "ws_meta": {
+                        "mode": "worktree",
+                        "path": str(wt),
+                        "project_root": str(project),
+                    },
+                }
+            ]
+
+        _MODS["workspace_service"].set_state_point_reader(_point)
         svc = WorkspaceService()
         stranger = tmp_path / "other__wt_x" / "f.txt"
-        assert _run(svc.resolve_merged_worktree_target(str(stranger))) is None
+        assert (
+            _run(svc.resolve_merged_worktree_target(str(stranger), hint_pipeline_id="p1"))
+            is None
+        )
         _reset_state_reader()
 
     @pytest.mark.parametrize(
-        ("meta", "case"),
+        "meta",
         [
-            ({"mode": "plain", "path": "D:/ws/plain"}, "plain 模式非副本坐标"),
-            ({"mode": "worktree", "path": "D:/ws/x__wt_1"}, "worktree 缺 project_root"),
+            {"mode": "plain", "path": "D:/ws/plain"},
+            {"mode": "worktree", "path": "D:/ws/x__wt_1"},
         ],
+        ids=["plain 模式非副本坐标", "worktree 缺 project_root"],
     )
-    def test_non_redirectable_meta_skipped(self, tmp_path: Path, meta: dict, case: str) -> None:
-        """plain 元数据 / 缺 project_root 的 worktree 行 → 跳过，不产出悬空映射。"""
+    def test_non_redirectable_meta_raises(self, tmp_path: Path, meta: dict) -> None:
+        """plain 元数据 / 缺 project_root 的 worktree 行 → 不可判定，显式失败。"""
         rows = [{"pipeline_id": "p1", "task.ws_meta": meta}]
-        _MODS["workspace_service"].set_state_reader(lambda: rows)
+
+        async def _point(pid: str, keys: list[str]) -> list[dict]:
+            return rows
+
+        _MODS["workspace_service"].set_state_point_reader(_point)
         svc = WorkspaceService()
-        assert _run(svc.resolve_merged_worktree_target(str(tmp_path / "f.txt"))) is None, case
+        with pytest.raises(WorktreeRelocateHintMissingError, match="p1"):
+            _run(
+                svc.resolve_merged_worktree_target(
+                    str(tmp_path / "proj__wt_meta" / "f.txt"), hint_pipeline_id="p1"
+                )
+            )
         _reset_state_reader()
 
     def test_path_without_wt_marker_short_circuits(self, tmp_path: Path) -> None:
@@ -768,20 +798,23 @@ class TestResolveMergedWorktreeTarget:
         assert _run(svc.resolve_merged_worktree_target("rel/a__wt_b/f.txt")) is None
         _reset_state_reader()
 
-    def test_reader_not_injected_returns_none(self, tmp_path: Path) -> None:
+    def test_point_reader_not_injected_raises(self, tmp_path: Path) -> None:
+        """点查读面未注入 → 显式失败（不落全量兜底，2026-12-01 删兜底契约）。"""
         _reset_state_reader()
         svc = WorkspaceService()
-        assert (
-            _run(svc.resolve_merged_worktree_target(str(tmp_path / "a__wt_b" / "f.txt")))
-            is None
-        )
+        with pytest.raises(WorktreeRelocateHintMissingError):
+            _run(
+                svc.resolve_merged_worktree_target(
+                    str(tmp_path / "a__wt_b" / "f.txt"), hint_pipeline_id="p1"
+                )
+            )
 
-    def test_async_reader_supported(self, tmp_path: Path) -> None:
-        """注入约定 sync/async 均可（与 resolve_workspace_from_state 同口径）。"""
+    def test_async_point_reader_supported(self, tmp_path: Path) -> None:
+        """点查读面 async 形态可用（与 resolve_workspace_from_state 同口径）。"""
         project = tmp_path / "proj"
         wt = tmp_path / "proj__wt_async01"
 
-        async def _read() -> list[dict]:
+        async def _read(pid: str, keys: list[str]) -> list[dict]:
             return [
                 {
                     "pipeline_id": "p1",
@@ -793,11 +826,11 @@ class TestResolveMergedWorktreeTarget:
                 }
             ]
 
-        _MODS["workspace_service"].set_state_reader(_read)
+        _MODS["workspace_service"].set_state_point_reader(_read)
         svc = WorkspaceService()
-        assert _run(svc.resolve_merged_worktree_target(str(wt / "b.txt"))) == str(
-            project / "b.txt"
-        )
+        assert _run(
+            svc.resolve_merged_worktree_target(str(wt / "b.txt"), hint_pipeline_id="p1")
+        ) == str(project / "b.txt")
         _reset_state_reader()
 
 

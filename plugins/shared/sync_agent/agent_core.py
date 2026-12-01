@@ -343,7 +343,9 @@ class SyncAgentEngine:
         self._state.save_cursor(cursor)
         self.status.cursor = cursor
         self.status.bootstrap_done = True
-        self._baseline = self._watcher.snapshot()
+        # 基线快照出事件循环（config 捕获臂同刀）：bootstrap 首拍跑在
+        # 合宿宿主事件循环上，同步 glob+sha256 阻塞同族。
+        self._baseline = await asyncio.to_thread(self._watcher.snapshot)
         logger.info(
             "[sync_agent] 入网自举完成: device=%s baseline_applied=%s cursor=%s",
             self._config.device_id, applied, cursor,
@@ -359,7 +361,12 @@ class SyncAgentEngine:
                 self.status.last_error = f"bootstrap: {type(exc).__name__}: {exc}"
                 logger.warning("[sync_agent] 入网自举未完成（relay 未就绪？），下拍重试: %s", exc)
                 return
-        self.capture_local_changes()
+        # config 捕获臂出事件循环（与下方 file 臂同刀口径）：snapshot 是
+        # config 树 glob + sha256 同步文件 IO，单拍跑在合宿宿主事件循环上，
+        # 同步阻塞超 watchdog 阈值即整组退出（1.4s 工具调用地板从犯三，
+        # py-spy 实证 ~32/857 样本，2026-12-01 定案）。状态面线程安全：
+        # AgentStateStore check_same_thread=False + sqlite serialized。
+        await asyncio.to_thread(self.capture_local_changes)
         # 属主臂 git 子进程（add/status/commit，单条 timeout 120s）出事件循环：
         # 单拍跑在合宿宿主事件循环上，同步阻塞超 watchdog 阈值即整组退出。
         await asyncio.to_thread(self.capture_file_scopes)
@@ -574,6 +581,9 @@ class SyncAgentEngine:
                 )
                 task_drift = True
         # 消息 diff：新指纹一对象一事件（压缩/重生成 = 新指纹新对象）。
+        # 投喂面 = manifest messages_tail:64 尾部切片（1.10.1）：新增消息恒在
+        # 尾部（LLM 轮 2 条/轮），窗口覆盖增量；seen 指纹集持久防重发；count
+        # 为尾长（观测面语义，热缓存触发靠 last_fp 每新轮必变）。
         messages = state.get("messages")
         if isinstance(messages, list):
             count = len(messages)

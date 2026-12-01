@@ -305,6 +305,7 @@ class KernelBridge:
             body = self._client._authed_json(
                 "GET",
                 f"{self._client.base_url}/ext/task_service/tasks/{task_id}",
+                timeout=60,
             )
         except KernelClientError:
             return "", {}
@@ -400,6 +401,22 @@ class KernelBridge:
             )
         except KernelClientError as exc:
             print(f"[harbor_agentos] unbind 失败（忽略）: {exc}")
+
+    def cancel_task(self, task_id: str) -> dict[str, Any]:
+        """取消内核任务（POST /ext/task_service/tasks/{id}/cancel，R22 补）。
+
+        轮询预算耗尽/调用方放弃时止血：内核侧任务管道随即停跑，不再烧 LLM
+        token（R22 实证：harbor 判超时收尾后孤儿任务继续 running 数小时）。
+        调用方（_run_task_via_task_interface）对失败留痕不阻断。
+        """
+        self._ensure_login()
+        body = self._client._authed_json(
+            "POST",
+            f"{self._client.base_url}/ext/task_service/tasks/{task_id}/cancel",
+            {},
+            timeout=30,
+        )
+        return body if isinstance(body, dict) else {"raw": body}
 
     # ── 派发与轮询 ──────────────────────────────────────────────
 
@@ -499,6 +516,21 @@ class KernelBridge:
         # 任务即管道（GAP-1 统一）：引擎生成 pipeline_id = task.id
         outcome.pipeline_id = task_id
         status, body = await self.poll_task_status(task_id, timeout_s=poll_timeout_s)
+        if status not in TASK_TERMINAL_STATUSES:
+            # 轮询预算耗尽仍未终局：取消内核任务再返回快照（R22 实证缺口——
+            # harbor 判超时后孤儿任务继续烧 LLM token 数小时）。取消失败只
+            # 留痕不阻断（快照如实返回，调用方按未收敛判失败）。
+            try:
+                self.cancel_task(task_id)
+                logger.info(
+                    "[KernelBridge] 轮询预算耗尽，孤儿任务已取消 | task=%s | last_status=%s",
+                    task_id,
+                    status or "<unread>",
+                )
+            except KernelClientError as exc:
+                logger.warning(
+                    "[KernelBridge] 孤儿任务取消失败（快照照常返回）: %s", exc
+                )
         outcome.task_status = status
         result = body.get("result")
         outcome.task_result = result if isinstance(result, dict) else None

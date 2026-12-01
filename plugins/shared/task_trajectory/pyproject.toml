@@ -1,0 +1,13 @@
+[project]
+name = "agentos-plugin-task-trajectory"
+version = "1.0.0"
+description = "Lingxi AgentOS 0.2 plugin — 任务轨迹时间线读面（范围、区间分类、轮次、汇总；经 db-read 只读）"
+requires-python = ">=3.11"
+dependencies = [
+    "agentos-plugin-sdk>=0.2.0",
+]
+
+# 本地 SDK 源映射（uv lock 解析必需——agentos-plugin-sdk 不在任何 registry）：
+# editable 链接 plugins/sdk/src 源码目录（monitoring 同款）。
+[tool.uv.sources]
+agentos-plugin-sdk = { path = "../../sdk", editable = true }

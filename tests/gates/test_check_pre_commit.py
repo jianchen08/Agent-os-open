@@ -84,6 +84,7 @@ class TestClassifyLanes:
             "scripts-lint",
             "config-static",
             "frontend-lint",
+            "frontend-lint-type",
         )
 
     def test_unmatched_paths_empty(self):

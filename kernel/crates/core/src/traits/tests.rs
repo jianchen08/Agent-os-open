@@ -172,6 +172,60 @@ fn state_declaration_reads_serde_roundtrip() {
     assert!(!s3.contains("reads"), "空 reads 不应序列化输出: {s3}");
 }
 
+/// state.reads 第四形态（`<前缀>.*` 通配）与既有三形态并存：原样收录、
+/// roundtrip 幂等。
+#[test]
+fn state_declaration_reads_wildcard_serde_roundtrip() {
+    let mut json = base_manifest_json();
+    json["state"] = serde_json::json!({
+        "reads": ["prompt.dynamic_vars", "approval.tickets.*", "messages_tail:20"]
+    });
+    let m: PluginManifest =
+        serde_json::from_value(json).expect("含通配 reads 的 manifest 应可解析");
+    assert_eq!(
+        m.state.as_ref().expect("state 段应存在").reads,
+        vec![
+            "prompt.dynamic_vars".to_string(),
+            "approval.tickets.*".to_string(),
+            "messages_tail:20".to_string()
+        ],
+        "通配条目与三形态并存，原样收录"
+    );
+    let s = serde_json::to_string(&m).unwrap();
+    let m2: PluginManifest = serde_json::from_str(&s).expect("序列化产物应可重新解析");
+    assert_eq!(
+        serde_json::to_string(&m2).unwrap(),
+        s,
+        "roundtrip 逐字节一致"
+    );
+}
+
+/// 通配合法形态的单一真源（invoker 切片展开与 loader 装载校验共用）：
+/// 合法通配给出前缀头；非通配条目与畸形通配一律 `None`。
+#[test]
+fn state_reads_wildcard_head_accepts_only_literal_namespace_prefix() {
+    for (entry, head) in [
+        ("approval.tickets.*", "approval.tickets"),
+        ("task.owned.*", "task.owned"),
+        ("lineage.*", "lineage"),
+        ("a-b_c.d1.*", "a-b_c.d1"),
+    ] {
+        assert_eq!(
+            state_reads_wildcard_head(entry),
+            Some(head),
+            "合法通配 {entry}"
+        );
+    }
+    // 非通配条目（由调用方按精确键解析）
+    for entry in ["task.status", "messages", "messages_tail:50", "*"] {
+        assert_eq!(state_reads_wildcard_head(entry), None, "{entry} 不是通配");
+    }
+    // 畸形通配：空前缀 / 空段 / 首点 / 通配不在尾部 / 段内含星 / 非字面量字符
+    for entry in [".*", "a..*", ".a.*", "a.*.b", "a*b.*", "a .b.*", "中文.*"] {
+        assert_eq!(state_reads_wildcard_head(entry), None, "畸形通配 {entry:?}");
+    }
+}
+
 /// state.writes 持久写面声明契约（ADR 2026-10-02）：精确键与 `前缀.*`
 /// 通配原样收录；roundtrip 幂等；空 writes 不序列化输出、旧 state 段
 /// （无 writes）解析为空（向后兼容）。
@@ -420,6 +474,16 @@ async fn storage_default_methods_contract() {
         .await
         .is_ok());
     assert!(s.load_latest_checkpoint("p", "t").await.unwrap().is_none());
+    assert!(s
+        .load_pipeline_state_keys("p", "t", &["k".to_string()])
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(s
+        .load_latest_checkpoint_keys("p", "t", &["k".to_string()])
+        .await
+        .unwrap()
+        .is_none());
     assert!(s.list_state_pipeline_ids("t").await.unwrap().is_empty());
     assert!(s.load_message_history("p", "t").await.unwrap().is_empty());
     // pending 队列族默认：no-op / None / 空 / false / 0
@@ -452,6 +516,212 @@ async fn storage_remaining_default_methods_contract() {
         .await
         .unwrap()
         .is_empty());
+}
+
+/// 带预置数据的最小存储桩：仅覆盖全量读面，用于锁定 trait 默认键裁剪逻辑。
+struct SeededStore {
+    state: std::collections::HashMap<String, serde_json::Value>,
+    checkpoint: Option<(i64, serde_json::Value)>,
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for SeededStore {
+    async fn get_run(&self, _run_id: &str) -> Result<RunRecord, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn get_messages_by_pipeline(
+        &self,
+        _pipeline_id: &str,
+        _opts: MessageQueryOpts,
+    ) -> Result<Vec<MessageRecord>, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn get_blob(&self, _blob_id: &str) -> Result<Vec<u8>, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn append_trace(&self, _entry: TraceEntry) -> Result<(), StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn store_blob(&self, _data: &[u8], _mime_type: &str) -> Result<String, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn load_pipeline_state(
+        &self,
+        _pipeline_id: &str,
+        _tenant_id: &str,
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, StorageError> {
+        Ok(self.state.clone())
+    }
+    async fn load_latest_checkpoint(
+        &self,
+        _pipeline_id: &str,
+        _tenant_id: &str,
+    ) -> Result<Option<(i64, serde_json::Value)>, StorageError> {
+        Ok(self.checkpoint.clone())
+    }
+    async fn create_session(&self, _session: &SessionRecord) -> Result<(), StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn get_session(&self, _thread_id: &str) -> Result<Option<SessionRecord>, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn list_sessions(
+        &self,
+        _filter: SessionListFilter,
+    ) -> Result<Vec<SessionRecord>, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn update_session(&self, _session: &SessionRecord) -> Result<(), StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn delete_session(&self, _thread_id: &str) -> Result<Vec<String>, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn link_pipeline_session(
+        &self,
+        _pipeline_id: &str,
+        _thread_id: &str,
+        _tenant_id: &str,
+    ) -> Result<(), StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn list_pipeline_ids_by_thread(
+        &self,
+        _thread_id: &str,
+        _tenant_id: &str,
+    ) -> Result<Vec<String>, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn get_step_traces_by_thread(
+        &self,
+        _thread_id: &str,
+        _tenant_id: &str,
+    ) -> Result<Vec<TraceEntry>, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn create_user(&self, _user: &UserRecord) -> Result<(), StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn get_user_by_id(&self, _user_id: &str) -> Result<Option<UserRecord>, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn get_user_by_username(
+        &self,
+        _username: &str,
+    ) -> Result<Option<UserRecord>, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn list_users(&self) -> Result<Vec<UserRecord>, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn update_last_login(&self, _user_id: &str) -> Result<(), StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn update_user_password(
+        &self,
+        _user_id: &str,
+        _password_hash: &str,
+        _must_change_password: bool,
+    ) -> Result<bool, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+    async fn delete_user(&self, _user_id: &str) -> Result<bool, StorageError> {
+        unreachable!("默认键裁剪测试不调用")
+    }
+}
+
+#[tokio::test]
+async fn storage_default_key_pruning_contract() {
+    let entries = [
+        ("run_status", serde_json::json!("running")),
+        ("task.owned.a", serde_json::json!("hit")),
+        ("task.ownership", serde_json::json!("wrong-boundary")),
+        ("task.owned", serde_json::json!("bare-stem")),
+        ("TASK.owned.a", serde_json::json!("wrong-case")),
+        ("secret_blob", serde_json::json!("huge")),
+    ];
+    let state: std::collections::HashMap<String, serde_json::Value> = entries
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    let ckpt_map: serde_json::Map<String, serde_json::Value> = entries
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), v.clone()))
+        .collect();
+    let store = SeededStore {
+        state,
+        checkpoint: Some((4, serde_json::Value::Object(ckpt_map))),
+    };
+
+    let req = vec![
+        "run_status".to_string(),
+        "task.owned.".to_string(),
+        "missing".to_string(),
+    ];
+
+    // 1) load_pipeline_state_keys 默认实现：精确 + 尾点前缀边界 + 大小写敏感
+    let got_state = store
+        .load_pipeline_state_keys("p", "t", &req)
+        .await
+        .unwrap();
+    assert_eq!(got_state.len(), 2);
+    assert_eq!(
+        got_state.get("run_status"),
+        Some(&serde_json::json!("running"))
+    );
+    assert_eq!(
+        got_state.get("task.owned.a"),
+        Some(&serde_json::json!("hit"))
+    );
+    assert!(!got_state.contains_key("task.ownership"));
+    assert!(!got_state.contains_key("task.owned"));
+    assert!(!got_state.contains_key("TASK.owned.a"));
+    assert!(!got_state.contains_key("secret_blob"));
+
+    // 2) load_latest_checkpoint_keys 默认实现：与 state 键裁剪同语义
+    let (step, got_ckpt) = store
+        .load_latest_checkpoint_keys("p", "t", &req)
+        .await
+        .unwrap()
+        .expect("checkpoint 存在应返回");
+    assert_eq!(step, 4);
+    let obj = got_ckpt.as_object().unwrap();
+    assert_eq!(obj.len(), 2);
+    assert_eq!(obj.get("run_status"), Some(&serde_json::json!("running")));
+    assert_eq!(obj.get("task.owned.a"), Some(&serde_json::json!("hit")));
+    assert!(!obj.contains_key("task.ownership"));
+    assert!(!obj.contains_key("task.owned"));
+    assert!(!obj.contains_key("TASK.owned.a"));
+    assert!(!obj.contains_key("secret_blob"));
+
+    // 3) 裸 "." 在两处默认实现均被忽略（不得匹配全量）
+    let bare_dot = vec![".".to_string()];
+    assert!(store
+        .load_pipeline_state_keys("p", "t", &bare_dot)
+        .await
+        .unwrap()
+        .is_empty());
+    let (step_dot, ckpt_dot) = store
+        .load_latest_checkpoint_keys("p", "t", &bare_dot)
+        .await
+        .unwrap()
+        .expect("checkpoint 行在场仍返回空对象");
+    assert_eq!(step_dot, 4);
+    assert!(ckpt_dot.as_object().unwrap().is_empty());
+
+    // 4) 空键集：state 返回空，checkpoint 返回 Some((step, {}))
+    assert!(store
+        .load_pipeline_state_keys("p", "t", &[])
+        .await
+        .unwrap()
+        .is_empty());
+    let (step_empty, ckpt_empty) = store
+        .load_latest_checkpoint_keys("p", "t", &[])
+        .await
+        .unwrap()
+        .expect("空键集仍保留 checkpoint 在场语义");
+    assert_eq!(step_empty, 4);
+    assert!(ckpt_empty.as_object().unwrap().is_empty());
 }
 
 // ── serde 往返 / 声明面 / 默认值契约 ─────────────────────────────

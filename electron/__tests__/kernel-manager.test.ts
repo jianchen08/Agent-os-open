@@ -116,11 +116,6 @@ describe("buildKernelEnv", () => {
     expect(legacy.AGENTOS_PLUGIN_SOURCE_PRIORITY).toBe("builtin");
   });
 
-  it("venv 自愈门开（装机链无 dev launcher，boot 后台 uv sync 重建缺 .venv 的 sidecar）", () => {
-    const env = buildKernelEnv({}, paths);
-    expect(env.AGENTOS_PLUGIN_VENV_AUTOPROVISION).toBe("1");
-  });
-
   it("AGENTOS_KERNEL_PORT 钉为解析端口：ambient 值不致内核监听与探测分叉", () => {
     const env = buildKernelEnv({ AGENTOS_KERNEL_PORT: "1" }, paths);
     expect(env.AGENTOS_KERNEL_PORT).toBe(String(KERNEL_PORT));

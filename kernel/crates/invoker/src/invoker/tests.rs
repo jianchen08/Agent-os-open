@@ -878,7 +878,7 @@ async fn setup_synced_host_with_stale_union_baseline(
         ],
     );
     invoker.snapshot_member_fingerprints(&host_key);
-    // 并集基线停留补齐前（{a,b}），检测时刻拨回 2s 前过 TTL 门
+    // 并集基线停留补齐前（{a,b}），检测时刻拨回至 TTL 窗外过 TTL 门
     let stale_union = {
         let fps: std::collections::BTreeMap<String, u64> = ["mem_a", "mem_b"]
             .iter()
@@ -888,7 +888,10 @@ async fn setup_synced_host_with_stale_union_baseline(
     };
     invoker.fingerprints.write().insert(
         host_key.clone(),
-        (stale_union, Instant::now() - Duration::from_secs(2)),
+        (
+            stale_union,
+            Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
+        ),
     );
     (invoker, host_key, live_arc)
 }

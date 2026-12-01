@@ -341,10 +341,7 @@ describe('PipelineManagerWidget 树视图', () => {
     pmSeed.sessions.push({ id: 'th-1', title: '主会话', pipelineIds: ['pipe-running'] })
     renderPmAllStatuses(<PipelineManagerWidget />)
 
-    // 主管道条目行（任务一对一绑定 → 行名 = 任务名）展开子级
-    fireEvent.click(
-      (await screen.findAllByText('运行任务'))[0].closest('div')?.querySelector('button') as HTMLElement,
-    )
+    // 主管道子树含运行中成员 → 契约 17 自动展开（2026-11-22），子级免点击可见
     const childRow = rowContainer('完成管道')
     expect(childRow.getAttribute('style') ?? '').toMatch(/padding-left:\s*2[48]px/)
   })
@@ -502,6 +499,38 @@ describe('PipelineManagerWidget 行内操作', () => {
     )
     // 导航成功 → 不回退切换会话
     expect(pmSeed.setActiveSession).not.toHaveBeenCalled()
+  })
+
+  it('发消息点击即预热 runs 缓存（接线锁定）：无行条目点击后缓存出现该管道行', async () => {
+    seedStandard()
+    pmSeed.readSessions.mockReturnValue([{ id: 'th-1', title: '会话A' }])
+    // pipe-susp：任务在列表（t-susp）但 runs 缓存无行——面板三源合并的展示态
+    // 在会话内首屏 runs 单源里缺失的正是这个窗口；点击「发消息」须把列表投影
+    // 预热进缓存（走真实点击路径锁接线，不退回内联副本）
+    renderPmAllStatuses(<PipelineManagerWidget />)
+
+    fireEvent.click(rowOpenChatButton('挂起任务'))
+
+    await waitFor(() =>
+      expect(pmSeed.runs['pipe-susp']).toMatchObject({
+        pipeline_id: 'pipe-susp',
+        status: 'suspended',
+        title: '挂起任务',
+      }),
+    )
+  })
+
+  it('发消息预热不覆盖已有 runs 行（WS/轮询服务端真值优先）', async () => {
+    seedStandard()
+    pmSeed.readSessions.mockReturnValue([{ id: 'th-1', title: '会话A' }])
+    renderPmAllStatuses(<PipelineManagerWidget />)
+    const before = { ...pmSeed.runs.r1 }
+
+    fireEvent.click(rowOpenChatButton('运行任务'))
+
+    await waitFor(() => expect(pmSeed.navigateToPipeline).toHaveBeenCalled())
+    // 行已有真值 title：预热不触发缓存写，字段逐字不动（属性级断言）
+    expect(pmSeed.runs.r1).toEqual(before)
   })
 
   it('导航返回 false → 回退切换归属会话；回退失败 → 用户可见通知', async () => {

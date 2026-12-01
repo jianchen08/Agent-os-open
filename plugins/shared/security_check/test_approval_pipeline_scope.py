@@ -53,7 +53,7 @@ class FakeCap:
         self._last_options: list[dict[str, Any]] = []
 
     async def call(self, method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
-        if method == "create_choice":
+        if method == "create":
             self.cards.append(params)
             self._last_options = list(params.get("options") or [])
             return {"request_id": f"req-{len(self.cards)}"}

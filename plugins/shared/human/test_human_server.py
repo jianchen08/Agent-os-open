@@ -137,7 +137,7 @@ async def test_notify_request_payload_from_real_record(server: Any) -> None:
     await server._on_load({})
     svc = server._service
     assert svc is not None
-    rid = await svc.create_choice_request(
+    rid = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", description="desc",
         options=[{"id": "1", "label": "批准"}],
         timeout_seconds=30, priority=server.Priority.HIGH, agent_level="L2", pipeline_id="pipe-1",
@@ -370,9 +370,16 @@ class _SpyService:
         self.calls.append(("notification", kwargs))
         return "rid-n"
 
-    async def create_conversation_request(self, **kwargs: Any) -> str:
-        self.calls.append(("conversation", kwargs))
+    async def create_interaction_request(self, **kwargs: Any) -> str:
+        self.calls.append(("interaction", kwargs))
         return "rid-v"
+
+    async def get_request(self, rid: str) -> dict[str, Any]:
+        # 行为面读回点：统一入口后 _do_conversation 经 get_request 消费服务层
+        # 数据面 blocking 结论——桩按本桩记录的 category 派生（与真实派生
+        # 规则一致：permission 阻塞、其余非阻塞 submitted）。
+        kwargs = self.calls[-1][1] if self.calls else {}
+        return {"message_data": {"blocking": kwargs.get("category") == "permission"}}
 
     async def wait_for_choice(self, rid: str, timeout: float | None = None) -> dict[str, Any]:
         if self.wait_error is not None:
@@ -420,12 +427,13 @@ async def test_human_interaction_interactive_result_fields(server: Any, spy: _Sp
     }
     result = await server.human_interaction(
         mode="choice", title="审批", options=["批准", "拒绝"], timeout_seconds=30, pipeline_id="p1",
+        category="permission",
     )
     assert result == {
         "status": "completed", "response_type": "approved", "selected_option": "批准",
         "answers": ["a"], "feedback": "同意",
     }
-    assert spy.calls[0][0] == "conversation"
+    assert spy.calls[0][0] == "interaction"
     conv_kwargs = spy.calls[0][1]
     assert conv_kwargs["options"] == [{"id": "0", "label": "批准"}, {"id": "1", "label": "拒绝"}]
     assert conv_kwargs["timeout_seconds"] == 30
@@ -436,7 +444,9 @@ async def test_human_interaction_interactive_result_fields(server: Any, spy: _Sp
 async def test_human_interaction_interactive_minimal_response(server: Any, spy: _SpyService) -> None:
     """交互卡：最小响应（仅 response_type）→ 结果不含可选字段。"""
     spy.wait_result = {"response_type": "answered"}
-    result = await server.human_interaction(title="确认", options=["确认"], pipeline_id="p1")
+    result = await server.human_interaction(
+        title="确认", options=["确认"], pipeline_id="p1", category="permission",
+    )
     assert result == {"status": "completed", "response_type": "answered"}
 
 
@@ -448,13 +458,15 @@ async def test_human_interaction_navigate_returns_user_arrived(server: Any, spy:
     插件据它写 suspended=true——工具迭代 post 后当轮直接挂起零空转 LLM 轮，
     与 task_evaluate 投影键收束同机制。"""
     spy.wait_result = {"response_type": "approved"}
-    result = await server.human_interaction(title="确认", options=["确认"], pipeline_id="p1")
+    result = await server.human_interaction(
+        title="确认", options=["确认"], pipeline_id="p1", category="permission",
+    )
     assert result == {
         "status": "user_arrived",
         "conversation_mode": True,
         "message": "用户已回到对话界面，当前执行已自动挂起，等待新消息。",
     }
-    assert spy.calls[0][0] == "conversation"
+    assert spy.calls[0][0] == "interaction"
 
 
 async def test_legacy_mode_params_ignored_dual_state(server: Any, spy: _SpyService) -> None:
@@ -474,10 +486,11 @@ async def test_legacy_mode_params_ignored_dual_state(server: Any, spy: _SpyServi
     spy.wait_result = {"response_type": "approved"}
     result2 = await server.human_interaction(
         mode="notification", title="审批", options=["批准", "拒绝"], pipeline_id="p1",
+        category="permission",
     )
     # 纯 approved（无 selected_option）= 进入对话跳转 → user_arrived
     assert result2["status"] == "user_arrived"
-    assert spy.calls[0][0] == "conversation"
+    assert spy.calls[0][0] == "interaction"
 
 
 async def test_message_title_alias_only(server: Any, spy: _SpyService) -> None:
@@ -495,26 +508,34 @@ async def test_message_title_alias_only(server: Any, spy: _SpyService) -> None:
 async def test_human_interaction_exception_mapping(server: Any, spy: _SpyService) -> None:
     """异常映射：超时/取消/拒绝/未知异常 → 结构化错误返回。"""
     spy.wait_error = server.InteractionTimeoutError("rid", 30)
-    assert await server.human_interaction(title="T", options=["确认"], pipeline_id="p1") == {
+    assert await server.human_interaction(
+        title="T", options=["确认"], pipeline_id="p1", category="permission",
+    ) == {
         "success": False,
         "error": "人类交互超时（30秒）",
         "error_code": "INTERACTION_TIMEOUT",
     }
 
     spy.wait_error = server.InteractionCancelledError("rid", "用户取消")
-    assert await server.human_interaction(title="T", options=["确认"], pipeline_id="p1") == {
+    assert await server.human_interaction(
+        title="T", options=["确认"], pipeline_id="p1", category="permission",
+    ) == {
         "success": False,
         "error": "交互已取消: 用户取消",
         "error_code": "INTERACTION_CANCELLED",
     }
 
     spy.wait_error = server.InteractionDeniedError("rid", "理由不充分")
-    assert await server.human_interaction(title="T", options=["确认"], pipeline_id="p1") == {
+    assert await server.human_interaction(
+        title="T", options=["确认"], pipeline_id="p1", category="permission",
+    ) == {
         "status": "denied", "selected_option": "用户拒绝", "reason": "理由不充分",
     }
 
     spy.wait_error = RuntimeError("boom")
-    result = await server.human_interaction(title="T", options=["确认"], pipeline_id="p1")
+    result = await server.human_interaction(
+        title="T", options=["确认"], pipeline_id="p1", category="permission",
+    )
     assert result["error"] == "人类交互执行失败: boom"
 
 
@@ -586,13 +607,13 @@ async def test_interaction_send_notification_tool(server: Any, real_service: Any
     assert record["message_data"]["priority"] == "high"
 
 
-async def test_interaction_create_choice_and_respond_roundtrip(server: Any, real_service: Any) -> None:
-    """interaction.create_choice → interaction.respond → interaction.wait_for_choice 全真实往返。
+async def test_interaction_create_and_respond_roundtrip(server: Any, real_service: Any) -> None:
+    """interaction.create → interaction.respond → interaction.wait_for_choice 全真实往返。
 
     ADR 2026-10-01 语义归一：label 提交在 respond 入口归一为规范选项 id 落响应
     记录（无语义声明的卡不造语义，selected_semantics 为空）。
     """
-    created = await server.interaction_create_choice(
+    created = await server.interaction_create(
         "s1", "t1", "tab1", "审批", options=[{"id": "1", "label": "批准"}], timeout_seconds=30,
     )
     assert created["status"] == "pending"
@@ -623,7 +644,7 @@ async def test_interaction_wait_for_choice_timeout_error(server: Any, real_servi
     error 消息携带 ASCII 标记（timeout）+ error_code：调用方（security_check 等）
     按子串分类拒绝原因（BUG-14「审批超时已按拒绝裁决」反馈链路依赖此标记）。
     """
-    created = await server.interaction_create_choice("s1", "t1", "tab1", "审批", timeout_seconds=1)
+    created = await server.interaction_create("s1", "t1", "tab1", "审批", timeout_seconds=1)
     rid = created["request_id"]
     result = await server.interaction_wait_for_choice(rid, timeout=0.1)
     assert result["request_id"] == rid
@@ -639,7 +660,7 @@ async def test_interaction_wait_error_markers_denied_and_cancelled(
     server: Any, real_service: Any
 ) -> None:
     """拒绝/取消终态的 error 同样携带 ASCII 标记（security_check 子串分类依赖）。"""
-    created = await server.interaction_create_choice(
+    created = await server.interaction_create(
         "s1", "t1", "tab1", "审批",
         options=[{"id": "denied", "label": "拒绝执行"}], timeout_seconds=30,
     )
@@ -649,7 +670,7 @@ async def test_interaction_wait_error_markers_denied_and_cancelled(
     assert denied["error_code"] == "INTERACTION_DENIED"
     assert "denied" in denied["error"].lower()
 
-    created2 = await server.interaction_create_choice("s2", "t2", "tab2", "审批", timeout_seconds=30)
+    created2 = await server.interaction_create("s2", "t2", "tab2", "审批", timeout_seconds=30)
     rid2 = created2["request_id"]
     await server.interaction_cancel(rid2, reason="user_abort")
     cancelled = await server.interaction_wait_for_choice(rid2, timeout=5)
@@ -659,7 +680,7 @@ async def test_interaction_wait_error_markers_denied_and_cancelled(
 
 async def test_interaction_cancel_tool(server: Any, real_service: Any) -> None:
     """interaction.cancel：取消成功 / 未知请求 not_found。"""
-    created = await server.interaction_create_choice("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    created = await server.interaction_create("s1", "t1", "tab1", "审批", timeout_seconds=30)
     rid = created["request_id"]
     result = await server.interaction_cancel(rid, reason="user_abort")
     assert result == {"ok": True, "request_id": rid, "status": "cancelled"}
@@ -671,9 +692,9 @@ async def test_interaction_cancel_tool(server: Any, real_service: Any) -> None:
 
 async def test_interaction_get_pending_tool(server: Any, real_service: Any) -> None:
     """interaction.get_pending：真实服务待处理列表 + 计数。"""
-    await server.interaction_create_choice("s1", "t1", "tab1", "A", timeout_seconds=30)
+    await server.interaction_create("s1", "t1", "tab1", "A", timeout_seconds=30)
     await server.interaction_send_notification("s1", "t2", "B")
-    await server.interaction_create_choice("s2", "t3", "tab3", "C", timeout_seconds=30)
+    await server.interaction_create("s2", "t3", "tab3", "C", timeout_seconds=30)
 
     all_pending = await server.interaction_get_pending()
     assert all_pending["count"] == 3
@@ -690,7 +711,7 @@ async def test_interaction_tools_service_not_initialized(server: Any) -> None:
     """interaction.* 工具：service 未初始化 → 明确 error。"""
     assert server._service is None
     assert await server.interaction_send_notification("s", "t", "T") == {"error": "service not initialized"}
-    assert await server.interaction_create_choice("s", "t", "tab", "T") == {"error": "service not initialized"}
+    assert await server.interaction_create("s", "t", "tab", "T") == {"error": "service not initialized"}
     assert await server.interaction_wait_for_choice("r") == {"error": "service not initialized"}
     assert await server.interaction_respond("r", "approved") == {"error": "service not initialized"}
     assert await server.interaction_cancel("r") == {"error": "service not initialized"}
@@ -772,5 +793,8 @@ def test_declaration_dual_state_schema():
     for legacy in ("questions", "initial_message", "suggestions"):
         assert legacy not in props, f"历史参数 {legacy} 应已从 schema 下架"
     assert props["mode"]["enum"] == ["async"], "mode 仅认 async（审批非阻塞 M1）"
-    assert "有 options=阻塞交互卡" in props["options"]["description"]
+    # M2b 起阻塞性按 category 派生（统一交互入口后服务层单点派生）——schema
+    # 文案随契约演进（a70b88ed8 改文案漏改本断言的存量断裂，随统一入口轮修正）
+    assert "有 options=交互卡" in props["options"]["description"]
+    assert "阻塞性按 category 派生" in props["options"]["description"]
     assert "双态" in td.description

@@ -155,3 +155,19 @@ class TestGitPath:
         (working / "late.md").write_text("# 迟到件\n", encoding="utf-8")
         self._git("add", "docs/working/late.md", cwd=tmp_path)
         assert cwf.check(tmp_path) == 1, "暂存区新件（未提交）缺条目即红 = F3① 缺口本体"
+
+
+def test_collect_group_keys_are_posix_separators(tmp_path):
+    """分组键跨平台不变量：Windows 反斜杠不得进入目录标题（2026-11-24 实证）。
+
+    生成器原用 ``str(rel.parent)`` 做分组键，Windows 上产出
+    ``reference_materials\gameplay`` → 渲染为 ``## reference_materials\gameplay/``；
+    Linux CI 重生成变 POSIX 形态，同仓两平台互判过期。分组键统一 ``as_posix()``。
+    """
+    working = _make_tree(tmp_path, _AB)
+
+    grouped = gwi.collect(working)
+
+    assert set(grouped) == {"", "sub", "子目录"}
+    assert all("\\" not in key for key in grouped)
+    assert "## sub/" in gwi.render(grouped, working)

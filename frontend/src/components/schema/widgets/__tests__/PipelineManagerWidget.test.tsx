@@ -287,6 +287,10 @@ const ORPHAN_THREAD_TASKS: Record<string, unknown>[] = [
 vi.mock('@/hooks/queries/usePipelineRunsQuery', () => ({
   usePipelineRunsQuery: pmSeed.usePipelineRunsQuery,
   usePipelineStatesQuery: pmSeed.usePipelineStatesQuery,
+  // 打开对话委托链（openEntryConversation）的非组件读/写面——接线后本文件
+  // 的分流用例走真实模块路径，mock 须供齐两口（pmSeed 容器即断言面）
+  readPipelineRuns: pmSeed.readPipelineRuns,
+  updatePipelineRunsCache: pmSeed.updatePipelineRunsCache,
 }))
 vi.mock('@/hooks/queries/useAllTasksQuery', () => ({
   useAllTasksQuery: pmSeed.useAllTasksQuery,
@@ -499,12 +503,12 @@ describe('PipelineManagerWidget', () => {
     pmSeed.usePipelineRunsQuery.mockReturnValue({ data: SESSION_MAIN_RUNS })
     pmSeed.useAllTasksQuery.mockReturnValue({ data: SESSION_MAIN_TASKS })
     renderPmAllStatuses(<PipelineManagerWidget />)
-    // 树默认收起：点主管道条目行首树 chevron（有子级才渲染）展开子树
+    // 子树含运行中成员（主管道/子任务均 running）→ 契约 17 自动展开（2026-11-22），
+    // 子任务免点击可见；主管道条目行有子级 chevron 在场
     const chevron = (await screen.findAllByText('主会话'))[0]
       .closest('div[data-entry-key]')
       ?.querySelector('button[aria-label="展开或收起子管道"]')
     expect(chevron).toBeDefined()
-    fireEvent.click(chevron!)
     // 主管道条目（kind=session）+ 子任务条目行都渲染（子任务不得整体丢失）
     expect((await screen.findAllByText('子任务A')).length).toBeGreaterThanOrEqual(1)
     // 子任务条目行带缩进（depth>0，挂主管道条目下而非顶层平铺）
@@ -527,12 +531,10 @@ describe('PipelineManagerWidget', () => {
       // 误入「最近完成」）；本种子无其他条目 → 「最近完成」组不渲染
       expect(await screen.findByText(/执行中的管道/)).toBeInTheDocument()
       expect(screen.queryByText(/最近完成/)).toBeNull()
-      // 主管道锚点行可见（行名 = 会话标题），顶层 depth 0 = 8px
+      // 主管道锚点行可见（行名 = 会话标题），顶层 depth 0 = 8px；
+      // 子树含运行中成员 → 契约 17 自动展开，免点击
       const mainRow = (await screen.findAllByText('帮我多次调研'))[0].closest('div[data-entry-key]')
       expect(mainRow?.getAttribute('style')).toMatch(/padding-left:\s*8px/)
-      fireEvent.click(
-        mainRow?.querySelector('button[aria-label="展开或收起子管道"]') as HTMLElement,
-      )
       // 两个兄弟子任务平级挂锚点行下（同为 depth 1 = 24px），不互挂
       const rowA = (await screen.findAllByText('补充调研A'))[0].closest('div[data-entry-key]')
       const rowB = (await screen.findAllByText('补充调研B'))[0].closest('div[data-entry-key]')
@@ -573,11 +575,7 @@ describe('PipelineManagerWidget', () => {
     pmSeed.sessions.push({ id: 'th-1', title: '主会话', pipelineIds: ['mainpipe111'] })
     try {
       renderPmAllStatuses(<PipelineManagerWidget />)
-      // 树默认收起：先展开主管道条目
-      const chevron = (await screen.findAllByText('主会话'))[0]
-        .closest('div[data-entry-key]')
-        ?.querySelector('button[aria-label="展开或收起子管道"]')
-      fireEvent.click(chevron!)
+      // 子树含运行中成员 → 契约 17 自动展开（2026-11-22），免点击
       // 主管道锚点行 depth 0（8px）；直接子管道行 depth>0（挂主管道条目下）
       const mainRow = (await screen.findAllByText('主会话'))[0].closest('div[data-entry-key]')
       expect(mainRow?.getAttribute('style')).toMatch(/padding-left:\s*8px/)
@@ -1444,6 +1442,85 @@ describe('PipelineManagerWidget', () => {
     expect(await screen.findByText(/会话: 会话 abcdef12/)).toBeInTheDocument()
   })
 
+  it('会话主管道行名优先会话标题：管道 title 陈旧（默认 agent 名）也会话标题纠正', async () => {
+    // 实报 2026-11-22：会话管道行显示默认名「灵汐」而非会话标题——管道
+    // state.title 出生写默认名/旧数据陈旧，行名以会话列表真值（标题属会话域，
+    // ADR 2026-10-27 归属判定 pipelineIds[0]=主管道）纠正
+    pmSeed.sessions.push({
+      id: 'th-assist',
+      title: '个人助理模式',
+      pipelineIds: ['main-assist'],
+    })
+    pmSeed.usePipelineRunsQuery.mockReturnValue({
+      data: {
+        mainRun: {
+          pipeline_id: 'main-assist',
+          run_id: 'run-assist',
+          thread_id: 'th-assist',
+          title: '灵汐',
+          status: 'completed',
+          started_at: '2026-11-22T00:00:00Z',
+          ended_at: '2026-11-22T00:01:00Z',
+        },
+      },
+    })
+    pmSeed.useAllTasksQuery.mockReturnValue({ data: [] })
+    try {
+      renderPmAllStatuses(<PipelineManagerWidget />)
+      expect((await screen.findAllByText('个人助理模式')).length).toBeGreaterThanOrEqual(1)
+      expect(screen.queryByText('灵汐')).not.toBeInTheDocument()
+    } finally {
+      pmSeed.sessions.length = 0
+    }
+  })
+
+  it('非主管道条目仍用统一管道标题（会话标题不越权替换子管道行名）', async () => {
+    // 会话标题优先只落在主管道（pipelineIds[0]）；同会话的子管道行照旧用
+    // run.title——防止多行同名的标题覆盖面扩大
+    pmSeed.sessions.push({
+      id: 'th-2',
+      title: '二号会话',
+      pipelineIds: ['main-2'],
+    })
+    pmSeed.usePipelineRunsQuery.mockReturnValue({
+      data: {
+        mainRun: {
+          pipeline_id: 'main-2',
+          run_id: 'run-main-2',
+          thread_id: 'th-2',
+          title: '二号主管道',
+          status: 'completed',
+          started_at: '2026-11-22T00:00:00Z',
+          ended_at: '2026-11-22T00:01:00Z',
+        },
+        subRun: {
+          pipeline_id: 'sub-2',
+          run_id: 'run-sub-2',
+          thread_id: 'th-2',
+          title: '子管道X',
+          status: 'completed',
+          started_at: '2026-11-22T00:02:00Z',
+          ended_at: '2026-11-22T00:03:00Z',
+        },
+      },
+    })
+    pmSeed.useAllTasksQuery.mockReturnValue({ data: [] })
+    try {
+      renderPmAllStatuses(<PipelineManagerWidget />)
+      // 主管道行名 = 会话标题；子管道行名 = 自身管道标题
+      expect((await screen.findAllByText('二号会话')).length).toBeGreaterThanOrEqual(1)
+      // 子管道默认折叠在主管道下（树点击展开）：展开后再断言行名
+      const mainRow = screen.getAllByText('二号会话')[0].closest(
+        'div[data-entry-key]',
+      ) as HTMLElement
+      fireEvent.click(mainRow.querySelector('button[aria-label="展开或收起子管道"]')!)
+      expect((await screen.findAllByText('子管道X')).length).toBeGreaterThanOrEqual(1)
+      expect(screen.queryByText('二号主管道')).not.toBeInTheDocument()
+    } finally {
+      pmSeed.sessions.length = 0
+    }
+  })
+
   it('平铺筛选标签：状态可叠加取并集 + 点击取消（类型维已退役）', async () => {
     renderPmAllStatuses(<PipelineManagerWidget />)
     await screen.findAllByText('评估中任务')
@@ -1519,6 +1596,86 @@ describe('PipelineManagerWidget', () => {
         useSessionStore.setState({ activeSessionId: 'th-2' })
       })
       expect(await screen.findByText(/会话: 二号会话/)).toBeInTheDocument()
+    } finally {
+      pmSeed.sessions.length = 0
+    }
+  })
+
+  it('运行子树默认展开：会话旗下运行中的子管道无需点开即可见（实报 2026-11-22）', async () => {
+    // 复现实报场景：会话旗下大量管道（含运行中）嵌套在主管道行下，树默认
+    // 收起 → 用户只见主管道一行。契约：子树含运行中成员的节点自动展开
+    pmSeed.sessions.push({ id: 'th-tree', title: '树会话' })
+    pmSeed.usePipelineRunsQuery.mockReturnValue({
+      data: {
+        mainRun: {
+          pipeline_id: 'tree-main',
+          run_id: 'run-tree-main',
+          thread_id: 'th-tree',
+          title: '树主管道',
+          status: 'completed',
+          started_at: '2026-11-22T00:00:00Z',
+        },
+        runChild: {
+          pipeline_id: 'tree-run-child',
+          run_id: 'run-tree-run',
+          thread_id: 'th-tree',
+          title: '运行中子任务',
+          status: 'running',
+          started_at: '2026-11-22T00:01:00Z',
+        },
+        doneChild: {
+          pipeline_id: 'tree-done-child',
+          run_id: 'run-tree-done',
+          thread_id: 'th-tree',
+          title: '完成子任务',
+          status: 'completed',
+          started_at: '2026-11-22T00:02:00Z',
+        },
+      },
+    })
+    pmSeed.useAllTasksQuery.mockReturnValue({ data: [] })
+    try {
+      renderPmAllStatuses(<PipelineManagerWidget />)
+      // 主管道行在场（会话锚点），运行中的子管道**无需点开**即已可见
+      expect((await screen.findAllByText('树主管道')).length).toBeGreaterThanOrEqual(1)
+      expect(await screen.findByText('运行中子任务')).toBeInTheDocument()
+      // 同层的完成子任务一并可见（同一父级展开即整层可见）
+      expect(screen.getByText('完成子任务')).toBeInTheDocument()
+    } finally {
+      pmSeed.sessions.length = 0
+    }
+  })
+
+  it('纯完成子树保持默认折叠：完成堆不自动撑开面板', async () => {
+    // pipelineIds 建立锚点嵌套（无 pipelineIds 无锚点，子级落根平铺自然可见）
+    pmSeed.sessions.push({ id: 'th-done', title: '完成会话', pipelineIds: ['done-main'] })
+    pmSeed.usePipelineRunsQuery.mockReturnValue({
+      data: {
+        mainRun: {
+          pipeline_id: 'done-main',
+          run_id: 'run-done-main',
+          thread_id: 'th-done',
+          title: '完成主管道',
+          status: 'completed',
+          started_at: '2026-11-22T00:00:00Z',
+        },
+        doneChild: {
+          pipeline_id: 'done-child',
+          run_id: 'run-done-child',
+          thread_id: 'th-done',
+          title: '深层完成任务',
+          status: 'completed',
+          started_at: '2026-11-22T00:01:00Z',
+        },
+      },
+    })
+    pmSeed.useAllTasksQuery.mockReturnValue({ data: [] })
+    try {
+      renderPmAllStatuses(<PipelineManagerWidget />)
+      // 主管道行名 = 会话标题（契约 16 标题优先）
+      expect((await screen.findAllByText('完成会话')).length).toBeGreaterThanOrEqual(1)
+      // 无运行成员 → 不自动展开：子级行不可见（点开才见）
+      expect(screen.queryByText('深层完成任务')).not.toBeInTheDocument()
     } finally {
       pmSeed.sessions.length = 0
     }

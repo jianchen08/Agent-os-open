@@ -142,7 +142,7 @@ class FakeHiCap:
         self._last_options: list[dict[str, Any]] = []
 
     async def call(self, method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
-        if method == "create_choice":
+        if method == "create":
             self.cards.append(params)
             self._last_options = list(params.get("options") or [])
             return {"request_id": f"req-{len(self.cards)}"}
@@ -691,6 +691,59 @@ async def test_bypass_mode_financial_class_still_per_call_approval() -> None:
     ]))
     assert len(hi.cards) == 1, "旁路档不免 financial 类逐次人审"
     assert _blocked(result) is False
+
+
+@pytest.mark.asyncio
+async def test_bypass_high_risk_effects_config_override_shrinks_gate() -> None:
+    """⑦e 策略面配置化：settings.bypass_high_risk_effects 覆盖高风险类清单。
+
+    显式移除 device_control（只留 financial）→ device_control 类旁路档静默
+    放行——策略真相在配置，代码只承载机制与内置默认。
+    """
+    hi, _policy, _ledger_cap, _ledger = _wire([])
+    plugin = _mod.SecurityCheckPlugin(config={
+        "enabled": True, "rules": _rules(), "mode": "bypass",
+        "settings": {"bypass_high_risk_effects": ["financial"]},
+    })
+
+    result = await plugin.execute(_ctx(calls=[
+        {"name": "phone_control", "args": {"action": "click", "x": 10, "y": 20}},
+    ]))
+    assert hi.cards == [], "配置移除 device_control 后旁路档不再卡该类"
+    assert not _blocked(result)
+
+
+@pytest.mark.asyncio
+async def test_bypass_high_risk_effects_explicit_empty_disables_gate() -> None:
+    """⑦f 显式空列表 = 用户裁定旁路档零逐次人审类，如实生效。"""
+    hi, _policy, _ledger_cap, _ledger = _wire([], policy_overrides={
+        "wallet.pay": {
+            "verdict": "per_call_approval",
+            "effect": "financial",
+            "scope": None,
+            "policy_key": "wallet.pay",
+            "reason": None,
+        }
+    })
+    plugin = _mod.SecurityCheckPlugin(config={
+        "enabled": True, "rules": _rules(), "mode": "bypass",
+        "settings": {"bypass_high_risk_effects": []},
+    })
+
+    result = await plugin.execute(_ctx(calls=[
+        {"name": "wallet", "args": {"action": "pay", "amount": 1}},
+    ]))
+    assert hi.cards == [], "显式空清单 → financial 类也放行（配置即策略真相）"
+    assert not _blocked(result)
+
+
+def test_bypass_high_risk_effects_malformed_falls_back_to_default() -> None:
+    """settings 形状不符（非列表）→ 回落内置默认 device_control/financial。"""
+    plugin = _mod.SecurityCheckPlugin(config={
+        "enabled": True,
+        "settings": {"bypass_high_risk_effects": "financial"},
+    })
+    assert plugin._grants_high_risk_effects == _mod.SecurityCheckPlugin._GRANTS_HIGH_RISK_EFFECTS
 
 
 @pytest.mark.asyncio

@@ -21,6 +21,7 @@ dynamic_vars:
   enabled: true
   items:
   - '{{timestamp:%Y-%m-%d %H:%M:%S}}'
+  - '任务ID: {{state:context.task_id}}'
 tool_ids:
 - file_read
 - file_write
@@ -42,7 +43,7 @@ soft_constraints:
 - 每个工具只需调用一次，不要重复调用相同的工具
 deliverables:
 - name: execution_report
-  description: 执行报告，包含任务概述、修改的文件与改动点、自检结果、已知问题
+  description: 执行报告，包含任务概述、修改的文件与改动点、自检结果、遗留问题（含影响面）
   output_path: '{{workspace}}/reports/{{task_id}}_report.md'
   type: markdown
   template_source: knowledge

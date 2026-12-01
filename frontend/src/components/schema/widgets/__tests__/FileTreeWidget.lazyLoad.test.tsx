@@ -99,4 +99,75 @@ describe('FileTreeWidget workspace 懒加载', () => {
     fireEvent.click(screen.getByText('sub'))
     await waitFor(() => expect(screen.getByText(/boom layer/)).toBeInTheDocument())
   })
+  it('箭头（chevron）点击展开未加载目录同样触发懒加载', async () => {
+    mockGet
+      .mockResolvedValueOnce({ data: { entries: [{ name: 'only', type: 'directory', path: 'only' }], truncated: false } })
+      .mockResolvedValueOnce({ data: { entries: [{ name: 'inner.log', type: 'file', path: 'only/inner.log' }], truncated: false } })
+
+    render(<FileTreeWidget dataSource="workspace://t5" title="t5" nodeTitleField="name" expandLevel={0} />)
+    expect(await screen.findByText('only')).toBeInTheDocument()
+
+    // 行内第一个按钮 = 展开箭头：此前箭头只切展开态不拉子层，目录展开后子项空白
+    const chevron = screen.getByText('only').closest('div.group')?.querySelector('button')
+    if (!chevron) throw new Error('chevron button not found')
+    fireEvent.click(chevron)
+
+    await waitFor(() => expect(screen.getByText('inner.log')).toBeInTheDocument(), { timeout: 5000 })
+    expect(mockGet).toHaveBeenNthCalledWith(2, 'workspace://t5', { params: { path: 'only' } })
+  })
+
+  it('恢复展开状态：展开链上每层各补拉一次（深层不依赖用户逐层点击）', async () => {
+    localStorage.setItem('tree_expanded_default_t3', '["top","top/deep"]')
+    const layer = (entries: Array<{ name: string; type: string; path: string }>) => ({
+      data: { entries, truncated: false },
+    })
+    mockGet.mockImplementation((_url: string, cfg?: { params?: { path?: string } }) => {
+      switch (cfg?.params?.path) {
+        case 'top':
+          return Promise.resolve(layer([{ name: 'deep', type: 'directory', path: 'top/deep' }]))
+        case 'top/deep':
+          return Promise.resolve(layer([{ name: 'f.md', type: 'file', path: 'top/deep/f.md' }]))
+        default:
+          return Promise.resolve(layer([{ name: 'top', type: 'directory', path: 'top' }]))
+      }
+    })
+
+    render(<FileTreeWidget dataSource="workspace://t3" title="t3" nodeTitleField="name" expandLevel={0} />)
+
+    expect(await screen.findByText('top')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByText('f.md')).toBeInTheDocument(), { timeout: 5000 })
+    // 恢复展开链上每层恰好各一次单层请求（性质断言：根层+top+deep 共 3 次）
+    expect(mockGet).toHaveBeenCalledWith('workspace://t3', { params: { path: 'top' } })
+    expect(mockGet).toHaveBeenCalledWith('workspace://t3', { params: { path: 'top/deep' } })
+    expect(mockGet).toHaveBeenCalledTimes(3)
+  })
+
+  it('懒加载源空根层不发宽域回退请求（严格单层契约）', async () => {
+    mockGet.mockResolvedValue({ data: { entries: [], truncated: false } })
+
+    render(<FileTreeWidget dataSource="workspace://t4" sessionId="s1" title="t4" nodeTitleField="name" expandLevel={0} />)
+
+    expect(await screen.findByText('暂无树形数据')).toBeInTheDocument()
+    expect(mockGet).toHaveBeenCalledTimes(1)
+  })
+  it('在飞请求期间折叠再展开不重复请求（in-flight 合并）', async () => {
+    let resolveSlow!: (v: { data: { entries: Array<{ name: string; type: string; path: string }>; truncated: boolean } }) => void
+    mockGet
+      .mockResolvedValueOnce({ data: { entries: [{ name: 'slow', type: 'directory', path: 'slow' }], truncated: false } })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSlow = resolve }))
+
+    render(<FileTreeWidget dataSource="workspace://t6" title="t6" nodeTitleField="name" expandLevel={0} />)
+    expect(await screen.findByText('slow')).toBeInTheDocument()
+
+    // 展开（请求在飞）→ 折叠 → 再展开：不得重复发请求
+    fireEvent.click(screen.getByText('slow'))
+    fireEvent.click(screen.getByText('slow'))
+    fireEvent.click(screen.getByText('slow'))
+
+    resolveSlow({ data: { entries: [{ name: 'x.txt', type: 'file', path: 'slow/x.txt' }], truncated: false } })
+    await waitFor(() => expect(screen.getByText('x.txt')).toBeInTheDocument())
+    // 性质断言：整轮仅根层 + 慢层各 1 次 = 2 次请求
+    expect(mockGet).toHaveBeenCalledTimes(2)
+  })
+
 })

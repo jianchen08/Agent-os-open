@@ -146,6 +146,11 @@ class MxcNativeProvider(IsolationProvider):
             self._state_dir = str(self._repo_root / ".ai_workspaces" / "mxc_native_envs")
         self._cache_root = str(self._config.get("cache_root") or "")
         self._image = str(self._config.get("image") or "agentos-linux:latest")
+        # wslc 本地 tar 供给（None/空 = 不下发，走引擎直拉）。相对路径按
+        # 系统根锚定（同 executor，入库禁本机绝对路径）。
+        self._image_tar = str(self._config.get("image_tar") or "")
+        if self._image_tar and not Path(self._image_tar).is_absolute():
+            self._image_tar = str(self._repo_root / self._image_tar)
         self._network = self._normalize_network(self._config.get("network"))
         self._ui = self._normalize_ui(self._config.get("ui"))
         self._require_wsl = bool(self._config.get("require_wsl", True))
@@ -382,7 +387,11 @@ class MxcNativeProvider(IsolationProvider):
             "backend": PROVIDER_TYPE,
             "profile": profile,
             "mxc_backend": backend,
-            "executor": self._executor,
+            # 下发解析后的绝对路径（仓库根锚定）：消费方 process_runtime 所在
+            # sidecar 的 CWD 是各自插件目录（mcp client 强制），裸相对路径按
+            # CWD 解析恒落空（dev 实测 2026-11-24 = bash 工具 WinError 2 ×6
+            # 触发熔断的根因）。
+            "executor": self._resolve_executor() or self._executor,
             "executor_args": list(self._executor_args),
             "request_version": _REQUEST_VERSION,
             "state_dir": self._state_dir,
@@ -391,6 +400,7 @@ class MxcNativeProvider(IsolationProvider):
             "policy": policy,
             "network": self._network,
             "image": self._image if backend == "wslc" else None,
+            "image_tar": self._image_tar if backend == "wslc" else None,
         }
 
     # ── 策略渲染 ────────────────────────────────────────────────
@@ -478,11 +488,23 @@ class MxcNativeProvider(IsolationProvider):
     # ── 运行时检查 ──────────────────────────────────────────────
 
     def _resolve_executor(self) -> str | None:
-        """解析执行器可执行路径；未配置/不可达返回 None。"""
+        """解析执行器可执行路径；未配置/不可达返回 None。
+
+        相对路径锚定 provider 所在系统根（``_repo_root``：dev=仓根，
+        装机=resources 产物根，与 state_dir 缺省锚同源）——sidecar 进程
+        CWD 是插件目录（mcp client 强制），相对路径按 CWD 解析恒落空
+        （dev 实测 2026-11-24）；配置值入库禁本机绝对路径，故以系统根
+        锚定承载 dev（``build/mxc-runtime/x64/``）与打包
+        （``mxc/x64/``，check_packaged_layout_gate 布局）两态。
+        """
         if not self._executor:
             return None
         if os.sep in self._executor or (os.altsep and os.altsep in self._executor):
-            return self._executor if Path(self._executor).is_file() else None
+            candidate = Path(self._executor)
+            if candidate.is_absolute():
+                return str(candidate) if candidate.is_file() else None
+            anchored = self._repo_root / self._executor
+            return str(anchored) if anchored.is_file() else None
         return shutil.which(self._executor)
 
     async def _check_runtime(self, profile: str) -> str | None:
@@ -602,7 +624,13 @@ class MxcNativeProvider(IsolationProvider):
             "lifecycle": {"destroyOnExit": True},
         }
         if backend == "wslc":
-            request["wslc"] = {"image": self._image}
+            entry: dict[str, Any] = {"image": self._image}
+            if self._image_tar:
+                # 本地 tar 供给（MXC 契约 wslc.imageTarPath）：宿主直连
+                # registry 不通时 docker 侧镜像加速可拉，docker save 落盘后
+                # 由执行器按 tar 建 wslc 缓存（dev 实测 2026-11-24）。
+                entry["imageTarPath"] = self._image_tar
+            request["wslc"] = entry
         else:
             # ProcessContainer 需要 cmd 语义（&&/管道/内建命令）；MXC 对
             # commandLine 直接 CreateProcess，不套 shell。ui 见 _normalize_ui。

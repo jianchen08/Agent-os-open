@@ -200,7 +200,13 @@ def _build_mxc_request(
         request["process"]["timeout"] = int(timeout * 1000)
     image = exec_backend.get("image")
     if image:
-        request["wslc"] = {"image": str(image)}
+        entry: dict[str, Any] = {"image": str(image)}
+        image_tar = str(exec_backend.get("image_tar", "") or "")
+        if image_tar:
+            # 本地 tar 供给（MXC 契约 wslc.imageTarPath）：宿主直连 registry
+            # 不通时由 provider 配置下发（dev 实测 2026-11-24）。
+            entry["imageTarPath"] = image_tar
+        request["wslc"] = entry
     return request
 
 

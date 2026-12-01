@@ -19,9 +19,12 @@ SecurityChecker 的正则黑名单只拦**不可逆灾难**（rm -rf /、mkfs、
 - 本模块被 server.py 以**模块级单例**持有——所有 MCP 调用共享同一个
   BashTool/ProcessManager，跨调用保留 active_processes。
 - 四工具统一凭 handle（不透明串）定位进程，取代裸 pid：内含 pid + owner
-  + 校验和（encode_handle/decode_handle），越权校验分两段——handle 内
+  + run_id + 校验和（encode_handle/decode_handle），越权校验分两段——handle 内
   owner vs 调用方注入 owner（防伪造句柄）、handle 内 owner vs 活进程
-  metadata / 磁盘日志头 owner（防 pid 复用劫持）。
+  metadata / 磁盘日志头 owner（防跨会话越权）。run_id 是命令身份：宿主 pid
+  会被复用，只凭 (pid, owner) 时同会话里复用同一 pid 的两条命令句柄完全相同
+  （旧句柄会读到 / 杀掉新命令）；带上 run_id 后每条命令的句柄全局唯一，
+  定位落到 SDK 进程表键 ProcessRef(pid, run_id) 上（ADR 2026-11-25）。
 - 捕获契约（T1，SDK process_runtime）：绝对路径持久日志、击杀前有界排空、
   终止原因如实透传——kill 后 log 仍可读完整输出。
 """
@@ -36,7 +39,7 @@ import re
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 from result_types import (
     ToolResult,
@@ -49,6 +52,7 @@ from agentos_plugin_sdk.process_runtime import (
     ProcessInfo,
     ProcessLogReadError,
     ProcessManager,
+    ProcessRef,
     SpawnFirstLineTimeoutError,
 )
 from agentos_plugin_sdk.workspace_aware import WorkspaceAwareMixin
@@ -286,35 +290,49 @@ class SecurityChecker:
         return True, False, None
 
 
-# ── handle 编解码（ADR 2026-11-07 决策 1）─────────────────────────
-# 形态：`bs1.<base64url(json{pid,owner})>.<sha256 前 8 位>`。校验和拦手误与
+# ── handle 编解码（ADR 2026-11-07 决策 1；2026-11-25 修订：内含命令身份 run_id）──
+# 形态：`bs2.<base64url(json{pid,owner,run})>.<sha256 前 8 位>`。校验和拦手误与
 # 注入串（畸形 handle → INVALID_HANDLE，不进任何查询/路径拼接）；owner 经
-# base64 内嵌不外露明文（不透明引用），解码后供两段越权校验。
+# base64 内嵌不外露明文（不透明引用），解码后供两段越权校验；run（run_id）
+# 是命令身份——宿主 pid 会复用，只凭 (pid, owner) 无法区分同会话里复用同一
+# pid 的两条命令。scheme 显式版本化：上一版 bs1（仅 pid+owner）解码即拒。
 
-_HANDLE_SCHEME = "bs1"
+_HANDLE_SCHEME = "bs2"
 
 
-def encode_handle(pid: int, owner: str | None) -> str:
-    """把进程身份编码为不透明 handle（内含 pid + owner + 校验和）。
+class HandleRef(NamedTuple):
+    """解码后的 handle：宿主 pid + 会话身份 owner + 命令身份 run_id。"""
+
+    pid: int
+    owner: str | None
+    run_id: str
+
+
+def encode_handle(pid: int, owner: str | None, run_id: str) -> str:
+    """把命令身份编码为不透明 handle（内含 pid + owner + run_id + 校验和）。
 
     Args:
-        pid: 进程 ID（SDK ProcessManager 的定位键，仅内部消费不外露）。
+        pid: 宿主进程 ID（仅内部消费不外露）。
         owner: 会话身份（spawn 时刻记录；None = 无身份会话）。
+        run_id: 命令身份（ProcessManager.start_process 返回的 ProcessRef.run_id）。
 
     Returns:
-        `bs1.<body>.<digest>` 形态的不透明串；digest = body 的 sha256 前 8 位。
+        `bs2.<body>.<digest>` 形态的不透明串；digest = body 的 sha256 前 8 位。
     """
-    payload = json.dumps({"pid": pid, "owner": owner}, ensure_ascii=False, separators=(",", ":"))
+    payload = json.dumps(
+        {"pid": pid, "owner": owner, "run": run_id}, ensure_ascii=False, separators=(",", ":")
+    )
     body = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii").rstrip("=")
     digest = hashlib.sha256(body.encode("ascii")).hexdigest()[:8]
     return f"{_HANDLE_SCHEME}.{body}.{digest}"
 
 
-def decode_handle(handle: str) -> tuple[int, str | None] | None:
-    """解码 handle → (pid, owner)；形态/校验和不符返回 None（不猜不兜）。
+def decode_handle(handle: str) -> HandleRef | None:
+    """解码 handle → HandleRef；形态/校验和不符返回 None（不猜不兜）。
 
     任何篡改（body 或 digest 任一位）都会因 sha256 不匹配被拒绝；非字符串
-    输入安全返回 None。pid <= 0 视为非法（OS pid 从 1 起）。
+    输入安全返回 None。pid <= 0 视为非法（OS pid 从 1 起）；run_id 缺失 /
+    非字符串 / 空串视为非法（没有命令身份的 handle 无法唯一定位）。
     """
     if not isinstance(handle, str):
         return None
@@ -333,15 +351,18 @@ def decode_handle(handle: str) -> tuple[int, str | None] | None:
         payload = json.loads(base64.urlsafe_b64decode(body + pad).decode("utf-8"))
         pid = int(payload["pid"])
         owner = payload.get("owner")
+        run_id = payload["run"]
     except (KeyError, TypeError, ValueError):
-        # KeyError: payload 缺 pid；TypeError/ValueError: base64 非法字符
+        # KeyError: payload 缺 pid / run；TypeError/ValueError: base64 非法字符
         # （binascii.Error 为 ValueError 子类）/JSON 结构错/int() 失败。
         return None
     if pid <= 0:
         return None
     if owner is not None and not isinstance(owner, str):
         return None
-    return pid, owner
+    if not isinstance(run_id, str) or not run_id:
+        return None
+    return HandleRef(pid, owner, run_id)
 
 
 class BashTool(WorkspaceAwareMixin):
@@ -606,30 +627,29 @@ class BashTool(WorkspaceAwareMixin):
 
     # ── handle 解析与身份链 ──────────────────────────────────────
 
-    def _resolve_handle(self, inputs: dict[str, Any]) -> tuple[int, str | None, ToolResult | None]:
-        """解码 handle 并完成第一段身份校验 → (pid, handle_owner) 或失败结果。
+    def _resolve_handle(self, inputs: dict[str, Any]) -> HandleRef | ToolResult:
+        """解码 handle 并完成第一段身份校验 → HandleRef（通过）或 ToolResult（失败结果）。
 
-        校验链第一段：handle 缺失 → MISSING_HANDLE；形态/校验和不符 →
-        INVALID_HANDLE（畸形串不进任何查询/路径拼接）；handle 内 owner vs
-        调用方注入 owner（_check_owner 严格语义）→ 不符即 PROCESS_FORBIDDEN。
+        校验链第一段：handle 缺失 → MISSING_HANDLE；形态/校验和不符（含上一版
+        bs1 handle）→ INVALID_HANDLE（畸形串不进任何查询/路径拼接）；handle 内
+        owner vs 调用方注入 owner（_check_owner 严格语义）→ 不符即 PROCESS_FORBIDDEN。
         第二段（handle owner vs 活进程 metadata / 磁盘日志头 owner）由各操作
         定位到目标后执行（_check_live_owner / 磁盘路径内联）。
         """
         handle = inputs.get("handle")
         if not handle or not str(handle).strip():
-            return 0, None, create_failure_result("handle 不能为空", "MISSING_HANDLE")
+            return create_failure_result("handle 不能为空", "MISSING_HANDLE")
         decoded = decode_handle(str(handle).strip())
         if decoded is None:
-            return 0, None, create_failure_result(
+            return create_failure_result(
                 f"handle 无效或已损坏（不匹配任何已知进程引用）: {handle!r}",
                 "INVALID_HANDLE",
             )
-        pid, handle_owner = decoded
         caller_owner = self._owner_from_inputs(inputs)
-        ok, err = self._check_owner(pid, caller_owner, handle_owner)
+        ok, err = self._check_owner(decoded.pid, caller_owner, decoded.owner)
         if not ok:
-            return 0, None, create_failure_result(err, "PROCESS_FORBIDDEN")
-        return pid, handle_owner, None
+            return create_failure_result(err, "PROCESS_FORBIDDEN")
+        return decoded
 
     def _check_live_owner(
         self,
@@ -716,7 +736,7 @@ class BashTool(WorkspaceAwareMixin):
             # 保证后续 log 磁盘降级读时用同一目录。
             project_root = getattr(self, "_project_root", None)
             bash_log_dir = Path(project_root) / "logs" / "bash" if project_root else None
-            pid, log_file = await self.process_manager.start_process(
+            ref, log_file = await self.process_manager.start_process(
                 command=command,
                 working_dir=working_dir,
                 log_dir=bash_log_dir,
@@ -725,15 +745,15 @@ class BashTool(WorkspaceAwareMixin):
                 on_output=on_output,
                 exec_backend=exec_backend,
             )
-            handle = encode_handle(pid, owner)
+            handle = encode_handle(ref.pid, owner, ref.run_id)
 
             if bool(inputs.get("background", False)):
                 # background=true：立即返回 handle（进程状态经 log/input/kill 管理）
-                proc_info = self.process_manager.get_process_info(pid)
-                summary = self.process_manager.get_summary(pid) or {}
+                proc_info = self.process_manager.get_process_info(ref)
+                summary = self.process_manager.get_summary(ref) or {}
                 data = self._compact_result_data(
                     handle=handle,
-                    output=self.process_manager.get_output(pid),
+                    output=self.process_manager.get_output(ref),
                     summary_obj=summary,
                     exit_code=None,
                     status="running",
@@ -750,7 +770,7 @@ class BashTool(WorkspaceAwareMixin):
             # 前台：轮询到完成或等待上限（超时进程不死，返回 running+handle+已捕获输出）
             start_time = time.time()
             while True:
-                proc_info = self.process_manager.get_process_info(pid)
+                proc_info = self.process_manager.get_process_info(ref)
                 # run 中止（先于超时判定）：run 已被停止时立刻收口，run 回到 step
                 # 边界即按既有 suspended 语义收尾，注入队列随派发链 drain 消费。
                 # 仅在进程确实还在跑时执行——已自然结束的调用按正常完成路径返回，
@@ -761,14 +781,14 @@ class BashTool(WorkspaceAwareMixin):
                     and proc_info is not None
                     and proc_info.status == "running"
                 ):
-                    return await self._abort_result(pid, handle, command, warning)
+                    return await self._abort_result(ref, handle, command, warning)
                 if time.time() - start_time >= timeout:
                     # 超时：running + handle + 全部已捕获输出（summary 缺失不阻拦
                     # 返回——输出即契约，get_output 恒可用）
-                    summary = self.process_manager.get_summary(pid) or {}
+                    summary = self.process_manager.get_summary(ref) or {}
                     data = self._compact_result_data(
                         handle=handle,
-                        output=self.process_manager.get_output(pid),
+                        output=self.process_manager.get_output(ref),
                         summary_obj=summary,
                         exit_code=None,
                         status="running",
@@ -790,9 +810,9 @@ class BashTool(WorkspaceAwareMixin):
 
             # 进程已完成，等输出读取任务收尾再获取摘要和输出
             # （_sync_poll_process 可能抢在输出 flush 落盘前观测到退出）
-            await self.process_manager.wait_output_settled(pid)
-            summary = self.process_manager.get_summary(pid) or {}
-            output = self.process_manager.get_output(pid)
+            await self.process_manager.wait_output_settled(ref)
+            summary = self.process_manager.get_summary(ref) or {}
+            output = self.process_manager.get_output(ref)
 
             if summary:
                 exit_code = summary.get("exit_code", 0)
@@ -887,7 +907,7 @@ class BashTool(WorkspaceAwareMixin):
 
     async def _abort_result(
         self,
-        pid: int,
+        ref: ProcessRef,
         handle: str,
         command: str,
         warning: str | None,
@@ -903,11 +923,11 @@ class BashTool(WorkspaceAwareMixin):
            直接杀 asyncio 子进程句柄——run 不被卡住是硬要求，簿记可缺、
            进程必须死。
         """
-        proc_info = self.process_manager.get_process_info(pid)
+        proc_info = self.process_manager.get_process_info(ref)
         success, err = False, None
         try:
             success, err = await asyncio.wait_for(
-                self.process_manager.terminate_process(pid, force=True, reason="run_abort"),
+                self.process_manager.terminate_process(ref, force=True, reason="run_abort"),
                 self.ABORT_TERMINATE_GRACE_SECS,
             )
         except TimeoutError:
@@ -922,36 +942,11 @@ class BashTool(WorkspaceAwareMixin):
                     success = True  # 已退出：等价于终止达成
                 except TimeoutError:
                     err = (err + "；" if err else "") + "子进程句柄强杀 5s 内未退出"
-        output = self.process_manager.get_output(pid)
+        output = self.process_manager.get_output(ref)
         data = self._compact_result_data(
             handle=handle,
             output=output,
-            summary_obj=self.process_manager.get_summary(pid) or {},
-            exit_code=None,
-            status="terminated",
-        )
-        data["terminated_by"] = "run_abort"
-        if not success and err:
-            data["terminate_error"] = err
-        return create_failure_result(
-            error=(
-                "命令因 run 被停止而中止（run_status=suspended，看门狗整树杀进程）；"
-                "本条失败是停止语义的如实结果，不是命令自身出错"
-                + (f"；终止返回: {err}" if not success and err else "")
-            ),
-            error_code="RUN_ABORTED",
-            metadata={
-                "tool": "bash",
-                "command": command,
-                "terminated_by": "run_abort",
-                "data": data,
-                "warning": warning,
-            },
-        )
-        data = self._compact_result_data(
-            handle=handle,
-            output=output,
-            summary_obj=self.process_manager.get_summary(pid) or {},
+            summary_obj=self.process_manager.get_summary(ref) or {},
             exit_code=None,
             status="terminated",
         )
@@ -981,21 +976,23 @@ class BashTool(WorkspaceAwareMixin):
 
         - block=false（缺省）：立即返回当前态/完整日志。进程活跃 → 内存路径
           （实时 status + 输出）；进程已清 → 磁盘路径（T1 持久日志，任何时候
-          可读，含 sidecar 重启后凭 handle 解码 pid 跨会话定位）。
+          可读，含 sidecar 重启后凭 handle 内的命令身份与 owner 精确定位）。
         - block=true：等到完成或等待上限（min(默认 30s, MAX_TIMEOUT)，承接旧
           continue 的轮询节奏）；完成返回 completed/失败结果，到上限返回
           running+handle。
         """
         self._init_workspace(inputs)
-        pid, handle_owner, failure = self._resolve_handle(inputs)
-        if failure:
-            return failure
+        resolved = self._resolve_handle(inputs)
+        if isinstance(resolved, ToolResult):
+            return resolved
+        pid, handle_owner = resolved.pid, resolved.owner
+        ref = ProcessRef(pid, resolved.run_id)
         handle = str(inputs["handle"]).strip()
         block = bool(inputs.get("block", False))
         _wd = self.get_working_dir(inputs)
         working_dir = str(_wd) if _wd else None
 
-        proc_info = self.process_manager.get_process_info(pid)
+        proc_info = self.process_manager.get_process_info(ref)
 
         if not block:
             # block=false：立即读（承接旧 read_log 双路径）
@@ -1003,12 +1000,12 @@ class BashTool(WorkspaceAwareMixin):
                 forbidden = self._check_live_owner(pid, handle_owner, proc_info)
                 if forbidden:
                     return forbidden
-                summary = self.process_manager.get_summary(pid)
+                summary = self.process_manager.get_summary(ref)
                 data: dict[str, Any] = {
                     "status": proc_info.status,
                     "handle": handle,
                     "command": proc_info.command,
-                    "output": self.process_manager.get_output(pid),
+                    "output": self.process_manager.get_output(ref),
                     "summary": summary.get("summary", []) if summary else [],
                     "warnings": summary.get("warnings", 0) if summary else 0,
                     "errors": summary.get("errors", 0) if summary else 0,
@@ -1020,7 +1017,7 @@ class BashTool(WorkspaceAwareMixin):
                     data=data,
                     metadata={"tool": "log", "source": "memory"},
                 )
-            disk = self._log_result_from_disk(pid, handle, handle_owner)
+            disk = self._log_result_from_disk(ref, handle, handle_owner)
             if disk is not None:
                 return disk
             return create_failure_result(
@@ -1035,7 +1032,7 @@ class BashTool(WorkspaceAwareMixin):
         if proc_info is None:
             # 进程已被即时清理（completed 后 _on_output_task_done 触发）。
             # 降级走磁盘日志。
-            disk = self._log_result_from_disk(pid, handle, handle_owner)
+            disk = self._log_result_from_disk(ref, handle, handle_owner)
             if disk is not None:
                 return disk
             return create_failure_result(
@@ -1052,17 +1049,17 @@ class BashTool(WorkspaceAwareMixin):
 
         # 已完成：直接返回结果（对齐 bash 完成路径，带 output）
         if proc_info.status != "running":
-            return await self._completed_result(pid, handle, proc_info, working_dir)
+            return await self._completed_result(ref, handle, proc_info, working_dir)
 
         # 等待循环（等待上限 = min(默认 30s, MAX_TIMEOUT)）
         timeout = min(self.timeout, self.MAX_TIMEOUT)
         start_time = time.time()
         while True:
             if time.time() - start_time >= timeout:
-                summary = self.process_manager.get_summary(pid) or {}
+                summary = self.process_manager.get_summary(ref) or {}
                 data = self._compact_result_data(
                     handle=handle,
-                    output=self.process_manager.get_output(pid),
+                    output=self.process_manager.get_output(ref),
                     summary_obj=summary,
                     exit_code=None,
                     status="running",
@@ -1071,7 +1068,7 @@ class BashTool(WorkspaceAwareMixin):
                 self._append_image_hint(data, proc_info.command, working_dir)
                 return create_success_result(data=data, metadata={"tool": "log"})
 
-            proc_info = self.process_manager.get_process_info(pid)
+            proc_info = self.process_manager.get_process_info(ref)
             if not proc_info or proc_info.status != "running":
                 break
 
@@ -1082,18 +1079,18 @@ class BashTool(WorkspaceAwareMixin):
         # exit_code 只存在于磁盘日志尾部，必须回读——禁止把真实退出码
         # 兜成 0（等待期恰逢进程退出时的固定竞态，非偶发）。
         if proc_info is None:
-            disk = self._log_result_from_disk(pid, handle, handle_owner)
+            disk = self._log_result_from_disk(ref, handle, handle_owner)
             if disk is not None:
                 return disk
             return create_failure_result(
                 error=f"进程 {pid} 已结束且日志不可读，无法取回退出码。",
                 error_code="PROCESS_NOT_FOUND",
             )
-        return await self._completed_result(pid, handle, proc_info)
+        return await self._completed_result(ref, handle, proc_info)
 
     async def _completed_result(
         self,
-        pid: int,
+        ref: ProcessRef,
         handle: str,
         proc_info: ProcessInfo,
         working_dir: str | None = None,
@@ -1103,11 +1100,11 @@ class BashTool(WorkspaceAwareMixin):
         非零退出走 COMMAND_FAILED 失败信封（携带信号归因与提取行），
         零退出返回 completed + output + exit_code + elapsed。
         """
-        await self.process_manager.wait_output_settled(pid)
-        summary = self.process_manager.get_summary(pid)
+        await self.process_manager.wait_output_settled(ref)
+        summary = self.process_manager.get_summary(ref)
         exit_code = proc_info.exit_code
         if exit_code is not None and exit_code != 0:
-            output_fail = self.process_manager.get_output(pid)
+            output_fail = self.process_manager.get_output(ref)
             error_msg, fail_meta = BashTool._build_failure_message(
                 exit_code, output_fail, summary or {}, command=proc_info.command,
             )
@@ -1116,7 +1113,7 @@ class BashTool(WorkspaceAwareMixin):
                 error_code="COMMAND_FAILED",
                 metadata=fail_meta,
             )
-        output = self.process_manager.get_output(pid)
+        output = self.process_manager.get_output(ref)
         result_data = self._compact_result_data(
             handle=handle,
             output=output,
@@ -1130,7 +1127,7 @@ class BashTool(WorkspaceAwareMixin):
 
     def _log_result_from_disk(
         self,
-        pid: int,
+        ref: ProcessRef,
         handle: str,
         handle_owner: str | None,
     ) -> ToolResult | None:
@@ -1145,7 +1142,7 @@ class BashTool(WorkspaceAwareMixin):
             ToolResult；日志文件不存在返回 None（调用方负责 NOT_FOUND）。
         """
         try:
-            file_data = self.process_manager.read_log_by_pid(pid)
+            file_data = self.process_manager.read_log(ref, owner=handle_owner)
         except ProcessLogReadError as e:
             return create_failure_result(
                 error=f"日志文件读取失败（IO 错误）：{e}",
@@ -1153,7 +1150,7 @@ class BashTool(WorkspaceAwareMixin):
             )
         if file_data is None:
             return None
-        ok, err = self._check_owner(pid, handle_owner, file_data.get("owner"))
+        ok, err = self._check_owner(ref.pid, handle_owner, file_data.get("owner"))
         if not ok:
             return create_failure_result(error=err, error_code="PROCESS_FORBIDDEN")
         data: dict[str, Any] = {
@@ -1179,9 +1176,11 @@ class BashTool(WorkspaceAwareMixin):
     async def send_input(self, inputs: dict[str, Any]) -> ToolResult:
         """input 工具：凭 handle 向等待输入的进程发文本（yes/no、密码等）。"""
         self._init_workspace(inputs)
-        pid, handle_owner, failure = self._resolve_handle(inputs)
-        if failure:
-            return failure
+        resolved = self._resolve_handle(inputs)
+        if isinstance(resolved, ToolResult):
+            return resolved
+        pid, handle_owner = resolved.pid, resolved.owner
+        ref = ProcessRef(pid, resolved.run_id)
         handle = str(inputs["handle"]).strip()
         text = inputs.get("text")
         if text is None:
@@ -1190,7 +1189,7 @@ class BashTool(WorkspaceAwareMixin):
                 error_code="MISSING_TEXT",
             )
 
-        proc_info = self.process_manager.get_process_info(pid)
+        proc_info = self.process_manager.get_process_info(ref)
         if proc_info is None:
             return create_failure_result(
                 error=f"进程 {pid} 不存在或已结束",
@@ -1205,10 +1204,10 @@ class BashTool(WorkspaceAwareMixin):
         # Windows WSL2 的 stdio relay 会丢失进程退出前的最后一批输出（预存在
         # 环境问题）。因此摘要在**发送前**取（发送前/后语义等价，都是"输入已
         # 发送"时刻的状态快照），发送后不再落盘任何读操作，避开竞态窗口。
-        summary = self.process_manager.get_summary(pid)
+        summary = self.process_manager.get_summary(ref)
 
         # 发送输入
-        success, error = await self.process_manager.send_input(pid, text)
+        success, error = await self.process_manager.send_input(ref, text)
 
         if not success:
             return create_failure_result(
@@ -1236,12 +1235,14 @@ class BashTool(WorkspaceAwareMixin):
         整树杀防孙子进程孤儿。
         """
         self._init_workspace(inputs)
-        pid, handle_owner, failure = self._resolve_handle(inputs)
-        if failure:
-            return failure
+        resolved = self._resolve_handle(inputs)
+        if isinstance(resolved, ToolResult):
+            return resolved
+        pid, handle_owner = resolved.pid, resolved.owner
+        ref = ProcessRef(pid, resolved.run_id)
         handle = str(inputs["handle"]).strip()
 
-        proc_info = self.process_manager.get_process_info(pid)
+        proc_info = self.process_manager.get_process_info(ref)
         if proc_info is None:
             return create_failure_result(
                 error=f"进程 {pid} 不存在或已结束",
@@ -1254,7 +1255,7 @@ class BashTool(WorkspaceAwareMixin):
 
         # 终止进程（reason=agent：agent 发起即 agent 语义）
         success, error = await self.process_manager.terminate_process(
-            pid, force=False, reason="agent"
+            ref, force=False, reason="agent"
         )
 
         if not success:
@@ -1263,7 +1264,7 @@ class BashTool(WorkspaceAwareMixin):
                 error_code="TERMINATE_FAILED",
             )
 
-        summary = self.process_manager.get_summary(pid)
+        summary = self.process_manager.get_summary(ref)
 
         return create_success_result(
             data={

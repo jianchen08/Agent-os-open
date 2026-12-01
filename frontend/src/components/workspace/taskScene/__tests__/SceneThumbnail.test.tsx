@@ -12,6 +12,7 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { SceneThumbnail } from '@/components/workspace/taskScene/SceneThumbnail'
+import { apiClient } from '@/services/api/client'
 import { expandTruncatedToolResult } from '@/utils/toolResultBackfill'
 import { truncateToolResultData } from '@/utils/toolResultTruncate'
 import type { SceneActivity } from '@/components/workspace/taskScene/sceneActivities'
@@ -20,7 +21,21 @@ vi.mock('@/utils/toolResultBackfill', () => ({
   expandTruncatedToolResult: vi.fn(),
 }))
 
+vi.mock('@/services/api/client', () => ({
+  apiClient: { get: vi.fn() },
+}))
+
 const mockExpand = vi.mocked(expandTruncatedToolResult)
+const mockApiGet = vi.mocked(apiClient.get)
+
+/** blob 取流与 objectURL 的测试桩（jsdom 无 createObjectURL） */
+function stubBlobUrl(): void {
+  vi.stubGlobal('URL', {
+    ...URL,
+    createObjectURL: vi.fn(() => 'blob:mock-thumb'),
+    revokeObjectURL: vi.fn(),
+  })
+}
 
 function activity(p: Partial<SceneActivity> & { toolName: string }): SceneActivity {
   return {
@@ -74,20 +89,58 @@ describe('SceneThumbnail — 有图来源（base64）', () => {
     expect(screen.getByTestId('image-lightbox')).toBeInTheDocument()
   })
 
-  it('落盘路径来源拼 workspace 取流 URL；无容器坐标降级「截图」角标', () => {
+  it('落盘路径来源经鉴权取流出 blob 缩略图（裸 URL 401 缺陷C 修复面）', async () => {
+    stubBlobUrl()
+    mockApiGet.mockResolvedValue({ data: new Blob(['png-bytes']) } as never)
     const fileActivity = activity({
       toolName: 'browser_take_screenshot',
       category: 'browser',
       result: { status: 'ok', file_path: 'shots/login.png' },
     })
+
+    // 无容器坐标：取不到流 → 「截图」角标（不渲染破图）
     const { unmount } = render(<SceneThumbnail activity={fileActivity} />)
     expect(screen.getByTestId('scene-thumbnail-fallback')).toBeInTheDocument()
     unmount()
 
+    // 有容器坐标：走 apiClient（带 Authorization）blob 取流 → blob URL 渲染
     render(<SceneThumbnail activity={fileActivity} containerTaskId="task-42" />)
-    const url = screen.getByTestId('scene-thumbnail').querySelector('img')?.getAttribute('src') ?? ''
-    expect(url).toContain('task-42')
-    expect(url).toContain(encodeURIComponent('shots/login.png'))
+    expect(mockApiGet).toHaveBeenCalledWith(
+      expect.stringContaining('workspaces/task-42/file-content'),
+      expect.objectContaining({ responseType: 'blob' }),
+    )
+    expect(mockApiGet).toHaveBeenCalledWith(
+      expect.stringContaining(encodeURIComponent('shots/login.png')),
+      expect.anything(),
+    )
+    // 取流是异步的：等 blob URL 就绪后缩略图替换 fallback 角标
+    const img = within(await screen.findByTestId('scene-thumbnail')).getByRole('img')
+    expect(img.getAttribute('src')).toBe('blob:mock-thumb')
+
+    // 点击开灯箱看原图（同一 blob URL）
+    await userEvent.setup().click(screen.getByTestId('scene-thumbnail'))
+    expect(
+      within(screen.getByTestId('image-lightbox')).getByRole('img').getAttribute('src'),
+    ).toBe('blob:mock-thumb')
+  })
+
+  it('落盘路径取流失败降级「截图」角标（不渲染破图，不静默假装有图）', async () => {
+    stubBlobUrl()
+    mockApiGet.mockRejectedValue(new Error('401'))
+    render(
+      <SceneThumbnail
+        activity={activity({
+          toolName: 'browser_take_screenshot',
+          category: 'browser',
+          result: { status: 'ok', file_path: 'shots/login.png' },
+        })}
+        containerTaskId="task-42"
+      />,
+    )
+    await vi.waitFor(() =>
+      expect(screen.getByTestId('scene-thumbnail-fallback')).toBeInTheDocument(),
+    )
+    expect(screen.getByText('截图')).toBeInTheDocument()
   })
 
   it('图片解码失败降级「截图」角标，不渲染破图', () => {

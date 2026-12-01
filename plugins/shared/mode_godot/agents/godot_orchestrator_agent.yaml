@@ -100,6 +100,7 @@ dynamic_vars:
   enabled: true
   items:
   - '{{timestamp:%Y-%m-%d %H:%M:%S}}'
+  - '任务ID: {{state:context.task_id}}'
 tool_ids:
 - task_submit
 - task_manage
@@ -196,7 +197,7 @@ output_schema:
   - result_summary
 deliverables:
 - name: 编排执行报告
-  description: Godot 开发编排执行报告，含 AC 概述、改动文件与节点、运行验证结论、已知问题
+  description: Godot 开发编排执行报告，含 AC 概述、改动文件与节点、运行验证结论、遗留问题（含影响面）
   template_source: knowledge
   template_name: config/templates/execution_report_template.md
   output_path: '{{workspace}}/docs/working/godot_orchestration_report.md'

@@ -104,6 +104,12 @@ PROOT_VERSION_AARCH64="${BUILD_MOBILE_PROOT_VERSION_AARCH64:-5.3.0}" # aarch64 �
 
 ARCH=""
 OUT_ROOT="${BUILD_MOBILE_OUT:-$REPO_ROOT/release/mobile}"
+# 输入缓存根（跨次构建复用不重下）：缺省跟随 OUT_ROOT（staging 内，清场即逝）；
+# 统一发布管线经 BUILD_MOBILE_CACHE 钉到主仓 .zctmp/mobile-cache——staging 成功
+# 清场不再连带删缓存（2026-11-28 打包轮实证：六件 GitHub 资源供齐后被清场删除，
+# 下轮须全量重下）。
+CACHE_ROOT="${BUILD_MOBILE_CACHE:-$OUT_ROOT/cache}"
+mkdir -p "$CACHE_ROOT" 2>/dev/null || true
 VERSION="" # manifest 版本标签：full 模式缺省=解析值 v<name>(<code>)，--version 显式覆盖；其余模式缺省 dev-local
 VERSION_EXPLICIT=0
 MODE="full" # full | manifest-only | verify-only | step
@@ -563,11 +569,15 @@ resolve_proot() {
         urls=(
             "https://github.com/proot-me/proot/releases/download/v$PROOT_VERSION/proot"
             "https://ghfast.top/https://github.com/proot-me/proot/releases/download/v$PROOT_VERSION/proot"
+            "https://ghproxy.net/https://github.com/proot-me/proot/releases/download/v$PROOT_VERSION/proot"
+            "https://github.moeyy.xyz/https://github.com/proot-me/proot/releases/download/v$PROOT_VERSION/proot"
         )
     else
         urls=(
             "https://github.com/proot-me/proot/releases/download/v$PROOT_VERSION_AARCH64/proot-v$PROOT_VERSION_AARCH64-aarch64-static"
             "https://ghfast.top/https://github.com/proot-me/proot/releases/download/v$PROOT_VERSION_AARCH64/proot-v$PROOT_VERSION_AARCH64-aarch64-static"
+            "https://ghproxy.net/https://github.com/proot-me/proot/releases/download/v$PROOT_VERSION_AARCH64/proot-v$PROOT_VERSION_AARCH64-aarch64-static"
+            "https://github.moeyy.xyz/https://github.com/proot-me/proot/releases/download/v$PROOT_VERSION_AARCH64/proot-v$PROOT_VERSION_AARCH64-aarch64-static"
         )
     fi
     for url in "${urls[@]}"; do
@@ -594,11 +604,15 @@ resolve_pbs_python() {
         urls=(
             "https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PBS_PY+$PBS_TAG-aarch64-unknown-linux-gnu-install_only.tar.gz"
             "https://ghfast.top/https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PBS_PY+$PBS_TAG-aarch64-unknown-linux-gnu-install_only.tar.gz"
+            "https://ghproxy.net/https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PBS_PY+$PBS_TAG-aarch64-unknown-linux-gnu-install_only.tar.gz"
+            "https://github.moeyy.xyz/https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PBS_PY+$PBS_TAG-aarch64-unknown-linux-gnu-install_only.tar.gz"
         )
     else
         urls=(
             "https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PBS_PY+$PBS_TAG-x86_64-unknown-linux-gnu-install_only.tar.gz"
             "https://ghfast.top/https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PBS_PY+$PBS_TAG-x86_64-unknown-linux-gnu-install_only.tar.gz"
+            "https://ghproxy.net/https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PBS_PY+$PBS_TAG-x86_64-unknown-linux-gnu-install_only.tar.gz"
+            "https://github.moeyy.xyz/https://github.com/astral-sh/python-build-standalone/releases/download/$PBS_TAG/cpython-$PBS_PY+$PBS_TAG-x86_64-unknown-linux-gnu-install_only.tar.gz"
         )
     fi
     for url in "${urls[@]}"; do
@@ -611,6 +625,40 @@ resolve_pbs_python() {
         rm -f "$dest.tmp"
     done
     return 1
+}
+
+# arm64 proot 运行依赖三件（libtalloc/libandroid-shmem/proot-loader，Termux
+# proot-ng 构建面）无上游单一下载源——缺位时从上一版 arm64 交付 APK 自举提取
+# （11-13 轮起三件随包在库；libproot_loader 提取件为已 16KB 修补形态，本管线
+# patch 步幂等，重修补安全）。两处皆缺=报错断构建（fail-closed）。
+seed_proot_helpers_from_apk() { # $1=cache 根
+    local cache="$1" apk="$REPO_ROOT/app-mobile/lingxi-agentos-arm64-phone.apk"
+    [[ -f "$apk" ]] || { log "step apk: FAIL arm64 proot 三件缺位且无历史交付 APK 可自举"; return 1; }
+    log "step apk: arm64 proot 三件缺位，从历史交付 APK 自举: $(basename "$apk")"
+    "$PYTHON_BIN" - "$apk" "$cache" <<'PY'
+import os
+import sys
+import zipfile
+
+apk, cache = sys.argv[1], sys.argv[2]
+want = {
+    'libtalloc.so': 'libtalloc-arm64.so',
+    'libandroid-shmem.so': 'libandroid-shmem-arm64.so',
+    'libproot_loader.so': 'proot-loader-arm64',
+}
+z = zipfile.ZipFile(apk)
+seen = set()
+for name in z.namelist():
+    base = name.rsplit('/', 1)[-1]
+    if 'arm64-v8a' in name and base in want:
+        with open(os.path.join(cache, want[base]), 'wb') as f:
+            f.write(z.read(name))
+        seen.add(base)
+missing = set(want.values()) - {want[b] for b in seen}
+if missing:
+    print('missing after extract:', ','.join(sorted(missing)))
+    sys.exit(1)
+PY
 }
 
 step_apk() {
@@ -628,7 +676,7 @@ step_apk() {
         return 2
     fi
     # kernel + seedx → jniLibs；proot 静态件 → jniLibs（整目录清后置，防跨 arch 陈旧 .so 混装）
-    local cache="$OUT_ROOT/cache" proot_bin
+    local cache="$CACHE_ROOT" proot_bin
     mkdir -p "$cache"
     proot_bin="$(resolve_proot "$cache")" || { log "step apk: FAIL proot 就位失败"; return 3; }
     local jnilibs="$REPO_ROOT/app-mobile/android/app/src/main/jniLibs"
@@ -643,6 +691,13 @@ step_apk() {
     # DT_NEEDED 已补丁为 libtalloc.so，见 cache 生成侧）。
     local talloc_lib="$cache/libtalloc-$DEBARCH.so" shmem_lib="$cache/libandroid-shmem-$DEBARCH.so"
     if [[ "$ABI" == "arm64-v8a" ]]; then
+        # 三件缺位自举（cache→历史 APK 提取；见 seed_proot_helpers_from_apk 注）
+        for _helper in libtalloc-arm64.so libandroid-shmem-arm64.so proot-loader-arm64; do
+            if [[ ! -f "$cache/$_helper" ]]; then
+                seed_proot_helpers_from_apk "$cache" || { log "step apk: FAIL arm64 proot 三件就位失败"; return 3; }
+                break
+            fi
+        done
         cp -f "$talloc_lib" "$jnilibs/$ABI/libtalloc.so"
         cp -f "$shmem_lib" "$jnilibs/$ABI/libandroid-shmem.so"
         cp -f "$cache/proot-loader-$DEBARCH" "$jnilibs/$ABI/libproot_loader.so"
@@ -676,9 +731,11 @@ step_apk() {
     fi
     # JDK 解析：tools/jdk21/jdk 符号链接可能被并行 WSL 侧构建改指/悬空
     # （2026-11-19 打包轮实证：链接指 ../jdk21-linux/ 且目标缺失）——悬空回退
-    # Windows JDK（jdk-win32）。
+    # Windows JDK（jdk-win32）。判据必须落在 java.exe 本体：链接改指 linux JDK
+    # 时 bin/ 目录照样存在（2026-11-28 打包轮实证：只查 bin/ 目录则 linux 目标
+    # 恒命中，jdk-win32 永不回退）。
     local jdk_home="$TOOLS_ROOT/jdk21/jdk"
-    [[ -d "$jdk_home/bin" ]] || jdk_home="$TOOLS_ROOT/jdk21/jdk-win32"
+    [[ -f "$jdk_home/bin/java.exe" ]] || jdk_home="$TOOLS_ROOT/jdk21/jdk-win32"
     [[ -f "$jdk_home/bin/java.exe" ]] || { log "step apk: FAIL 无可用 Windows JDK（jdk 与 jdk-win32 均缺 bin/java.exe）"; return 3; }
     log "step apk: gradlew assembleDebug（JAVA_HOME=$jdk_home）"
     # 换 arch 重打包前清陈旧 APK 输出与 native 合并中间层：AGP 增量打包对
@@ -741,6 +798,8 @@ resolve_uv_tar() {
     urls=(
         "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$UV_PLATFORM.tar.gz"
         "https://ghfast.top/https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$UV_PLATFORM.tar.gz"
+        "https://ghproxy.net/https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$UV_PLATFORM.tar.gz"
+        "https://github.moeyy.xyz/https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-$UV_PLATFORM.tar.gz"
     )
     for url in "${urls[@]}"; do
         log "step rootfs: 下载 uv $UV_VERSION: $url"
@@ -827,7 +886,7 @@ step_rootfs() {
     command -v uv >/dev/null 2>&1 || { log "step rootfs: FAIL uv 不在 PATH"; return 2; }
     command -v curl >/dev/null 2>&1 || { log "step rootfs: FAIL curl 不在 PATH"; return 2; }
     [[ -f "$KERNEL_LINUX_BIN" ]] || { log "step rootfs: FAIL kernel-linux 缺失（先跑 kernel_linux 步）: $KERNEL_LINUX_BIN"; return 2; }
-    local cache="$OUT_ROOT/cache"
+    local cache="$CACHE_ROOT"
     mkdir -p "$cache"
     local ubuntu_tar uv_tar pbs_tar
     ubuntu_tar="$(resolve_ubuntu_tar "$cache")" || { log "step rootfs: FAIL ubuntu-base 就位失败"; return 3; }
@@ -1120,9 +1179,13 @@ step_manifest() {
     else
         k="$KERNEL_BIN"
         # proot=apk 步实际就位的缓存件（resolve_proot 命中缓存零下载）；此前
-        # 误写 APK 路径=proot 条目从未被真验（verify 自洽假绿），20261015 修正
-        p="$(resolve_proot "$OUT_ROOT/cache")" ||
-            die "proot 产物不可达（先跑 --step apk 或 full）: $OUT_ROOT/cache"
+        # 误写 APK 路径=proot 条目从未被真验（verify 自洽假绿），20261015 修正。
+        # 解析源=apk 步同源 CACHE_ROOT（apk 步即从此命中落 jniLibs）——
+        # BUILD_MOBILE_CACHE 钉主仓时 OUT_ROOT/cache 不被创建（apk 步 mkdir 的
+        # 是 CACHE_ROOT），此处旧写法在钉缓存流下必下载且写入目录不存在
+        # （curl 23 写失败→镜像链全折，2026-11-28 刀4 发布轮实绊）。
+        p="$(resolve_proot "$CACHE_ROOT")" ||
+            die "proot 产物不可达（先跑 --step apk 或 full）: $CACHE_ROOT"
         r="$ROOTFS_SEED"
     fi
     log "step manifest: 写 $MANIFEST（arch=$ARCH version=$VERSION）"

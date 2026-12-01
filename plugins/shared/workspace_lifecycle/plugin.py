@@ -152,18 +152,23 @@ def _session_workspace_key(state: dict[str, Any]) -> str:
     return cleaned[:_SESSION_KEY_SHORT_LEN] or "default"
 
 
-# ── state 聚合读取器（server.py on_load 注入，pipeline-state capability）──
-_state_reader: Any = None
+# ── 本管道 state 读取 = 引擎投喂（manifest state.reads 声明）──
 # 当前 execute 的管道 state（sync 消费端 task_tree 的唯一 state 来源）。
 # ContextVar 而非实例字段：同 sidecar 实例被多管道并发复用，实例字段会在
 # await 处被其他管道的 execute 覆盖（每条 asyncio 任务各持独立 context 副本）。
 _current_pipeline_state: ContextVar[dict[str, Any] | None] = ContextVar(
     "workspace_lifecycle_pipeline_state", default=None
 )
-# 最近一次聚合行快照（async 上下文刷新，sync 消费端只读缓存——
-# 消费链 task_tree.get_task 是同步库接口，直接调用 async reader 会产生
-# 永不 await 的协程（RuntimeWarning）且恒降级为空）
-_state_rows_cache: list[dict[str, Any]] = []
+# 父管道行点查缓存：(父管道 id, 行)。execute / prepare_task_workspace 入口按
+# state 的 lineage.parent_pipeline_id 经 pipeline-state.get 预取一次（异步上下文），
+# sync 消费端（task_tree.get_task 的父分支）只读缓存。None = 无父 / 无读面 /
+# 读取失败（父链解析按缺失降级，与聚合时代的行缺失同语义）。
+_parent_row: ContextVar[tuple[str, dict[str, Any]] | None] = ContextVar(
+    "workspace_lifecycle_parent_row", default=None
+)
+# 父管道行读面（server.py on_load 注入，pipeline-state.get 点查）——确需本管道
+# 以外数据的唯一读取（父行的 task.ws_meta / ws_meta，补继承缺失场景）。
+_parent_row_reader: Any = None
 # task.* 写面（server.py on_load 注入，pipeline-state.update）——init 创建
 # 工作空间后把坐标写进单键 task.ws_meta：update 写直入 state 注册表，运行中
 # 即时可见（state_updates 的 task.ws_meta 随引擎 step 投影有步界延迟），供
@@ -171,10 +176,10 @@ _state_rows_cache: list[dict[str, Any]] = []
 _task_state_writer: Any = None
 
 
-def set_state_reader(reader: Any) -> None:
-    """注入 state 聚合读取器（sidecar on_load 经 pipeline-state capability）。"""
-    global _state_reader  # noqa: PLW0603
-    _state_reader = reader
+def set_parent_row_reader(reader: Any) -> None:
+    """注入父管道行点查读面（sidecar on_load 经 pipeline-state.get）。"""
+    global _parent_row_reader  # noqa: PLW0603
+    _parent_row_reader = reader
 
 
 def set_task_state_writer(writer: Any) -> None:
@@ -183,47 +188,47 @@ def set_task_state_writer(writer: Any) -> None:
     _task_state_writer = writer
 
 
-async def refresh_state_rows() -> None:
-    """在 async 上下文刷新聚合行快照（execute 入口调用，供 sync 消费端读取）。"""
-    global _state_rows_cache  # noqa: PLW0603
-    reader = _state_reader
-    if reader is None:
+async def prefetch_parent_row(state: dict[str, Any]) -> None:
+    """按本管道 state 的 lineage.parent_pipeline_id 预取父行（异步上下文调用）。
+
+    读面缺席 / 无父 / 读取失败 → 缓存 None（父链解析按缺失降级，不崩插件步）。
+    """
+    parent_id = str(state.get("lineage.parent_pipeline_id") or "")
+    reader = _parent_row_reader
+    if not parent_id or reader is None:
+        _parent_row.set(None)
         return
     try:
-        rows = reader()
-        if asyncio.iscoroutine(rows):
-            rows = await rows
-        if isinstance(rows, list):
-            _state_rows_cache = [r for r in rows if isinstance(r, dict)]
-    except Exception as exc:  # noqa: BLE001
-        # 保留旧值而非清空（快照仍可用），但必须留痕——静默吞掉会让父链
-        # 查找失败无从排障。
+        row = reader(parent_id)
+        if asyncio.iscoroutine(row):
+            row = await row
+    except Exception as exc:  # noqa: BLE001 — 读取失败留痕后按缺失降级
         logger.warning(
-            "[WorkspaceLifecycle] state 聚合行刷新失败（沿用上次快照）| error=%s",
+            "[WorkspaceLifecycle] 父管道行点查失败（父链解析按缺失降级）| parent=%s | error=%s",
+            parent_id,
             exc,
         )
+        row = None
+    _parent_row.set((parent_id, row) if isinstance(row, dict) else None)
 
 
 class _ExecutionContextTaskTree:
     """task_tree 接口的 state 直读实现（任务 = 管道 state 单一真值）。
 
     服务内部 `_start_subtask` 依赖 `task_tree.get_task(task_id)` 返回带
-    `parent_task_id` / `metadata` 的对象；本实现直接读管道 state 聚合行
-    （lineage.parent_pipeline_id = 父链），不仿真库对象：
+    `parent_task_id` / `metadata` 的对象。本管道 id 读引擎投喂的 state
+    （ContextVar）；父管道 id 读预取的点查缓存（execute 入口经
+    pipeline-state.get 取父行的 task.ws_meta / ws_meta——确需本管道以外数据
+    的唯一读取），不仿真库对象：
 
     - `get_task(当前任务)` → `parent_task_id`（state 顶层扁平键
       `lineage.parent_pipeline_id`，引擎出生写入）；
-    - 聚合不可用 → None（服务内部已有 try/except 兜底）。
+    - `get_task(父 id)` → 父行缓存（`_prefetch_parent_row` 预取）；
+    - 缓存缺失 → None（服务内部已有 try/except 兜底）。
     """
 
     def __init__(self, plugin: WorkspaceLifecyclePlugin) -> None:
         self._plugin = plugin
-
-    def _read_rows(self) -> list[dict[str, Any]]:
-        # sync 消费端只读缓存：聚合行由 refresh_state_rows() 在 async 上下文
-        # （execute 入口）刷新——不在此调用 reader（async reader 会产生永不
-        # await 的协程，见 refresh_state_rows 注释）
-        return list(_state_rows_cache)
 
     def get_task(self, task_id: str):
         # 本管道 state 走 ContextVar（execute 绑定）：实例字段会被并发管道的
@@ -231,34 +236,35 @@ class _ExecutionContextTaskTree:
         state = _current_pipeline_state.get() or {}
         # 0.2 统一：任务身份 = pipeline_id，引擎注入 state 的扁平键是 task.id（点号键）
         current_id = state.get("task.id")
-        rows = self._read_rows()
-        row = next(
-            (r for r in rows if str(r.get("pipeline_id") or "") == task_id),
-            None,
-        )
-        if row is None and task_id != current_id:
-            return None
-        if task_id == current_id and row is None:
-            # 当前管道行缺失时用本 state 的 lineage 扁平键兜底
+        if task_id == current_id:
             parent_id = str(state.get("lineage.parent_pipeline_id") or "")
-            return SimpleNamespace(id=task_id, parent_task_id=parent_id or None, metadata={})
-        # 上方两分支已保证：row 为 None 时（无论 task_id 是否等于 current_id）均已
-        # return——此处 row 必非 None，assert 仅供类型收窄。
-        assert row is not None
-        parent_id = str(row.get("lineage.parent_pipeline_id") or "")
-        # 任务工作空间坐标单键 task.ws_meta：restore_ws_meta 据此恢复父链坐标，
-        # 跨进程父子任务据此共享工作空间。父行坐标键域分派：任务父行 =
-        # task.ws_meta（任务域），主会话父行 = ws_meta（会话域，任务管道行
-        # 不写会话域键，两域互斥——or-链只在任务域缺席时认会话域）。
-        # as_dict 兼容跨边界 JSON 字符串形态（契约见 state_fields 模块 docstring）。
-        _ws_meta = state_fields.as_dict(
+            # 任务工作空间坐标单键 task.ws_meta：restore_ws_meta 据此恢复本任务
+            # 坐标（恢复/复用路径）。键域分派：任务域 task.ws_meta 优先，
+            # 主会话域 ws_meta 兜底（两域互斥，or-链只在任务域缺席时认会话域）。
+            # as_dict 兼容跨边界 JSON 字符串形态（契约见 state_fields 模块 docstring）。
+            ws_meta = state_fields.as_dict(
+                state.get("task.ws_meta") or state.get("ws_meta"),
+                field="task.ws_meta",
+            )
+            return SimpleNamespace(
+                id=task_id,
+                parent_task_id=parent_id or None,
+                metadata={"ws_meta": ws_meta},
+            )
+        # 非本管道 id：只认父行预取缓存（id 必须与预取坐标一致，防串管道）。
+        cached = _parent_row.get()
+        if cached is None or cached[0] != task_id:
+            return None
+        row = cached[1]
+        parent_of_row = str(row.get("lineage.parent_pipeline_id") or "")
+        ws_meta = state_fields.as_dict(
             row.get("task.ws_meta") or row.get("ws_meta"),
             field="task.ws_meta",
         )
         return SimpleNamespace(
             id=task_id,
-            parent_task_id=parent_id or None,
-            metadata={"ws_meta": _ws_meta},
+            parent_task_id=parent_of_row or None,
+            metadata={"ws_meta": ws_meta},
         )
 
     def save_task(self, task: Any) -> Any:
@@ -337,8 +343,9 @@ class WorkspaceLifecyclePlugin(IInputPlugin):
         """按 current_phase 分发 init/exit 阶段。"""
         token = _current_pipeline_state.set(ctx.state)
         try:
-            # 刷新聚合行快照：init/exit 体内 task_tree.get_task 走 sync 缓存读
-            await refresh_state_rows()
+            # 父行预取（有父且读面在位时一次点查；本管道键全在投喂 state 里，
+            # 不调任何聚合读面）
+            await prefetch_parent_row(ctx.state)
             phase = ctx.state.get("current_phase", "")
             if phase == "init":
                 return await self._bootstrap(ctx)
@@ -384,7 +391,7 @@ class WorkspaceLifecyclePlugin(IInputPlugin):
         )
         token = _current_pipeline_state.set(ctx.state)
         try:
-            await refresh_state_rows()
+            await prefetch_parent_row(ctx.state)
             return await self._bootstrap(ctx)
         finally:
             _current_pipeline_state.reset(token)

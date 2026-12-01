@@ -26,7 +26,7 @@ from pathlib import Path
 import pytest
 from tool import BashTool, decode_handle
 
-from agentos_plugin_sdk.process_runtime import ProcessManager
+from agentos_plugin_sdk.process_runtime import ProcessManager, ProcessRef
 
 pytestmark = pytest.mark.unit
 
@@ -114,10 +114,11 @@ async def test_execute_then_read_log_after_cleanup_with_project_root(tmp_path):
     })
     assert execute_result.success
     handle = execute_result.output["handle"]
-    pid = decode_handle(handle)[0]
+    decoded = decode_handle(handle)
+    ref = ProcessRef(decoded.pid, decoded.run_id)
 
-    # 确认进程已被即时清理（active_processes 不再有此 pid）
-    assert pid not in tool.process_manager.active_processes, (
+    # 确认进程已被即时清理（进程表键 = ProcessRef，ADR 2026-11-25）
+    assert ref not in tool.process_manager.active_processes, (
         "快命令完成后进程应已被即时清理，否则这测试没触发竞态场景"
     )
 
@@ -139,7 +140,7 @@ async def test_execute_then_continue_after_cleanup_with_project_root(tmp_path):
     """传 project_root 时：bash 完成（进程已清）后 log(block=true) 应降级走磁盘。
 
     生产 bug 下：log 报 PROCESS_NOT_FOUND（虽然降级逻辑有，但 log_dir 不一致
-    导致 read_log_by_pid 返回 None → PROCESS_NOT_FOUND）。
+    导致 read_log 返回 None → PROCESS_NOT_FOUND）。
     """
     tool = _make_tool_with_project_root(tmp_path)
 
@@ -151,7 +152,8 @@ async def test_execute_then_continue_after_cleanup_with_project_root(tmp_path):
     assert execute_result.success
     handle = execute_result.output["handle"]
 
-    assert decode_handle(handle)[0] not in tool.process_manager.active_processes
+    decoded = decode_handle(handle)
+    assert ProcessRef(decoded.pid, decoded.run_id) not in tool.process_manager.active_processes
 
     continue_result = await tool.read_log({
         "handle": handle,
@@ -172,12 +174,12 @@ async def test_log_dir_consistency_after_start_process(tmp_path):
     这是 SUMMARY_ERROR bug 的最底层单元验证：
     - 不传 log_dir → self.log_dir 不变
     - 传 log_dir → self.log_dir 同步成 effective_log_dir
-    两者一致才能保证 read_log_by_pid（用 self.log_dir）能读到 start_process 写的文件。
+    两者一致才能保证 read_log（用 self.log_dir）能读到 start_process 写的文件。
     """
     pm = ProcessManager(log_dir=tmp_path / "initial_logs")
 
     external_log_dir = tmp_path / "external_logs" / "bash"
-    pid, log_file = await pm.start_process(
+    ref, log_file = await pm.start_process(
         command="echo test",
         log_dir=external_log_dir,
     )
@@ -190,12 +192,31 @@ async def test_log_dir_consistency_after_start_process(tmp_path):
         f"期望 {external_log_dir.resolve()}，实际 {pm.log_dir}"
     )
 
-    # read_log_by_pid 用 self.log_dir 算路径，必须能找到文件
-    file_data = pm.read_log_by_pid(pid)
+    # read_log 用 self.log_dir 算路径，必须能找到文件
+    file_data = pm.read_log(ref)
     assert file_data is not None, (
-        f"start_process 写入 {log_file}，read_log_by_pid 用 self.log_dir={pm.log_dir} "
+        f"start_process 写入 {log_file}，read_log 用 self.log_dir={pm.log_dir} "
         f"算路径应能找到。log_dir 写读不一致是 SUMMARY_ERROR 的根因。"
     )
+    # 更强：读到的就是 start_process 写入的那份日志（登记的绝对路径，不靠目录扫描）
+    assert file_data["log_file"] == str(log_file)
+    assert "echo test" in file_data["command"]
+
+    # 规则路径断言（ADR 2026-11-25 后 read_log 先查活跃条目/已收尾登记——
+    # 本用例的本义是「凭 self.log_dir 规则推导落点也能读回」：换全新实例
+    # （登记为空，sidecar 重启同构；日志根取 start_process 同步后的
+    # pm.log_dir==external_logs/bash）再读，命中的必须是规则路径推导出的同一份文件。
+    fresh = ProcessManager(log_dir=pm.log_dir)
+    try:
+        rule_data = fresh.read_log(ref)
+        assert rule_data is not None, (
+            f"凭 self.log_dir 规则路径（无任何登记）应能读回：log_dir={fresh.log_dir}"
+        )
+        assert rule_data["log_file"] == str(log_file), (
+            "规则路径读回的不是 start_process 写入的那份日志（写读不一致）"
+        )
+    finally:
+        await fresh.shutdown_all()
 
 
 @pytest.mark.asyncio

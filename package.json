@@ -12,7 +12,7 @@
   "scripts": {
     "electron": "electron .",
     "electron:dev": "concurrently \"npm run dev --prefix frontend\" \"wait-on http://localhost:5188 && electron .\"",
-    "electron:build": "python scripts/check_ci_gate.py --kind package --local && node scripts/check_prereqs.mjs && npm run build:cdylibs && node scripts/sanitize_packaged_config.mjs && python scripts/check_kernel_freshness.py && python scripts/check_clean_tree.py && npm run build --prefix frontend && python scripts/fetch_mxc_runtime.py && tsc -p electron/tsconfig.json && npm run check:cdylibs && electron-builder --publish never && python scripts/check_packaged_layout_gate.py && node scripts/place_release_artifacts.mjs",
+    "electron:build": "python scripts/check_ci_gate.py --kind package --local && python scripts/check_release_preflight.py && node scripts/check_prereqs.mjs && npm run build:cdylibs && node scripts/sanitize_packaged_config.mjs && python scripts/check_kernel_freshness.py && python scripts/check_clean_tree.py && npm run build --prefix frontend && python scripts/fetch_mxc_runtime.py && tsc -p electron/tsconfig.json && npm run check:cdylibs && electron-builder --publish never && python scripts/check_packaged_layout_gate.py && node scripts/place_release_artifacts.mjs",
     "build:cdylibs": "node scripts/build_cdylibs.mjs",
     "check:cdylibs": "node scripts/check_cdylibs_carried.mjs",
     "electron:compile": "tsc -p electron/tsconfig.json",

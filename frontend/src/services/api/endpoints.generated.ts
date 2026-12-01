@@ -30,8 +30,9 @@
     'agent_manager_modes': '/ext/agent_manager/modes',
   } as const
 
-  /** approval_service（Approval Service）：plugin.json 声明 7 端点 */
+  /** approval_service（Approval Service）：plugin.json 声明 8 端点 */
   export const APPROVAL_SERVICE_ENDPOINTS = {
+    'approval_inbox': '/ext/approval_service/approval/inbox',
     'interaction_pending': '/ext/approval_service/interaction/pending',
     'interaction_response': '/ext/approval_service/interaction/response',
     'interaction_get': '/ext/approval_service/interaction/{request_id}',
@@ -59,8 +60,9 @@
     'artifacts_versions': '/ext/artifacts/{artifact_id}/versions',
   } as const
 
-  /** browser_tool（Browser Tool）：plugin.json 声明 2 端点 */
+  /** browser_tool（Browser Tool）：plugin.json 声明 3 端点 */
   export const BROWSER_TOOL_ENDPOINTS = {
+    'browser_live_frame': '/ext/browser_tool/frame',
     'browser_live_ticket': '/ext/browser_tool/live',
     'browser_live_page': '/ext/browser_tool/page/browser-live',
   } as const
@@ -119,6 +121,11 @@
     'metrics_list': '/ext/evaluation_service/metrics',
     'metric_delete': '/ext/evaluation_service/metrics/{metric_id}',
     'metric_detail': '/ext/evaluation_service/metrics/{metric_id}',
+  } as const
+
+  /** file_viewer_table（表格查看器）：plugin.json 声明 1 端点 */
+  export const FILE_VIEWER_TABLE_ENDPOINTS = {
+    'file_viewer_table_page': '/ext/file_viewer_table/page/table_viewer',
   } as const
 
   /** grants（Grants Ledger）：plugin.json 声明 4 端点 */
@@ -426,11 +433,6 @@
     'scene_switch': '/ext/scene_service/scenes/{scene_id}/switch',
   } as const
 
-  /** snippet_box（SnippetBox）：plugin.json 声明 1 端点 */
-  export const SNIPPET_BOX_ENDPOINTS = {
-    'snippet_box_page': '/ext/snippet_box/page/snippet_box',
-  } as const
-
   /** sync_agent（Sync Agent）：plugin.json 声明 17 端点 */
   export const SYNC_AGENT_ENDPOINTS = {
     'backup_points': '/ext/sync_agent/backup/points',
@@ -477,8 +479,11 @@
     'task_form_projects': '/ext/task_form/options/projects',
   } as const
 
-  /** task_service（Task Service）：plugin.json 声明 27 端点 */
+  /** task_service（Task Service）：plugin.json 声明 30 端点 */
   export const TASK_SERVICE_ENDPOINTS = {
+    'pipeline_delete': '/ext/task_service/pipelines/{pipeline_id}',
+    'pipeline_pause': '/ext/task_service/pipelines/{pipeline_id}/pause',
+    'pipeline_resume': '/ext/task_service/pipelines/{pipeline_id}/resume',
     'projects_create': '/ext/task_service/projects',
     'projects_list': '/ext/task_service/projects',
     'project_delete': '/ext/task_service/projects/{project_id}',
@@ -506,6 +511,13 @@
     'task_phase_output': '/ext/task_service/tasks/{task_id}/phase/{phase}/output',
     'task_resume': '/ext/task_service/tasks/{task_id}/resume',
     'task_submit': '/ext/task_service/tasks/{task_id}/submit',
+  } as const
+
+  /** task_trajectory（TaskTrajectory）：plugin.json 声明 3 端点 */
+  export const TASK_TRAJECTORY_ENDPOINTS = {
+    'task_trajectory_overview': '/ext/task_trajectory/overview',
+    'task_trajectory_round': '/ext/task_trajectory/round',
+    'task_trajectory_rounds': '/ext/task_trajectory/rounds',
   } as const
 
   /** trace_ingestion（Trace Ingestion）：plugin.json 声明 3 端点 */

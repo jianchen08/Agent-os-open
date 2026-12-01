@@ -49,6 +49,9 @@ export const pmSeed = {
   resumeTask: vi.fn(() => Promise.resolve()),
   cancelTask: vi.fn(() => Promise.resolve()),
   deleteTask: vi.fn(() => Promise.resolve(true)),
+  deletePipeline: vi.fn(() => Promise.resolve(true)),
+  pausePipeline: vi.fn(() => Promise.resolve({ success: true, pipeline_id: 'p', message: '管道已暂停' })),
+  resumePipeline: vi.fn(() => Promise.resolve({ success: true, pipeline_id: 'p', message: '管道已恢复' })),
   deleteProject: vi.fn(() =>
     Promise.resolve({
       message: '项目已删除',
@@ -68,6 +71,16 @@ export const pmSeed = {
   rebuildSessionFromThread: vi.fn(),
   usePipelineRunsQuery: vi.fn(() => ({ data: runs })),
   usePipelineStatesQuery: vi.fn(() => ({ data: states })),
+  /** runs 缓存非组件读/写面（openEntryConversation 预热走这两口）：
+   *  写面经 updater 归一后回填播种容器，容器即断言面。 */
+  readPipelineRuns: vi.fn(() => ({ ...runs })),
+  updatePipelineRunsCache: vi.fn(
+    (updater: (prev: Record<string, Record<string, unknown>>) => Record<string, Record<string, unknown>>) => {
+      const next = updater({ ...runs })
+      for (const k of Object.keys(runs)) delete runs[k]
+      Object.assign(runs, next)
+    },
+  ),
   useAllTasksQuery: vi.fn(() => ({ data: tasks })),
   useSessionsQuery: vi.fn(() => ({ data: sessions })),
   useAgentsQuery: vi.fn(() => ({ data: agents })),
@@ -103,6 +116,8 @@ export const pmMod = {
   pipelineRunsQuery: () => ({
     usePipelineRunsQuery: pmSeed.usePipelineRunsQuery,
     usePipelineStatesQuery: pmSeed.usePipelineStatesQuery,
+    readPipelineRuns: pmSeed.readPipelineRuns,
+    updatePipelineRunsCache: pmSeed.updatePipelineRunsCache,
   }),
   allTasksQuery: () => ({ useAllTasksQuery: pmSeed.useAllTasksQuery }),
   longTermTasksQuery: () => ({ invalidateLongTermTasks: pmSeed.invalidateLongTermTasks }),
@@ -131,15 +146,17 @@ export const pmMod = {
  * 面板缺省选中「运行中」，点该标签取消即全量；有活跃会话时缺省已空集，
  * 无需点击（缺省契约见 PipelineManagerWidget 状态筛选注）。
  *
- * 会话激活与否以会话 chip 是否已渲染为准（render 同步 flush effects，chip
- * 在 ⇔ 挂载时有活跃会话）；不顶层 import sessionStore——它经 GlobalWebSocket
- * 拉到被 mock 的 api/client，vi.mock 工厂会在本模块求值期触发 pmMod TDZ
- * （见各测试文件 mock 时序约束）。
+ * 缺省档探测用「运行中」标签的 aria-pressed 真值（选中才点击取消）；会话筛选
+ * 维已退役（2026-11-22 用户裁定，管道页缺省全量视野）——旧「会话 chip 在场 ⇔
+ * 有活跃会话」探测通道随维退役。不顶层 import sessionStore——它经
+ * GlobalWebSocket 拉到被 mock 的 api/client，vi.mock 工厂会在本模块求值期
+ * 触发 pmMod TDZ（见各测试文件 mock 时序约束）。
  */
 export function renderPmAllStatuses(ui: ReactElement) {
   const ret = renderWithProviders(ui)
-  if (!screen.queryByLabelText('移除会话筛选')) {
-    fireEvent.click(screen.getByRole('button', { name: '状态：运行中' }))
+  const runningTag = screen.getByRole('button', { name: '状态：运行中' })
+  if (runningTag.getAttribute('aria-pressed') === 'true') {
+    fireEvent.click(runningTag)
   }
   return ret
 }

@@ -3,7 +3,6 @@
 # 本清单即管控机制。见 scripts/check_frontend_any_baseline.py。
 frontend/src/components/chat/ChatInput.tsx 1002
 frontend/src/components/layout/FiveSpaceLayout.tsx 1017
-frontend/src/components/schema/widgets/FileTreeWidget.tsx 1467
 frontend/src/components/schema/widgets/PipelineManagerWidget.tsx 1042
 frontend/src/services/schema/ContributionRegistry.ts 1012
 frontend/src/stores/pipelineMessageStore.ts 1161

@@ -1108,16 +1108,37 @@ class IsolationGuard(IInputPlugin):
         )
 
     def _apply_task_isolation(self, execution_contexts: list[dict[str, Any]], task_isolated: bool) -> None:
-        """给每个 context 注入任务级隔离标志（S1 安全整改，评估 2026-09-24）。
+        """给每个 context 注入任务级隔离标志（S1 安全整改 2026-09-24，写面
+        2026-11-22 收窄）。
 
-        "隔离容器即安全边界"裁定（2026-09-15）的前提是执行面在容器内。host
-        裸跑的 context（force_host、主 agent L1 路由、宿主路径路由、policy
-        host）不承载免审批默认——task_isolated=False 使 security_check 的
-        all() 语义对含 host 调用的批次 fail-closed（回落所选权限档审批）。
-        worktree/容器 context 不受影响，裁定语义保持。
+        任务隔离 = 批次免审批默认的真相（bypass 档承载）。宿主路由本身不剥
+        旗：fs 族等宿主辅助工具写的是容器锚定的同一工作空间，不逃逸隔离边界
+        （路径合法性由 security_check 位置闸全档执法独立兜底）。只有宿主
+        context 承载命令执行平面时才剥旗 fail-closed——execution ==
+        command_in_container 的工具（bash）出现在宿主 = 边界逃逸形态，回落
+        所选权限档审批；tool_name 缺失的未知形态同此保守处置。实测事故
+        48f2e126fea2：旧写面把纯 fs 批次整批判非隔离 → default 档 → 分级
+        账本弹卡，违背隔离免审批语义。
         """
         for context in execution_contexts:
-            context["task_isolated"] = task_isolated and context.get("provider") != "host"
+            strip = context.get("provider") == "host" and self._host_context_carries_execution(context)
+            context["task_isolated"] = task_isolated and not strip
+
+    def _host_context_carries_execution(self, context: dict[str, Any]) -> bool:
+        """判断宿主 context 是否承载命令执行平面（剥旗判定的决定性子集）。
+
+        - tool_name 缺失（非本插件写面/未知形态）→ 保守按执行平面处理
+          （fail-closed）；
+        - 命令执行类工具（policy execution == command_in_container）→ True；
+          其余（fs 族 host_direct 等）→ False。
+        """
+        tool_name = str(context.get("tool_name") or "")
+        if not tool_name:
+            return True
+        try:
+            return self._decider.resolve(tool_name).execution == "command_in_container"
+        except Exception:  # noqa: BLE001 — 策略解析失败按执行平面处置（fail-closed）
+            return True
 
     def _decide_isolation(
         self,

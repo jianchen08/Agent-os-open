@@ -6,7 +6,7 @@
     "project.get"
   ],
   "name": "Workspace Service",
-  "version": "1.1.1",
+  "version": "1.1.4",
   "plugin_type": "system",
   "language": "python",
   "host_type": "sidecar",
@@ -139,7 +139,7 @@
       "path": "/ext/workspace_service/workspaces/fs-tree",
       "auth": "user",
       "handler_capability": "http.handle",
-      "timeout_ms": 5000,
+      "timeout_ms": 30000,
       "max_concurrency": 8,
       "description": "多端目录树索引：任意绝对目录单层列举（query: path=，空=根层=本地盘枚举；设备分支=盘根下设备名挂载锚目录，下一层自然呈现）——前端 fsbrowse:// 懒加载目录树供数"
     },
@@ -169,7 +169,7 @@
       "path": "/ext/workspace_service/workspaces/{container_task_id}/file-tree",
       "auth": "user",
       "handler_capability": "http.handle",
-      "timeout_ms": 5000,
+      "timeout_ms": 30000,
       "max_concurrency": 8,
       "description": "列出工作空间文件树指定层级（query: path=工作区内相对路径，缺省根层；单层列举不递归，懒加载文件树供数——原 GET /ext/channel_api/workspaces/{id}/file-tree 语义）"
     },
@@ -179,7 +179,7 @@
       "path": "/ext/workspace_service/workspaces/{container_task_id}/file-content",
       "auth": "user",
       "handler_capability": "http.handle",
-      "timeout_ms": 5000,
+      "timeout_ms": 30000,
       "max_concurrency": 8,
       "description": "读取文件内容（query: path=，绝对路径或相对路径——原 GET /ext/channel_api/workspaces/{id}/file-content 语义）"
     },

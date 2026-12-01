@@ -986,16 +986,19 @@ FILE_WRITE_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "file": {"type": "string", "description": "写盘后的宿主绝对路径（前端卡片打开用）"},
+        "action": {"type": "string", "description": "本次执行的写动作"},
         "added": {"type": "integer"},
         "removed": {"type": "integer"},
+        # search_replace 专属：替换发生次数
+        "replacements": {"type": "integer"},
         # 写后磁盘字节数（前端 file_card 大小徽标数据源，R174）
         "size": {"type": "integer"},
+        # 内容变化字节数 = 写后磁盘字节数 - 写前磁盘字节数（新建按写前 0 计）
+        "delta_bytes": {"type": "integer"},
         "backup": {"type": ["string", "null"]},
-        # 写前/写后全文：前端 diff 卡数据源（plugin.json ui.chat_card 的
-        # diffOldSource/diffNewSource）。大文件溢出由 pipeline 的 spill_guard
-        # 统一兜底（对齐 file_read 的全文返回口径）。
-        "old_content": {"type": ["string", "null"]},
-        "new_content": {"type": ["string", "null"]},
+        # 是否为新建文件（True=写入前文件不存在）——产物新增/修改分类判据
+        "created": {"type": "boolean"},
+        # 写入类工具只回执行状态、不回显内容（前端 diff 由入参或文件按需加载提供）。
     },
 }
 
@@ -1003,6 +1006,56 @@ FILE_WRITE_OUTPUT_SCHEMA: dict[str, Any] = {
 def _disk_size(path: Path) -> int:
     """写后文件磁盘字节数（file_card 大小徽标；以磁盘为准，不经编码推算）。"""
     return path.stat().st_size
+
+
+async def _write_status(
+    path: Path,
+    action: str,
+    size_before: int | None,
+    *,
+    added: int = 0,
+    removed: int = 0,
+    replacements: int | None = None,
+    backup: str | None = None,
+    container: str | None = None,
+    file_str: str | None = None,
+    size_after: int | None = None,
+) -> ToolResult:
+    """写入工具统一成功返回：只回执行状态摘要，不回显写入内容。
+
+    构造 file + action + added/removed + size/delta_bytes + backup/replacements
+    的状态摘要。size_before 传 None 表示文件写入前不存在（新建，按 0 计）；
+    写盘后调用，size 以磁盘为准（容器路由传 file_str/size_after 直给，宿主
+    Path 摸不到容器内磁盘），delta_bytes = 写后 - 写前。created = 写入前文件
+    不存在（新建），用作前端产物新增/修改分类判据。
+    """
+    if size_after is None:
+        size_after = await asyncio.to_thread(_disk_size, path)
+    if file_str is None:
+        file_str = str(await asyncio.to_thread(path.resolve))
+    output: dict[str, Any] = {
+        "file": file_str,
+        "action": action,
+        "added": added,
+        "removed": removed,
+        "size": size_after,
+        "delta_bytes": size_after - (size_before or 0),
+        "backup": backup,
+        "created": size_before is None,
+    }
+    if replacements is not None:
+        output["replacements"] = replacements
+    if container:
+        output["container"] = container
+    return ToolResult.success_result(output)
+
+
+def _snippet_head(text: str, limit: int = 120) -> str:
+    """单行片段预览（首行截断）：失败报错里帮执行方定位锚点，不回显全文。"""
+    head = text.split("\n", 1)[0]
+    if len(head) > limit:
+        head = head[:limit] + "…"
+    return head
 
 
 async def file_write(
@@ -1025,6 +1078,9 @@ async def file_write(
 
     写文件语义自包含：write/append/insert 在目标父目录缺失时自动创建
     （parents）；search_replace/delete_lines 只改已存在文件，不建目录。
+
+    返回契约（用户裁定 2026-12-01）：只回执行状态摘要（file/action/added/
+    removed/size/delta_bytes/backup），不回显写入内容；内容核对走 file_read。
     """
     # 容器路由（R11）：绑定会话写收养容器内文件——cat 读旧内容、base64 stdin
     # 写新内容（动作语义客户端复刻，与宿主 write/append/search_replace/
@@ -1032,8 +1088,9 @@ async def file_write(
     if _container_id:
         target = _container_target(path, _container_workdir)
         rc, existing, err = await _container_exec(
-            _container_id, 'cat "$1" 2>/dev/null || true', args=[target], timeout=30.0
+            _container_id, 'cat "$1" 2>/dev/null', args=[target], timeout=30.0
         )
+        existed = rc == 0
         if rc != 0:
             existing = ""
         new_content = existing
@@ -1047,7 +1104,9 @@ async def file_write(
             if old_str is None:
                 return ToolResult.failure_result("old_str is required for search_replace")
             if old_str not in existing:
-                return ToolResult.failure_result(f"old_str not found in {path}")
+                return ToolResult.failure_result(
+                    f"old_str not found in {path}: no match for {_snippet_head(old_str)!r}"
+                )
             new_content = existing.replace(old_str, new_str if new_str is not None else "")
         elif action == "insert":
             if line is None:
@@ -1075,17 +1134,16 @@ async def file_write(
         )
         if rc != 0:
             return ToolResult.failure_result(f"Write error: {werr.strip() or f'exit {rc}'}")
-        return ToolResult.success_result(
-            {
-                "file": target,
-                "added": content.count(newline) + 1 if content else 0,
-                "removed": removed,
-                "size": len(new_content.encode("utf-8")),
-                "backup": "",
-                "old_content": existing,
-                "new_content": new_content,
-                "container": _container_id,
-            }
+        return await _write_status(
+            Path(target),
+            action,
+            len(existing.encode("utf-8")) if existed else None,
+            added=content.count(newline) + 1 if content else 0,
+            removed=removed,
+            backup="",
+            container=_container_id,
+            file_str=target,
+            size_after=len(new_content.encode("utf-8")),
         )
 
     # 工作空间约束（写路径：根外一律拒绝；相对路径以根锚定后执行）
@@ -1103,44 +1161,30 @@ async def file_write(
 
     try:
         if action == "write":
-            existing = (
-                await asyncio.to_thread(file_path.read_text, "utf-8")
-                if await asyncio.to_thread(file_path.exists)
-                else ""
-            )
+            existed = await asyncio.to_thread(file_path.exists)
+            size_before = await asyncio.to_thread(_disk_size, file_path) if existed else None
             backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
             await asyncio.to_thread(file_path.write_text, content, "utf-8")
-            added = content.count("\n") + 1 if content else 0
-            return ToolResult.success_result(
-                {
-                    "file": str(await asyncio.to_thread(file_path.resolve)),
-                    "added": added,
-                    "removed": 0,
-                    "size": await asyncio.to_thread(_disk_size, file_path),
-                    "backup": backup,
-                    "old_content": existing,
-                    "new_content": content,
-                },
+            return await _write_status(
+                file_path,
+                action,
+                size_before,
+                added=content.count("\n") + 1 if content else 0,
+                backup=backup,
             )
 
         if action == "append":
+            existed = await asyncio.to_thread(file_path.exists)
+            size_before = await asyncio.to_thread(_disk_size, file_path) if existed else None
             backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
-            existing = (
-                await asyncio.to_thread(file_path.read_text, "utf-8")
-                if await asyncio.to_thread(file_path.exists)
-                else ""
-            )
+            existing = await asyncio.to_thread(file_path.read_text, "utf-8") if existed else ""
             await asyncio.to_thread(file_path.write_text, existing + content, "utf-8")
-            return ToolResult.success_result(
-                {
-                    "file": str(await asyncio.to_thread(file_path.resolve)),
-                    "added": content.count("\n") + 1 if content else 0,
-                    "removed": 0,
-                    "size": await asyncio.to_thread(_disk_size, file_path),
-                    "backup": backup,
-                    "old_content": existing,
-                    "new_content": existing + content,
-                },
+            return await _write_status(
+                file_path,
+                action,
+                size_before,
+                added=content.count("\n") + 1 if content else 0,
+                backup=backup,
             )
 
         if action == "search_replace":
@@ -1148,53 +1192,44 @@ async def file_write(
                 return ToolResult.failure_result("old_str is required for search_replace")
             if not await asyncio.to_thread(file_path.exists):
                 return ToolResult.failure_result(f"File not found: {path}")
+            size_before = await asyncio.to_thread(_disk_size, file_path)
             backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
             existing = await asyncio.to_thread(file_path.read_text, "utf-8")
             replacement = new_str if new_str is not None else ""
             count_replace = existing.count(old_str)
             if count_replace == 0:
+                # 匹配失败必须明确报错（不能静默成功）：带目标片段帮执行方定位锚点
                 return ToolResult.failure_result(
-                    f"old_str not found in {path}",
+                    f"old_str not found in {path}: no match for {_snippet_head(old_str)!r}",
                     backup=backup or "",
                 )
             new_content = existing.replace(old_str, replacement)
             await asyncio.to_thread(file_path.write_text, new_content, "utf-8")
-            return ToolResult.success_result(
-                {
-                    "file": str(await asyncio.to_thread(file_path.resolve)),
-                    "added": 0,
-                    "removed": 0,
-                    "size": await asyncio.to_thread(_disk_size, file_path),
-                    "backup": backup,
-                    "old_content": existing,
-                    "new_content": new_content,
-                },
+            return await _write_status(
+                file_path,
+                action,
+                size_before,
                 replacements=count_replace,
+                backup=backup,
             )
 
         if action == "insert":
             if line is None:
                 return ToolResult.failure_result("line is required for insert")
+            existed = await asyncio.to_thread(file_path.exists)
+            size_before = await asyncio.to_thread(_disk_size, file_path) if existed else None
             backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
-            existing = (
-                await asyncio.to_thread(file_path.read_text, "utf-8")
-                if await asyncio.to_thread(file_path.exists)
-                else ""
-            )
+            existing = await asyncio.to_thread(file_path.read_text, "utf-8") if existed else ""
             lines = existing.split("\n")
             insert_idx = min(max(line, 0), len(lines))
             lines.insert(insert_idx, content)
             await asyncio.to_thread(file_path.write_text, "\n".join(lines), "utf-8")
-            return ToolResult.success_result(
-                {
-                    "file": str(await asyncio.to_thread(file_path.resolve)),
-                    "added": content.count("\n") + 1 if content else 0,
-                    "removed": 0,
-                    "size": await asyncio.to_thread(_disk_size, file_path),
-                    "backup": backup,
-                    "old_content": existing,
-                    "new_content": "\n".join(lines),
-                },
+            return await _write_status(
+                file_path,
+                action,
+                size_before,
+                added=content.count("\n") + 1 if content else 0,
+                backup=backup,
             )
 
         if action == "delete_lines":
@@ -1202,22 +1237,19 @@ async def file_write(
                 return ToolResult.failure_result("start_line is required for delete_lines")
             if not await asyncio.to_thread(file_path.exists):
                 return ToolResult.failure_result(f"File not found: {path}")
+            size_before = await asyncio.to_thread(_disk_size, file_path)
             backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
             existing = await asyncio.to_thread(file_path.read_text, "utf-8")
             lines = existing.split("\n")
             end = end_line if end_line is not None else len(lines)
             del lines[start_line - 1 : end]
             await asyncio.to_thread(file_path.write_text, "\n".join(lines), "utf-8")
-            return ToolResult.success_result(
-                {
-                    "file": str(await asyncio.to_thread(file_path.resolve)),
-                    "added": 0,
-                    "removed": end - start_line + 1,
-                    "size": await asyncio.to_thread(_disk_size, file_path),
-                    "backup": backup,
-                    "old_content": existing,
-                    "new_content": "\n".join(lines),
-                },
+            return await _write_status(
+                file_path,
+                action,
+                size_before,
+                removed=end - start_line + 1,
+                backup=backup,
             )
 
         return ToolResult.failure_result(f"Unknown action: {action}")

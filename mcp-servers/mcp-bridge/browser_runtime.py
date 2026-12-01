@@ -56,9 +56,18 @@ class BrowserLiveError(Exception):
 
 
 def _http_get_json(url: str, timeout: float = 3.0) -> dict | list | None:
-    """GET JSON（CDP HTTP 端点）。失败返回 None（调用方按不可用处理）。"""
+    """GET JSON（CDP HTTP 端点）。失败返回 None（调用方按不可用处理）。
+
+    显式空 ProxyHandler 直连（loopback 探活防劫持，缺陷B 防复发）：用户环境
+    常驻全局 http_proxy 时，urllib 默认 ProxyHandler 会接管本机调试端口请求
+    （``no_proxy`` 的 ``127.*`` 通配语法不被其识别）——探活被代理劫持后浏览器
+    被误判死亡反复拉起（撞 profile 锁退出），直播页恒「运行时不可用」。
+    CDP 地址来自本机配置的调试端口，直连即正确路径；全局 opener 缓存
+    （urllib.request._opener 首呼冻结）不影响本函数——每次显式 build。
+    """
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310 — 地址来自本机配置的调试端口
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=timeout) as resp:  # noqa: S310 — 地址来自本机配置的调试端口
             return json.loads(resp.read().decode("utf-8"))
     except (OSError, ValueError):
         return None

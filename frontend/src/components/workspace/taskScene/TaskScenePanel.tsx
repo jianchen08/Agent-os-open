@@ -38,7 +38,6 @@ import type { FC } from 'react'
 const hasPluginPage: HasPluginPage = (pluginId, pageId) =>
   contributionRegistry.getPluginPages(pluginId).some((page) => page.id === pageId)
 
-
 export interface TaskScenePanelProps {
   /** 任务 ID（= 管道 ID） */
   taskId?: string
@@ -60,6 +59,11 @@ export const TaskScenePanel: FC<TaskScenePanelProps> = ({ taskId, title, session
   )
   const loading = usePipelineMessageStore((s) =>
     taskId ? s.initialLoadingByPipeline[taskId] : undefined,
+  )
+  // 消息面还有更早历史未加载（首屏只拉最近 50 条）：产物区据此给「清单可能
+  // 不完整」如实提示——空态不说「没有修改」（问题 B 边界成因）
+  const hasMoreOlder = usePipelineMessageStore((s) =>
+    taskId ? (s.hasMoreOlderByPipeline[taskId] ?? false) : false,
   )
 
   /** 面板内运行窗口的实例键（null = 未展开） */
@@ -100,7 +104,6 @@ export const TaskScenePanel: FC<TaskScenePanelProps> = ({ taskId, title, session
     ? instances.find((instance) => instance.key === openInstanceKey)
     : undefined
 
-
   if (!taskId) {
     return (
       <div className="text-muted-foreground flex h-full items-center justify-center p-4 text-sm">
@@ -114,10 +117,14 @@ export const TaskScenePanel: FC<TaskScenePanelProps> = ({ taskId, title, session
   const hasDistinctTitle = !!title && title !== taskId
 
   return (
-    <div className="flex h-full min-h-0 flex-col" data-testid="task-scene-panel" data-task-id={taskId}>
+    <div
+      className="flex h-full min-h-0 flex-col"
+      data-testid="task-scene-panel"
+      data-task-id={taskId}
+    >
       {/* 头部：任务身份 + 状态 + 实例计数 + 跳文件树 */}
       <div className="border-border flex flex-shrink-0 flex-wrap items-center gap-2 border-b px-3 py-2">
-        <span className="text-foreground min-w-0 max-w-[320px] truncate text-sm font-medium">
+        <span className="text-foreground max-w-[320px] min-w-0 truncate text-sm font-medium">
           {hasDistinctTitle ? title : taskId}
         </span>
         {hasDistinctTitle && (
@@ -172,14 +179,20 @@ export const TaskScenePanel: FC<TaskScenePanelProps> = ({ taskId, title, session
         <SceneInstanceDetail instance={detailInstance} onClose={() => setOpenInstanceKey(null)} />
       )}
 
-
-      {/* 区2：产物看板（按内容自然堆叠，不 flex-1 撑满——否则内容少时会在
-          变更清单与产物画面之间撑出几百 px 死空白） */}
+      {/* 区2：产物看板（可收缩 + 内部泄压：变更行列表 min-h-0 flex-1 overflow-auto，
+          超面板预算时列表内部滚动泄压——不外溢重叠（布局门禁 Red 实证的旧病 1.5px）、
+          不被 overflow-hidden 静默裁切（审查 R1 实证：shrink-0 无泄压口时 N≥12
+          变更行产物区越界 +317.5px、历史入口不可点）。内容少时本区仍按自然高度
+          堆叠（非 flex-1），死空白不回归（0f90842bb8 教训）。 */}
       <div className="flex min-h-0 flex-col">
         {loading && activities.length === 0 ? (
           <div className="text-muted-foreground p-4 text-center text-xs">现场加载中…</div>
         ) : (
-          <TaskSceneArtifacts taskId={taskId} activities={activities} />
+          <TaskSceneArtifacts
+            taskId={taskId}
+            activities={activities}
+            historyIncomplete={hasMoreOlder}
+          />
         )}
       </div>
 

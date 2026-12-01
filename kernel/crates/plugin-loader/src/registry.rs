@@ -1,3 +1,4 @@
+// @feature: FP-0.2.一 插件协议 | @ci: rust-test
 //! 能力注册表 + 服务依赖解析（服务唯一轴）
 //!
 
@@ -717,7 +718,9 @@ const KERNEL_PROVIDED_SERVICES: &[(&str, &[&str])] = &[
     ),
     ("event-bus", &["emit"]),
     ("tool-executor", &["invoke"]),
-    ("pipeline-state", &["list", "update"]),
+    // pipeline-state.get：按管道 id 取多行、按键取列的点查（确需本管道以外数据的
+    // 调用方用，替代全量 list 后过滤；ADR 2026-11-26-cross-pipeline-state-read-by-id）
+    ("pipeline-state", &["list", "update", "get"]),
     // runs 快照列表（调试中心会话/执行记录数据源，与 GET /api/v1/pipelines/runs 同查询）
     ("pipeline-runs", &["list"]),
     ("config-reader", &["read"]),

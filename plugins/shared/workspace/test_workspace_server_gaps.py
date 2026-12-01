@@ -69,7 +69,7 @@ def _load_server() -> Any:
     mod_name = "workspace_server_gaps_probe"
     if mod_name in sys.modules:
         del sys.modules[mod_name]
-    sdk_dir = Path(__file__).resolve().parents[3] / "sdk" / "src"
+    sdk_dir = Path(__file__).resolve().parents[2] / "sdk" / "src"
     if str(sdk_dir) not in sys.path:
         sys.path.insert(0, str(sdk_dir))
     spec = importlib.util.spec_from_file_location(mod_name, _PLUGIN_DIR / "server.py")
@@ -83,10 +83,12 @@ def _load_server() -> Any:
 
 @pytest.fixture(autouse=True)
 def _clean_state_reader() -> Any:
-    """每个测试前后清空模块级 state 读面（防跨测试串扰）。"""
+    """每个测试前后清空模块级 state 读面（聚合 + 点查两读面，防跨测试串扰）。"""
     _WS.set_state_reader(None)
+    _WS.set_state_point_reader(None)
     yield
     _WS.set_state_reader(None)
+    _WS.set_state_point_reader(None)
 
 
 def _run(coro: Any) -> Any:
@@ -128,24 +130,33 @@ class TestFileContentWorktreeRelocation:
     """死路径重定位命中后按 project_root 副本读取（返回体保留原请求路径）。"""
 
     def _setup(self, srv: Any, tmp_path: Path) -> tuple[str, Path, Path]:
-        """构造 worktree 元数据 + project_root 中真实存在的文件。"""
+        """构造 worktree 元数据 + project_root 中真实存在的文件。
+
+        重定位判定走 hint 点查（全量兜底已删），行同时注入两读面：
+        聚合行供归属闸/坐标解析，点查行供重定位判定。
+        """
         project = tmp_path / "proj"
         project.mkdir()
         (project / "out.txt").write_text("重定位后的内容", encoding="utf-8")
         wt_root = tmp_path / "proj__wt_deadbeef"
         dead = wt_root / "out.txt"  # 副本已删 → 死路径
-        _WS.set_state_reader(lambda: [
-            {
-                "pipeline_id": "p-dead",
-                "workspace": str(wt_root),
-                "task.submitted_by": "user-a",
-                "task.ws_meta": {
-                    "mode": "worktree",
-                    "path": str(wt_root),
-                    "project_root": str(project),
-                },
-            }
-        ])
+        row = {
+            "pipeline_id": "p-dead",
+            "workspace": str(wt_root),
+            "task.submitted_by": "user-a",
+            "task.ws_meta": {
+                "mode": "worktree",
+                "path": str(wt_root),
+                "project_root": str(project),
+            },
+        }
+        _WS.set_state_reader(lambda: [row])
+
+        async def _point(pid: str, keys: list[str]) -> list[dict]:
+            return [row] if pid == "p-dead" else []
+
+        _WS.set_state_point_reader(_point)
+        return str(dead), project, wt_root
         return str(dead), project, wt_root
 
     def test_dead_worktree_path_content_served_from_project_root(
@@ -181,29 +192,34 @@ class TestFileContentWorktreeRelocation:
     def test_in_boundary_dead_path_relocated_after_file_check(
         self, srv: Any, tmp_path: Path
     ) -> None:
-        """边界内死路径（副本是项目根子目录）→ 经 315-324 的后置重定位读取。
+        """边界内死路径（副本是项目根子目录）→ 死路径判定后经重定位读取。
 
-        与上例的分支差异：路径落在归属边界内，故不进 283-296 的界外放行，
-        而是在 `full_path.is_file()` 为假后由 319-324 兜住。
+        与对照组的分支差异：路径落在归属边界内，故不进界外放行，
+        而是在 `full_path.is_file()` 为假后进重定位。
         """
         project = tmp_path / "proj"
         project.mkdir()
         (project / "report.md").write_text("报告正文", encoding="utf-8")
         wt_root = project / "proj__wt_inside"  # 副本落项目根子目录内
         dead = wt_root / "report.md"
-        _WS.set_state_reader(lambda: [
-            {
-                "pipeline_id": "p-in",
-                "workspace": str(project),
-                "task.submitted_by": "user-a",
-                "task.ws_meta": {
-                    "mode": "worktree",
-                    "path": str(wt_root),
-                    "project_root": str(project),
-                },
-            }
-        ])
+        row = {
+            "pipeline_id": "p-in",
+            "workspace": str(project),
+            "task.submitted_by": "user-a",
+            "task.ws_meta": {
+                "mode": "worktree",
+                "path": str(wt_root),
+                "project_root": str(project),
+            },
+        }
+        _WS.set_state_reader(lambda: [row])
 
+        async def _point(pid: str, keys: list[str]) -> list[dict]:
+            return [row] if pid == "p-in" else []
+
+        _WS.set_state_point_reader(_point)
+
+        result = _run(srv.get_file_content("p-in", str(dead), caller={"sub": "user-a"}))
         result = _run(srv.get_file_content("p-in", str(dead), caller={"sub": "user-a"}))
 
         assert result["success"] is True
@@ -458,7 +474,7 @@ class TestFileContentHttpDispatchPagination:
     @staticmethod
     def _fake_caller(srv: Any) -> None:
         """绕过 kernel token 解析（单元级：身份闸不在本测覆盖面）。"""
-        srv._resolve_caller = lambda headers: {"sub": "user-a"}
+        srv._resolve_caller = lambda _headers: {"sub": "user-a"}
 
     def test_query_offset_limit_passed_through(self, srv, tmp_path) -> None:
         self._seed(tmp_path)
@@ -739,7 +755,7 @@ class TestProjectRegistryChannel:
                     return {"found": False}
                 raise AssertionError(f"unexpected method: {method}")
 
-        monkeypatch.setattr(srv.plugin, "get_capability", lambda name: _Handle())
+        monkeypatch.setattr(srv.plugin, "get_capability", lambda _name: _Handle())
 
     def test_registry_hit_returns_project_path(
         self, srv: Any, tmp_path: Path, monkeypatch

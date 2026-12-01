@@ -178,6 +178,12 @@ target_diag/
 # ADR 2026-10-29-build-artifact-commit-guard）
 kernel/target-*/
 
+# 最新编译二进制唯一承载位（ADR 2026-12-01-artifact-policy-and-history-slim
+# 三层政策：最新编译二进制可进仓 / 过程缓存禁 / 打包应用禁）。`dist/`（24 行，
+# 无锚定任意层级）会误伤本位，此处配对反豁免；产物红闸同源豁免。
+!kernel/dist/
+!kernel/dist/**
+
 # 内核数据库清空前的自动备份（db-admin clear 方法写盘）
 agentos_kernel.db.clear-backup-*
 # 数据库清空/重建前的整库备份副本（pre-clean 自动备份，不入库）
@@ -343,3 +349,9 @@ plugins/shared/.verify_scratch/
 # bin/ 由 scripts/ensure_gateway_binary.py（版本锁定+SHA-256 pin）下载填充，
 # 打包链出包前调用；cli-proxy-api.exe（MIT）+ 日志/运行产物不进 git。
 plugins/shared/llm_provider_gateway/bin/
+
+# ─── 开发产物治理（任务 5b0b39bfdce8）：字面名兜底与 .backup 防再生 ───
+# .bak/.bak_* 既有（上方备份文件节）不动；.backup 与 {{...}} 模板未替换
+# 兜底产物一律不入库（tracked 面违例由 dev-artifacts 门禁执法）。
+*.backup
+docs/working/**/*{{*}}*

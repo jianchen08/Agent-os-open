@@ -21,7 +21,12 @@ import time
 import pytest
 from tool import BashTool, encode_handle
 
+from agentos_plugin_sdk.process_runtime import ProcessManager
+
 pytestmark = pytest.mark.unit
+
+# 合成命令的命令身份：句柄、日志文件名两处同源
+_RUN = "run-x"
 
 
 @pytest.fixture
@@ -37,7 +42,7 @@ class TestHandleEntryValidation:
     @pytest.mark.asyncio
     async def test_tampered_handle_rejected(self, tool) -> None:
         """篡改/畸形 handle → 参数错误（INVALID_HANDLE），不做任何查询/路径拼接。"""
-        good = encode_handle(300, None)
+        good = encode_handle(300, None, _RUN)
         for bad in (
             good[:-2] + "zz",  # 校验和篡改
             "xx." + good.split(".", 1)[1],  # 未知 scheme
@@ -52,16 +57,17 @@ class TestHandleEntryValidation:
     @pytest.mark.asyncio
     async def test_valid_handle_passes_entry(self, tool, tmp_path) -> None:
         """合法 handle 通过入口后正常走磁盘日志路径。"""
-        log_dir = tool.process_manager.log_dir
+        log_dir = tool.process_manager._session_log_dir(tool.process_manager.log_dir, None)
         log_dir.mkdir(parents=True, exist_ok=True)
-        (log_dir / "bash_300.log").write_text(
+        (log_dir / f"bash_300_{_RUN}.log").write_text(
             "# Bash Command Log\n# Command: echo hi\n# PID: 300\n"
             "# Started: 2026-01-01T00:00:00\n# Platform: Linux\n# ===\n\nout\n",
             encoding="utf-8",
         )
-        result = await tool.read_log({"handle": encode_handle(300, None), "block": False})
+        result = await tool.read_log({"handle": encode_handle(300, None, _RUN), "block": False})
         assert result.success is True
-        assert result.output["handle"] == encode_handle(300, None)
+        assert result.output["handle"] == encode_handle(300, None, _RUN)
+        assert "out" in result.output["output"]
 
     @pytest.mark.asyncio
     async def test_missing_handle_still_reports_missing(self, tool) -> None:
@@ -95,10 +101,10 @@ class TestBlockWaitCap:
 
         t = _ShortCapTool()
         t.process_manager = ProcessManager(log_dir=tmp_path / "logs")
-        pid, _ = await t.process_manager.start_process(_sleep_cmd(), working_dir=str(tmp_path))
+        ref, _ = await t.process_manager.start_process(_sleep_cmd(), working_dir=str(tmp_path))
         try:
             started = time.monotonic()
-            result = await t.read_log({"handle": encode_handle(pid, None), "block": True})
+            result = await t.read_log({"handle": encode_handle(ref.pid, None, ref.run_id), "block": True})
             wall = time.monotonic() - started
             assert result.success is True
             assert result.output["status"] == "running"
@@ -106,6 +112,6 @@ class TestBlockWaitCap:
             assert wall >= 0.9, "返回前应等待满一个钳后上限周期（≥MAX_TIMEOUT）"
         finally:
             try:
-                await t.process_manager.terminate_process(pid, force=True)
+                await t.process_manager.terminate_process(ref, force=True)
             except Exception:  # noqa: BLE001 — 兜底清理失败不影响判定
                 pass

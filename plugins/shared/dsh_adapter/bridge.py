@@ -51,6 +51,13 @@ DEFAULT_BOOT_PLAN: dict[str, Any] = {
     "fallback": {"chain": True, "packages": []},
 }
 
+# loop.inject 系统执行者：内核生产 boot 无条件播种的内建 admin（main.rs
+# seed_admin_user ← auth.rs default_users）。内核 chat.send_message 按 user_id
+# 解析租户、未知用户拒派发（auth.rs resolve_tenant_id_by_user → find_user_by_id）；
+# DSH 插件生态的 loop 注入是系统级注入、无身份链可继承，执行者只能取播种 id
+# （审查 Must Fix #1：伪造 user_id 本地全绿、真实内核必拒派发）。
+_SYSTEM_ACTOR_USER_ID = "00000000-0000-0000-0000-000000000001"
+
 
 class BridgeUnavailableError(RuntimeError):
     """DSH runtime 不可用（工作区未配置 / Node 缺失 / 启动失败）。"""
@@ -460,8 +467,12 @@ class DshRuntimeBridge:
         }
 
     async def _handle_loop_stop(self, task_id: str, *_opts: Any) -> dict[str, Any]:
-        """loop.stop：停止管道运行（内核 suspend_pipeline，内核侧幂等）。"""
-        pipeline_id = str(task_id).strip()
+        """loop.stop：停止管道运行（内核 suspend_pipeline，内核侧幂等）。
+
+        坐标归一与 status 同口径（strip+lowercase）；run_status 照实投影内核
+        返回的 status（禁写死常量——内核语义为真值）。
+        """
+        pipeline_id = str(task_id).strip().lower()
         if not pipeline_id:
             raise ValueError("loop.stop: task_id 必须非空（AgentOS pipeline_id）")
         result = await self._kernel_call(
@@ -472,7 +483,7 @@ class DshRuntimeBridge:
         return {
             "ok": True,
             "pipeline_id": pipeline_id,
-            "run_status": "suspended",
+            "run_status": result.get("status"),
             "run_id": result.get("run_id", ""),
         }
 
@@ -481,18 +492,27 @@ class DshRuntimeBridge:
         """loop.inject：注入用户消息（内核 chat.send_message 注入分支）。
 
         payload str 原样注入；dict/list 序列化成 JSON 文本（DSH 侧结构化
-        additionalContext 场景）；空载荷拒绝（不派发空消息轮）。
+        additionalContext 场景）；空载荷（None/空串/空 dict/list）拒绝（不派发
+        空消息轮）。user_id 取内核内建 admin（``_SYSTEM_ACTOR_USER_ID``）：
+        内核按 user_id 解析租户、未知用户拒派发（auth.rs resolve_tenant_id_by_user
+        → find_user_by_id），DSH 插件生态的 loop 注入是系统级注入、无身份链可
+        继承，系统执行者只能取内核 boot 无条件播种的 admin（main.rs seed_admin_user）。
         """
-        pipeline_id = str(task_id).strip()
+        pipeline_id = str(task_id).strip().lower()
         if not pipeline_id:
             raise ValueError("loop.inject: task_id 必须非空（AgentOS pipeline_id）")
-        if payload is None or (isinstance(payload, str) and not payload.strip()):
+        payload_empty = (
+            payload is None
+            or (isinstance(payload, str) and not payload.strip())
+            or (isinstance(payload, (dict, list)) and len(payload) == 0)
+        )
+        if payload_empty:
             raise ValueError("loop.inject: payload 必须非空（消息文本或结构化载荷）")
         message = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
         result = await self._kernel_call(
             "chat.send_message",
             {"pipeline_id": pipeline_id, "message": message,
-             "user_id": "agentos-loop-inject"},
+             "user_id": _SYSTEM_ACTOR_USER_ID},
         )
         if not isinstance(result, dict):
             raise RuntimeError(f"loop.inject: 内核返回非对象形态: {result!r}")
@@ -551,15 +571,16 @@ class DshRuntimeBridge:
             "method": f"plugin/manager/{method}",
             "params": params or {},
         }
-        tmp = tempfile.NamedTemporaryFile(
-            "w", suffix=".json", prefix="dsh-manager-once-", delete=False, encoding="utf-8")
-        try:
+        with tempfile.NamedTemporaryFile(
+                "w", suffix=".json", prefix="dsh-manager-once-", delete=False,
+                encoding="utf-8") as tmp:
             json.dump(request, tmp, ensure_ascii=False)
-            tmp.close()
+            tmp_path = tmp.name  # delete=False：with 退出仅关闭，路径留待 node 子进程读取
+        try:
             env = {**os.environ, _RUNTIME_ROOT_ENV: self._runtime_root}
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    "node", str(_RUNTIME_SCRIPT), "--manager-once", tmp.name,
+                    "node", str(_RUNTIME_SCRIPT), "--manager-once", tmp_path,
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -840,6 +861,17 @@ class DshRuntimeBridge:
 
 _bridge: DshRuntimeBridge | None = None
 
+# 实例接线工厂（审查 Must Fix #2）：桥单例重建（restart/reset → get_bridge
+# 新建实例）时自动对新实例执行，内核接线不随重启丢失。server.py on_load 注册；
+# None = 未注册（caller 缺席时 handler 调用 fail-visible 兜底）。
+_kernel_caller_factory: Callable[[DshRuntimeBridge], None] | None = None
+
+
+def set_kernel_caller_factory(factory: Callable[[DshRuntimeBridge], None] | None) -> None:
+    """注册/清除桥实例接线工厂（server.py 装配点注册；None=清除，单测隔离用）。"""
+    global _kernel_caller_factory  # noqa: PLW0603
+    _kernel_caller_factory = factory
+
 
 def get_bridge(
     runtime_root: str | None = None,
@@ -861,8 +893,15 @@ def get_bridge(
             from translator import DSH_SOURCE_VERSION
 
             boot_plan = profile_boot_plan(root, host_dsh_version=DSH_SOURCE_VERSION)
-        _bridge = DshRuntimeBridge(
+        bridge = DshRuntimeBridge(
             runtime_root=root, boot_plan=boot_plan, manager_config=manager_config)
+        if _kernel_caller_factory is not None:
+            # Must Fix #2 根治点：每次新建实例都自动重接线（restart/reset 丢
+            # caller 缺陷）。工厂失败直接传播（fail-visible）且不缓存半接线
+            # 实例——下次 get_bridge 在新实例上重试接线；server.py 装配点
+            # 由自身 try/except 承接（不阻断插件装载）。
+            _kernel_caller_factory(bridge)
+        _bridge = bridge
     elif manager_config:
         _bridge._manager_config = manager_config  # noqa: SLF001 — 单例配置注入面
     return _bridge

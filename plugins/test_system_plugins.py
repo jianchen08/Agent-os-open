@@ -128,7 +128,7 @@ class TestApprovalPlugin:
 
         class _FakeHi:
             async def call(self, method: str, params: dict) -> dict:
-                if method == "create_choice":
+                if method == "create":
                     return {"request_id": "req-1", "status": "pending"}
                 if method == "wait_for_choice":
                     return {"selected_option": "A"}
@@ -154,7 +154,7 @@ class TestApprovalPlugin:
 
         class _FakeHiTimeout:
             async def call(self, method: str, params: dict) -> dict:
-                if method == "create_choice":
+                if method == "create":
                     return {"request_id": "req-2", "status": "pending"}
                 return {"error": "timeout", "error_code": "INTERACTION_TIMEOUT"}
 

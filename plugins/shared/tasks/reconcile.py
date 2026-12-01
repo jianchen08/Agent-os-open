@@ -156,62 +156,12 @@ _LEGACY_CANCELLED_TASK_STATUSES = frozenset({"cancelled", "canceled"})
 # run」被误报）
 _SCAN_RUN_STATUSES = ("running", "suspended", "failed", "completed", "cancelled")
 
-# failed 侧补写的失败归因：原样透传 run 署名，不猜测（评估体系全景 §10.2
-# 「复盘分诊只认终局归因声明，不从错误堆反推」——本模块是 kill 方未随写时的
-# 归因执笔者，写猜测文案即等于伪造归因）。
-#
-# 事故 2026-10-17：墙钟超时（run_stop_reason=timeout）被一律报成「运行进程
-# 异常终止（run 簿记由启动清扫标记 failed）」，而当日唯一的启动清扫在 6 小时
-# 前、reap 的是另一批 run——归因与事实无关，把排查方向带偏。
-_FAILURE_CLASS_RUN_SIGNED = "run_stopped"
-_FAILURE_CLASS_RUN_ABORTED = "run_aborted"
-
-# 内核契约停机词（core::types::RunStatus::FAILED_STOP_REASONS）→ 人话。
-# 插件经 manifest capabilities.stop_reasons 声明的署名词不在此表——不猜其
-# 语义，原词透传（归因以「知道是谁署的」为准，不以「说得像」为准）。
-# 例外：duplicate_check 声明的 model_unavailable / llm_fail_loop 两词是本域
-# 掌握语义的第一方署名（ADR 2026-10-20-model-hot-swap-inflight-guard），收录
-# 入表给出如实中文归因。
-_SIGNATURE_REASONS: dict[str, str] = {
-    "timeout": "墙钟预算耗尽，引擎强制终态化",
-    "max_iterations": "轮次预算耗尽",
-    "budget_exhausted": "预算耗尽",
-    "elapsed_cap": "时长上限触发",
-    "iteration_cap": "轮次上限触发",
-    "stalled": "执行停滞",
-    "duplicate_loop": "重复循环",
-    "tool_fail_loop": "工具连续失败循环",
-    "dropped_tool_calls": "工具调用被丢弃",
-    "empty_reply_exhausted": "空回复耗尽",
-    "task_failed": "任务判定失败",
-    "model_unavailable": "模型不可用（配置面缺失/未命中，拒绝静默回落）",
-    "llm_fail_loop": "LLM 连续同类失败循环",
-}
-
-
-def failure_attribution(run_stop_reason: str) -> tuple[str, str]:
-    """run 终态署名 → (failure_class, failure_reason)。
-
-    签名即证据：有署名就原样带出（词表内译人话，词表外原词透传），没有署名
-    就如实说「未记录」——**不得用任何具体成因回填**（进程异常终止、启动清扫
-    都只是猜测，未署名形态下二者都可能，也可能都不是）。
-
-    Args:
-        run_stop_reason: 内核终态落库键 ``run_stop_reason``（终局签名；空串
-            = 未署名）。跨 run 每次终态都写，无上一轮残留。
-
-    Returns:
-        ``(failure_class, failure_reason)`` 元组。
-    """
-    word = (run_stop_reason or "").strip()
-    if not word:
-        return (
-            _FAILURE_CLASS_RUN_ABORTED,
-            "运行终止但未记录原因（run 簿记 failed 且无 stop_reason 署名）",
-        )
-    described = _SIGNATURE_REASONS.get(word)
-    detail = described if described else f"署名 {word}（插件声明停机词）"
-    return (_FAILURE_CLASS_RUN_SIGNED, f"运行终止（{detail}）")
+# 失败归因词表已上移 events.py（事件随写与启动对账共用单源；本模块经既有
+# `import events` 单向引用）。re-export 保持既有消费面（_follow_write_failed
+# 与测试）不破。
+failure_attribution = events.failure_attribution
+_FAILURE_CLASS_RUN_SIGNED = events._FAILURE_CLASS_RUN_SIGNED
+_FAILURE_CLASS_RUN_ABORTED = events._FAILURE_CLASS_RUN_ABORTED
 
 # 用户停止侧补写词汇（ADR 2026-10-30 词汇收敛）：任务域 cancelled 退役，
 # 用户停止 = stopped（与等子任务/重启排空三态同词；不写 failure_class——
@@ -667,6 +617,163 @@ async def _follow_write_stopped_drain(
         pipeline_id, task_id,
     )
     return True
+
+
+# ── 运行期读路径治愈（丢事件对账，2026-11-22 读路径对账审查立项）──────────
+
+
+def runtime_heal_plan(row: dict[str, Any]) -> dict[str, Any] | None:
+    """读路径单行治愈计划（纯函数，可单测）：未决投影 × 簿记终态镜像 → 补随写。
+
+    运行期事件丢失面（事件随写与启动对账之间的盲区）：事件订阅处理器能力句柄
+    缺席即丢事件（server._on_domain_event 三处 warning-only 跳过）、插件热重载
+    窗口、总线故障——投影未决 × 簿记终态的分歧在运行期无人执笔，只能等下次
+    内核启动由 :func:`reconcile_startup` 治愈。本函数把治愈判据做成纯计划，
+    由读路径（task 工具 get/list、前端任务列表）在取行后就地执行——上级监控
+    收账读取即治愈，不等重启。
+
+    数据源 = 读路径已取的 state 聚合行：行内自带的 run 簿记镜像键
+    （run_status/run_stop_reason/run_ended_at/suspended_reason）即**真最新
+    run**（record_run_start 逐 run 覆写，与 pipeline-runs.list 真最新收敛同
+    源）——零额外能力调用，非候选行零成本。
+
+    裁决域 = 启动对账补写面中与运行期丢事件相关的两刀半：
+    - 未决投影 × 簿记 failed → 补随写 failed + 死因透传（崩溃清扫行除外，
+      deferred 等 boot 自动恢复拉起，与 reconcile_startup 同判据）；
+    - 未决投影 × 簿记 cancelled → 补随写 stopped（用户停止词收敛）；
+    - 投影 running × 簿记 suspended ∧ 行内 ``suspended_reason`` 非 Null →
+      补随写 stopped（排空对账刀；P-23：非 Null 即本次挂起因 drain 排空，
+      键缺席 / Null = 审批挂起/DSL 等待合法停泊——**不动**：读路径高频在
+      飞，误停合法停泊即事故）。
+
+    明确不在读路径裁决域（与启动对账的分工）：completed 侧（假完成红线
+    09-28）、僵尸告警（纯告警不裁决）、词汇迁移刀、无 run 证据收束（第五刀
+    ——刚提交未起跑的任务在读路径高频过路，收束是启动期语义）。治愈只写
+    投影不派发域事件：通知面不在此重复（触发本次读取的上级/面板直接看到
+    治愈后的投影；补发属启动对账未回执面）。
+
+    Args:
+        row: state 聚合行（含 task.* 投影与 run 簿记镜像键）。
+
+    Returns:
+        治愈计划 {"pipeline_id", "task_id", "kind", "fields"}；None = 无分歧
+        或不在裁决域。
+    """
+    if not isinstance(row, dict) or not events.is_task_state(row):
+        return None
+    if not _is_task_pipeline_row(row):
+        return None
+    task_status = str(row.get("task.status") or "")
+    if task_status not in _UNDECIDED_TASK_STATUSES:
+        return None
+    run_status = str(row.get("run_status") or "")
+    if not run_status:
+        # 簿记镜像缺席（run 从未落库）——第五刀（无 run 证据收束）是启动期
+        # 语义，读路径不裁（刚提交未起跑的任务高频过路）。
+        return None
+    pid = str(row.get("pipeline_id") or "")
+    task_id = str(row.get("task.id") or "")
+    if run_status == "failed":
+        if str(row.get("run_stop_reason") or "") == _CRASH_SWEEP_REASON:
+            # 崩溃清扫行不投影 failed（等 boot 自动恢复拉起），与启动对账同判据。
+            return {
+                "pipeline_id": pid,
+                "task_id": task_id,
+                "kind": "runtime_crash_swept_deferred",
+                "fields": {},
+            }
+        failure_class, failure_reason = failure_attribution(
+            str(row.get("run_stop_reason") or "")
+        )
+        fields: dict[str, Any] = {
+            "task.status": "failed",
+            "task.failure_class": failure_class,
+            "task.failure_reason": failure_reason,
+        }
+        ended_at = str(row.get("run_ended_at") or "")
+        if ended_at:
+            fields["task.ended_at"] = ended_at
+        return {
+            "pipeline_id": pid,
+            "task_id": task_id,
+            "kind": "runtime_failed_healed",
+            "fields": fields,
+        }
+    if run_status == "cancelled":
+        fields = {"task.status": _USER_STOP_TERMINAL}
+        ended_at = str(row.get("run_ended_at") or "")
+        if ended_at:
+            fields["task.ended_at"] = ended_at
+        return {
+            "pipeline_id": pid,
+            "task_id": task_id,
+            "kind": "runtime_user_stop_healed",
+            "fields": fields,
+        }
+    if (
+        run_status == "suspended"
+        and task_status == "running"
+        and row.get("suspended_reason") is not None
+    ):
+        # P-23：suspended_reason 非 Null = 本次挂起因 drain 排空（写者唯一 =
+        # 内核排空；空串 = 未署名的排空）。键缺席与 Null 同义——恢复路径清键
+        # 留下 null 墓碑，内核基线出口原样出口 Null（ADR 2026-11-04 决策
+        # 2/4）；按键在位判会把 resume 之后的审批挂起/DSL 等待误停。
+        return {
+            "pipeline_id": pid,
+            "task_id": task_id,
+            "kind": "runtime_drain_healed",
+            "fields": {"task.status": _USER_STOP_TERMINAL},
+        }
+    return None
+
+
+async def reconcile_runtime_rows(state_cap: Any, rows: list[Any]) -> list[dict[str, Any]]:
+    """读路径运行期治愈执行器：对已取行逐行执行 :func:`runtime_heal_plan`。
+
+    幂等：治愈后投影翻终态，再读不再命中未决集。治愈成功后同批回写行内
+    投影键（调用方拿到的 rows 就地一致——本次读取即见真值，无需重读）。
+    写失败仅告警留痕（下次读取重试），不抛——对账是读面增益，不阻断读。
+
+    Args:
+        state_cap: pipeline-state 能力句柄（update 写面；list 读面不需要）。
+        rows: 读路径已取的 state 聚合行（全量透传，非候选行零成本）。
+
+    Returns:
+        治愈清单（每条含 pipeline_id/task_id/kind/fields/followed_write）。
+    """
+    healed: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        plan = runtime_heal_plan(row)
+        if plan is None:
+            continue
+        followed_write = False
+        if plan["fields"]:
+            try:
+                await state_cap.call(
+                    "update",
+                    {"pipeline_id": plan["pipeline_id"], "fields": plan["fields"]},
+                )
+                followed_write = True
+                # 行内投影就地回写：本次读取立即一致。
+                row.update(plan["fields"])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[task_reconcile] 读路径治愈写失败（降级留痕，下次读取重试）"
+                    "| pipeline=%s | task=%s | kind=%s | err=%s",
+                    plan["pipeline_id"], plan["task_id"], plan["kind"], exc,
+                )
+        entry = dict(plan)
+        entry["followed_write"] = followed_write
+        healed.append(entry)
+        logger.warning(
+            "[task_reconcile] 读路径运行期治愈（%s）| kind=%s | pipeline=%s | task=%s",
+            "已补随写" if followed_write else "deferred",
+            plan["kind"], plan["pipeline_id"], plan["task_id"],
+        )
+    return healed
 
 
 async def _migrate_legacy_cancelled_rows(

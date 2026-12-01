@@ -38,23 +38,21 @@ def _load_server():
 
 
 class _SpyService:
-    """记录 create_*_request 入参的假服务——不依赖真实事件总线。"""
+    """记录 create_interaction_request / send_notification 入参的假服务——不依赖真实事件总线。"""
 
     def __init__(self) -> None:
-        self.choice_calls: list[dict[str, Any]] = []
-        self.conversation_calls: list[dict[str, Any]] = []
+        self.interaction_calls: list[dict[str, Any]] = []
         self.notification_calls: list[dict[str, Any]] = []
 
-    async def create_choice_request(self, **kwargs: Any) -> str:
-        self.choice_calls.append(kwargs)
+    async def create_interaction_request(self, **kwargs: Any) -> str:
+        self.interaction_calls.append(kwargs)
         return "rid-1"
+
+    async def get_request(self, rid: str) -> dict[str, Any]:
+        return {"request_id": rid, "message_data": {"blocking": False}}
 
     async def wait_for_choice(self, rid: str, timeout: int | None = None) -> dict[str, Any]:
         return {"response_type": "answered", "selected_option": "ok"}
-
-    async def create_conversation_request(self, **kwargs: Any) -> str:
-        self.conversation_calls.append(kwargs)
-        return "rid-2"
 
     async def send_notification(self, **kwargs: Any) -> str:
         self.notification_calls.append(kwargs)
@@ -122,8 +120,8 @@ class TestHandlerWiring:
             pipeline_id="pipe-1",
         )
 
-        assert len(spy.conversation_calls) == 1
-        assert spy.conversation_calls[0]["file_paths"] == [str(tmp_path / "plan.md")] * 2
+        assert len(spy.interaction_calls) == 1
+        assert spy.interaction_calls[0]["file_paths"] == [str(tmp_path / "plan.md")] * 2
 
     async def test_conversation_mode_passes_resolved_file_paths(
         self, server_with_spy, tmp_path: Path
@@ -140,8 +138,8 @@ class TestHandlerWiring:
             pipeline_id="pipe-2",
         )
 
-        assert len(spy.conversation_calls) == 1
-        assert spy.conversation_calls[0]["file_paths"] == [str(tmp_path / "spec.md")]
+        assert len(spy.interaction_calls) == 1
+        assert spy.interaction_calls[0]["file_paths"] == [str(tmp_path / "spec.md")]
 
     async def test_notification_mode_does_not_carry_file_paths(self, server_with_spy) -> None:
         """notification 模式：schema 声明不支持 file_paths，不向下传。"""
@@ -166,7 +164,7 @@ class TestHandlerWiring:
             title="确认", options=["ok"], pipeline_id="pipe-3",
         )
 
-        assert spy.conversation_calls[0]["file_paths"] is None
+        assert spy.interaction_calls[0]["file_paths"] is None
 
     async def test_invalid_file_paths_normalized_to_none(
         self, server_with_spy
@@ -181,5 +179,5 @@ class TestHandlerWiring:
             title="t", options=["ok"], file_paths=[42, None], pipeline_id="p-2",
         )
 
-        assert spy.conversation_calls[0]["file_paths"] is None, "非列表入参应归一为 None"
-        assert spy.conversation_calls[1]["file_paths"] is None, "全非法项的列表应归一为 None"
+        assert spy.interaction_calls[0]["file_paths"] is None, "非列表入参应归一为 None"
+        assert spy.interaction_calls[1]["file_paths"] is None, "全非法项的列表应归一为 None"

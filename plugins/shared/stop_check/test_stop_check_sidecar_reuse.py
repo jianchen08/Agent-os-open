@@ -5,8 +5,8 @@
 
 1. 运行时参数复位：前一 agent 经 state 注入的 max_iterations / timeout_seconds
    不残留到下一 agent 的执行（每次 execute 先回构造默认再应用覆盖）；
-2. 任务实际状态查询走公共服务接口：未注册服务时经 tasks.service_access
-   单例兜底可查到终态；查询失败记 warning（与正常运行路径可区分），不崩溃。
+2. 任务终态检测只读引擎投喂的 state（task_status / task.status），不读任何
+   聚合读面：终态当轮收束、非终态放行、不反写任务状态。
 """
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ import asyncio
 import importlib.util
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -144,108 +143,76 @@ class TestRuntimeConfigResetPerAgent:
         assert res.state_updates.get("router.stop_reason") == "max_iterations"
 
 
-class TestTaskStatusQueryChannel:
-    """任务实时终态检测：state 聚合读面（0.2 单一真值，无 YAML 兜底）。"""
+class TestTaskTerminalStatusChannel:
+    """任务终态检测：只读引擎投喂的 state（manifest state.reads 声明）。"""
 
-    def test_terminal_status_via_state_aggregation_ends(self, monkeypatch: Any) -> None:
-        """聚合行 task.status=completed → 管道收到 end 信号而不是静默放过。
+    def test_terminal_status_in_fed_state_ends(self) -> None:
+        """投喂 state 的 task.status=completed → 管道收到 end 信号而不是静默放过。
 
-        外部终态写入（task_evaluate 经 pipeline-state.update）对运行中循环
-        内存态不可见——聚合读面是唯一实时来源（用户裁定：任务终态当轮停止）。"""
+        外部终态写入（task_evaluate 经 pipeline-state.update）由内核在步边界
+        并入运行中工作态，本插件按声明经切片投喂读到（用户裁定：任务终态
+        当轮停止，不允许空转）。"""
         mod = _load_plugin_module()
-
-        async def fake_reader():
-            return [
-                {"pipeline_id": "p", "task.id": "p", "task.status": "completed"},
-            ]
-
-        monkeypatch.setattr(mod, "_state_reader", fake_reader)
         plugin = mod.StopCheckPlugin(config={})
-        state = {"pipeline_id": "p", "iteration": 6, "task.id": "p"}
+        state = {"pipeline_id": "p", "iteration": 6, "task.id": "p", "task.status": "completed"}
         res = _run(plugin.execute(_ctx(state)))
-        assert res.state_updates.get("ended") is True, "聚合读到 completed 终态应收束管道"
+        assert res.state_updates.get("ended") is True, "读到 completed 终态应收束管道"
         assert res.state_updates.get("router.stop_reason") == "task_completed"
 
-    def test_failed_status_ends_and_running_passes(self, monkeypatch: Any) -> None:
+    def test_failed_status_ends_and_running_passes(self) -> None:
         """failed 同样当轮收束；running 非终态不拦截。"""
         mod = _load_plugin_module()
         plugin = mod.StopCheckPlugin(config={})
         state = {"pipeline_id": "p", "iteration": 6, "task.id": "p"}
 
-        async def failed_reader():
-            return [{"pipeline_id": "p", "task.id": "p", "task.status": "failed"}]
-
-        monkeypatch.setattr(mod, "_state_reader", failed_reader)
-        res = _run(plugin.execute(_ctx(state)))
+        res = _run(plugin.execute(_ctx({**state, "task.status": "failed"})))
         assert res.state_updates.get("ended") is True
+        assert res.state_updates.get("router.stop_reason") == "task_failed"
 
-        async def running_reader():
-            return [{"pipeline_id": "p", "task.id": "p", "task.status": "running"}]
-
-        monkeypatch.setattr(mod, "_state_reader", running_reader)
-        res = _run(plugin.execute(_ctx(state)))
+        res = _run(plugin.execute(_ctx({**state, "task.status": "running"})))
         assert res.state_updates.get("ended") is not True, "running 非终态，不应收束"
 
-    def test_aggregation_branch_relinquishes_task_status_write(
-        self, monkeypatch: Any
-    ) -> None:
-        """收权（ADR 2026-10-30）：终态聚合分支不再写 task.status 键（裁决权
-        归任务域——评估闸门/失败链唯一写面），保留 ended=true 与
-        router.stop_reason 署名（状态键驱停通道照走，一字不动内核）。"""
+    def test_terminal_branch_relinquishes_task_status_write(self) -> None:
+        """收权（ADR 2026-10-30）：终态分支不写 task.status 键（裁决权归任务域
+        ——评估闸门/失败链唯一写面），保留 ended=true 与 router.stop_reason
+        署名（状态键驱停通道照走，一字不动内核）。"""
         mod = _load_plugin_module()
-
-        async def completed_reader():
-            return [{"pipeline_id": "p", "task.id": "p", "task.status": "completed"}]
-
-        monkeypatch.setattr(mod, "_state_reader", completed_reader)
         plugin = mod.StopCheckPlugin(config={})
-        state = {"pipeline_id": "p", "iteration": 6, "task.id": "p"}
+        state = {"pipeline_id": "p", "iteration": 6, "task.id": "p", "task.status": "completed"}
         res = _run(plugin.execute(_ctx(state)))
         assert res.state_updates.get("ended") is True
         assert res.state_updates.get("router.stop_reason") == "task_completed"
         assert "task.status" not in res.state_updates, (
-            "聚合分支不得写 task.status（裁决权收回任务域）"
+            "终态分支不得写 task.status（裁决权收回任务域）"
         )
 
-    def test_stopped_task_does_not_sign_stop(self, monkeypatch: Any) -> None:
+    def test_stopped_task_does_not_sign_stop(self) -> None:
         """stopped（暂停放那里）不触发驱停署名：不 ended、不署名（放那的任务
         允许其在飞 run 自然收束/被唤醒——ADR 2026-10-30 词汇收敛）。"""
         mod = _load_plugin_module()
-
-        async def stopped_reader():
-            return [{"pipeline_id": "p", "task.id": "p", "task.status": "stopped"}]
-
-        monkeypatch.setattr(mod, "_state_reader", stopped_reader)
         plugin = mod.StopCheckPlugin(config={})
-        state = {"pipeline_id": "p", "iteration": 6, "task.id": "p"}
+        state = {
+            "pipeline_id": "p",
+            "iteration": 6,
+            "task.id": "p",
+            "task.status": "stopped",
+        }
         res = _run(plugin.execute(_ctx(state)))
         assert res.state_updates.get("ended") is not True, "stopped 任务不得驱动停"
         assert res.state_updates.get("router.stop_reason", "") == "", (
             "stopped 任务不得署名驱停（无驱停即无署名）"
         )
 
-    def test_state_read_failure_warns_and_passes(
-        self, monkeypatch: Any, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        """聚合读取抛错 → 记 warning（与正常轮次区分可见），本轮不放行也不崩。"""
+    def test_absent_status_does_not_fabricate_terminal(self) -> None:
+        """task.status 缺席（或取值在终态集外）→ 不伪造终态信号、不署名。"""
         mod = _load_plugin_module()
         plugin = mod.StopCheckPlugin(config={})
-        state = {"pipeline_id": "p", "iteration": 6, "task.id": "t-1"}
+        state = {"pipeline_id": "p", "iteration": 6, "task.id": "t-1", "task.status": "weird"}
 
-        async def _boom():
-            raise RuntimeError("state bridge down")
+        res = _run(plugin.execute(_ctx(state)))
 
-        monkeypatch.setattr(mod, "_state_reader", _boom)
-
-        with caplog.at_level("WARNING"):
-            res = _run(plugin.execute(_ctx(state)))
-
-        assert res.state_updates.get("ended") is not True, "读取失败不应伪造终态信号"
-        warnings = [
-            r for r in caplog.records
-            if r.levelname == "WARNING" and "stop_check" in r.name
-        ]
-        assert warnings, "任务状态读取失败必须以 warning 级别留下可见痕迹"
+        assert res.state_updates.get("ended") is not True, "未知取值不得伪造终态信号"
+        assert res.state_updates.get("router.stop_reason", "") == ""
 
 
 class TestLimitHitMarksTaskFailed:

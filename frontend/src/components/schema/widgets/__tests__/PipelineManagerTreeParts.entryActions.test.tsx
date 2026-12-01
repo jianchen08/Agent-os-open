@@ -131,3 +131,55 @@ describe('条目菜单按形态出动作', () => {
   // 对 project 条目同样渲染（方案 B 后菜单为唯一低频动作入口），项目族用例
   // 见 PipelineManagerWidget.test.tsx「项目行渲染删除按钮」等。
 })
+
+describe('行内删除按钮全状态可见（用户需求 2026-11-22：删除是管道任何状态都显示的选项按钮）', () => {
+  /** 断言行为而非实现：终态任务的行内删除按钮不依赖菜单展开、不依赖状态门控。
+   *  两组有区分度输入（completed 终态 / failed 失败态）锁「全状态」性质。 */
+  it.each([
+    ['completed', 'pipe-done', '已完成任务'],
+    ['failed', 'pipe-fail', '失败任务'],
+  ])('%s 状态任务：行内删除按钮在场，点击打开确认弹窗', async (runStatus, key, title) => {
+    seedPipeline(key, title, runStatus)
+    renderPmAllStatuses(<PipelineManagerWidget />)
+    await screen.findAllByText(title)
+
+    // 行内常驻删除按钮（未打开任何菜单即可见）
+    const del = screen.getByTestId(`pipeline-entry-delete-${key}`)
+    expect(del).toBeInTheDocument()
+    // 点击 → 打开既有删除确认弹窗（复用 delete-pipeline 动作面，不另起删除通道）
+    fireEvent.click(del)
+    expect(await screen.findByRole('button', { name: '确认删除' })).toBeInTheDocument()
+  })
+
+  it('pending 状态任务同样行内在场（非终态也可见，覆盖状态全集）', async () => {
+    seedPipeline('pipe-pend', '排队任务', 'pending')
+    renderPmAllStatuses(<PipelineManagerWidget />)
+    await screen.findAllByText('排队任务')
+    expect(screen.getByTestId('pipeline-entry-delete-pipe-pend')).toBeInTheDocument()
+  })
+
+  it('项目登记行不出行内删除按钮（删除项目仍在「⋮」菜单，避免行内双删除语义）', async () => {
+    // 项目数据走真实 useProjectsQuery → tasksApi.fetchProjects（本文件已 mock）
+    pmSeed.fetchProjects.mockResolvedValue({ items: [{ id: 'proj-1', goal: '示例项目' }] })
+    renderPmAllStatuses(<PipelineManagerWidget />)
+    await screen.findAllByText('示例项目')
+    // 条目 key = project-proj-1 → 行内删除 testid 应不存在（按钮按 kind==='task' 门控）
+    expect(screen.queryByTestId('pipeline-entry-delete-project-proj-1')).toBeNull()
+  })
+
+  it('行内删除点击后取消确认弹窗：不删除（审查 SF-4 负路径，deleteTask 不被调用）', async () => {
+    seedPipeline('pipe-cancel', '取消删除任务', 'completed')
+    renderPmAllStatuses(<PipelineManagerWidget />)
+    await screen.findAllByText('取消删除任务')
+
+    // 点行内删除 → 确认弹窗出现
+    fireEvent.click(screen.getByTestId('pipeline-entry-delete-pipe-cancel'))
+    expect(await screen.findByRole('button', { name: '确认删除' })).toBeInTheDocument()
+    // 点取消 → 弹窗关闭，删除动作未发起（破坏性操作负路径锁定）
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '确认删除' })).not.toBeInTheDocument()
+    })
+    expect(pmSeed.deleteTask).not.toHaveBeenCalled()
+  })
+})

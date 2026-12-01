@@ -784,7 +784,7 @@ jobs:
       - name: Run gates (typecheck + lint 基线 + coverage 基线 + 改动行 100% + any/大文件冻结 + 主题色卫生 + 主题对比度)
         env:
           GITHUB_BASE_REF: ${{ github.base_ref }}
-        run: python scripts/run_gates.py --filter frontend-typecheck,frontend-lint,frontend-coverage,frontend-diff-coverage,frontend-any-baseline,frontend-theme-color-hygiene,frontend-theme-contrast
+        run: python scripts/run_gates.py --filter frontend-typecheck,frontend-lint,frontend-lint-type,frontend-coverage,frontend-diff-coverage,frontend-any-baseline,frontend-theme-color-hygiene,frontend-theme-contrast
 
       # ── knip/jscpd 跨平台计数观察（执行方案 0-1 前置，2026-09-24）──
       # 基线已按 Windows pnpm 口径收紧（99/547）。本观察态步骤收集 Linux 侧
@@ -835,11 +835,11 @@ jobs:
       # 直排 workflow steps（同 run_gates frontend-e2e-smoke 命令）：run_gates 的
       # subprocess 一次性捕获会让挂死阶段零日志无从定位（2026-09-01 挂 80min+
       # 实证），分步原生输出即可见挂点。build→preview→smoke 三段同序同参。
-      - name: Build frontend (vite build)
+      - name: Build frontend (vite build, harness 双入口)
         working-directory: frontend
-        run: npm run build
+        run: npm run build:harness
 
-      - name: Vite preview + playwright smoke (ci-smoke + design_tokens)
+      - name: Vite preview + playwright smoke (ci-smoke + design_tokens + scene_layout)
         working-directory: frontend
         run: |
           npm run preview -- --port 5188 --strictPort & PREVIEW_PID=$!
@@ -847,7 +847,7 @@ jobs:
           if ! curl -sf http://localhost:5188 >/dev/null; then
             echo "preview 服务未就绪"; kill $PREVIEW_PID || true; exit 1
           fi
-          npx playwright test e2e/specs/ci-smoke.spec.ts e2e/specs/design_tokens.spec.ts
+          npx playwright test e2e/specs/ci-smoke.spec.ts e2e/specs/design_tokens.spec.ts e2e/specs/scene_layout.spec.ts
 
       # bundle-size 闸（批次 5）：复用上方 build 产物，vendor 字节基线 +
       # 无效动态导入计数锁（gate 自带 build+tee，经 run_gates 单一入口）。
@@ -1019,7 +1019,21 @@ jobs:
         # 但那是 ci.yml 之外的独立 workflow，不在本汇总 job 的 needs 里——分支
         # 保护唯一入口「All checks passed」不含它的结论，红不红都能合。恒跑
         # job 是既有成本为零的落点（纯 stdlib，docs 面改动才点亮 docs 车道）。
-        run: pip install -q pyyaml && python scripts/run_gates.py --filter traceability-gate,doc-baseline-sync,doc-paths,doc-frontmatter,working-index-fresh,kernel-port-sync,openapi-drift,file-length-baseline,async-blocking,render-card-sync,shell-config-sync,frontend-plugin-pages-sync,shared-root-imports,service-declaration,observability-config,gate-protected,plugin-tiers,electron-boundary,graph-check
+        # plugin-uv-lock（ADR 2026-11-22-plugin-uv-lock-delivery-gate）：插件
+        # 交付完整性闸（pyproject.toml 面 ⇆ uv.lock 同目录对账）——装机首启
+        # `uv sync --frozen` 无 lock 必败只在真实装机暴露，恒跑 job 是 CI 侧
+        # 唯一无盲区落点（同 plugin-tiers 形态，check_ci_gate.ALWAYS_FILTERS 同源）。
+        # taskid-dynamic-vars（efea45e40b 检查器补接线）：任务书 {{task_id}}
+        # 落位链路闸——agent yaml 消费 {{task_id}} 模板却未声明
+        # {{state:context.task_id}} 即红（执行侧按字面量抄任务 ID 的事故根因面）；
+        # 恒跑落点同 plugin-uv-lock 形态（check_ci_gate.ALWAYS_FILTERS 同源）。
+        # pipeline-step-io（ADR 2026-11-25-pipeline-step-io-on-demand-gate）：管道
+        # 步骤插件存储读取机械闸——步骤插件读本管道 state 只走 state.reads 声明 +
+        # 引擎切片投喂，经 capability 面读存储（全量聚合与带 id 点查一律算）即红；
+        # AST 值流连通注入链，豁免字段可判定，基线双向棘轮。恒跑落点：步骤经
+        # config/pipelines 接进每轮路径时插件目录可能零改动（check_ci_gate.
+        # ALWAYS_FILTERS 同源）。纯 stdlib + 复用既有检查器模块。
+        run: pip install -q pyyaml && python scripts/run_gates.py --filter traceability-gate,doc-baseline-sync,doc-paths,doc-frontmatter,working-index-fresh,dev-artifacts,kernel-port-sync,openapi-drift,file-length-baseline,async-blocking,render-card-sync,shell-config-sync,frontend-plugin-pages-sync,shared-root-imports,service-declaration,observability-config,gate-protected,plugin-tiers,plugin-uv-lock,taskid-dynamic-vars,electron-boundary,graph-check,pipeline-step-io,ref-closure
 
   # ── All Checks Passed（汇总门禁，分支保护唯一入口）───────────────────────
   # Phase 1（2026-08-23）：分支保护规则只挂本 job 一个名字。

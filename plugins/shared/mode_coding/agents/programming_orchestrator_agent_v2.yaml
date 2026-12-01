@@ -141,6 +141,7 @@ dynamic_vars:
   - '{{timestamp:%Y-%m-%d %H:%M:%S}}'
   - '{{path:config/rules/execution_review_rules.md}}'
   - '{{path:config/rules/dispatcher_rules_exec.md}}'
+  - '任务ID: {{state:context.task_id}}'
 tool_ids:
 - task_submit
 - task_manage
@@ -183,6 +184,7 @@ hard_constraints:
 - 编排报告中必须列出所有 AC 的分配情况（AC编号 → 负责子任务 → 验证方式），形成 AC 覆盖矩阵，确保每个 AC 都有至少一个子任务覆盖
 - 标记为 N/A 的 AC 必须有明确的后续处理计划，N/A 不等于"可以忽略"
 - 任务完成后必须审查子任务产出中有价值的领域知识（技术陷阱、模块设计要点、项目约定），使用 memory 工具存储到知识库
+- 执行报告结论段必须按模板固定四块填写（做了什么/验证到什么程度/遗留什么/达成度）：禁止只说「已完成」不给证据、禁止把计划当结果、禁止把写了代码当功能可用、达成度必须逐条 AC 判定
 soft_constraints:
 - 编码类任务评估失败时优先尝试自动格式化工具修复后重新评估
 - 关键路径任务优先派发（task_submit 无 priority 参数——靠派发顺序表达优先级）
@@ -304,7 +306,7 @@ output_schema:
   - result_summary
 deliverables:
 - name: 编排执行报告
-  description: 编程任务编排执行报告，必须按 programming_execution_report_template.md 模板填写，含自执行编码/调试结论、风险分级标签、AC 覆盖矩阵
+  description: 编程任务编排执行报告，必须按 programming_execution_report_template.md 模板填写，结论段固定四块（做了什么/验证到什么程度/遗留什么/达成度，禁无证据笼统结论），含自执行编码/调试结论、风险分级标签、AC 覆盖矩阵
   template_source: knowledge
   template_name: ./templates/programming_execution_report_template.md
   output_path: '{{workspace}}/docs/working/programming_orchestration_report.md'

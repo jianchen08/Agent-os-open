@@ -1,4 +1,4 @@
-# @feature: FP-0.2.〇 管道引擎 | @vision: V3 可嵌入 | @ci: none-local
+# @feature: FP-0.2.一 上下文窗口守卫 | @vision: V3 可嵌入 | @ci: pytest-plugins
 """压缩块消息化三态测试（ADR 2026-08-28-compression-block-pointer-indirection）。
 
 压缩 = 对 message 序列的一次原地编辑：压缩块是排在序列头部的普通
@@ -501,3 +501,246 @@ class TestPluginOpsIntegration:
         # recent 消息无 op
         assert 6 not in ops
         assert set(ops.keys()) == {1, 2, 3, 4, 5}
+
+
+# ═══════════════════════════════════════════════════════════
+# 状态单件收敛：current_state 每轮只保留一份最新（覆盖写，不随过程累积）
+# ═══════════════════════════════════════════════════════════
+
+
+def _snapshot_msg(seq: int, state_text: str = "旧状态") -> dict[str, Any]:
+    """构造一个既存快照块消息（模拟上一轮压缩的产物，走 pure_system 保留面）。"""
+    return {
+        "role": "system",
+        "name": "state_snapshot",
+        "seq": seq,
+        "content": (
+            "<current_state>\n"
+            + '{"current_state": "' + state_text + '"}\n'
+            + "</current_state>"
+        ),
+        "_context_form": "snapshot",
+        "metadata": {
+            "compression_ref": {
+                "kind": "state_snapshot",
+                "seq_range": [seq, seq],
+                "stored_at": "2026-08-01T00:00:00+00:00",
+                "memory_ids": [{"level": "state_snapshot", "id": "mem-legacy"}],
+            }
+        },
+    }
+
+
+def _snaps_of(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [m for m in messages if m.get("name") == "state_snapshot"]
+
+
+class TestSnapshotConvergesToSingleLatest:
+    """设计真相：过程块累积保留，状态快照只有一份且是最新。
+
+    快照块是 system 消息，走 pure_system 原样保留面——旧快照从不淘汰
+    就是累积根因。收敛规则：新快照产出时，同轮早批次快照与序列既有
+    旧快照一并淘汰，只留最后成功批次的快照；无新快照产出时既有快照
+    原样保留（仍是最新可用状态）。
+    """
+
+    def test_multi_batch_single_snapshot_at_last_batch(self) -> None:
+        """多批压缩：只保留最后成功批次的快照块，早批次快照槽留 gap 删除。
+
+        32 条 ×200token，recent=1000 → 尾 5 条保留，old=[m1..m27]（5400
+        tokens）→ 2 批（批1=[1..13] 批2=[14..27]）。过程块两块都在（过程
+        累积不丢信息），快照收敛为一份（seq=15，批2 次槽）；批1 快照槽
+        （seq=2）进删除。
+        """
+        mod = _load_guard_module()
+        backend = FakeBackend()
+        svc = _make_service(mod, backend)
+        msgs = _round_msgs(32)
+
+        result = _run(
+            mod.CompressionService._do_compress_round(
+                svc, msgs, 10000, {"recent": 1000}
+            )
+        )
+        assert result is not None
+        compressed, deleted = result
+
+        # 快照只有一份且在最后成功批次次槽
+        snaps = _snaps_of(compressed)
+        assert len(snaps) == 1, f"快照必须收敛为一份，实际 {[s['seq'] for s in snaps]}"
+        assert snaps[0]["seq"] == 15
+
+        # 批1 快照槽淘汰：不在块登记、进删除列表（_last_deleted_seqs 累计器
+        # 由 _compress_messages_impl 外层填充，直调 _do_compress_round 恒空，
+        # execute 级断言见 test_execute_emits_null_op_for_converged_snapshot_slot）
+        block_seqs = [m["seq"] for m in svc._last_block_msgs]
+        assert 2 not in block_seqs
+        assert 2 in deleted
+
+        # 过程块累积保留：两块都在且各含本批摘要（信息不丢）
+        processes = [m for m in compressed if m.get("name") == "compressed"]
+        assert len(processes) == 2
+        assert all("完成了 X 任务" in m["content"] for m in processes)
+
+        # 装配顺序：快照单件在所有过程块之后
+        assert snaps[0]["seq"] > max(m["seq"] for m in processes)
+
+    def test_execute_emits_null_op_for_converged_snapshot_slot(self) -> None:
+        """execute 级：被收敛淘汰的快照槽发出 set(seq,null) op，不被块槽位
+        守卫吞掉（同调用早批次的快照块已从块登记摘除）。"""
+        mod = _load_guard_module()
+        backend = FakeBackend()
+        mod.set_memory_backend(backend)
+        svc = _make_service(mod, backend)
+        plugin = mod.ContextWindowGuardPlugin({"trigger_ratio": 0.55})
+        ctx = mod._make_minimal_ctx(
+            state={"context_window": 2000, "messages": _round_msgs(32)},
+            pipeline_id="pipe-bm",
+        )
+        ctx._services["context_service"] = svc
+
+        result = _run(plugin.execute(ctx))
+        ops_list = result.state_updates["messages"]["_ops"]
+        snap_ops = [
+            op
+            for op in ops_list
+            if isinstance(op, dict)
+            and op.get("op") == "set"
+            and isinstance(op.get("msg"), dict)
+            and op["msg"].get("name") == "state_snapshot"
+        ]
+        # 只落一个快照块 op
+        assert len(snap_ops) == 1
+        # 早批次快照槽照常删除（批1=[m1..m5] 次槽 seq=2）
+        ops = {op["seq"]: op for op in ops_list if isinstance(op, dict) and "seq" in op}
+        assert ops[2] == {"op": "set", "seq": 2, "msg": None}
+
+    def test_legacy_snapshot_replaced_by_new(self) -> None:
+        """序列中既有的旧快照块（pure_system 保留面，位于 recent 区）随新
+        快照产出被淘汰：新快照成为唯一一份，旧槽进删除列表。"""
+        mod = _load_guard_module()
+        backend = FakeBackend()
+        svc = _make_service(mod, backend)
+        legacy = _snapshot_msg(5, "旧状态")
+        msgs = [
+            *_round_msgs(4),  # seq 1..4
+            legacy,  # seq 5：recent 区旧快照
+            {"role": "user", "content": "A" * 400, "seq": 6},
+        ]
+
+        result = _run(
+            mod.CompressionService._do_compress_round(
+                svc, msgs, 10000, {"recent": 200}
+            )
+        )
+        assert result is not None
+        compressed, deleted = result
+
+        snaps = _snaps_of(compressed)
+        assert len(snaps) == 1
+        assert snaps[0]["seq"] == 2  # 新快照在批次次槽
+        assert 5 in deleted, "旧快照槽必须淘汰"
+        # _last_deleted_seqs 累计器由 _compress_messages_impl 外层填充，
+        # 直调 _do_compress_round 恒空；ops 落账面由 execute 级测试覆盖
+        assert all("旧状态" not in m["content"] for m in compressed), (
+            "旧快照内容不得残留在装配序列"
+        )
+
+    def test_legacy_snapshot_kept_when_no_new_snapshot(self) -> None:
+        """本轮无新快照产出（单条批次不产快照）→ 既有旧快照原样保留：
+        仍是最新可用状态，不因收敛误删。"""
+        mod = _load_guard_module()
+        backend = FakeBackend()
+        svc = _make_service(mod, backend)
+        legacy = _snapshot_msg(1, "旧状态")
+        msgs = [legacy, *_round_msgs(2)]  # other=[m2,m3] → old=[m2] 单条批次
+
+        result = _run(
+            mod.CompressionService._do_compress_round(
+                svc, msgs, 10000, {"recent": 200}
+            )
+        )
+        assert result is not None
+        compressed, _deleted = result
+
+        snaps = _snaps_of(compressed)
+        assert len(snaps) == 1
+        assert snaps[0]["content"] == legacy["content"]
+
+    def test_second_round_replaces_first_round_snapshot(self) -> None:
+        """连续两轮压缩（模拟管道连续两次 execute）：第二轮新快照产出后
+        第一轮快照被淘汰，终态只有一份且是第二轮的。"""
+        mod = _load_guard_module()
+        backend = FakeBackend()
+        mod.set_memory_backend(backend)
+        svc = _make_service(mod, backend)
+        plugin = mod.ContextWindowGuardPlugin({"trigger_ratio": 0.55})
+
+        # 轮1：20 条触发压缩，产快照若干 → 收敛后活快照在最后批次次槽
+        msgs1 = _round_msgs(20)
+        ctx1 = mod._make_minimal_ctx(
+            state={"context_window": 2000, "messages": msgs1},
+            pipeline_id="pipe-bm",
+        )
+        ctx1._services["context_service"] = svc
+        result1 = _run(plugin.execute(ctx1))
+        assert result1 is not None
+        assert "messages" in result1.state_updates
+        # 轮1 ops 回放到消息序列（内核账本语义）
+        msgs_after_r1 = list(msgs1)
+        for op in result1.state_updates["messages"]["_ops"]:
+            if isinstance(op, dict) and op.get("op") == "set" and isinstance(op.get("seq"), int):
+                msgs_after_r1 = [m for m in msgs_after_r1 if m.get("seq") != op["seq"]]
+                if op.get("msg") is not None:
+                    msgs_after_r1.append(op["msg"])
+
+        # 轮2：追加 3 条消息再次触发，新批次产新快照
+        for i in range(21, 24):
+            msgs_after_r1.append({"role": "user", "content": "A" * 400, "seq": i})
+        ctx2 = mod._make_minimal_ctx(
+            state={"context_window": 2000, "messages": msgs_after_r1},
+            pipeline_id="pipe-bm",
+        )
+        ctx2._services["context_service"] = svc
+        result2 = _run(plugin.execute(ctx2))
+        assert result2 is not None
+        assert "messages" in result2.state_updates
+
+        # 回放轮2 ops 到轮1 终态序列
+        final_msgs = list(msgs_after_r1)
+        for op in result2.state_updates["messages"]["_ops"]:
+            if not (isinstance(op, dict) and isinstance(op.get("seq"), int)):
+                continue
+            final_msgs = [m for m in final_msgs if m.get("seq") != op["seq"]]
+            if op.get("op") == "set" and op.get("msg") is not None:
+                final_msgs.append(op["msg"])
+
+        snaps = _snaps_of(final_msgs)
+        assert len(snaps) == 1, f"两轮压缩后快照必须只有一份，实际 {[s['seq'] for s in snaps]}"
+        # 轮2 execute 被压批次 = [m20,m21,m22] → 过程块@20 快照@21；轮1 唯一
+        # 快照@19 经 pure_system 收敛淘汰
+        assert snaps[0]["seq"] == 21
+
+    def test_process_content_preserved_across_rounds(self) -> None:
+        """压缩不丢信息：多批压缩后各批次的决策/过程记录（过程块）仍在，
+        与快照单件并存。"""
+        mod = _load_guard_module()
+        backend = FakeBackend()
+        svc = _make_service(mod, backend)
+        legacy = _snapshot_msg(1, "旧状态")
+        msgs = [legacy, *_round_msgs(32)]
+
+        result = _run(
+            mod.CompressionService._do_compress_round(
+                svc, msgs, 10000, {"recent": 1000}
+            )
+        )
+        assert result is not None
+        compressed, _deleted = result
+
+        processes = [m for m in compressed if m.get("name") == "compressed"]
+        assert len(processes) == 2
+        assert all("完成了 X 任务" in m["content"] for m in processes)
+        snaps = _snaps_of(compressed)
+        assert len(snaps) == 1
+        assert "<current_state>" in snaps[0]["content"]

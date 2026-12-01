@@ -166,7 +166,7 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
     // spawn cwd=resources/kernel，建目录/写 IO 必败且静默）→ 落用户空间
     // `<USER_ROOT>/logs`——与 venv 同批用户空间化的同源惯例。
     let log_dir = resolve_log_dir(
-        agentos_api::venv_provision::is_dir_writable(std::path::Path::new("logs")),
+        boot_env::is_dir_writable(std::path::Path::new("logs")),
         agentos_core::user_space::user_root().as_deref(),
     );
     let (file_layer, log_guard) = match tracing_appender::rolling::RollingFileAppender::builder()
@@ -322,8 +322,8 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
         mem_retention_floor_mb = mem_retention_floor_mb,
         // 宿主保活池（D1/B6+B8）：keepwarm 0 = 池关闭（旧行为）；ttl/轮换
         // 仅在池启用时有消费面。逐轮消费与启动期读同值（env 运行期不热变）。
-        // 经 `agentos_invoker::invoker::` 直引（venv_provision/plugin_watcher
-        // 同款先例路径）——lib.rs 纯 re-export 行无可度量行，不进 diff-cov 面。
+        // 经 `agentos_invoker::invoker::` 直引（plugin_watcher 同款先例路径）
+        // ——lib.rs 纯 re-export 行无可度量行，不进 diff-cov 面。
         host_pool_keepwarm = agentos_invoker::invoker::pool_keepwarm_from_env(),
         host_pool_ttl_secs = agentos_invoker::invoker::pool_ttl_secs_from_env(),
         host_pool_max_requests = agentos_invoker::invoker::pool_max_requests_from_env(),
@@ -897,8 +897,8 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
     // traces/blobs 保留清扫（ADR 2026-09-11）：traces 按
     // AGENTOS_TRACE_RETENTION_DAYS（默认 90，0 = 禁用）保留窗口滚动清除，
     // 孤儿 blob（不被 message_slots 引用）同步回收——无保留机制两表无界增长。
-    // purge SQL 与保留期解析在 engine store 侧，此处只接线：interval 首 tick
-    // 立即到期 = 启动清一次 + 之后每 6h；关停随 runtime drop 自然退出。
+    // purge SQL 与保留期解析在 engine store 侧，此处只接线：首 tick 延迟 2 分钟
+    // （家政不上启动路径）+ 之后每 6h；关停随 runtime drop 自然退出。
     // 单轮失败 warn 留痕、下周期重试（家政失败不阻断内核）。
     if let Some(sqlite) = sqlite_db.clone() {
         let retention_days = agentos_engine::store::trace_retention_days();
@@ -919,8 +919,12 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
             tokio::spawn(agentos_core::task_activity::scope(
                 sweep_activity,
                 async move {
-                    let mut ticker =
-                        tokio::time::interval(std::time::Duration::from_secs(6 * 60 * 60));
+                    // 首 tick 不在启动路径上：清扫是后台家政，启动只做管道状态恢复
+                    // （reap_orphan_runs 量级）；启动后 2 分钟起首轮，之后每 6h。
+                    let mut ticker = tokio::time::interval_at(
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+                        std::time::Duration::from_secs(6 * 60 * 60),
+                    );
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                     agentos_core::task_activity::set_current_label("idle: next tick 6h");
                     loop {
@@ -972,44 +976,9 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
     //   Sidecar: 通过 MCP stdio fork Python sidecar 执行插件
     //   InProcess: 经 NativePluginLoader 加载 cdylib 走 C-ABI（放进插件目录即用）
     // 默认配置即可运行。原 Wasm 轨已按两轨终局决策关闭摘除。
-    // 在 loader 被 move 进 Arc 之前，先取出插件根目录映射（venv 自愈批量面用）；
-    // AppState 不再持快照（B1）——静态资源/配置保存/validate-all 消费点经
-    // with_plugin_loader 注入的活真源现取。
-    let plugin_dirs = loader.get_plugin_dirs();
-    // venv 自愈（装机形态，BUG-55 方向③，ADR 2026-09-20 决策②）：门开时 boot
-    // 后台对缺 venv 解释器的 Python sidecar 跑 `uv sync` 重建——打包资源排除
-    // .venv 且装机链没有 dev launcher，不自愈则 sidecar spawn 期永久 fail-closed。
-    // 重建落点（ADR 2026-09-28-venv-user-space-provisioning）：插件目录可写
-    // 原地重建；只读（装机态）重定向用户空间登记处 plugin-venvs/<键>，spawn
-    // 期解析序②据此命中。
-    // 共享合宿宿主（_host）优先重建：合宿成员 spawn 只认它（HOST_VENV_MISSING
-    // 无回退）；合宿成员自身 venv 不建（运行期零消费，去重 ADR 2026-09-07）。
-    // dev 门不开（重建权在 launcher）。uv 缺席/失败只 warn 降级，不阻断启动。
-    if agentos_api::venv_provision::autoprovision_enabled() {
-        let targets =
-            agentos_api::venv_provision::select_missing_venv_plugins(&manifests, &plugin_dirs);
-        let host = agentos_api::venv_provision::select_shared_host_target(&manifests, &plugin_dirs);
-        let aux = agentos_api::venv_provision::select_missing_aux_venvs(&manifests, &plugin_dirs);
-        if !targets.is_empty() || host.is_some() || !aux.is_empty() {
-            info!(
-                target: "agentos-kernel",
-                count = targets.len(),
-                host = host.as_ref().map(|d| d.display().to_string()),
-                aux = aux.len(),
-                "检测到缺 venv 解释器的 Python sidecar，boot 后台 uv sync 自愈（共享合宿宿主优先；完成前相应 sidecar spawn 仍会失败）"
-            );
-            agentos_core::task_activity::spawn_named(
-                "venv-provision",
-                agentos_api::venv_provision::provision_and_log(targets, host),
-            );
-            if !aux.is_empty() {
-                agentos_core::task_activity::spawn_named(
-                    "venv-provision-aux",
-                    agentos_api::venv_provision::provision_aux_and_log(aux),
-                );
-            }
-        }
-    }
+    // 内核 venv autoprovision 已退役（ADR 2026-11-28-plugin-uv-provision-decouple-kernel
+    // D2）：内核不再构建 venv，只经 watcher G2 做解释器可用性检查；缺失插件的
+    // 状态上报（awaiting_provision）供 uv_provision 插件（供给唯一主体）消费。
     let loader_arc = Arc::new(loader);
     let native_loader = Arc::new(NativePluginLoader::new());
     // 监控 M2：内核自采 A 类指标计数器注册中心。提前到 invoker 构建前——
@@ -1107,7 +1076,8 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
         );
         // 观测失败复验（fire-and-forget）：30s 后重验，复验出真漂移（判定失败）
         // 才武装失败桩（声明 schema 保留在面、调用显式失败）；复验仍观测失败则
-        // 保持声明注册（下次 boot/热校验再试）。
+        // 保持声明注册，由 plugin watcher 逐轮复验兜底（venv 供给未完成类预算
+        // 豁免续跑，供给完成即自动转正解除门禁）。
         let observe_incomplete = summary.observe_incomplete;
         if !observe_incomplete.is_empty() {
             let inv2 = invoker.clone();
@@ -1129,11 +1099,22 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                         Some(&outcome),
                     ));
                     if outcome.spawn_failed {
-                        warn!(
-                            target: "plugin-g2-boot",
-                            plugin = %manifest.id,
-                            "注册闸 G2（复验）：观测仍失败——保持声明注册，待下次校验"
-                        );
+                        if outcome.observe_awaiting_provision {
+                            // venv 解释器缺失 = uv_provision 插件供给未完成（装机
+                            // 首启常态）：不落终态语义，watcher 逐轮复验续跑
+                            // （预算豁免），供给完成即自动转正解除门禁。
+                            info!(
+                                target: "plugin-g2-boot",
+                                plugin = %manifest.id,
+                                "注册闸 G2（复验）：venv 解释器缺失（待 uv_provision 插件供给）——保持声明注册，watcher 逐轮复验续跑，供给完成即自动转正"
+                            );
+                        } else {
+                            warn!(
+                                target: "plugin-g2-boot",
+                                plugin = %manifest.id,
+                                "注册闸 G2（复验）：观测仍失败——保持声明注册，watcher 逐轮复验兜底"
+                            );
+                        }
                         continue;
                     }
                     if outcome.drift {

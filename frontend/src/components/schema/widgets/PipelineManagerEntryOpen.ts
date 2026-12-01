@@ -4,22 +4,63 @@
  * 可作模块级函数由 widget 直接引用。
  */
 
+import { readPipelineRuns, updatePipelineRunsCache } from '@/hooks/queries/usePipelineRunsQuery'
 import { readSessions, ensureSessionsLoaded } from '@/hooks/queries/useSessionsQuery'
 import { navigateToPipeline } from '@/services/pipelineNavigator'
 import { useAgentTabStore } from '@/stores/agentTabStore'
 import { useNotificationStore } from '@/stores/notificationStore'
 import { useSessionListStore } from '@/stores/sessionListStore'
 import { useSessionStore } from '@/stores/sessionStore'
-import { pipelineStatusToTabStatus } from './pipelineStatusVisuals'
-import type { PipelineViewEntry } from '@/types/pipeline'
+import { UNNAMED_ENTRY_NAME, pipelineStatusToTabStatus } from './pipelineStatusVisuals'
+import type { PipelineRunInfo, PipelineViewEntry } from '@/types/pipeline'
+
+/** 首屏预热补丁（纯函数）：把任务管理列表条目手里的投影转成 runs 缓存补丁。
+ *  契约：只补缺不覆盖——行已有 title 返回 null（WS/轮询写入的服务端真值
+ *  优先，下次快照整体对账）；「未命名」是列表侧占位串，不写入真值缓存
+ *  （标签回落「未命名任务」）；started_at 沿用条目真值（'' = 未知，既有
+ *  缺失语义），不发明时刻。竞态安全由调用方保证：patch 按 updater 口内的
+ *  最新行现算，口外读到写入之间缓存被 WS/轮询更新时自动落空。 */
+export function buildPrewarmRunPatch(
+  entry: PipelineViewEntry,
+  pipelineId: string,
+  current: PipelineRunInfo | undefined,
+): Partial<PipelineRunInfo> | null {
+  if (current?.title) return null
+  const prewarmTitle = entry.name && entry.name !== UNNAMED_ENTRY_NAME ? entry.name : undefined
+  if (current) {
+    // 行在名缺：只补名（无可用名 → 缓存不动）
+    return prewarmTitle ? { title: prewarmTitle } : null
+  }
+  // 整行缺失：建行（首屏双缺「执行中」指示与管道标题的补齐面）
+  return {
+    run_id: entry.runId || pipelineId,
+    pipeline_id: pipelineId,
+    thread_id: entry.threadId,
+    ...(prewarmTitle ? { title: prewarmTitle } : {}),
+    status: entry.status ?? 'unknown',
+    started_at: entry.startedAt || '',
+  }
+}
 
 /** 打开对话（统一跳转逻辑）：先确认管道归属会话（会话列表未加载时先拉取，
  *  避免误判无归属而在当前会话新建标签），有归属 → 定位/跳转到对应会话标签
- *  （主管道=主标签、子管道=已有子标签跳转/无则新建），无归属 → 创建独立标签。 */
+ *  （主管道=主标签、子管道=已有子标签跳转/无则新建），无归属 → 创建独立标签。
+ *  点击时刻先把列表手里已有的权威投影预热进 runs 缓存（会话内首屏只消费
+ *  runs 单源，预热补齐面板首拉/WS 建行不带 title 窗口内的执行态与标题）。 */
 export async function openEntryConversation(entry: PipelineViewEntry): Promise<void> {
   // 项目 = 文件夹 + 登记行，无管道无会话（ADR 2026-08-27）——没有可打开的对话
   if (entry.kind === 'project') return
   const pipelineId = entry.pipelineId || entry.key
+  // 首屏预热：外层只做免写短路（行已有真值名不触发缓存写）；补丁在 updater
+  // 口内按最新行现算，WS/轮询并发写入自动落空（双检语义内建于纯函数）。
+  const existingRun = readPipelineRuns()[pipelineId]
+  if (!existingRun || !existingRun.title) {
+    updatePipelineRunsCache((runs) => {
+      const patch = buildPrewarmRunPatch(entry, pipelineId, runs[pipelineId])
+      if (!patch) return runs
+      return { ...runs, [pipelineId]: { ...runs[pipelineId], ...patch } }
+    })
+  }
   // 会话列表未加载时先拉取；拉取失败即阻断跳转——继续执行会把有归属管道
   // 误判为孤儿而在当前会话新建重复标签（L540 注释要避免的正是这个后果）。
   if (readSessions().length === 0) {

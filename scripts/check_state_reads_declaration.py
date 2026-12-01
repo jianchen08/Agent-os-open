@@ -28,6 +28,16 @@
 双向棘轮——基线外新增违规 = 红；基线条目现已不违规（已修/已删读点）= 红，
 必须同刀摘除，防基线腐化。
 
+`state.reads` 条目形态面（不进基线，命中即红；设计真值 ADR
+2026-11-25-own-pipeline-state-via-engine-feed）：
+- 第四形态 `前缀.*` 只认合法形态：字面量命名空间前缀 + `.*`（前缀头每段非空、
+  只含 ASCII 字母 / 数字 / `_` / `-`），判定镜像内核单源
+  `kernel/crates/core/src/traits/manifest.rs` `state_reads_wildcard_head`。畸形声明
+  （裸 `*`、`.*`、`a..*`、`.a.*`、`a*b.*`、`a.*.b`、空串）= 红；
+- 声明通配的插件集合必须等于显式允许清单 `WILDCARD_READS_ALLOWED`：清单外插件
+  声明通配 = 红；清单内插件不再声明 = 红。往清单里加名字是有意的契约变更，留痕在 diff。
+- 既有三形态（键名 / `messages` / `messages_tail:N`）不在本闸校验面，行为不变。
+
 用法：
     python scripts/check_state_reads_declaration.py           # 校验（CI/本地）
     python scripts/check_state_reads_declaration.py --init    # 以实测重建基线
@@ -55,6 +65,13 @@ _CONTROL_KEYS_BLOCK = re.compile(
     re.DOTALL,
 )
 _STRING_LITERAL = re.compile(r'"([^"]*)"')
+
+#: 通配前缀头的合法形态（镜像内核单源 `state_reads_wildcard_head`，见模块 docstring）。
+WILDCARD_HEAD_PATTERN = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
+_WILDCARD_ENTRY_RE = re.compile(rf"^(?P<head>{WILDCARD_HEAD_PATTERN})\.\*$")
+
+#: 允许在 `state.reads` 里声明前缀通配的插件（显式允许清单，等值判定）。
+WILDCARD_READS_ALLOWED: frozenset[str] = frozenset({"human"})
 
 
 def load_control_keys(path: Path | None = None) -> set[str]:
@@ -207,6 +224,49 @@ def manifest_visible_keys(plugin_dir: Path) -> set[str]:
     return {"messages" if str(r).startswith("messages_tail:") else str(r) for r in reads}
 
 
+def wildcard_head(entry: str) -> str | None:
+    """`state.reads` 条目 → 前缀通配的前缀头（不含末尾点）；非通配或畸形返回 None。"""
+    matched = _WILDCARD_ENTRY_RE.match(entry)
+    return matched.group("head") if matched else None
+
+
+def _manifest_reads(plugin_dir: Path) -> list[str]:
+    manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
+    reads = (manifest.get("state") or {}).get("reads") or []
+    return [str(r) for r in reads]
+
+
+def find_malformed_reads(root: Path = ROOT) -> dict[str, list[str]]:
+    """全插件面畸形条目表：`{插件目录名: [畸形条目…]}`（空值不出现）。
+
+    只判两条：空串条目；含 `*` 却不是合法前缀通配的条目。
+    """
+    out: dict[str, list[str]] = {}
+    shared = root / "plugins" / "shared"
+    for plugin_dir in sorted(p for p in shared.iterdir() if p.is_dir()):
+        if not (plugin_dir / "plugin.json").is_file():
+            continue
+        bad = [
+            entry
+            for entry in _manifest_reads(plugin_dir)
+            if entry == "" or ("*" in entry and wildcard_head(entry) is None)
+        ]
+        if bad:
+            out[plugin_dir.name] = bad
+    return out
+
+
+def plugins_declaring_wildcards(root: Path = ROOT) -> set[str]:
+    """`state.reads` 里声明了合法前缀通配的插件目录名集合。"""
+    shared = root / "plugins" / "shared"
+    return {
+        plugin_dir.name
+        for plugin_dir in sorted(p for p in shared.iterdir() if p.is_dir())
+        if (plugin_dir / "plugin.json").is_file()
+        and any(wildcard_head(entry) is not None for entry in _manifest_reads(plugin_dir))
+    }
+
+
 def scan_plugin(plugin_dir: Path) -> tuple[set[str], list[str]]:
     """单插件：plugin.py 全部读点（插件无 plugin.py 返回空集）。"""
     plugin_py = plugin_dir / "plugin.py"
@@ -278,7 +338,11 @@ def main(argv: list[str] | None = None) -> int:
 
     baseline = load_baseline()
     new, stale = diff_baseline(found, baseline)
-    if new or stale:
+    malformed = find_malformed_reads()
+    wildcard_plugins = plugins_declaring_wildcards()
+    unlisted = sorted(wildcard_plugins - WILDCARD_READS_ALLOWED)
+    no_longer_declared = sorted(WILDCARD_READS_ALLOWED - wildcard_plugins)
+    if new or stale or malformed or unlisted or no_longer_declared:
         if new:
             print("state.reads 声明闸：发现基线外新增漏声明（切片投喂下恒读不到，行为静默降级）：")
             for entry in new:
@@ -287,8 +351,27 @@ def main(argv: list[str] | None = None) -> int:
             print("state.reads 声明闸：基线条目已失效（已修/读点已删）——同刀摘除，防基线腐化：")
             for entry in stale:
                 print(f"  - {entry}")
+        if malformed:
+            print("state.reads 声明闸：畸形 reads 条目（只认字面量命名空间前缀 + `.*` 的通配；空串非法）：")
+            for plugin, entries in malformed.items():
+                for entry in entries:
+                    print(f"  ! {plugin}: {entry!r}")
+        if unlisted:
+            print(
+                f"state.reads 声明闸：清单外插件声明了前缀通配（允许清单 WILDCARD_READS_ALLOWED = "
+                f"{sorted(WILDCARD_READS_ALLOWED)}；新增通配是有意的契约变更，改清单须留痕在 diff）："
+            )
+            for plugin in unlisted:
+                print(f"  + {plugin}")
+        if no_longer_declared:
+            print("state.reads 声明闸：允许清单里的插件已不再声明前缀通配——同刀摘除清单项：")
+            for plugin in no_longer_declared:
+                print(f"  - {plugin}")
         return 1
-    print(f"state.reads 声明闸通过（存量 {len(baseline)} 条 ∈ 基线、无失效条目；存量分布 {len(violations)} 插件）。")
+    print(
+        f"state.reads 声明闸通过（存量 {len(baseline)} 条 ∈ 基线、无失效条目；存量分布 {len(violations)} 插件；"
+        f"通配声明插件 {sorted(wildcard_plugins)} == 允许清单、reads 条目形态合法）。"
+    )
     return 0
 
 

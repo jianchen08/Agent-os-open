@@ -283,8 +283,9 @@ class TestMultiBatchSingleEvent:
         # 段与块按批对应：批内块共享段 id（同 seq_range 归组一张卡）
         blocks = _block_msgs(ops_list)
         by_seq = {b["seq"]: b for b in blocks}
-        assert {1, 2, 3, 4} <= set(by_seq)
-        for seq in (1, 2):
+        # 状态单件收敛：批1 快照槽（seq2）淘汰，块面 = 两过程块 + 末批快照块
+        assert {1, 3, 4} <= set(by_seq)
+        for seq in (1,):
             ref = by_seq[seq]["metadata"]["compression_ref"]
             assert ref["segment_id"] == first["id"]
             assert by_seq[seq]["metadata"]["message_style"] == "compression_card"
@@ -345,7 +346,12 @@ class TestSecondEventWithPriorBlocks:
         touched_seqs = {
             op["seq"] for op in ops_list if isinstance(op, dict) and "seq" in op
         }
-        assert {1, 2} & touched_seqs == set()
+        ops_by_seq = {
+            op["seq"]: op for op in ops_list if isinstance(op, dict) and "seq" in op
+        }
+        # 旧过程块原位不动；旧快照槽被状态单件收敛删除（新快照取代，不再累积）
+        assert 1 not in touched_seqs
+        assert ops_by_seq[2] == {"op": "set", "seq": 2, "msg": None}
 
         # 新块带新段入口（≠ 旧块的段 id）
         prior_ids = {b["metadata"]["compression_ref"]["segment_id"] for b in prior_blocks}

@@ -309,12 +309,15 @@ FULL_PREFIX_FILTERS: tuple[tuple[str, str], ...] = (
 #: rust-deny。pre-commit 由本地钩子承载（staged 面），不在此列。
 #: plugin-tiers（ADR 2026-11-07-plugin-tiered-single-copy-model 刀 4）随
 #: ci.yml 恒跑 job 同步（本表与 ci.yml 车道接线同源，见 LANE_FILTERS 注）。
+#: pipeline-step-io（ADR 2026-11-25-pipeline-step-io-on-demand-gate）：管道步骤
+#: 插件存储读取闸——步骤经 config/pipelines 接进每轮路径时插件目录可能零改动，
+#: 恒跑面是本地 PACKAGE-FAST 的无盲区落点（同 plugin-uv-lock 形态）。
 ALWAYS_FILTERS = (
     "rust-deny,traceability-gate,doc-baseline-sync,doc-paths,doc-frontmatter,"
     "working-index-fresh,kernel-port-sync,openapi-drift,file-length-baseline,"
     "render-card-sync,shell-config-sync,frontend-plugin-pages-sync,"
     "shared-root-imports,service-declaration,observability-config,gate-protected,"
-    "plugin-tiers,graph-check"
+    "plugin-tiers,plugin-uv-lock,taskid-dynamic-vars,graph-check,pipeline-step-io"
 )
 #: 显式全量档（仅 --full-mode 传入；缺省任何路径都不跑全量）
 FULL_MODE = "--mode ci"

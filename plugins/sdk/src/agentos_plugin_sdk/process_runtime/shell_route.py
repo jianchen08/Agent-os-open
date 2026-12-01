@@ -39,10 +39,35 @@ __all__ = [
     "is_wsl_command",
     "join_for_bash_c",
     "parse_wsl_args",
+    "pipefail_effective_cmd",
     "safe_cmd_encode",
     "spawn_local_process",
     "start_wsl_process",
 ]
+
+# SIGPIPE 的 shell 退出码（128+13）。管道流控语义：上游被下游（head/tail 等）
+# 正常关闭，不是失败——pipefail 会把它冒泡成整条失败，须豁免归零。
+_SIGPIPE_EXIT_CODE = 141
+
+
+def pipefail_effective_cmd(command: str) -> str:
+    """复合命令的 pipefail 包装：失败码冒泡 + SIGPIPE 流控豁免。
+
+    pipefail 让管道真失败（如 grep 缺文件被 sort 掩盖）退出码正确冒泡；代价是
+    ``| head``/``| tail`` 流控写法——上游被下游正常关闭 → SIGPIPE（141）——
+    也被冒泡成整条失败（2026-11-22 装机实证：grep|head 全量误报失败信封）。
+    EXIT trap 把 141 归零，其余退出码原样透传。
+
+    trap 前缀装配、命令本体原样置后：追加式后缀会被 heredoc 收尾的复合命令
+    吞进定界行（``EOF; rc=$?`` 不再是定界符，heredoc 永不闭合），前缀天然规避。
+    """
+    return (
+        "set -o pipefail; "
+        f'trap \'rc=$?; if [ "$rc" -eq {_SIGPIPE_EXIT_CODE} ]; then exit 0; fi; '
+        'exit "$rc"\' EXIT; '
+        f"{command}"
+    )
+
 
 # WSL 命令匹配模式（wsl 或 wsl.exe 开头）
 _WSL_COMMAND_RE: re.Pattern[str] = re.compile(r"^\s*wsl(?:\.exe)?(?:\s+|$)", re.IGNORECASE)
@@ -254,7 +279,8 @@ async def spawn_local_process(
         if "LANG" not in merged_env:
             merged_env["LANG"] = "en_US.UTF-8"
         # 复合命令加 pipefail（bash 原生支持），让管道失败退出码正确冒泡
-        effective_cmd = f"set -o pipefail; {command}" if is_compound_command(command) else command
+        # （SIGPIPE 流控 141 由 trap 豁免，见 pipefail_effective_cmd）
+        effective_cmd = pipefail_effective_cmd(command) if is_compound_command(command) else command
         return await asyncio.create_subprocess_exec(
             "wsl",
             "-e",
@@ -272,7 +298,8 @@ async def spawn_local_process(
         if "LANG" not in merged_env:
             merged_env["LANG"] = "en_US.UTF-8"
         # 复合命令加 pipefail，让管道失败退出码正确冒泡
-        effective_cmd = f"set -o pipefail; {command}" if is_compound_command(command) else command
+        # （SIGPIPE 流控 141 由 trap 豁免，见 pipefail_effective_cmd）
+        effective_cmd = pipefail_effective_cmd(command) if is_compound_command(command) else command
         return await asyncio.create_subprocess_exec(
             "bash",
             "-c",
@@ -300,7 +327,7 @@ async def spawn_local_process(
     # 即使 2>/dev/null 屏蔽报错，set 本身退出码 2 仍会让简单命令异常失败、
     # 输出丢失。bash 在所有 Linux 发行版都可用，与上面 WSL/MSYS 分支语义对齐。
     if is_compound_command(command) and shutil.which("bash"):
-        effective_cmd = f"set -o pipefail; {command}"
+        effective_cmd = pipefail_effective_cmd(command)
         return await asyncio.create_subprocess_exec(
             "bash",
             "-c",

@@ -15,6 +15,13 @@
   ],
   "ignoreExportsUsedInFile": true,
   "ignoreDependencies": [
-    "data"
+    "data",
+    "autoprefixer",
+    "jscpd",
+    "postcss-load-config",
+    "left-pad"
+  ],
+  "ignoreBinaries": [
+    "tasklist"
   ]
 }

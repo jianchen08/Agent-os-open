@@ -387,12 +387,14 @@ async fn reap_orphan_runs_signs_victims_with_crash_swept_reason() {
     store
         .set_run_status_projection("pipe_realfail", "default", RunStatus::Failed)
         .unwrap();
+    // 真实归因覆写起步时的未署名行（终态写面同款 upsert）
     store
         .conn
         .lock()
         .execute(
             "INSERT INTO pipeline_state (pipeline_id, field_key, value, value_kind, tenant_id, updated_at) \
-             VALUES ('pipe_realfail', 'run_stop_reason', 'llm_fail_loop', 'str', 'default', '2026-10-15T00:00:01+00:00')",
+             VALUES ('pipe_realfail', 'run_stop_reason', 'llm_fail_loop', 'str', 'default', '2026-10-15T00:00:01+00:00') \
+             ON CONFLICT(pipeline_id, field_key, tenant_id) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
             [],
         )
         .unwrap();
@@ -897,10 +899,19 @@ async fn purge_orphan_blobs_keeps_segment_member_blobs() {
             ],
         )
         .unwrap();
-    // 真孤儿：无任何引用
-    store
+    // 真孤儿：无任何引用（生产侧由引用删除点登记为候选；此处直插模拟）
+    let orphan_id = store
         .store_blob(b"orphan".as_slice(), "text/plain")
         .unwrap();
+    {
+        let conn = store.conn.lock();
+        conn.execute(
+            "INSERT OR IGNORE INTO blob_gc_candidates (blob_id, marked_at) \
+             VALUES (?1, '2026-09-11T00:00:00+00:00')",
+            rusqlite::params![orphan_id],
+        )
+        .unwrap();
+    }
     // 删除槽位 1：成员 blob 只剩段引用列表持有
     store
         .apply_messages_ops_to_table(

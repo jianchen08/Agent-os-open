@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,15 @@ from typing import Any
 from models import Workspace
 
 logger = logging.getLogger(__name__)
+
+
+class WorktreeRelocateHintMissingError(RuntimeError):
+    """worktree 死路径重定位 hint 点查显式失败（拒绝猜测，2026-12-01 用户裁定）。
+
+    触发：无 hint（调用方契约缺口）/ 点查读面未注入 / 点查行无可映射
+    worktree 元数据（行不存在、plain 行、缺坐标行、形状异常行）。语义 =
+    显式失败——不降级全量扫描、不产出猜测映射；message 面向业务信封可直读。
+    """
 
 
 def _relative_under(target: Path, root_dir: str) -> Path | None:
@@ -53,14 +63,142 @@ _state_reader: Any = None
 
 
 def set_state_reader(reader: Any) -> None:
-    """注入 state 聚合读取器（on_load 经 pipeline-state capability）。"""
-    global _state_reader  # noqa: PLW0603
+    """注入 state 聚合读取器（on_load 经 pipeline-state capability）。
+
+    换 reader 即失效行缓存：TTL 窗内行是旧 reader 的派生物，测试/热换注入
+    新 reader 后不得复用旧行。
+    """
+    global _state_reader, _state_rows_cache  # noqa: PLW0603
     _state_reader = reader
+    _state_rows_cache = None
+    _resolve_cache.clear()  # 行源换即解析结果派生源换：解析缓存一并失效
 
 
 def _get_state_reader() -> Any:
     """获取 state 聚合读取器（None = 未注入）。"""
     return _state_reader
+
+
+# 打开链路读放大消除（2026-11-30 装机实测）：reader() 是全量聚合读，单次
+# 成本随库体量增长（装机库 1.7GB 实测内核全量聚合 3.1~3.3s、单请求 4.2~6.8s）——
+# 文件打开的坐标解析与死路径重定位、文件树每层请求都触发，用户点击后长时间
+# 无反馈的直接放大器。TTL 窗口内重复解析复用同一份行。
+#
+# TTL=300s（2026-12-01 装机实测裁定）：用户树浏览/打开操作间隔远超 5s，短
+# TTL 在慢聚合面形同虚设（每次操作都全量重扫）。代价：worktree 合并后旧
+# 路径重定位存在 ≤5min 盲窗（缓存行滞后于 ws_meta 写入）——合并动作低频、
+# 旧路径点击多为历史卡片，两害相权取其轻；升级条件=用户报障「合并后打开
+# 旧文件失败」频次上升（届时给合并步骤挂显式失效钩子）。
+# 坐标解析主路径走点查（set_state_point_reader，O(1) 不随库增长），本缓存
+# 只兜底点查缺席场景（resolve_workspace_from_state 的 else 分支全量读）；
+# worktree 死路径重定位只走单行点查，不消费本缓存。
+# 窗口内新写坐标最多延迟一个 TTL
+# 生效——打开/浏览是读面非状态权威面，可接受。
+_STATE_ROWS_TTL_SECS = 300.0
+_state_rows_cache: tuple[float, list[dict[str, Any]]] | None = None
+
+# 点查 reader（内核 pipeline-state.get）：按 pipeline_id 取单行，成本只随
+# 请求行数增长（装机实测单管道 ~30ms vs 全量聚合 3.1~3.3s）。resolve 主路径
+# 优先走它；未注入（旧内核/测试）回退全量缓存行。
+_state_point_reader: Any = None
+
+
+def set_state_point_reader(reader: Any) -> None:
+    """注入 state 点查读取器（on_load 经 pipeline-state.get）。
+
+    按 pipeline_id 取单行——内核按 id 索引点查，不随库内管道总数增长。
+    点查失败按无坐标处理，不回退全量（内核不可达时全量同样不可达，避免
+    失败场景放大为双倍超时）。
+    """
+    global _state_point_reader  # noqa: PLW0603
+    _state_point_reader = reader
+    _resolve_cache.clear()  # 点查源换即解析结果派生源换：解析缓存一并失效
+
+
+def _get_state_point_reader() -> Any:
+    """获取 state 点查读取器（None = 未注入）。"""
+    return _state_point_reader
+
+
+# ── 坐标解析结果缓存（d8c9c65ca636）：点查之上再省稳态重复查询 ──
+# 坐标键写入形态是「出生即写、之后几乎不变」，而解析是高频动作（每层展开、
+# 每次文件操作都过一次 插件→capability→内核→SQLite 主键点查 ~30ms）。数据
+# 没变，答案不该重算：进程内缓存 pipeline_id → (path, owner, is_task_row)，
+# state 仍是单一真相源（缓存是带失效钩子的派生物）。失效三钩：
+# ① 按需失效（主）：命中后 is_dir 活性校验（~0.1ms），死路径即失效重解析
+#   （worktree 合并删副本 → 下次解析重定位到 project_root，零盲窗，优于纯
+#   TTL 的窗内死路径盲区）；② TTL 窗口（次）：覆盖坐标被改且新目录也在的
+#   罕见场景（restore 类）；③ 换 reader 注入即清（派生源换）。
+# 只缓存坐标指向活目录的条目：空坐标（任务未写坐标的暂态）与死坐标（工作
+# 区已消失）不缓存——前者缓存住会让出生后首解析死在旧空值上，后者防负缓存。
+_RESOLVE_TTL_SECS = 300.0
+_resolve_cache: dict[str, tuple[float, tuple[str, str, bool]]] = {}
+
+
+def clear_resolve_cache() -> None:
+    """清坐标解析结果缓存（测试/换 reader 注入钩子共用）。"""
+    _resolve_cache.clear()
+
+
+async def _resolve_cache_get(pipeline_id: str) -> tuple[str, str, bool] | None:
+    """读解析缓存：TTL 窗内且坐标仍指活目录才命中（按需失效主钩在此）。"""
+    entry = _resolve_cache.get(pipeline_id)
+    if entry is None:
+        return None
+    ts, value = entry
+    if time.monotonic() - ts >= _RESOLVE_TTL_SECS:
+        _resolve_cache.pop(pipeline_id, None)
+        return None
+    path = value[0]
+    if not await asyncio.to_thread(Path(path).is_dir):
+        _resolve_cache.pop(pipeline_id, None)
+        return None
+    return value
+
+
+async def _resolve_cache_put(pipeline_id: str, value: tuple[str, str, bool]) -> None:
+    """写解析缓存：仅坐标指向活目录的条目入缓存（死/空坐标不缓存）。"""
+    path = value[0]
+    if not path or not await asyncio.to_thread(Path(path).is_dir):
+        return
+    _resolve_cache[pipeline_id] = (time.monotonic(), value)
+
+
+# 坐标解析所需行键集合（pipeline-state.get 点查 keys）：归属闸与坐标兜底链的
+# 全部消费键；pipeline_id 由内核 get 处理器恒随行注入，无需请求。键经内核
+# export 白名单过滤（STATE_BASELINE_KEYS + 插件 export_fields 并集），坐标键
+# 由 workspace_lifecycle/tasks 域声明出口（装机 P 响应实测行含全集合）。
+_WORKSPACE_ROW_KEYS = (
+    "task.ws_meta",
+    "ws_meta",
+    "workspace",
+    "task.submitted_by",
+    "task.id",
+)
+
+
+async def _get_state_rows_cached() -> list[dict[str, Any]] | None:
+    """state 聚合行 TTL 缓存读取（窗口内复用，未注入/非 list 不缓存）。
+
+    时间戳取聚合完成时点而非函数入口——聚合本身可能耗时长于 TTL（装机
+    实测 3.1~3.3s vs 旧 5s TTL，入口时间戳使缓存写入即已过期，连续请求
+    反复触发全量扫描，2026-12-01 装机连发实测 burst4 距缓存写入 0.9s 仍
+    miss）。
+    """
+    global _state_rows_cache  # noqa: PLW0603
+    cached = _state_rows_cache
+    if cached is not None and time.monotonic() - cached[0] < _STATE_ROWS_TTL_SECS:
+        return cached[1]
+    reader = _get_state_reader()
+    if reader is None:
+        return None
+    rows = reader()
+    if asyncio.iscoroutine(rows):
+        rows = await rows
+    if not isinstance(rows, list):
+        return None
+    _state_rows_cache = (time.monotonic(), rows)  # 完成时点：慢聚合不再自我失效
+    return rows
 
 # 全局单例
 _workspace_service: WorkspaceService | None = None
@@ -78,6 +216,7 @@ def reset_workspace_service() -> None:
     """重置全局单例（测试用）。"""
     global _workspace_service  # noqa: PLW0603
     _workspace_service = None
+    clear_resolve_cache()
 
 
 class WorkspaceService:
@@ -146,12 +285,12 @@ class WorkspaceService:
     async def resolve_workspace_from_state(self, pipeline_id: str) -> tuple[str, str, bool]:
         """按 pipeline_id 从 state 聚合行解析工作区坐标与任务归属（非任务管道关联通道）。
 
-        任务管道坐标优先取任务域镜像 ``task.ws_meta``（任务 init 即写，不受
-        会话工作区投影污染——任务管道的 ``ws_meta`` 键曾会被写成会话目录，
-        打开工作空间落到会话默认文件夹）；主会话管道无任务镜像，回退
-        ``ws_meta``。worktree 模式合并后副本即删，按 ``resolve_meta_workspace_path``
-        重定位到 project_root。最后回退 ``workspace`` 标量。读面未注入/无命中/
-        命中行无工作区键 → ("", "", False)。
+        主路径走点查 reader（pipeline-state.get，O(1) 不随库增长——装机
+        1.7GB 库实测全量聚合 3.1~3.3s/次 vs 单管道点查 ~30ms，文件树每层
+        展开都走本解析，全量扫描是加载慢的直接放大器）；点查未注入（旧
+        内核/测试）回退全量 TTL 缓存行。解析结果再进进程内缓存（d8c9c65ca636）：
+        命中条件 = TTL 窗内且坐标仍指活目录；死路径按需失效重解析（worktree
+        合并删副本零盲窗）；死/空坐标不回填（防负缓存）；换 reader 即清。
 
         Returns:
             ``(workspace_path, owner_sub, is_task_row)``——owner 为同行
@@ -162,88 +301,152 @@ class WorkspaceService:
             坐标即服务端 state 真值，不构成缺归属。单次读取同源返回，避免
             二次读行的归属错位。
         """
-        reader = _get_state_reader()
-        if reader is None:
-            return "", "", False
+        cached = await _resolve_cache_get(pipeline_id)
+        if cached is not None:
+            return cached
+        parsed: tuple[str, str, bool] = ("", "", False)
         try:
-            rows = reader()
-            if asyncio.iscoroutine(rows):
-                rows = await rows
-            if not isinstance(rows, list):
-                return "", "", False
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                if str(row.get("pipeline_id") or "") != pipeline_id:
-                    continue
-                owner = str(row.get("task.submitted_by") or "")
-                is_task_row = bool(
-                    row.get("task.id") or owner or row.get("task.ws_meta")
-                )
-                for key in ("task.ws_meta", "ws_meta"):
-                    meta = row.get(key)
-                    if not isinstance(meta, dict):
-                        continue
-                    path = resolve_meta_workspace_path(meta)
-                    if path:
-                        return path, owner, is_task_row
-                ws = row.get("workspace")
-                if isinstance(ws, str) and ws:
-                    return ws, owner, is_task_row
-                return "", owner, is_task_row
-            return "", "", False
+            point = _get_state_point_reader()
+            if point is not None:
+                rows = await point(pipeline_id, list(_WORKSPACE_ROW_KEYS))
+                for row in rows or []:
+                    got = self._parse_row_coords(row, pipeline_id)
+                    if got is not None:
+                        parsed = got
+                        break
+            else:
+                rows = await _get_state_rows_cached()
+                if isinstance(rows, list):
+                    for row in rows:
+                        got = self._parse_row_coords(row, pipeline_id)
+                        if got is not None:
+                            parsed = got
+                            break
         except Exception as exc:  # noqa: BLE001 — 解析失败按无坐标处理（无兜底通道）
             logger.warning(
                 "[WorkspaceService] state 行工作区解析失败 | pipeline=%s | err=%s",
                 pipeline_id,
                 exc,
             )
-            return "", "", False
+        await _resolve_cache_put(pipeline_id, parsed)
+        return parsed
 
-    async def resolve_merged_worktree_target(self, path: str) -> str | None:
+    @staticmethod
+    def _parse_row_coords(row: Any, pipeline_id: str) -> tuple[str, str, bool] | None:
+        """单行坐标解析（点查/全量两通道共用）：pipeline_id 不匹配返回 None
+        （继续找下一行），匹配则按 task.ws_meta → ws_meta → workspace 兜底链
+        返回 (path, owner, is_task_row)，命中行无工作区键返回 ("", owner,
+        is_task_row)。
+        """
+        if not isinstance(row, dict):
+            return None
+        if str(row.get("pipeline_id") or "") != pipeline_id:
+            return None
+        owner = str(row.get("task.submitted_by") or "")
+        is_task_row = bool(row.get("task.id") or owner or row.get("task.ws_meta"))
+        for key in ("task.ws_meta", "ws_meta"):
+            meta = row.get(key)
+            if not isinstance(meta, dict):
+                continue
+            path = resolve_meta_workspace_path(meta)
+            if path:
+                return path, owner, is_task_row
+        ws = row.get("workspace")
+        if isinstance(ws, str) and ws:
+            return ws, owner, is_task_row
+        return "", owner, is_task_row
+
+    async def resolve_merged_worktree_target(
+        self, path: str, hint_pipeline_id: str | None = None
+    ) -> str | None:
         """已合并 worktree 的死路径重定位：路径落在某任务 worktree 副本内
         → project_root + 相对后缀。
 
         worktree 任务合并后副本即删，任务过程中产出的绝对路径（工具结果/
         文件卡片）随之失效；state 行的 worktree 元数据（ws_meta / task.ws_meta）
-        合并后仍持久，是重定位真值源。仅匹配绝对路径；无命中返回 None。
+        合并后仍持久，是重定位真值源。仅匹配绝对路径。
+
+        点查单源：hint_pipeline_id 指向的 state 行是唯一判定依据——按 id 单行
+        点查。行含可映射 worktree 元数据 → 返回 project_root + 相对后缀；行可
+        判定而 target 在副本外 → 确定性 None；行不可判定（不存在 / plain / 缺
+        坐标 / 形状异常）→ 抛 WorktreeRelocateHintMissingError；无 hint / 点查
+        读面未注入 → 同类显式失败；点查调用抛错 → 原样传播（调用方翻译为业务
+        失败信封）。不做全量聚合扫描兜底，避免慢路径放大与跨行猜测掩盖状态不一致。
         """
         if "__wt_" not in path or not Path(path).is_absolute():
             return None
-        reader = _get_state_reader()
-        if reader is None:
-            return None
-        try:
-            rows = reader()
-            if asyncio.iscoroutine(rows):
-                rows = await rows
-            if not isinstance(rows, list):
-                return None
-            target = Path(path)
-            for row in rows:
-                if not isinstance(row, dict):
-                    continue
-                meta = row.get("ws_meta")
-                if not isinstance(meta, dict):
-                    meta = row.get("task.ws_meta")
-                if not isinstance(meta, dict) or meta.get("mode") != "worktree":
-                    continue
-                wt_root = str(meta.get("path") or "")
-                project_root = str(meta.get("project_root") or "")
-                if not wt_root or not project_root:
-                    continue
-                rel = _relative_under(target, wt_root)
-                if rel is None:
-                    continue
-                return str(Path(project_root) / rel)
-            return None
-        except Exception as exc:  # noqa: BLE001 — 重定位失败按无命中处理，不阻断读取
-            logger.warning(
-                "[WorkspaceService] 合并 worktree 路径重定位失败 | path=%s | err=%s",
-                path,
-                exc,
+        target = Path(path)
+        if not hint_pipeline_id:
+            raise WorktreeRelocateHintMissingError(
+                "worktree 死路径重定位缺少 hint_pipeline_id（调用方契约缺口），"
+                f"拒绝猜测映射: {path}"
             )
+        point = _get_state_point_reader()
+        if point is None:
+            raise WorktreeRelocateHintMissingError(
+                "worktree 死路径重定位点查读面未注入（pipeline-state.get 缺席），"
+                f"拒绝降级全量扫描: {path}"
+            )
+        hint_rows = await point(hint_pipeline_id, list(_WORKSPACE_ROW_KEYS))
+        if not isinstance(hint_rows, list):
+            raise WorktreeRelocateHintMissingError(
+                "worktree 死路径重定位点查返回形状异常（非列表），"
+                f"拒绝猜测: hint={hint_pipeline_id}"
+            )
+        for row in hint_rows:
+            mapped = self._relocate_from_row(row, target)
+            if mapped is not None:
+                return mapped
+            if self._row_is_relocatable_worktree(row):
+                # 行携带完整 worktree 元数据而 target 不在副本内 → 确定性
+                # 无命中（能判断 ≠ miss），如实 None，调用方报文件不存在
+                return None
+        raise WorktreeRelocateHintMissingError(
+            f"worktree 死路径重定位点查未命中（hint={hint_pipeline_id} 的 state 行"
+            f"无可映射 worktree 元数据），拒绝猜测映射: {path}"
+        )
+
+    @staticmethod
+    def _row_is_relocatable_worktree(row: Any) -> bool:
+        """行是否携带可判定的 worktree 元数据（mode=worktree 且坐标齐全）。
+
+        与 _relocate_from_row 的坐标校验同源口径：True = 能对 target 给出
+        确定性结论（在内 → 映射 / 在外 → None）；False = 行不可判定（miss，
+        显式失败）。
+        """
+        if not isinstance(row, dict):
+            return False
+        meta = row.get("ws_meta")
+        if not isinstance(meta, dict):
+            meta = row.get("task.ws_meta")
+        if not isinstance(meta, dict) or meta.get("mode") != "worktree":
+            return False
+        return bool(str(meta.get("path") or "")) and bool(str(meta.get("project_root") or ""))
+
+    @staticmethod
+    def _relocate_from_row(row: Any, target: Path) -> str | None:
+        """单行 worktree 元数据 → 重定位目标（project_root + 相对后缀）。
+
+        行非 dict / 元数据非 worktree / 缺坐标 / target 不在副本内 → None。
+        hint 点查行唯一消费方：与 _row_is_relocatable_worktree 同源判定口径——
+        本 helper 返回 None 且行可判定（元数据完整）时调用方给确定性 None；行
+        不可判定时上抛 WorktreeRelocateHintMissingError 显式失败。
+        """
+        if not isinstance(row, dict):
             return None
+        meta = row.get("ws_meta")
+        if not isinstance(meta, dict):
+            meta = row.get("task.ws_meta")
+        if not isinstance(meta, dict) or meta.get("mode") != "worktree":
+            return None
+        wt_root = str(meta.get("path") or "")
+        project_root = str(meta.get("project_root") or "")
+        if not wt_root or not project_root:
+            return None
+        rel = _relative_under(target, wt_root)
+        if rel is None:
+            return None
+        return str(Path(project_root) / rel)
 
     async def get_file_tree(
         self,
@@ -381,6 +584,24 @@ class WorkspaceService:
             return "directory"
         return "file"
 
+    @staticmethod
+    def _classify_entry(entry: os.DirEntry[str]) -> str:
+        """scandir 条目分类（语义逐字对齐 _entry_type：link 优先于 directory/file）。
+
+        symlink 走 entry.is_symlink()（d_type 缓存，不落盘）；junction 无
+        scandir 捷径，仍按路径走 os.path.isjunction（仅 ntpath 定义，POSIX
+        上 getattr 守卫恒跳过零开销）；其余目录判定 follow_symlinks=False
+        （symlink 已先行返回，此处只为少一次网络往返）。
+        """
+        if entry.is_symlink():
+            return "link"
+        is_junction = getattr(os.path, "isjunction", None)
+        if is_junction is not None and is_junction(entry.path):
+            return "link"
+        if entry.is_dir(follow_symlinks=False):
+            return "directory"
+        return "file"
+
     def _list_layer(self, base_path: str, sub_path: str = "") -> dict[str, Any]:
         """列出 base_path 下 sub_path（工作区内相对路径，posix）的一层子项。
 
@@ -397,14 +618,21 @@ class WorkspaceService:
             }
         target = os.path.join(base_path, *rel.split("/")) if rel else base_path
         try:
-            names = sorted(os.listdir(target))  # noqa: PTH208
+            # scandir 一次遍历携带条目类型缓存（d_type）：网络文件系统（9p/WinFsp
+            # 挂载）上 listdir+逐条目 stat 每条目 2-3 次往返，实测 203 条目 ≈664ms
+            # 且撞上内核繁忙期即超前端 30s 预算——树层「加载中…」卡死（2026-11-27
+            # 任务实测：scandir 全量 1.2ms，550 倍差）。islink/junction 语义不变，
+            # 由 entry.is_symlink()/follow-symlink is_dir() 逐字对齐 _entry_type。
+            with os.scandir(target) as it:
+                raw_entries = sorted(it, key=lambda e: e.name)  # noqa: PTH208
         except (PermissionError, OSError) as exc:
             logger.warning("[workspace] 目录不可读（返回空层）: %s | %s", target, exc)
             return {"entries": [], "truncated": False}
 
         entries: list[dict[str, Any]] = []
         truncated = False
-        for name in names:
+        for entry in raw_entries:
+            name = entry.name
             if name == "__pycache__" or name.startswith("."):
                 continue
             if name.split(".")[0].upper() in self._WINDOWS_RESERVED_NAMES:
@@ -415,7 +643,7 @@ class WorkspaceService:
             entries.append(
                 {
                     "name": name,
-                    "type": self._entry_type(os.path.join(target, name)),
+                    "type": self._classify_entry(entry),
                     "path": f"{rel}/{name}" if rel else name,
                 }
             )

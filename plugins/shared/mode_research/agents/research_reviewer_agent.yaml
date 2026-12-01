@@ -88,7 +88,13 @@ tool_ids:
 - web_operate
 - enhanced_search
 - task_evaluate
+dynamic_vars:
+  enabled: true
+  items:
+  - '{{timestamp:%Y-%m-%d %H:%M:%S}}'
+  - '任务ID: {{state:context.task_id}}'
 hard_constraints:
+
 - 复核结论只能是 pass / conditional_pass / reject 三者之一，且必须附逐条抽验判定
 - 抽验条数不得少于 5 条（关键发现不足 5 条时全查并注明）
 - 每条判定必须附证据（结论原文摘录 + 来源 + 核验结果），禁止无证据判定

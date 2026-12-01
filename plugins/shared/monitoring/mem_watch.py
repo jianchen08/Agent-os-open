@@ -120,7 +120,11 @@ class MemWatch:
 
     async def _loop(self) -> None:
         while True:
-            sample = collect_sample()
+            # 采样下放线程池：collect_sample 经 psutil.process_iter 同步扫全系统
+            # 进程（Windows 实测单轮 ~1.7s），直跑在本循环上会阻塞合宿宿主事件
+            # 循环——工具请求 handler 与本循环同线程排队，实测形成每请求 ~1.4s
+            # 恒定地板（py-spy 45s 窗 857 样本 88% 落在该调用，2026-12-01 定案）。
+            sample = await asyncio.to_thread(collect_sample)
             self._record(sample)
             kernel_rss = find_kernel_rss_mb(sample)
             if kernel_rss is not None and detect_jump(self._prev_kernel_rss_mb, kernel_rss):

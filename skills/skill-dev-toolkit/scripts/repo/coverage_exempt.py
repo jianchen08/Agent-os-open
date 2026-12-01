@@ -341,6 +341,14 @@ BASE_TEST_PATHS: list[str] = [
     # sidecar http.handle/分发面缺口测试；缺此条目则 server.py 不进插桩度量面 →
     # plugins-diff-coverage 度量面漂移必红。
     "plugins/shared/ui_bridge/",
+    # bash 工具目录接线（2026-11-26 命令日志身份返修验收 D2）：目录内测试此前
+    # 不在插桩基集——tool.py 改动行在 CI 覆盖率采集外（plugins-diff-coverage
+    # 95.45%<100% 假红源），四工具层串扰复现测试与验收 V-F 测试在 CI 不运行。
+    # 目录整体接线：目录内 conftest.py 裸名模块守卫（与
+    # tests/tools/builtin/bash/conftest.py 同款惯例）防与其它插件的平铺同名
+    # 模块串扰；@pytest.mark.timing 用例仍由车道 MARKER_FILTER 排除。本次只
+    # 登记 bash 目录（其余未登记插件目录属既有缺口，见返修交回遗留，不扩做）。
+    "plugins/shared/bash/",
 ]
 
 # 车道 marker 过滤：@pytest.mark.timing 用例唯一归 timing-gate（独立 stage，

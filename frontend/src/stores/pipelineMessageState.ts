@@ -53,6 +53,13 @@ export interface PipelineMessageState {
   /** 轮次收尾快照：pipelineId → 队列剩余深度（pipeline_round_finished 携带）。
    *  >0 = run 结束但链尾 drain 还要继续消费，前端不得显示空闲。运行时态。 */
   roundQueueDepthByPipeline: Record<string, number>
+
+  /** 输出收敛标记：pipelineId → boolean（generation_settled 事件写入）。
+   *  权威契约：置真 = llm_core 会话纯文本轮有文本产出；清除 = run 终态三出口
+   *  （round_finished/stream_error/run_failed）+ 新 run 起点对账（user_message_
+   *  confirmed 直跑 / 队列消费）。stream_start 不清除（单次体幽灵轮防复亮）。
+   *  运行时态，不持久化。 */
+  settledByPipeline: Record<string, boolean>
   /** 停止受理中：pipelineId → boolean（点停止 → run 级终止事件之间）。
    *  运行时态，终止事件/新 stream_start 清除；护栏 TTL（streaming handlers
    *  utils STOP_REQUEST_TTL_MS）过期仍无终态事件时由其定时翻转解除
@@ -165,6 +172,8 @@ export interface PipelineMessageState {
   isCompressing: (pipelineId: string) => boolean
   /** 轮次收尾队列深度快照（pipeline_round_finished.queue_depth 驱动） */
   setRoundQueueDepth: (pipelineId: string, depth: number) => void
+  /** 输出收敛标记置位/清除（写面挂本契约文件同源 setGenerationSettledFlag） */
+  setGenerationSettled: (pipelineId: string, settled: boolean) => void
   /** 停止受理中标记（点停止 → run 级终止事件/新 stream_start） */
   setStopping: (pipelineId: string, stopping: boolean) => void
   /** 等待 AI 响应壳置位（user 消息落定 → stream_start 窗口；流式中幂等零动作） */
@@ -241,6 +250,7 @@ export const PIPELINE_MESSAGE_ACCOUNT_RESET = {
   streamingState: {},
   compressingByPipeline: {},
   roundQueueDepthByPipeline: {},
+  settledByPipeline: {},
   stoppingByPipeline: {},
   awaitingReplyByPipeline: {},
   loadErrorByPipeline: {},
@@ -265,6 +275,19 @@ export function setInitialLoadingFlag(
 ): void {
   setState({
     initialLoadingByPipeline: { ...getState().initialLoadingByPipeline, [pipelineId]: loading },
+  })
+}
+
+/** 输出收敛标记写面（generation_settled 置真；run 终态三出口 + 新 run 起点对账清除）。
+ *  独立函数承载——store 本体为巨型文件冻结件只许缩小，行为挂本契约文件同源。 */
+export function setGenerationSettledFlag(
+  setState: (partial: Partial<PipelineMessageState>) => void,
+  getState: () => PipelineMessageState,
+  pipelineId: string,
+  settled: boolean,
+): void {
+  setState({
+    settledByPipeline: { ...getState().settledByPipeline, [pipelineId]: settled },
   })
 }
 

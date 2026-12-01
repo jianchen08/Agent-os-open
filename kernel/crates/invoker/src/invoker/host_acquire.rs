@@ -985,8 +985,8 @@ impl PluginInvokerImpl {
             });
         }
         // 解析序：①插件目录 .venv（dev 现行为，恒优先）→ ②用户空间登记处
-        // （装机态兜底：打包排除 .venv 且插件目录只读，venv 由 autoprovision
-        // 落 `<USER_ROOT>/plugin-venvs/<插件id>`，ADR 2026-09-28）→ 均无则
+        // （装机态兜底：打包排除 .venv 且插件目录只读，venv 由 uv_provision
+        // 插件落 `<USER_ROOT>/plugin-venvs/<键>`，ADR 2026-09-28）→ 均无则
         // fail-closed（uv 单轨，无 PATH python 回退轨）。
         let (interpreter, from_user_space) = match find_venv_interpreter(plugin_path) {
             Some(interp) => (interp, false),
@@ -995,21 +995,22 @@ impl PluginInvokerImpl {
                 None => {
                     return Err(PluginError {
                         message: format!(
-                            "插件 {} 的 venv 解释器缺失（插件目录 {} 的 \
+                            "插件 {} 的 {}（插件目录 {} 的 \
                              .venv/Scripts/python.exe 与 .venv/bin/python \
                              均不存在，用户空间登记处 plugin-venvs/{} 亦无）\
                              ——Python sidecar 不回退 PATH 裸 python。\
                              修复：dev 在插件目录下 `uv venv --python 3.12 && \
                              uv pip install -e <repo>/plugins/sdk + 确认清单依赖`，\
                              或 `uv sync --project <插件目录>`；\
-                             装机态由内核 autoprovision 重建到用户空间\
-                             （uv 缺席/失败见 boot 日志 venv-provision 通道）\
-                             （重建口径见 docs/working/插件uv运行时迁移方案_20260819.md）",
+                             装机态由 uv_provision 插件重建到用户空间\
+                             （缺失态经插件状态 awaiting_provision 上报，\
+                             供给完成后复验自动转正）",
                             manifest.id,
+                            crate::VENV_INTERPRETER_MISSING_MSG_MARKER,
                             plugin_path.display(),
                             manifest.id
                         ),
-                        code: Some("VENV_INTERPRETER_MISSING".to_string()),
+                        code: Some(crate::VENV_INTERPRETER_MISSING_CODE.to_string()),
                         source: Some("plugin-invoker".to_string()),
                     })
                 }
@@ -1360,8 +1361,8 @@ impl PluginInvokerImpl {
             })?;
         // 共享 venv 解释器（fail-closed，与 resolve_sidecar_command 的 uv 单轨
         // 同轨；解析序同源：宿主目录 .venv 优先，缺席回退用户空间登记处
-        // `plugin-venvs/_host`——装机态宿主 venv 由 autoprovision 重定向重建，
-        // ADR 2026-09-28-venv-user-space-provisioning）。
+        // `plugin-venvs/_host`——装机态宿主 venv 由 uv_provision 插件按
+        // shared-host 契约供给，ADR 2026-09-28-venv-user-space-provisioning）。
         let (interpreter, from_user_space) = match find_venv_interpreter(&host_dir) {
             Some(interp) => (interp, false),
             None => match find_user_space_venv_interpreter(GROUP_HOST_DIR) {
@@ -1374,7 +1375,7 @@ impl PluginInvokerImpl {
                              .venv/bin/python 均不存在，用户空间登记处 \
                              plugin-venvs/{GROUP_HOST_DIR} 亦无）——\
                              共享 venv dev 由宿主侧任务构建，\
-                             装机态由内核 autoprovision 重建到用户空间",
+                             装机态由 uv_provision 插件重建到用户空间",
                             host_dir.display(),
                             GROUP_HOST_DIR
                         ),
@@ -1458,7 +1459,7 @@ impl PluginInvokerImpl {
     ///
     /// `fingerprints` 并集缓存、`host_member_fingerprints` 每成员表、
     /// `spawned_members` 镜像三者必须同窗更新：成员集补齐/唤醒并入只更新后
-    /// 两者时，并集缓存停留旧基线——下一次 fast path（TTL 1s）以「旧并集 vs
+    /// 两者时，并集缓存停留旧基线——下一次 fast path（TTL 窗）以「旧并集 vs
     /// 新成员集」误判 stale，热换 diff 又是 NoChange → 整组 kill+respawn。
     /// 每补齐一个成员陪葬一次整组 = 2026-11-01 真机 P0（合宿重载风暴）根因。
     pub(super) fn refresh_union_fingerprint_baseline(&self, host_key: &str) {

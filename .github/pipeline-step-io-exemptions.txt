@@ -1,0 +1,30 @@
+# 管道步骤插件存储读取调用点豁免名单（设计上合法的非每轮路径；逐调用点登记，禁通配整包豁免）
+# 执法器 scripts/check_pipeline_step_io.py；口径真值 = ADR docs/decisions/2026-11-25-pipeline-step-io-on-demand-gate.md
+#
+# 行格式：<调用点键> | <类别> | <可判定字段…> [| note=<一句话>]
+#   调用点键 = <插件>:<文件>:<函数 qualname>[#<序号>]；不带 #序号 的函数级键覆盖该函数全部调用点。
+#   类一 non-round（非每轮执行路径）：必须 entry=<file>:<已注册非每轮入口函数 qualname>，且该入口沿
+#       调用图确实能到达该调用点、调用点不在每轮路径上（每轮可达的调用点拿不到类一）。
+#   类二 cross-pipeline（确需本管道以外数据且已按 id 点查）：必须 external=<外部数据是什么> 与
+#       id=<取哪个 id 的行>，且调用点实参里确有该 id 键、调的不是全量聚合方法。
+#   可选 note=<一句话>。空泛理由（历史原因 / 后续优化 / 存量 …）检查器直接拒判。
+#   条目对应的调用点被消除后须同刀摘除本行并同步 entries（失效条目 = 红）。
+# entries=<条数> 是摘要行（检查器校验与条数一致；基线总表据此取数）。
+#
+# 与并行线 C 的关系：本名单 3 条都是非每轮路径（工具调用面 / HTTP 端点），不属于「声明 + 投喂」
+# 改写范围——任务书 C 入库后本名单无需变更，需要摘除的条目全在基线文件里。
+#
+# human：交互等待期的 run 停止看门狗——只有 human_interaction 工具调用面会到达，不在每轮步骤
+# 路径上。主路是按 pipeline_id 的点查；兜底臂 pipeline-state.list 是全量聚合（主能力缺席时
+# 每 2s 轮询一次），属后续改点查/事件推送的候选，本豁免只认定其「非每轮」这一事实。
+human:run_stop_watch.py:build_status_reader.<locals>._read#1 | non-round | entry=server.py:human_interaction | note=交互等待期 run 停止看门狗，仅 human_interaction 工具调用面触发，不在每轮步骤路径
+# sync_agent：备份导出的内核读端口——只有 HTTP 端点（备份导出请求）会到达；整表分页读是备份
+# 导出的本职（确需本管道以外数据且非点查形态，故走类一而非类二）。
+sync_agent:server.py:_BackupKernelReads.list_table_rows#1 | non-round | entry=server.py:http_handle | note=备份导出按请求整表分页读，仅 HTTP 端点触发
+sync_agent:server.py:_BackupKernelReads.list_pipeline_messages#1 | non-round | entry=server.py:http_handle | note=备份导出按请求读单管道消息全文，仅 HTTP 端点触发
+# workspace_lifecycle：父链工作空间解析补继承缺失——子任务出生契约缺
+# lineage.parent_ws_meta 时按父管道 id 单行点查父行的工作空间坐标（共享父工作
+# 空间的兜底臂）。确需本管道以外数据、且是按 id 的单行点查（pipeline-state.get
+# 单 id 简写形，非全量聚合）；执行入口每 run 至多一次（有父且读面在位才查）。
+workspace_lifecycle:server.py:_on_load.<locals>._read_parent_row#1 | cross-pipeline | external=父管道行的 task.ws_meta / ws_meta（子任务共享父工作空间的坐标） | id=pipeline_id | note=实参值来自本管道 state 的 lineage.parent_pipeline_id；每 run 至多一次单行点查
+entries=4

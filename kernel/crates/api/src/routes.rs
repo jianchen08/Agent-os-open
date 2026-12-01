@@ -1390,6 +1390,17 @@ pub(crate) fn summarize_state(
     serde_json::Value::Object(out)
 }
 
+/// 构造存储层列裁剪键集：内核基线 ∪ 插件声明（精确键 + 尾点前缀键）。
+/// 仅该集合内的键跨出存储层；`messages` 不在此集（冷行不导出 `message_count`）。
+pub(crate) fn state_export_keys(export: &ExportFields) -> Vec<String> {
+    let mut keys: Vec<String> = STATE_BASELINE_KEYS.iter().map(|s| s.to_string()).collect();
+    keys.extend(export.exact.iter().cloned());
+    // ExportFields 存去 `.*` 后的无尾点前缀；存储层键裁剪接口以尾点条目表示
+    // 前缀匹配（精确键 / 尾点前缀），此处补尾点对齐两种表示。
+    keys.extend(export.prefixes.iter().map(|p| format!("{p}.")));
+    keys
+}
+
 /// 冷读兜底：取最新 checkpoint，并把 `pipeline_state` 表最新标量覆盖上去。
 ///
 /// 顺序对齐 `stage_recover_history` 的冷恢复（checkpoint 标量 → pipeline_state 表
@@ -1418,38 +1429,49 @@ pub(crate) async fn merge_cold_state(
     store: &std::sync::Arc<dyn agentos_core::traits::StorageBackend>,
     pipeline_id: &str,
     tenant_id: &str,
+    keys: &[String],
 ) -> Option<serde_json::Value> {
-    let ckpt = match store.load_latest_checkpoint(pipeline_id, tenant_id).await {
+    let ckpt_row = match store
+        .load_latest_checkpoint_keys(pipeline_id, tenant_id, keys)
+        .await
+    {
         Ok(Some((_step, c))) => Some(c),
         Ok(None) => None,
         Err(e) => {
             tracing::warn!(
                 pipeline_id = %pipeline_id,
                 error = %e,
-                "load_latest_checkpoint 冷读失败，按无 checkpoint 处理（仅表行基线）"
+                "load_latest_checkpoint_keys 冷读失败，按无 checkpoint 处理（仅表行基线）"
             );
             None
         }
     };
-    let fields = match store.load_pipeline_state(pipeline_id, tenant_id).await {
+    let fields = match store
+        .load_pipeline_state_keys(pipeline_id, tenant_id, keys)
+        .await
+    {
         Ok(fields) => fields,
         Err(e) => {
             tracing::warn!(
                 pipeline_id = %pipeline_id,
                 error = %e,
-                "load_pipeline_state 冷读失败，跳过该行"
+                "load_pipeline_state_keys 冷读失败，跳过该行"
             );
             return None;
         }
     };
-    let mut merged = ckpt.unwrap_or_else(|| serde_json::json!({}));
+    let has_ckpt = ckpt_row.is_some();
+    let fields_nonempty = !fields.is_empty();
+    let mut merged = ckpt_row.unwrap_or_else(|| serde_json::json!({}));
     if let Some(obj) = merged.as_object_mut() {
         for (k, v) in fields {
             obj.insert(k, v);
         }
     }
-    // checkpoint 与表行双空 = 真孤儿（无任何持久痕迹），不出口
-    if merged.as_object().is_none_or(|o| o.is_empty()) {
+    // checkpoint 与表行双空 = 真孤儿（无任何持久痕迹），不出口。列裁剪口径下
+    // 「checkpoint 行在场」即持久痕迹（行在但请求键全不在 → 空对象 ≠ 无行，
+    // 行数语义与全量版一致）；表行-only 基线按出口键过滤后的字段非空判定。
+    if !has_ckpt && !fields_nonempty {
         return None;
     }
     Some(merged)
@@ -1463,8 +1485,9 @@ pub(crate) async fn cold_state_row(
     store: &std::sync::Arc<dyn agentos_core::traits::StorageBackend>,
     pipeline_id: &str,
     tenant_id: &str,
+    keys: &[String],
 ) -> Option<serde_json::Value> {
-    merge_cold_state(store, pipeline_id, tenant_id).await
+    merge_cold_state(store, pipeline_id, tenant_id, keys).await
 }
 
 /// GET /api/v1/pipelines/state — 管道 state 摘要列表（前端任务树数据源）。
@@ -1485,6 +1508,8 @@ pub async fn pipelines_state_handler(
 
     // 出口声明按当前 manifest 集合实时收集（热重载刷新后下一请求即生效）
     let export = ExportFields::from_manifests(state.manifests.read().await.iter());
+    // 出口键集下推存储层，冷读与补齐只拉取声明列
+    let export_keys = state_export_keys(&export);
 
     // 1) 内存热数据：registry 全部条目（锁内取 state 快照提摘要）
     let registry = agentos_session::pipeline_state_registry::global_registry();
@@ -1525,7 +1550,10 @@ pub async fn pipelines_state_handler(
             let Some(pid) = item.get("pipeline_id").and_then(|v| v.as_str()) else {
                 continue;
             };
-            let Ok(fields) = store.load_pipeline_state(pid, &tenant_id).await else {
+            let Ok(fields) = store
+                .load_pipeline_state_keys(pid, &tenant_id, &export_keys)
+                .await
+            else {
                 continue;
             };
             let Some(obj) = item.get_mut("state").and_then(|v| v.as_object_mut()) else {
@@ -1564,7 +1592,7 @@ pub async fn pipelines_state_handler(
             // pipeline_state 表为准，重启后不再倒退回 pending）。运行状态
             // run_status 同源（表行簿记键）随合并行如实出口，投影缺失即如实
             // 缺键（谁终态谁随写，runs 退役收尾 ADR 2026-10-08）。
-            let summary = match cold_state_row(&store, &pid, &tenant_id).await {
+            let summary = match cold_state_row(&store, &pid, &tenant_id, &export_keys).await {
                 Some(st) => summarize_state(&st, &export),
                 None => continue, // 无 checkpoint 的孤儿 run 不出口
             };

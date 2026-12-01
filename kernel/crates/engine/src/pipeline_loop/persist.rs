@@ -15,7 +15,8 @@ impl PipelineExecutor {
         // config_hash = 编译期对 PipelineConfig 的确定性指纹
         // （compiler::pipeline_config_hash：serde_json 规范化 + SHA-256 前 16 hex）。
         // runs 表退役（ADR 2026-09-18）：运行簿记 = state 运行键（run_id /
-        // run_status='running' / run_started_at / run_config_hash）。
+        // run_status='running' / run_started_at / run_stop_reason 未署名空串；
+        // record_run_start 同事务真删上一轮终点 / 挂起归因 / 审批凭据）。
         // 单写者（刀5）：run_started_at 的唯一值 origin 是本函数上方 run_init
         // 写入 state 的那一次 Utc::now()——此处读回同串传给 store（store 侧
         // 不自产时间戳），保证 state 与 DB 两读面恒同值。
@@ -171,20 +172,17 @@ impl PipelineExecutor {
             agentos_core::types::RunStatus::Failed => "failed",
             agentos_core::types::RunStatus::Cancelled => "cancelled",
         };
-        let terminal = !matches!(
-            final_status,
-            agentos_core::types::RunStatus::Running | agentos_core::types::RunStatus::Suspended
-        );
         if let Err(e) = self
             .retry_persist("update_run_status", || {
                 let status_str = status_str.to_string();
                 let tenant_id = tenant_id.clone();
                 async move {
-                    let now = chrono::Utc::now().to_rfc3339();
                     let mut fields = serde_json::Map::new();
                     fields.insert("run_status".into(), serde_json::json!(status_str));
-                    if terminal {
-                        fields.insert("run_ended_at".into(), serde_json::json!(now));
+                    // 终点单值源：终态映射点把本轮终点写进终态 state（与终态事件
+                    // 载荷同串），这里只持久化同一字符串；非终态 state 无该键。
+                    if let Some(ended_at) = final_state.get("run_ended_at") {
+                        fields.insert("run_ended_at".into(), ended_at.clone());
                     }
                     self.store
                         .upsert_state_fields(pipeline_id, tenant_id.as_str(), &fields)

@@ -1,5 +1,6 @@
 /** 文件打开服务 提供统一的文件打开入口，根据文件后缀从后端配置解析编辑器类型， */
 
+import { toast } from '@/components/ui/sonner'
 import { WORKSPACE_SERVICE_ENDPOINTS } from '@/services/api/endpoints.generated'
 import {
   dispatchFileOpenEvent,
@@ -16,6 +17,7 @@ import {
 import { useLayoutModeStore } from '@/stores/layoutModeStore'
 import { useWidgetEventStore } from '@/stores/widgetEventStore'
 import { apiClient } from './api/client'
+import { revealWorkspacePanel } from './workspacePanelOpener'
 
 /** 编辑器类型 */
 export type EditorType = 'ide' | 'builtin' | 'external'
@@ -55,15 +57,12 @@ async function fetchFileWindow(
   containerTaskId: string | undefined,
   offset: number,
   limit: number | null,
-): Promise<FileContentResp> {
+): Promise<{ resp: FileContentResp; fellBack: boolean }> {
   const resolvedContainerId = containerTaskId || '_local'
   const request = (cid: string) =>
     apiClient
       .get(
-        WORKSPACE_SERVICE_ENDPOINTS.workspaces_file_content_get.replace(
-          '{container_task_id}',
-          cid,
-        ),
+        WORKSPACE_SERVICE_ENDPOINTS.workspaces_file_content_get.replace('{container_task_id}', cid),
         {
           params: limit !== null ? { path: filePath, offset, limit } : { path: filePath, offset },
         },
@@ -71,14 +70,17 @@ async function fetchFileWindow(
       .then((resp) => resp.data as FileContentResp)
 
   let resp = await request(resolvedContainerId)
-  // 任务工作空间未找到文件时，回退到项目根目录 _local 重试
+  // 任务工作空间未找到文件时，回退到项目根目录 _local 重试（回退事实随结果
+  // 上返：打开了非任务工作空间的同名文件，用户必须知情，不静默）
+  let fellBack = false
   if (!resp?.success && resolvedContainerId !== '_local') {
     resp = await request('_local')
+    fellBack = true
   }
   if (!resp?.success) {
     throw new Error(resp?.message || '读取文件失败')
   }
-  return resp
+  return { resp, fellBack }
 }
 
 /**
@@ -133,11 +135,14 @@ export function describeOpenTarget(filePath: string): {
   }
 }
 
-/** 打开文件的统一入口 根据文件后缀从后端配置解析编辑器类型，然后路由到对应的打开方式： */
+/**
+ * 打开文件的统一入口 根据文件后缀从后端配置解析编辑器类型，然后路由到对应的打开方式： */
 export async function openFile(
   filePath: string,
   options?: {
     containerTaskId?: string
+    /** 归属会话（工作区「只看当前会话」过滤键；会话派生文件树场景透传） */
+    ownerSessionId?: string
   },
 ): Promise<{ success: boolean; editor: EditorType; message?: string }> {
   // 路径先归一：工具卡/产物行带过来的可能是带引号、file:// 前缀、反斜杠的脏形态，
@@ -152,28 +157,103 @@ export async function openFile(
   // 未命中（含自带来源的内置查看器）→ 下方内置链路
   const resolved = resolveFileViewer(filePath)
   if (isPluginViewer(resolved)) {
-    openPluginViewerTab(filePath, resolved, options?.containerTaskId)
+    openPluginViewerTab(filePath, resolved, options?.containerTaskId, options?.ownerSessionId)
+    revealWorkspacePanel()
     return { success: true, editor: 'builtin' }
   }
 
-  const tabId = `file-local-${filePath.replace(/[/\\]/g, '_')}`
+  // tabId 携带任务坐标：不同任务的同路径文件各建各的页签——不带坐标段时两
+  // 任务撞同一页签，第二次点击只激活别任务的页签、内容不拉取（「打开的不是
+  // 对应文件」实锤根因，2026-11-22 任务 dbf6f6e51510）。_local（项目根）全局
+  // 唯一不撞页签，保持既有 file-local- 形态（兼容持久化页签 id）。
+  const cid = options?.containerTaskId || '_local'
+  const tabId =
+    cid === '_local'
+      ? `file-local-${filePath.replace(/[/\\]/g, '_')}`
+      : `file-${cid}-${filePath.replace(/[/\\]/g, '_')}`
   const layoutStore = useLayoutModeStore.getState()
 
-  // 如果 Tab 已存在，直接激活
-  const existingTab = layoutStore.workspaceTabs.find(t => t.id === tabId)
-  if (existingTab) {
+  // Tab 已存在且数据在 → 直接激活。数据已丢（持久化跳过大文件/配额溢出
+  // 的死页签）不短路——落到下方正常取流重建数据，否则「重新打开」激活的
+  // 仍是死页签（点击无效果的另一形态）
+  const existingTab = layoutStore.workspaceTabs.find((t) => t.id === tabId)
+  if (existingTab && getFileEditorData(tabId)) {
     layoutStore.setActiveTab(tabId)
+    revealWorkspacePanel()
     return { success: true, editor: 'builtin' }
   }
 
+  // 图片：鉴权 blob 取流（缺陷C 同刀收口）——后端 file-content 对图片扩展名已
+  // 改二进制面（image/*），文本 JSON 读撞车；且 <img> 渲染必须带 Authorization
+  // 的取流（裸端点 URL 实测 401）。blob URL 落 editorData.url（fileEditorRegistry
+  // 契约：优先于 containerTaskId 拼接的端点 URL，FilePreview 图片分支直用）。
+  // 非图片响应（后端 JSON 错误信封）如实报错，不把 JSON 字节渲染成破图。
+  if (resolved.viewer.id === 'image_viewer') {
+    const imgToastId = `open-file-${tabId}`
+    const imgName = filePath.split(/[/\\]/).pop() || filePath
+    toast.loading(`正在打开 ${imgName}…`, { id: imgToastId })
+    try {
+      const resp = await apiClient.get<Blob>(
+        WORKSPACE_SERVICE_ENDPOINTS.workspaces_file_content_get.replace('{container_task_id}', cid),
+        { params: { path: filePath }, responseType: 'blob', silent: true },
+      )
+      const contentType = String(
+        (resp.headers as Record<string, unknown> | undefined)?.['content-type'] ?? '',
+      )
+      if (contentType && !contentType.startsWith('image/')) {
+        toast.dismiss(imgToastId)
+        return { success: false, editor: 'builtin', message: '图片文件不存在或读取失败' }
+      }
+      const blobUrl = URL.createObjectURL(resp.data as Blob)
+      registerFileEditor(tabId, {
+        filePath,
+        fileName: imgName,
+        content: '',
+        containerTaskId: cid,
+        url: blobUrl,
+      })
+      layoutStore.addWorkspaceTab({
+        id: tabId,
+        title: imgName,
+        icon: '🖼️',
+        moduleId: '__file_editor__',
+        // 重开坐标：数据丢失后的死页签据此一键重建（FiveSpaceLayout 消费）
+        props: { filePath, containerTaskId: cid },
+        ...(options?.ownerSessionId ? { ownerSessionId: options.ownerSessionId } : {}),
+        isActive: true,
+        isPinned: false,
+      })
+      revealWorkspacePanel()
+      toast.dismiss(imgToastId)
+      return { success: true, editor: 'builtin' }
+    } catch (error) {
+      toast.dismiss(imgToastId)
+      return {
+        success: false,
+        editor: 'builtin',
+        message: error instanceof Error ? error.message : '打开图片失败',
+      }
+    }
+  }
+
+  const fileName = filePath.split(/[/\\]/).pop() || filePath
+  // 点击即时反馈：state 解析 + 取流在大库/慢盘上可达 10s+（装机实测 13.3s），
+  // 无反馈窗口内用户感知「点了没反应」——loading 先行，成功/失败都收口
+  const toastId = `open-file-${tabId}`
+  toast.loading(`正在打开 ${fileName}…`, { id: toastId })
   try {
-    const resp = await fetchFileWindow(
+    const { resp, fellBack } = await fetchFileWindow(
       filePath,
       options?.containerTaskId,
       0,
       FILE_OPEN_CHUNK_BYTES,
     )
-    const fileName = filePath.split(/[/\\]/).pop() || filePath
+    if (fellBack) {
+      // 回退事实随 toast 上返（result.message 只进返回值，main.tsx 失败才弹）
+      toast.info('任务工作空间未找到该文件，已打开项目根下的同名文件')
+    } else {
+      toast.dismiss(toastId)
+    }
     registerFileEditor(tabId, {
       filePath,
       fileName,
@@ -188,11 +268,20 @@ export async function openFile(
       title: fileName,
       icon: '📄',
       moduleId: '__file_editor__',
+      // 重开坐标：数据丢失后的死页签据此一键重建（FiveSpaceLayout 消费）
+      props: { filePath, containerTaskId: cid },
+      ...(options?.ownerSessionId ? { ownerSessionId: options.ownerSessionId } : {}),
       isActive: true,
       isPinned: false,
     })
-    return { success: true, editor: 'builtin' }
+    revealWorkspacePanel()
+    return {
+      success: true,
+      editor: 'builtin',
+      ...(fellBack ? { message: '任务工作空间未找到该文件，已打开项目根下的同名文件' } : {}),
+    }
   } catch (error) {
+    toast.dismiss(toastId)
     // 失败如实返回（message 供上层 reportError 通知中心弹出）——
     // 打开失败用户必须可见，禁止静默吞掉
     return {
@@ -212,14 +301,21 @@ export function openPluginViewerTab(
   filePath: string,
   resolved: ResolvedFileViewer,
   containerTaskId?: string,
+  ownerSessionId?: string,
 ): string {
   const viewer = resolved.viewer
-  const tabId = `file-view-${viewer.id}-${filePath.replace(/[/\\]/g, '_')}`
+  // tabId 携带任务坐标（与内置链路同口径：任务间不撞页签）；_local 保持
+  // 既有无坐标段形态（项目根全局唯一）
+  const cid = containerTaskId || '_local'
+  const tabId =
+    cid === '_local'
+      ? `file-view-${viewer.id}-${filePath.replace(/[/\\]/g, '_')}`
+      : `file-view-${viewer.id}-${cid}-${filePath.replace(/[/\\]/g, '_')}`
   const widgetId =
     (viewer.render.props?.widgetId as string | undefined) ?? `file-viewer-${viewer.id}`
   const layoutStore = useLayoutModeStore.getState()
 
-  const existingTab = layoutStore.workspaceTabs.find(t => t.id === tabId)
+  const existingTab = layoutStore.workspaceTabs.find((t) => t.id === tabId)
   if (existingTab) {
     layoutStore.setActiveTab(tabId)
   } else {
@@ -230,6 +326,7 @@ export function openPluginViewerTab(
       moduleId: '__file_viewer__',
       component: 'webview',
       props: { ...(viewer.render.props ?? {}), widgetId },
+      ...(ownerSessionId ? { ownerSessionId } : {}),
       isActive: true,
       isPinned: false,
     })
@@ -254,7 +351,7 @@ export async function loadMoreFileContent(
   const data = getFileEditorData(tabId)
   if (!data) return false
   const offset = data.loadedBytes ?? 0
-  const resp = await fetchFileWindow(
+  const { resp } = await fetchFileWindow(
     data.filePath,
     data.containerTaskId,
     offset,

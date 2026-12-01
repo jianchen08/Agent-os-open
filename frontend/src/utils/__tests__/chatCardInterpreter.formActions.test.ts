@@ -1,3 +1,4 @@
+// @feature: FP-0.2.文件打开 | @ci: frontend-test
 /**
  * chat_card form 块 + actions on_click 协议测试（widget 化 T2/T3）
  */
@@ -156,22 +157,36 @@ describe('T3：actions on_click 协议接线', () => {
     expect(exec).toHaveBeenCalledWith('deploy.restart', { svc: 'api' })
   })
 
-  it('未声明 on_click / 未知协议 / value 求值缺失 → 按钮禁用不抛错', () => {
-    const out = interpretChatCard(
-      {
-        actions: [
-          { id: 'a', label: '无协议' },
-          { id: 'b', label: '未知协议', onClick: { action: 'magic', value: 'x' } },
-          { id: 'c', label: 'value 缺失', onClick: { action: 'open_file', value: '{{args.missing}}' } },
-        ],
-      },
-      ctx(),
-    )
-    for (const a of out.actions) {
-      expect(a.disabled).toBe(true)
-      expect(a.onClick).toBeUndefined()
-    }
-  })
+    it('未声明 on_click / 未知协议 / open_file value 与 args.path 双缺 → 按钮禁用不抛错', () => {
+      const out = interpretChatCard(
+        {
+          actions: [
+            { id: 'a', label: '无协议' },
+            { id: 'b', label: '未知协议', onClick: { action: 'magic', value: 'x' } },
+            { id: 'c', label: '路径也缺', onClick: { action: 'open_file', value: '{{args.missing}}' } },
+          ],
+        },
+        ctx({ args: { content: 'hello' } }),
+      )
+      for (const a of out.actions) {
+        expect(a.disabled).toBe(true)
+        expect(a.onClick).toBeUndefined()
+      }
+    })
+
+    it('open_file value 求值缺失 → args.path 兜底可打开（截断态救援面：大结果截断丢 result.file，2026-11-30）', () => {
+      const open = vi.fn()
+      registerGlobalOpenFileCallback(open as never)
+      const out = interpretChatCard(
+        {
+          actions: [{ id: 'c', label: '打开文件', onClick: { action: 'open_file', value: '{{result.file}}' } }],
+        },
+        ctx({ result: {}, container_task_id: 'task-9' }),
+      )
+      expect(out.actions[0].disabled).toBe(false)
+      out.actions[0].onClick!()
+      expect(open).toHaveBeenCalledWith('/tmp/a.txt', 'task-9')
+    })
 
   it('confirm 文案透传 confirmMessage', () => {
     const out = interpretChatCard(

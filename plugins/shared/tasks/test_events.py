@@ -473,8 +473,9 @@ def _owned_mirror_updates(cap) -> list[dict]:
 
 
 def test_run_failed_follow_writes_own_projection_without_owned_mirror():
-    """核心复现：run.failed 终态化 → task.status 随写 failed；owned 镜像
-    已退役，不得再产生任何 task.owned.* 写面（面板 join 子行取真值）。"""
+    """核心复现：run.failed 终态化 → task.status 随写 failed（另带死因引用，
+    无署名行如实落 run_aborted）；owned 镜像已退役，不得再产生任何
+    task.owned.* 写面（面板 join 子行取真值）。"""
     cap = _RecordingStateCap([_task_row("running")])
     bus = _FakeBusCap()
     emitted = asyncio.run(
@@ -483,8 +484,12 @@ def test_run_failed_follow_writes_own_projection_without_owned_mirror():
     assert emitted == 1
     assert {
         "pipeline_id": "pipe_t1",
-        "fields": {"task.status": "failed"},
-    } in cap.updates, "任务自身投影必须随写终态"
+        "fields": {
+            "task.status": "failed",
+            "task.failure_class": "run_aborted",
+            "task.failure_reason": "运行终止但未记录原因（run 簿记 failed 且无 stop_reason 署名）",
+        },
+    } in cap.updates, "任务自身投影必须随写终态（带死因引用）"
     assert _owned_mirror_updates(cap) == [], "owned 镜像已退役，不得写 task.owned.*"
 
 
@@ -527,7 +532,11 @@ def test_root_task_terminal_writes_own_projection_without_parent_mirror():
     assert emitted == 1
     assert {
         "pipeline_id": "pipe_t1",
-        "fields": {"task.status": "failed"},
+        "fields": {
+            "task.status": "failed",
+            "task.failure_class": "run_aborted",
+            "task.failure_reason": "运行终止但未记录原因（run 簿记 failed 且无 stop_reason 署名）",
+        },
     } in cap.updates
     assert not _owned_mirror_updates(cap), "根任务无父管道镜像可写"
 
@@ -1145,7 +1154,11 @@ def test_follow_write_precedes_event_notification():
 
 
 def test_terminal_follow_write_plan_is_pure():
-    """纯函数形态：随写计划（仅自身投影，owned 镜像退役）可单测，不触达能力面。"""
+    """纯函数形态：随写计划（仅自身投影，owned 镜像退役）可单测，不触达能力面。
+
+    task_failed 随写另带死因引用（failure_attribution 透传 run 署名）——
+    无署名行如实落 run_aborted「未记录原因」，不猜测具体成因。
+    """
     tags = {
         "pipeline_id": "pipe_t1",
         "task_id": "pipe_t1",
@@ -1153,7 +1166,14 @@ def test_terminal_follow_write_plan_is_pure():
     }
     row = {"task.status": "running"}
     assert events.terminal_follow_write_plan("task_failed", tags, row) == [
-        {"pipeline_id": "pipe_t1", "fields": {"task.status": "failed"}},
+        {
+            "pipeline_id": "pipe_t1",
+            "fields": {
+                "task.status": "failed",
+                "task.failure_class": "run_aborted",
+                "task.failure_reason": "运行终止但未记录原因（run 簿记 failed 且无 stop_reason 署名）",
+            },
+        },
     ]
     # 自身投影已是该终态 → 零写面（无镜像可写）
     assert events.terminal_follow_write_plan(
@@ -1165,6 +1185,63 @@ def test_terminal_follow_write_plan_is_pure():
     root_tags = {**tags, "parent_pipeline_id": ""}
     assert events.terminal_follow_write_plan("task_completed", root_tags, row) == [
         {"pipeline_id": "pipe_t1", "fields": {"task.status": "completed"}},
+    ]
+
+
+def test_run_failed_follow_write_carries_failure_attribution():
+    """task_failed 随写带死因引用 + 终点：run 署名原样透传（词表内译人话），
+    ended_at 取 run 簿记镜像键——上级通知标签（failure_class/failure_reason）
+    与前端失败卡直接消费，只写 status 不写归因 = 失败通知无死因。"""
+    tags = {
+        "pipeline_id": "pipe_t1",
+        "task_id": "pipe_t1",
+        "parent_pipeline_id": "pipe_parent",
+    }
+    row = {
+        "task.status": "running",
+        "run_stop_reason": "llm_fail_loop",
+        "run_ended_at": "2026-11-22T10:00:00+00:00",
+    }
+    assert events.terminal_follow_write_plan("task_failed", tags, row) == [
+        {
+            "pipeline_id": "pipe_t1",
+            "fields": {
+                "task.status": "failed",
+                "task.failure_class": "run_stopped",
+                "task.failure_reason": "运行终止（LLM 连续同类失败循环）",
+                "task.ended_at": "2026-11-22T10:00:00+00:00",
+            },
+        },
+    ]
+
+
+def test_run_started_reset_clears_failure_notes():
+    """复位同批清失败/结束注记键：复活 = 新的一次尝试，上一轮死因不得附着到
+    新轮通知（tags 组装读 task.failure_class——残留旧死因会把成功通知染上
+    失败归因）。与 task 插件 retry 写面 _TERMINAL_NOTE_KEYS 同词表。"""
+    row = _task_row(
+        "failed",
+        **{
+            "task.ended_at": "2026-11-21T15:56:26+00:00",
+            "task.failure_class": "run_stopped",
+            "task.failure_reason": "运行终止（LLM 连续同类失败循环）",
+        },
+    )
+    cap = _RecordingStateCap([row])
+    assert (
+        asyncio.run(events.handle_run_started_event({"pipeline_id": "pipe_t1"}, cap))
+        is True
+    )
+    assert cap.updates == [
+        {
+            "pipeline_id": "pipe_t1",
+            "fields": {
+                "task.status": "running",
+                "task.ended_at": None,
+                "task.failure_class": None,
+                "task.failure_reason": None,
+            },
+        },
     ]
 
 
@@ -1299,7 +1376,15 @@ def test_run_started_resets_failed_to_running():
     )
     assert reset is True
     assert cap.updates == [
-        {"pipeline_id": "pipe_t1", "fields": {"task.status": "running"}},
+        {
+            "pipeline_id": "pipe_t1",
+            "fields": {
+                "task.status": "running",
+                "task.ended_at": None,
+                "task.failure_class": None,
+                "task.failure_reason": None,
+            },
+        },
     ]
     assert bus.calls == [], "run.started 复位不得派生任务域终态事件"
 
@@ -1312,7 +1397,15 @@ def test_run_started_root_task_no_parent_mirror_write():
     )
     assert reset is True
     assert cap.updates == [
-        {"pipeline_id": "pipe_t1", "fields": {"task.status": "running"}}
+        {
+            "pipeline_id": "pipe_t1",
+            "fields": {
+                "task.status": "running",
+                "task.ended_at": None,
+                "task.failure_class": None,
+                "task.failure_reason": None,
+            },
+        }
     ]
 
 
@@ -1332,7 +1425,15 @@ def test_run_started_resets_reactivatable_statuses(status: str):
     )
     assert reset is True, f"task.status={status!r} 应复位 running"
     assert cap.updates == [
-        {"pipeline_id": "pipe_t1", "fields": {"task.status": "running"}},
+        {
+            "pipeline_id": "pipe_t1",
+            "fields": {
+                "task.status": "running",
+                "task.ended_at": None,
+                "task.failure_class": None,
+                "task.failure_reason": None,
+            },
+        },
     ]
 
 

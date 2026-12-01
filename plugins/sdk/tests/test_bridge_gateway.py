@@ -706,3 +706,94 @@ def test_policy_reads_token_from_file_when_env_missing(monkeypatch, tmp_path) ->
     assert policy3.credential_configured() is False
     with pytest.raises(pol.PolicyError):
         policy3.check_auth("Bearer file-tok")
+
+
+# ── live_ticket 直播换票自愈（cdf4b2b0c870 问题A）─────────────────────────
+# 用户路径：点任务现场浏览器实例卡 → browser_live 页签 → GET /browser/live-ticket。
+# 网关没跑时旧实现直接返回「Bridge 不可达」，页面轮询只能停在"浏览器未在运行"
+# 等待文案（真实原因被掩盖）——换票必须与 tools/call 同款连接层自愈。
+
+
+def test_live_ticket_autostarts_gateway_and_retries(monkeypatch) -> None:
+    """连接层失败（kind=connect）→ 拉起网关 → 重试一次即成功（与 tools/call 同语义）。"""
+    client = _client(monkeypatch)
+    responses = [
+        {"ok": False, "status": 0, "body": {"error": "Connection refused", "kind": "connect"}},
+        {
+            "ok": True,
+            "status": 200,
+            "body": {"ticket": "t-1", "mjpeg_url": "http://127.0.0.1:8765/browser/live.mjpeg?ticket=t-1"},
+        },
+    ]
+    monkeypatch.setattr(client, "_open_with_errors", lambda req, timeout: responses.pop(0))
+    ensured: list[tuple] = []
+    monkeypatch.setattr(
+        gw, "ensure_gateway", lambda base, token="": ensured.append((base, token)) or "started"
+    )
+    result = client.live_ticket()
+    assert result["ok"] is True
+    assert result["body"]["ticket"] == "t-1"
+    assert result["body"]["mjpeg_url"].endswith("/browser/live.mjpeg?ticket=t-1")
+    assert ensured == [("http://127.0.0.1:8765", "tok-x")]
+
+
+def test_live_ticket_does_not_retry_on_timeout(monkeypatch) -> None:
+    """读超时不自动重试（与 tools/call 同款保守语义），原样返回失败。"""
+    client = _client(monkeypatch)
+    monkeypatch.setattr(
+        client,
+        "_open_with_errors",
+        lambda req, timeout: {"ok": False, "status": 0, "body": {"error": "timed out", "kind": "timeout"}},
+    )
+    monkeypatch.setattr(gw, "ensure_gateway", lambda *a, **k: pytest.fail("超时不应触发拉起"))
+    result = client.live_ticket()
+    assert result["ok"] is False
+    assert "未自动重试" in result["body"]["error"]
+
+
+def test_live_ticket_reports_autostart_failure_with_cause(monkeypatch) -> None:
+    """拉起失败：错误含原始连接错误 + 拉起失败原因（页面据此如实归因）。"""
+    client = _client(monkeypatch)
+    monkeypatch.setattr(
+        client,
+        "_open_with_errors",
+        lambda req, timeout: {"ok": False, "status": 0, "body": {"error": "Connection refused", "kind": "connect"}},
+    )
+
+    def _fail(*a, **k):
+        raise gw.BridgeGatewayError("找不到网关脚本")
+
+    monkeypatch.setattr(gw, "ensure_gateway", _fail)
+    result = client.live_ticket()
+    assert result["ok"] is False
+    assert "Connection refused" in result["body"]["error"]
+    assert "自动拉起未成功" in result["body"]["error"]
+    assert "找不到网关脚本" in result["body"]["error"]
+
+
+def test_live_ticket_success_passes_through_without_heal(monkeypatch) -> None:
+    """已就绪（200 ok）直接透传，不触碰 ensure_gateway（幂等零副作用）。"""
+    client = _client(monkeypatch)
+    monkeypatch.setattr(
+        client,
+        "_open_with_errors",
+        lambda req, timeout: {"ok": True, "status": 200, "body": {"ticket": "t-2", "mjpeg_url": "http://x"}},
+    )
+    monkeypatch.setattr(gw, "ensure_gateway", lambda *a, **k: pytest.fail("成功路径不应拉起"))
+    result = client.live_ticket()
+    assert result["ok"] is True
+    assert result["body"]["ticket"] == "t-2"
+
+
+def test_live_ticket_404_disabled_no_heal(monkeypatch) -> None:
+    """404（浏览器运行时未启用）是确定性治理结果：透传不拉起（页面走 disabled 慢轮询）。"""
+    client = _client(monkeypatch)
+    monkeypatch.setattr(
+        client,
+        "_open_with_errors",
+        lambda req, timeout: {"ok": False, "status": 404, "body": {"error": "浏览器运行时未启用（配置 browser 段）"}},
+    )
+    monkeypatch.setattr(gw, "ensure_gateway", lambda *a, **k: pytest.fail("404 不应拉起"))
+    result = client.live_ticket()
+    assert result["ok"] is False
+    assert result["status"] == 404

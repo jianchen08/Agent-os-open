@@ -121,6 +121,16 @@ async def _on_domain_event(params: dict) -> None:
             logger.warning("[task_service] 能力句柄缺席，跳过取消终态随写")
             return
         await http_api.follow_write_cancel_terminal(pipeline_id)
+        # 用户停止 → 解除硬超时兜底（墙钟只为收场无人裁决的任务，用户已裁决
+        # 即不再倒计时；f9e86ac54f7c 设计 §2.6 cancel 面）。
+        try:
+            await task_events.cancel_task_hard_timeout(pipeline_id)
+        except Exception:
+            logger.warning(
+                "[task_service] 硬超时兜底解除失败（不阻断停止随写）| pipeline=%s",
+                pipeline_id,
+                exc_info=True,
+            )
         return
     if event_name not in ("run.completed", "run.failed"):
         return
@@ -133,9 +143,16 @@ async def _on_domain_event(params: dict) -> None:
     # WS 腿（P-19/U-1）：task_completed 经 frontend.emit 推前端；能力缺席
     # （旧内核）降级 None——只走域总线不推前端。
     frontend_emitter = FrontendEmitter.from_plugin(plugin)
-    await task_events.handle_run_terminal_event(
+    emitted = await task_events.handle_run_terminal_event(
         event_name, params, state_cap, bus_cap, frontend_emitter
     )
+    if emitted:
+        # 真终态派生（completed/failed）→ 解除硬超时兜底（f9e86ac54f7c 设计
+        # §2.6 cancel 面）；0 派生（挂起等未决态）不解除——父任务还在等子
+        # 任务收账，总墙钟继续走。
+        await task_events.cancel_task_hard_timeout(
+            str(params.get("pipeline_id") or "")
+        )
 
 
 @plugin.on_load
@@ -153,19 +170,24 @@ async def _on_load(params: dict[str, Any]) -> None:
     import service_access  # noqa: PLC0415
 
     service_access.set_task_service(_service)
+    from agentos_plugin_sdk.capability import FrontendEmitter  # noqa: PLC0415
+
+    # from_plugin 对缺 frontend capability 内建降级（返回 None，调用方自动空操作）
+    frontend_emitter = FrontendEmitter.from_plugin(plugin)
+    # 注册非终态状态变更推送回调：经 frontend.emit 发送 task_status_update 帧，
+    # 供前端 useRealtimeEvents 增量更新任务缓存并递增工作区版本。
+    _service.register_state_callback(
+        task_events.make_task_status_pusher(frontend_emitter)
+    )
     # 清理链跨进程能力：pipeline-executor（删任务时停/删管道数据）+
     # frontend（task_deleted 前端通知）。缺 capability 时降级留痕。
     import _task_cleanup  # noqa: PLC0415
-
-    from agentos_plugin_sdk.capability import FrontendEmitter  # noqa: PLC0415
 
     async def _exec(params: dict[str, Any]) -> dict[str, Any]:
         handle = plugin.get_capability("pipeline-executor")
         return await handle.call(params["method"], params["params"])
 
-    # from_plugin 对缺 frontend capability 内建降级（返回 None，清理链不推送），
-    # 不可能外抛——无需 try/except 兜底
-    _task_cleanup.set_cleanup_capabilities(_exec, FrontendEmitter.from_plugin(plugin))
+    _task_cleanup.set_cleanup_capabilities(_exec, frontend_emitter)
     # 容器任务实体遗留数据清除（幂等；T6a 拆两半：任务行半 = 纯 TaskStorage
     # 操作内联本插件；container_* 目录半 = project.purge_legacy_dirs 服务消费，
     # 工作空间基目录解析随登记簿收口项目域主。均不再有写入方，此处只清不改）。

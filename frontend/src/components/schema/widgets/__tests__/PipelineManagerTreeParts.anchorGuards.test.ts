@@ -10,8 +10,8 @@
  * 全量条目里根本没有的 key 返回 undefined（不伪造节点）。
  */
 import { describe, expect, it } from 'vitest'
-import { ensureAnchorNode } from '../PipelineManagerTreeParts'
-import type { PipelineTreeAnchorContext } from '../PipelineManagerTreeParts'
+import { collectSubtreeRunningKeys, ensureAnchorNode } from '../PipelineManagerTreeParts'
+import type { PipelineTreeAnchorContext, PipelineTreeNode } from '../PipelineManagerTreeParts'
 import type { PipelineViewEntry } from '@/types/pipeline'
 
 function makeEntry(overrides: Partial<PipelineViewEntry>): PipelineViewEntry {
@@ -68,5 +68,66 @@ describe('ensureAnchorNode — 锚点合成（无类型守卫）', () => {
 
     expect(ensureAnchorNode('missing-key', ctx)).toBeUndefined()
     expect(ctx.roots).toHaveLength(0)
+  })
+})
+
+// ────────────────────────── 运行子树默认展开键源 ──────────────────────────
+
+/** 构造树节点（entry 仅取 key/status 参与判定） */
+function makeNode(
+  key: string,
+  status: string | undefined,
+  children: PipelineTreeNode[] = [],
+): PipelineTreeNode {
+  return {
+    key,
+    entry: makeEntry({ key, status } as Partial<PipelineViewEntry>),
+    depth: 0,
+    children,
+  }
+}
+
+/**
+ * collectSubtreeRunningKeys 契约（用户实报 2026-11-22：活跃会话旗下大量运行
+ * 管道折叠在主管道行下不可见——「下面有大量管道但只显示一个」）。
+ *
+ * 锁四点：自身运行中即收、子孙运行中把祖先链整链收进来（不展开等于看不见）、
+ * 纯完成子树不收（完成堆不撑爆面板）、挂起按运行算。
+ */
+describe('collectSubtreeRunningKeys — 运行子树自动展开键源', () => {
+  function node(
+    key: string,
+    status: string | undefined,
+    children: ReturnType<typeof makeNode>[] = [],
+  ) {
+    return makeNode(key, status, children)
+  }
+
+  it('自身运行中 → 收自身', () => {
+    const tree = [node('a', 'running')]
+    expect(collectSubtreeRunningKeys(tree)).toEqual(['a'])
+  })
+
+  it('子孙运行中 → 祖先链整链收集（父→子顺序按先序遍历）', () => {
+    const tree = [
+      node('root', 'completed', [
+        node('mid', 'completed', [node('leaf', 'running')]),
+        node('sib', 'completed'),
+      ]),
+    ]
+    expect(collectSubtreeRunningKeys(tree)).toEqual(['root', 'mid', 'leaf'])
+  })
+
+  it('纯完成子树 → 不收（完成堆默认保持折叠）', () => {
+    const tree = [
+      node('done-root', 'completed', [node('done-child', 'failed'), node('done-leaf', 'completed')]),
+      node('other', 'cancelled'),
+    ]
+    expect(collectSubtreeRunningKeys(tree)).toEqual([])
+  })
+
+  it('挂起（suspended）按运行算', () => {
+    const tree = [node('susp', 'suspended')]
+    expect(collectSubtreeRunningKeys(tree)).toEqual(['susp'])
   })
 })

@@ -679,7 +679,7 @@ DSH 进程内的真实 service / 装载的第三方 cordis 插件
 
 ## 🚫 被否方案索引（动手前先查）
 
-> 任何非平凡决策都必须写 ADR（`docs/decisions/`，按日期排序），**被否掉的备选方案强制记录在各 ADR 的 Alternatives Considered 节**。下表只列最容易被人重新提出的架构级被否方向；提功能建议/PR 前请先对照，避免重复讨论已否决的路线。完整归档见 [docs/decisions/](docs/decisions/) 目录（制度说明：[docs/decisions/README.md](docs/decisions/README.md)；2026-08-15 前的 57 个决策点另有时间线索引 [docs/decisions/ROADMAP.md](docs/decisions/ROADMAP.md)）。
+> 任何非平凡决策都必须写 ADR（`docs/decisions/`，按日期排序），**被否掉的备选方案强制记录在各 ADR 的 Alternatives Considered 节**。下表只列最容易被人重新提出的架构级被否方向；提功能建议/PR 前请先对照，避免重复讨论已否决的路线。完整归档见 [docs/decisions/](docs/decisions/) 目录（制度说明：[docs/decisions/README.md](docs/decisions/README.md)；2026-08-15 前的 57 个决策点另有时间线索引 [docs/decisions-history.md](docs/decisions-history.md)）。
 
 | 被否方向 | 现行结论 | ADR |
 |---|---|---|

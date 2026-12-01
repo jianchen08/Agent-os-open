@@ -107,7 +107,8 @@ describe('文件工具卡片功能: file_read 打开文件链路（点击 → fi
     fireEvent.click(screen.getByRole('button', { name: '打开文件 /app/src/main.py' }))
 
     await waitFor(() => {
-      expect(getFileEditorData('file-local-_app_src_main.py')?.content).toBe('print(1)\nprint(2)')
+      // tabId 携带任务坐标（dbf6f6e51510 契约）：带 containerTaskId 打开按任务隔离
+      expect(getFileEditorData('file-task-7-_app_src_main.py')?.content).toBe('print(1)\nprint(2)')
     })
     expect(getMock).toHaveBeenCalledWith(CONTENT_URL('task-7'), {
       // 按需加载契约（用户裁定 2026-10-24）：打开带头部窗口参数
@@ -147,7 +148,7 @@ describe('文件工具卡片功能: file_read 打开文件链路（点击 → fi
   })
 })
 
-describe('文件工具卡片功能: file_write diff 渲染 + 完整文件切换（真实 chat_card 声明）', () => {
+describe('文件工具卡片功能: file_write diff 卡（数据源换绑工具入参 2026-12-01 R2，真实 chat_card 声明）', () => {
   beforeEach(() => {
     getMock.mockReset()
     useLayoutModeStore.setState({ workspaceTabs: [], activeTabId: null, visitedTabIds: [] })
@@ -162,94 +163,91 @@ describe('文件工具卡片功能: file_write diff 渲染 + 完整文件切换�
     vi.restoreAllMocks()
   })
 
-  /** search_replace 编辑已有文件的后端真实输出（fs_tools.file_write，扁平 result_data） */
-  const editedOutput = {
+  /** 新契约状态摘要输出（fs_tools.file_write 真实返回体形态，扁平 result_data，无任何全文） */
+  const statusOutput = {
     file: '/app/a.txt',
+    action: 'search_replace',
     added: 1,
     removed: 1,
+    size: 25,
+    delta_bytes: -1,
     backup: null,
-    old_content: 'hello world',
-    new_content: 'hello Rust\nsecond line',
+    created: false,
   }
 
-  it('diff 块渲染 +/- 行与统计徽标；"写入内容"块在有 old_content 时隐藏', () => {
+  it('search_replace：diff 视图来自工具入参（args.old_str/new_str），返回体无需全文', () => {
     renderToolCard(
       makeToolCall({
         tool_name: 'file_write',
-        tool_args: { path: 'a.txt', action: 'search_replace', old_str: 'world', new_str: 'Rust' },
-        resultData: editedOutput,
+        tool_args: {
+          path: 'a.txt',
+          action: 'search_replace',
+          old_str: 'hello world',
+          new_str: 'hello Rust\nsecond line',
+        },
+        resultData: statusOutput,
       }),
     )
 
-    // 头部徽标 = 声明 diffStat 求值（added:1/removed:1）；diff 视图统计 = LCS 实算
-    // （'hello world' → 'hello Rust'+'second line' = +2/-1），两处口径独立
-    expect(screen.getAllByText('+1').length).toBeGreaterThanOrEqual(1)
-    expect(screen.getAllByText('-1').length).toBeGreaterThanOrEqual(2)
-    expect(screen.getByTestId('diff-added-count')).toHaveTextContent('+2')
-    expect(screen.getByTestId('diff-removed-count')).toHaveTextContent('-1')
-
-    // diff 块真实渲染（TextDiffView 未 mock）：删除行 + 新增行可见
     expect(screen.getByTestId('text-diff-view')).toBeInTheDocument()
     expect(screen.getByText('hello world')).toBeInTheDocument()
     expect(screen.getByText('hello Rust')).toBeInTheDocument()
     expect(screen.getByText('second line')).toBeInTheDocument()
-
-    // unless: old_content → "写入内容"块隐藏
+    // diff 已覆盖改动两端（unless 命中）→ 写入内容块不重复渲染
     expect(screen.queryByText('写入内容')).not.toBeInTheDocument()
+    // 头部增删徽标仍走返回体 added/removed
+    expect(screen.getAllByText('+1').length).toBeGreaterThanOrEqual(1)
+    expect(screen.getAllByText('-1').length).toBeGreaterThanOrEqual(1)
   })
 
-  it('切换"完整文件"视图：写后全文按行渲染（带行号），可切回差异对比', () => {
-    renderToolCard(
-      makeToolCall({
-        tool_name: 'file_write',
-        tool_args: { path: 'a.txt', action: 'search_replace', old_str: 'world', new_str: 'Rust' },
-        resultData: editedOutput,
-      }),
-    )
-
-    // 切到完整文件
-    fireEvent.click(screen.getByTestId('diff-view-full'))
-    const full = screen.getByTestId('diff-full-content')
-    expect(full).toBeInTheDocument()
-    // diff 视图隐藏、全文两行均在（含行号 1/2）
-    expect(screen.queryByTestId('text-diff-view')).not.toBeInTheDocument()
-    expect(screen.getByTestId('full-line-0').textContent).toContain('hello Rust')
-    expect(screen.getByTestId('full-line-1').textContent).toContain('second line')
-    expect(screen.getByTestId('full-line-1').textContent).toContain('2')
-
-    // 切回差异对比
-    fireEvent.click(screen.getByTestId('diff-view-diff'))
-    expect(screen.getByTestId('text-diff-view')).toBeInTheDocument()
-    expect(screen.queryByTestId('diff-full-content')).not.toBeInTheDocument()
-  })
-
-  it('新建文件（old_content 为空串）：diff 全新增渲染，"写入内容"块保留', () => {
+  it('新契约 write（无 old 侧）→ 无 diff 视图，写入内容块保留；+X -Y 徽标照常', () => {
     renderToolCard(
       makeToolCall({
         tool_name: 'file_write',
         tool_args: { path: 'new.txt', action: 'write', content: 'brand new' },
-        resultData: { added: 1, removed: 0, backup: null, old_content: '', new_content: 'brand new' },
+        resultData: { ...statusOutput, file: '/app/new.txt', action: 'write', created: true },
       }),
     )
 
-    expect(screen.getByTestId('text-diff-view')).toBeInTheDocument()
-    expect(screen.getByText('brand new')).toBeInTheDocument()
-    // old_content 为空（falsy）→ unless 不命中 → 写入内容块显示
+    expect(screen.queryByTestId('text-diff-view')).not.toBeInTheDocument()
     expect(screen.getByText('写入内容')).toBeInTheDocument()
+    expect(screen.getAllByText('+1').length).toBeGreaterThanOrEqual(1)
   })
 
-  it('output.* 包装形态同样命中 diff 数据源（output.old_content || result.old_content 回退）', () => {
+  it('历史落库数据（result 侧全文）→ diff 照常渲染不崩（兼容旧消息）', () => {
     renderToolCard(
       makeToolCall({
         tool_name: 'file_write',
-        tool_args: { path: 'a.txt', action: 'search_replace', old_str: 'x', new_str: 'y' },
-        // 部分链路以 ToolResult dict（{output: {...}}）透传——声明用 || 双路径兜底
-        resultData: { output: editedOutput },
+        tool_args: { path: 'a.txt', action: 'write', content: 'brand new' },
+        resultData: {
+          file: '/app/a.txt',
+          added: 1,
+          removed: 1,
+          backup: null,
+          old_content: 'hello world',
+          new_content: 'hello Rust\nsecond line',
+        },
       }),
     )
 
     expect(screen.getByTestId('text-diff-view')).toBeInTheDocument()
+    expect(screen.getByText('hello world')).toBeInTheDocument()
     expect(screen.getByText('hello Rust')).toBeInTheDocument()
+    expect(screen.queryByText('写入内容')).not.toBeInTheDocument()
+  })
+
+  it('历史落库数据（截断标记形态）→ 无 diff 数据不崩，文件路径与写入内容块照常', () => {
+    renderToolCard(
+      makeToolCall({
+        tool_name: 'file_write',
+        tool_args: { path: 'big.md', action: 'write', content: 'x' },
+        resultData: { __truncated: true, preview: '{"file": "/app/big.md"', totalBytes: 50000 },
+      }),
+    )
+
+    expect(screen.getByText('文件路径')).toBeInTheDocument()
+    expect(screen.queryByTestId('text-diff-view')).not.toBeInTheDocument()
+    expect(screen.getByText('写入内容')).toBeInTheDocument()
   })
 
   it('声明 open_file 动作按钮：点击经真实 fileOpener 打开目标文件', async () => {
@@ -261,7 +259,7 @@ describe('文件工具卡片功能: file_write diff 渲染 + 完整文件切换�
       makeToolCall({
         tool_name: 'file_write',
         tool_args: { path: 'a.txt', action: 'search_replace', old_str: 'world', new_str: 'Rust' },
-        resultData: editedOutput,
+        resultData: statusOutput,
         containerTaskId: 'task-9',
       }),
     )
@@ -271,7 +269,9 @@ describe('文件工具卡片功能: file_write diff 渲染 + 完整文件切换�
     fireEvent.click(screen.getByRole('button', { name: '打开文件', exact: true }))
 
     await waitFor(() => {
-      expect(getFileEditorData('file-local-_app_a.txt')?.content).toContain('hello Rust')
+      // tabId 携带任务坐标（dbf6f6e51510 契约）：卡片带 containerTaskId 打开，
+      // 页签按任务隔离，不再落全局 file-local- 形态
+      expect(getFileEditorData('file-task-9-_app_a.txt')?.content).toContain('hello Rust')
     })
     expect(getMock).toHaveBeenCalledWith(CONTENT_URL('task-9'), {
       params: { path: '/app/a.txt', offset: 0, limit: 64 * 1024 },

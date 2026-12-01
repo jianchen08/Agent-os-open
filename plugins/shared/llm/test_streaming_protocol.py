@@ -641,12 +641,18 @@ def test_degeneration_guard_exempts_thinking_structural_artifacts() -> None:
     assert guard.finish("thinking") is False
     suspects = guard.suspect_channels()
     assert "thinking" in suspects
-    assert suspects["thinking"].exempted is True
+    # 0.80 杀线下 0.75 单信号直接落引擎 suspect（非豁免降级，exempted=False）
+    assert suspects["thinking"].state == "suspect"
+    assert suspects["thinking"].exempted is False
     assert any("structural artifacts" in r for r in suspects["thinking"].reasons)
 
 
-def test_degeneration_guard_still_kills_text_structural_artifacts() -> None:
-    """正文通道同形态内容仍判杀（思考通道豁免不外溢到用户可见面）。"""
+def test_degeneration_guard_marks_text_structural_artifacts_suspect_only() -> None:
+    """正文同形态内容只标 suspect 不杀（2026-11-24 裁定：误判率优先）。
+
+    0.75 单信号（structural artifacts）在 0.80 杀线下不再截断；若真是退化，
+    后续累积升级到佐证带（0.82+）或硬线（0.85）才杀。
+    """
     t = StreamTranslator()
     text = (
         "Key blocker: /mnt/c unavailable in this container → can't read 装机 DB snapshot "
@@ -656,8 +662,10 @@ def test_degeneration_guard_still_kills_text_structural_artifacts() -> None:
         "says 口令恒读 %APPDATA%/agentos/.env — which is inaccessible.\nWait"
     )
     _feed_stream(t, text, channel="text")
+    t.finish("stop")
 
-    assert t.stopped is True
+    assert t.stopped is False
+    assert "text" in t.suspect_channels
 
 
 @pytest.mark.whitebox
@@ -674,6 +682,103 @@ def test_thinking_soft_verdict_accepts_structural_and_surprise() -> None:
     )
 
 
+@pytest.mark.whitebox
+def test_thinking_stat_verdict_only_allows_statistical_and_soft_signals() -> None:
+    """白盒：统计类豁免放 sketch 累计 + rules 中等复读 + 软信号；硬佐证一票否决。"""
+    import _llm_streaming  # noqa: PLC0415 —— 白盒直探内部实现（共享根裸模块）
+
+    # sketch 累计计数信号（maxcount）单独/与软信号混出 → 可豁免
+    assert _llm_streaming._thinking_stat_soft_verdict(["repetition rate=0.66 maxcount=12"])
+    assert _llm_streaming._thinking_stat_soft_verdict(
+        ["repetition rate=0.70 maxcount=20", "surprise collapse low_frac=0.90"]
+    )
+    # rules 中等复读分支（不带 maxcount/zlib）→ 统计类，可豁免（zlib 门槛另裁）
+    assert _llm_streaming._thinking_stat_soft_verdict(["repetition rate=0.72"])
+    # rules 硬复读佐证（repetition loop 带 zlib）→ 不豁免
+    assert not _llm_streaming._thinking_stat_soft_verdict(
+        ["repetition loop rate=0.59 zlib=0.14", "repetition rate=0.66 maxcount=12"]
+    )
+    # vocabulary collapse / long same-char run 硬标记 → 不豁免
+    assert not _llm_streaming._thinking_stat_soft_verdict(["vocabulary collapse ttr=0.12"])
+    assert not _llm_streaming._thinking_stat_soft_verdict(["long same-char run"])
+    # 未知硬信号（foreign-script 等）→ 不豁免
+    assert not _llm_streaming._thinking_stat_soft_verdict(["foreign-script ratio=0.81"])
+    # 空判定原因 → 不豁免（豁免必须有据可查）
+    assert not _llm_streaming._thinking_stat_soft_verdict([])
+
+
+@pytest.mark.whitebox
+def test_tail_compress_ratio_separates_loop_from_enumeration() -> None:
+    """白盒：尾部压缩比区分低熵逐字环（<0.2）与枚举型长思考（>0.3）；短文本按 0。"""
+    import random  # noqa: PLC0415
+    import _llm_streaming  # noqa: PLC0415 —— 白盒直探内部实现（共享根裸模块）
+
+    loop = "本轮一条链完成收紧与提交：" * 60
+    rng = random.Random(42)
+    words = ["checking", "row", "component", "file", "segment", "block", "layer", "node", "entry", "pixel"]
+    varied = "\n".join(
+        "%s %d: x=%d..%d y=%d width=%d exact_matches=%d comparison with expected layout "
+        "narrows near the bottom matching the rounded corner hypothesis"
+        % (
+            rng.choice(words),
+            i,
+            rng.randint(0, 1248),
+            rng.randint(0, 1248),
+            rng.randint(0, 800),
+            rng.randint(10, 300),
+            rng.randint(0, 3),
+        )
+        for i in range(120)
+    )
+    loop_ratio = _llm_streaming._tail_compress_ratio(loop)
+    varied_ratio = _llm_streaming._tail_compress_ratio(varied)
+    assert loop_ratio < 0.2, f"逐字环压缩比应低于 0.2，实测 {loop_ratio}"
+    assert varied_ratio > 0.3, f"枚举型内容压缩比应高于 0.3，实测 {varied_ratio}"
+    assert _llm_streaming._tail_compress_ratio("太短") == 0.0  # 不足最小窗按 0=不豁免
+
+
+def test_degeneration_guard_exempts_thinking_sketch_enum_flood() -> None:
+    """思考通道逐项核对式长思考（枚举坐标/文件条目）不被 sketch 累计计数误杀。
+
+    现场形态（2026-11-16 dev ev15/ev16 与装机 74835 同族）：5 万字级系统性
+    枚举、无逐字环，sketch 的 Count-Min 计数器在长流上把融合分推过杀线
+    （同前缀合成流修复前 kill@14360，reasons 仅 'repetition rate=0.70
+    maxcount=20'，无任何硬复读佐证）。修复后 sketch(+软信号) 判杀必须带
+    尾部压缩比佐证（≥0.25）才落刀；枚举型内容压缩比健康 → 全程放行，
+    只留 suspect 标记（exempted 留痕）。
+    """
+    import random  # noqa: PLC0415
+
+    rng = random.Random(42)
+    words = ["checking", "row", "component", "file", "segment", "block", "layer", "node", "entry", "pixel"]
+    text = "\n".join(
+        "%s %d: x=%d..%d y=%d width=%d highvar_tried=%d exact_matches=%d so comparison "
+        "with expected layout shows the pill shape narrows near the bottom which matches "
+        "the rounded corner hypothesis for this element"
+        % (
+            rng.choice(words),
+            i,
+            rng.randint(0, 1248),
+            rng.randint(0, 1248),
+            rng.randint(0, 800),
+            rng.randint(10, 300),
+            rng.randint(20, 90),
+            rng.randint(0, 3),
+        )
+        for i in range(300)
+    )
+    t = StreamTranslator()
+    _feed_stream(t, text)
+
+    assert t.stopped is False  # 修复前同前缀在 14360 字符处被杀
+    finish_events = [e.event for e in t.finish("stop")]
+    assert finish_events[-1] == "finish"  # 正常收尾（含闭 thinking 块）
+    suspects = t.suspect_channels
+    assert "thinking" in suspects
+    assert suspects["thinking"].exempted is True
+    assert suspects["thinking"].tail_zlib >= 0.25
+
+
 def test_degeneration_guard_keeps_normal_long_text() -> None:
     """正常长输出（内容各异的叙述）不误判。"""
     t = StreamTranslator()
@@ -685,6 +790,122 @@ def test_degeneration_guard_keeps_normal_long_text() -> None:
 
     assert t.stopped is False
     assert t.stop_reason is None
+
+
+def test_degeneration_guard_keeps_box_drawing_diagram() -> None:
+    """双线制表符拓扑图不判退化（2026-11-24 装机会话 7fb38fe89e82 误杀现场）。
+
+    原文 355 字符在首个检查点被杀（reasons="long same-char run"）：`═` 未进
+    simurg 的游程排除集，43 连发命中 max_char_run 分支；且该特征在引擎内单调
+    累积，同流后续 Markdown 表格会随下一检查点继续被复报截断。修复后整段
+    图表 + 表格全程放行。
+    """
+    t = StreamTranslator()
+    text = (
+        "我上一条确实被截断了，这次补完整。\n\n## AgentOS 完整拓扑（文档 + 代码）\n\n```\n"
+        "AgentOS项目根\n│\n"
+        f"├{'═' * 43} S0 产品层 {'═' * 30}\n"
+        "│  载体：\n"
+        "│    docs/vision.md              产品愿景、为谁做\n"
+        "│    docs/ARCHITECTURE.md        架构总纲（一切皆插件/内核只是执行基座）\n"
+        "│    config/rules/PRIORITY.md    跨文件优先级裁决\n"
+        "│  回答：这产品是什么、不做什么（红线）\n"
+        "│  特征：全项目唯一，改动需评审\n"
+        "│         │\n│         │ 产生功能域\n│         ▼\n"
+        f"├{'═' * 40} S1 需求\n"
+        "```\n\n"
+        "| 层 | 文档位置 | 实际位置 | 状态 |\n|---|---|---|---|\n"
+        "| **S0 产品** | `docs/vision.md` | 一致 | 正常 |\n"
+        "| **S1 需求** | `docs/requirements/*.md` | 缺失 | 待补 |\n"
+    )
+    _feed_stream(t, text, channel="text")
+
+    assert t.stopped is False
+    assert t.stop_reason is None
+    assert [e.event for e in t.finish("stop")][-1] == "finish"
+
+
+def test_degeneration_guard_delays_kill_on_single_moderate_signal() -> None:
+    """单一 0.70 级信号只标 suspect；累积升级到硬线才杀（2026-11-24 裁定）。
+
+    误判率优先：`long same-char run` 单飞（p=0.700）不再首检截断，只落 suspect；
+    若真是退化，重复加深后词表崩塌/复读线把融合分推到 1.000 再杀——「多跑几轮
+    再杀」，不再用一次中等信号赌真伪。
+    """
+    moderate = DegenerationDetector()
+    single = "".join(
+        f"第{i}步：检查配置项 config_{i} 的取值并记录到清单，随后继续下一项。\n"
+        for i in range(20)
+    ) + "a" * 60
+    trips = [moderate.feed("text", single[i : i + 20]) for i in range(0, len(single), 20)]
+
+    assert not any(trips)
+    assert moderate.finish("text") is False  # 0.70 < 0.80：只 suspect 不杀
+    assert "text" in moderate.suspect_channels()
+
+    escalated = DegenerationDetector()
+    flood = "a" * 300  # 真退化继续累积 → 1.000
+    trips2 = [escalated.feed("text", flood[i : i + 20]) for i in range(0, len(flood), 20)]
+    assert any(trips2) or escalated.finish("text") is True
+
+
+@pytest.mark.whitebox
+def test_simurg_run_exclude_covers_box_drawing_only() -> None:
+    """白盒：装饰字符补丁覆盖 Box Drawing 全块，且不外溢到字母/中文/emoji/数字。"""
+    import _llm_streaming  # noqa: PLC0415 —— 白盒直探内部实现（共享根裸模块）
+    from simurg import features as simurg_features  # noqa: PLC0415
+
+    for ch in "═║╔╗╚╝╠╣╦╩╬─│├└┌┐┏┓┗┛":
+        assert ch in simurg_features._RUN_EXCLUDE
+    for ch in ("a", "中", "😀", "1"):
+        assert ch not in simurg_features._RUN_EXCLUDE
+    assert "═" in _llm_streaming._RUN_DECOR_CHARS
+
+
+@pytest.mark.whitebox
+def test_engine_kill_line_keeps_only_corroborated_or_hard_signals() -> None:
+    """白盒：杀线 0.80 的取值不变量（单一中等信号不杀，佐证/硬线仍杀）。
+
+    单信号上限 0.75（structural artifacts）< 杀线 < 双路佐证 0.70+0.12 < rules
+    硬线 0.85；校准件其余参数（learned_weight）不被覆盖。
+    """
+    import _llm_streaming  # noqa: PLC0415 —— 白盒直探内部实现（共享根裸模块）
+
+    engine = _llm_streaming._make_engine()
+
+    assert engine.fusion.corrupt_at == _llm_streaming._CORRUPT_AT == 0.80
+    assert engine.fusion.suspect_at < engine.fusion.corrupt_at
+    assert 0.75 < _llm_streaming._CORRUPT_AT < 0.70 + 0.12 < 0.85
+    assert engine.fusion.learned_weight == 0.75  # 校准件其余参数不动
+
+
+@pytest.mark.whitebox
+def test_apply_kill_line_lowers_inverted_suspect_band() -> None:
+    """白盒：校准件 suspect_at 高于杀线时下调（防 suspect 带与杀线倒挂）。"""
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import _llm_streaming  # noqa: PLC0415 —— 白盒直探内部实现（共享根裸模块）
+
+    fusion = SimpleNamespace(corrupt_at=0.5, suspect_at=0.9)
+    _llm_streaming._apply_kill_line(fusion)
+
+    assert fusion.corrupt_at == 0.80
+    assert fusion.suspect_at == 0.75
+
+
+@pytest.mark.whitebox
+def test_simurg_run_exclude_patch_fails_fast_on_contract_drift() -> None:
+    """白盒：上游排除集缺失/换类型时 fail-fast（拒绝静默降级回误杀态）。"""
+    import _llm_streaming  # noqa: PLC0415 —— 白盒直探内部实现（共享根裸模块）
+    from simurg import features as simurg_features  # noqa: PLC0415
+
+    original = simurg_features._RUN_EXCLUDE
+    try:
+        simurg_features._RUN_EXCLUDE = None
+        with pytest.raises(RuntimeError, match="_RUN_EXCLUDE"):
+            _llm_streaming._extend_simurg_run_exclude()
+    finally:
+        simurg_features._RUN_EXCLUDE = original
 
 
 def test_degeneration_guard_channels_are_independent() -> None:
@@ -712,15 +933,18 @@ def test_structural_ratio_empty_text_defensive_branch() -> None:
 
 @pytest.mark.parametrize("name", _fixture_names(), ids=lambda n: n[:14])
 def test_real_incident_evidence_corpus_not_killed(name: str) -> None:
-    """真实事故留证语料（2026-11-12 装机 12bb 误判现场，14 份）零误杀。
+    """真实事故留证语料（2026-11-12 装机 12bb 误判现场 14 份 + 2026-11-16
+    dev 同族枚举型误杀案 2 份）零误杀。
 
     出处 = 装机内核日志 kernel.log.2026-11-12 的「退化循环截断留证」块
-    （旧守卫全部误杀；vetting 基线：simurg + 豁免仲裁 0/14）。文件名编码
+    （旧守卫全部误杀；vetting 基线：simurg + 豁免仲裁 0/14）+ dev 内核日志
+    kernel.log.2026-11-16 的同族留证块（ev15/ev16：5 万字级系统性枚举长思考
+    被 sketch 累计计数器判杀，内容无逐字环）。文件名编码
     通道与原流总长（如 ev06_thinking_2358 = 思考通道、原流 2358 字符），
     正文为留证尾部原文。喂流 + finish 终判双口径均不得判退化。
     """
     names = _fixture_names()
-    assert len(names) == 14, f"真实留证夹具应为 14 份，实际 {len(names)}"
+    assert len(names) == 16, f"真实留证夹具应为 16 份，实际 {len(names)}"
     text = (_REP_FIXTURES / name).read_text(encoding="utf-8")
     assert len(text) >= 1000, f"夹具 {name} 内容异常（留证尾部应 ≥1000 字符）"
 

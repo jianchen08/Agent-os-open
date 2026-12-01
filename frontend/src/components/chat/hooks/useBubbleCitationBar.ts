@@ -1,19 +1,18 @@
 /**
- * 气泡选区引用浮层（2026-11-05 R4 件③，消息流接入）。
+ * 气泡与文件容器共用的选区引用浮层机制。
  *
- * 消费方式：容器（气泡）挂 onMouseUp=handleBubbleMouseUp；bar 非空时渲染
- * CitationFloatBar（positioning='fixed'，视口坐标）。
+ * 消费方式：容器挂 onMouseUp 触发快照提取；bar 非空时渲染 CitationFloatBar
+ * （positioning='fixed'，视口坐标）。
  *
- * 快照语义：文本与坐标在浮层弹出时定格（选区文本须在动作触发时仍可用的
- * 定格快照——动作读快照，后续选区塌陷不影响）。动作后由消费方 closeBar +
- * removeAllRanges。
+ * 快照语义：文本与坐标在浮层弹出时定格，动作消费定格快照，后续选区塌陷不影响。
+ * 动作完成后由消费方调用 closeBar + removeAllRanges。
  *
- * 关闭守卫（打开期间）：点击别处（pointerdown 落在浮条外，含 portal 判定）/
- * 滚动（capture 捕获任意容器滚动）；输入框区域豁免（R7 Bug① 统一语义——浮条
- * 活跃期点输入框保选区保浮条，utils/inputBoxTarget 判定）。Esc 关闭由
- * CitationFloatBar 自担。
- * 唯一浮层：同一气泡内由单份 bar state 保证；跨气泡=新选区的 pointerdown
- * 已把旧气泡浮层关掉后再弹新的。
+ * 关闭守卫（打开期间）：点击浮条外（含 portal 判定）或浮条外容器滚动时关闭；
+ * 浮条内部（含评语 textarea 滚动）及输入框区域豁免。Esc 关闭由 CitationFloatBar 自担。
+ * 唯一浮层：同容器内由单份 bar state 保证；跨容器由新选区的 pointerdown 先关闭旧浮层。
+ *
+ * 共享出口：extractSelectionSnapshot 与 useCitationBarCloseGuards 供消息流气泡
+ * （useBubbleCitationBar）与工作区文件容器（workspace/FileCitationContainer）共用。
  */
 
 import { useCallback, useEffect, useState } from 'react'
@@ -28,7 +27,72 @@ export interface CitationBarSnapshot {
 }
 
 /** 浮条顶部钳位（px）：贴视口顶时防浮层（translate -100% 后）整体越出视口 */
-const FLOAT_BAR_MIN_TOP = 56
+export const FLOAT_BAR_MIN_TOP = 56
+
+/** 判断事件目标是否落在 CitationFloatBar 内部（含文本节点向上回溯） */
+function isInsideCitationFloatBar(target: EventTarget | null): boolean {
+  const el =
+    target instanceof Element ? target : target instanceof Node ? target.parentElement : null
+  return Boolean(el?.closest('[data-testid="citation-float-bar"]'))
+}
+
+/**
+ * 从 window selection 提取容器内选区的定格快照（视口坐标）。
+ * 无选区 / 选区塌陷 / rangeCount=0 / 纯空白 / 端点越出容器（跨容器选择防多浮条）→ null。
+ * 纯提取无副作用——消息流气泡与文件容器共用同一判定与坐标公式。
+ */
+export function extractSelectionSnapshot(
+  container: HTMLElement,
+): CitationBarSnapshot | null {
+  const selection = window.getSelection()
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return null
+  const selectedText = selection.toString().trim()
+  if (!selectedText) return null
+  const range = selection.getRangeAt(0)
+  // 只认本容器内的选区（range 起止端点都在容器内）——跨容器选择不弹浮层，
+  // 防多浮条并存。用 range 端点而非 anchorNode（选区跨节点时语义等价且
+  // 与测试桩的 fakeSelection 字段一致）
+  if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
+    return null
+  }
+  const rect = range.getBoundingClientRect()
+  return {
+    selectedText,
+    x: rect.left + rect.width / 2,
+    y: Math.max(rect.top - 8, FLOAT_BAR_MIN_TOP),
+  }
+}
+
+/**
+ * 浮条打开期间的关闭守卫（点击别处 / 外部滚动）：仅在打开状态挂 document 级
+ * capture 监听，关闭即卸载（依赖布尔开关避免 bar 内容更新时反复拆装监听）。
+ * 浮条自身（含 fixed portal 与评语 textarea 滚动）及输入框区域豁免。
+ */
+export function useCitationBarCloseGuards<T extends object>(
+  bar: T | null,
+  closeBar: () => void,
+): void {
+  const isOpen = bar !== null
+  useEffect(() => {
+    if (!isOpen) return
+    const onPointerDown = (e: PointerEvent) => {
+      if (isInsideCitationFloatBar(e.target)) return
+      // 输入框区域豁免：浮条活跃期点击输入框不关浮条，点「引用」照常入列
+      if (closestInputBoxFromEvent(e)) return
+      closeBar()
+    }
+    const onScroll = (e: Event) => {
+      if (isInsideCitationFloatBar(e.target)) return
+      closeBar()
+    }
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('scroll', onScroll, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true)
+      document.removeEventListener('scroll', onScroll, true)
+    }
+  }, [isOpen, closeBar])
+}
 
 export function useBubbleCitationBar(
   containerRef: RefObject<HTMLElement | null>,
@@ -38,52 +102,14 @@ export function useBubbleCitationBar(
 
   const handleBubbleMouseUp = useCallback(() => {
     if (!enabled) return
-    const selection = window.getSelection()
-    if (!selection || selection.isCollapsed) return
-    const selectedText = selection.toString().trim()
-    if (!selectedText) return
     const container = containerRef.current
     if (!container) return
-    const range = selection.getRangeAt(0)
-    // 只认本气泡内的选区（range 起止端点都在容器内）——跨气泡选择不弹浮层，
-    // 防多浮条并存。用 range 端点而非 anchorNode（选区跨节点时语义等价且
-    // 与测试桩的 fakeSelection 字段一致）
-    if (!container.contains(range.startContainer) || !container.contains(range.endContainer)) {
-      return
-    }
-    const rect = range.getBoundingClientRect()
-    setBar({
-      selectedText,
-      x: rect.left + rect.width / 2,
-      y: Math.max(rect.top - 8, FLOAT_BAR_MIN_TOP),
-    })
+    setBar(extractSelectionSnapshot(container))
   }, [containerRef, enabled])
 
   const closeBar = useCallback(() => setBar(null), [])
 
-  // 打开期间：点击别处 / 滚动 → 关闭。浮条自身（含 fixed portal）内的按下
-  // 不关——「引用/评审」动作与评语输入都要在浮层存续下完成。
-  useEffect(() => {
-    if (!bar) return
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target
-      // target 可能是浮条根节点本身或其子元素：Element 用 closest 自查，
-      // 非元素目标（如文本节点）取父元素再查
-      const el = target instanceof Element ? target : target instanceof Node ? target.parentElement : null
-      if (el?.closest('[data-testid="citation-float-bar"]')) return
-      // 输入框区域豁免（R7 Bug① 统一语义）：浮条活跃期点击输入框不关浮条
-      // （选区高亮由 CitationFloatBar 的 mousedown 保护区保持），点「引用」照常入列
-      if (closestInputBoxFromEvent(e)) return
-      closeBar()
-    }
-    const onScroll = () => closeBar()
-    document.addEventListener('pointerdown', onPointerDown, true)
-    document.addEventListener('scroll', onScroll, true)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown, true)
-      document.removeEventListener('scroll', onScroll, true)
-    }
-  }, [bar, closeBar])
+  useCitationBarCloseGuards(bar, closeBar)
 
   return { bar, closeBar, handleBubbleMouseUp }
 }

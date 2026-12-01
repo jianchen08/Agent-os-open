@@ -177,6 +177,19 @@ class PerformanceMonitor:
 
     async def get_system_metrics(self) -> SystemMetrics:
         """获取系统指标"""
+        # 采样下放线程池：cpu_percent(interval=0.1) 同步睡 ~100ms，直跑在本
+        # 协程上会阻塞合宿宿主事件循环——工具请求 handler 与本循环同线程排队
+        # （1.4s 工具调用地板从犯，py-spy 实证 ~12/857 样本，2026-12-01 定案）。
+        # server._report_system_metrics_once 的 asyncio.run 桥（X26-F1）不受
+        # 影响：桥内 asyncio.run 执行本协程，to_thread 照常落池。
+        return await asyncio.to_thread(self._sample_system_sync)
+
+    def _sample_system_sync(self) -> SystemMetrics:
+        """同步采样段（cpu/memory/disk/net 采集 + 网络速率推进），线程池内执行。
+
+        _last_network_* 状态推进随段迁移：本方法只被 get_system_metrics 单点
+        串行调用（监控循环 5s 一拍），无线程竞争。
+        """
         cpu_usage = psutil.cpu_percent(interval=0.1)
         memory_usage = psutil.virtual_memory().percent
         disk_usage = psutil.disk_usage("/").percent

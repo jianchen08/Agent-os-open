@@ -234,7 +234,12 @@ apiClient.interceptors.response.use(
     const responseData = error.response?.data as any
     let errorMessage: string
 
-    if (typeof responseData === 'string') {
+    if (error.response?.status === 504) {
+      // 504 网关超时（内核 http_dispatcher 端点预算耗尽）：响应体是英文原文
+      // "endpoint timeout"，直透用户看不懂（2026-11-22 文件树实报）——
+      // 按状态码翻译成可读原因，不透传英文原文
+      errorMessage = '服务处理超时（后端繁忙或处理较慢），请稍后重试'
+    } else if (typeof responseData === 'string') {
       errorMessage = responseData
     } else if (typeof responseData?.error === 'object' && responseData?.error !== null) {
       // 内核统一信封 {error: {code, message, source, retryable}}（单一真值源

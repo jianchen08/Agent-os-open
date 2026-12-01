@@ -81,6 +81,19 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# CARGO_TARGET_DIR 重定向免疫（2026-11-28 pack 实证）：开发壳 profile 常设
+# CARGO_TARGET_DIR=E:\cargo-target 共享缓存——产物落 E 盘，而 freshness 闸与
+# electron extraResources 都按仓内 kernel/target/release 取 exe，链上必然拿到
+# 孤儿陈旧件（mtime 早于内核侧最后提交，A1 同款险情的环境面变体）。
+# 发布链的 exe 必须落在 worktree 仓内位：本脚本作用域内强制卸载该重定向。
+unset CARGO_TARGET_DIR
+
+# mobile 输入面钉主仓（D6 preflight：worktree 内嵌 electron:build 的
+# check_release_preflight.py 同调用经环境变量继承主仓复核面，与 seg_mobile
+# 显式前缀值同源；主仓缺省路径与其一致，双声明互证）
+export BUILD_MOBILE_CACHE="${BUILD_MOBILE_CACHE:-$REPO_ROOT/.zctmp/mobile-cache}"
+export BUILD_MOBILE_TOOLS="${BUILD_MOBILE_TOOLS:-$REPO_ROOT/.zctmp/tools}"
+
 release_lock() { rm -rf "$LOCK_DIR"; }
 cleanup() {
     release_lock
@@ -160,6 +173,15 @@ log "ci-gate: 本地取证 $(git -C "$REPO_ROOT" rev-parse --short HEAD) 的改�
     --cwd "$(win_path "$REPO_ROOT")" \
     || die "CI 门禁未绿——改动相关车道清红后再发布（本地取证，判定细节见上方输出）"
 
+# 发布前置条件一把梭（D6，ADR 2026-11-28-plugin-uv-provision-decouple-kernel）：
+# 2026-11-28 打包轮 12 连挂的全部前置机械断言前置到链首，缺一非零退出红点直达
+# （worktree node_modules 形态/内核 exe 因果序/CARGO_TARGET_DIR 已卸载/mobile-cache
+# 输入件/win32 JDK/镜像可达）。
+log "preflight: 发布前置条件机械断言（node_modules/exe 因果序/cargo 重定向/mobile-cache/JDK/镜像）…"
+"$PYTHON_BIN" "$(win_path "$REPO_ROOT/scripts/check_release_preflight.py")" \
+    --repo "$(win_path "$REPO_ROOT")" \
+    || die "preflight 红——见上（缺什么修什么，链中后段不再撞前置坑）"
+
 "$PYTHON_BIN" "$(win_path "$REPO_ROOT/scripts/check_version_sync.py")" >/dev/null || die "版本闸红（六面漂移）——先对齐 VERSION 单源再发布"
 VERSION="$(head -1 "$REPO_ROOT/VERSION" | tr -d '[:space:]')"
 [[ -d "$REPO_ROOT/release/$VERSION" && "$FORCE" != "1" ]] && die "release/$VERSION 已存在（同版本已发布；重发布用 --force）"
@@ -179,7 +201,10 @@ if wt_valid; then
     log "复用发布 worktree: $WT_ROOT（checkout --detach $BUILD_HEAD）"
     git -C "$WT_ROOT" checkout --detach --force "$BUILD_HEAD" >/dev/null 2>&1 \
         || die "worktree checkout 失败: $WT_ROOT"
-    git -C "$WT_ROOT" clean -fd app-mobile/www >/dev/null 2>&1 || true
+    # -x 必带：www 是 gitignored 构建产物，-fd 清不掉——复用 worktree 时上一轮
+    # 旧 www（旧 apiBase/versionCode）残留会让 shell-config-sync 漂移闸对账到
+    # 陈旧生成物即红（2026-11-28 pack 实证）；设计前提是「www 未生成=无入库面」
+    git -C "$WT_ROOT" clean -fdx app-mobile/www >/dev/null 2>&1 || true
 else
     [[ -e "$WT_ROOT" ]] && die "$WT_ROOT 已存在但不是 worktree（手工清理或设 RELEASE_WT_ROOT）"
     log "创建发布 worktree@HEAD: $WT_ROOT"
@@ -200,8 +225,22 @@ prepare_node_modules() { # $1 = 仓内相对目录（''=根）；$2 = "install"|
     local rel="$1" mode="${2:-install}"
     local main_dir="$REPO_ROOT${rel:+/$rel}/node_modules" wt_dir="$WT_ROOT${rel:+/$rel}/node_modules"
     if [[ -d "$wt_dir" ]]; then
-        log "prep: $rel node_modules 已在位（junction/实目录复用）"
-        return 0
+        # 旧轮真目录（非 junction）挡零拷贝共享且会随时间陈旧缺新依赖
+        # （2026-11-28 打包轮实证：11-19 实目录缺 @e965/xlsx 致 frontend
+        # TS2307）——主仓有同位依赖面时清除换 junction；junction 形态（-L）
+        # 绝不动，rm 穿透 junction 会删主仓树（红线，electron/prereqs 同款纪律）
+        if [[ ! -L "$wt_dir" && -d "$main_dir" ]]; then
+            rm -rf "$wt_dir"
+            if make_junction "$wt_dir" "$main_dir"; then
+                log "prep: $rel 旧实目录 node_modules 换 junction → 主仓（同 lock 规范化）"
+                return 0
+            fi
+            mkdir -p "$wt_dir"
+            log "prep: $rel junction 重建失败，保留实目录走 npm install"
+        else
+            log "prep: $rel node_modules 已在位（junction/实目录复用）"
+            return 0
+        fi
     fi
     if [[ -d "$main_dir" ]]; then
         if make_junction "$wt_dir" "$main_dir"; then
@@ -375,11 +414,12 @@ seg_mobile() {
         log "mobile: 输入缓存拷贝 → 私有产物根（$(du -sh "$mo_out/cache" 2>/dev/null | cut -f1)）"
     fi
     BUILD_MOBILE_TOOLS="$REPO_ROOT/.zctmp/tools" \
+    BUILD_MOBILE_CACHE="$REPO_ROOT/.zctmp/mobile-cache" \
     BUILD_MOBILE_OUT="$mo_out" \
     BUILD_MOBILE_DELIVERY_DIR="$STAGE_ROOT/mobile" \
         bash "$WT_ROOT/deploy/build_mobile.sh" || fail "mobile: 双架构构建失败（交付位零改动）"
     git -C "$WT_ROOT" checkout -- app-mobile/www >/dev/null 2>&1 || true
-    git -C "$WT_ROOT" clean -fd app-mobile/www >/dev/null 2>&1 || true
+    git -C "$WT_ROOT" clean -fdx app-mobile/www >/dev/null 2>&1 || true
     mark_done mobile
     log "mobile: OK（双 APK 入 staging + 双架构槽位/manifest 入主仓 release/mobile）"
 }

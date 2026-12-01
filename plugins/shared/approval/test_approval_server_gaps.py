@@ -131,7 +131,7 @@ class _FakeHi:
 
     async def call(self, method: str, params: dict) -> Any:  # noqa: ARG002
         self.calls.append(method)
-        if method == "create_choice":
+        if method == "create":
             return self._create
         if method == "wait_for_choice":
             return self._wait
@@ -433,7 +433,7 @@ async def test_suspend_failure_fails_explicitly_without_wait(mode: str) -> None:
     assert decision["approved"] is False
     assert decision["reason"] == "suspend_failed"
     # 不进等待窗口（仅创建交互，无 wait）
-    assert hi.calls == ["create_choice"]
+    assert hi.calls == ["create"]
     # 不残留挂起/归属记录
     assert rid not in mod._suspended
     assert rid not in mod._ownership
@@ -460,7 +460,7 @@ async def test_run_id_absent_pure_interaction_unchanged() -> None:
 
     assert out["status"] == "resolved"
     assert out["resumed"] is False
-    assert hi.calls == ["create_choice", "wait_for_choice"]
+    assert hi.calls == ["create", "wait_for_choice"]
     assert mod._decisions[out["request_id"]]["approved"] is True
     assert mod._suspended == {}
 

@@ -1,3 +1,4 @@
+// @feature: FP-0.2.〇 管道引擎 | @ci: frontend-test
 /**
  * M-01 / M-02 修复端到端行为验证（回归测试）
  *
@@ -22,6 +23,7 @@ const mocks = vi.hoisted(() => {
     stopStreaming: vi.fn(),
     // run 级收尾快照（eae6e717f：queue_depth>0 = 链尾 drain 未完，不得显示空闲）
     setRoundQueueDepth: vi.fn(),
+    setGenerationSettled: vi.fn(),
     setStopping: vi.fn(),
     removeMessage: vi.fn(),
     registerPipeline: vi.fn(),
@@ -86,6 +88,7 @@ function resetAllMocks(): void {
   mocks.pipelineMethods.finalizeMessage.mockClear()
   mocks.pipelineMethods.stopStreaming.mockClear()
   mocks.pipelineMethods.setRoundQueueDepth.mockClear()
+  mocks.pipelineMethods.setGenerationSettled.mockClear()
   mocks.pipelineMethods.setStopping.mockClear()
   mocks.pipelineMethods.removeMessage.mockClear()
   mocks.pipelineMethods.registerPipeline.mockClear()

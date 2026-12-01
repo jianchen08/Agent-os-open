@@ -9,7 +9,7 @@
  * 3. 打开文件按钮：注入回调优先；未注入回落全局注册表回调
  * 4. 悬浮标记：不可内嵌类型给「可查看」/超 5MB 给「大文件」角标；删除行无打开按钮
  */
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { TaskSceneArtifacts } from '@/components/workspace/taskScene/TaskSceneArtifacts'
@@ -256,5 +256,182 @@ describe('TaskSceneArtifacts — 打开文件与悬浮标记', () => {
     )
     const mdRow = screen.getByTestId('scene-change-row')
     expect(within(mdRow).queryByTestId('scene-badge')).toBeNull()
+  })
+})
+
+describe('TaskSceneArtifacts — 历史不完整提示（问题 B 修复面：窗口外修改不可见须如实告知）', () => {
+  it('historyIncomplete=true 且空清单 → 空态说明历史可能未加载（不说谎「没有修改」）', () => {
+    render(<TaskSceneArtifacts taskId="t10" activities={[]} historyIncomplete />)
+    expect(screen.getByText(/更早的历史消息未加载/)).toBeInTheDocument()
+    expect(screen.queryByText('这个任务还没有写入或删除任何文件')).toBeNull()
+  })
+
+  it('historyIncomplete=true 且有条目 → 汇总条带历史未完整提示条', () => {
+    render(
+      <TaskSceneArtifacts
+        taskId="t11"
+        activities={[writeActivity({ path: 'a.md', oldContent: '', newContent: 'x' })]}
+        historyIncomplete
+      />,
+    )
+    expect(screen.getByTestId('scene-history-incomplete')).toBeInTheDocument()
+  })
+
+  it('historyIncomplete 缺省 → 空态保持原文案（对照组：完整历史不说「可能未加载」）', () => {
+    render(<TaskSceneArtifacts taskId="t12" activities={[]} />)
+    expect(screen.getByText('这个任务还没有写入或删除任何文件')).toBeInTheDocument()
+    expect(screen.queryByTestId('scene-history-incomplete')).toBeNull()
+  })
+})
+
+// ── 图片产物点开看内容（灯箱）────────────────────────────────────────
+// 判据（2026-11-29 用户需求「图片点开可直接查看内容而非只有文件名」）：
+// 1. 图片文件行（路由真值 fileViewerRegistry image_preview）文件名可点击，
+//    点击鉴权 blob 取流 → 灯箱大图，点遮罩关闭（与截图缩略图同交互）
+// 2. 取流失败：点击回落图片查看器页签（全局回调带任务坐标）+ 展开区失败
+//    文案可见（不静默）
+// 3. 非图片行文件名保持纯展示（不误绑）；删除行不取流不绑点击
+const { mockApiGet } = vi.hoisted(() => ({ mockApiGet: vi.fn() }))
+vi.mock('@/services/api/client', () => ({
+  apiClient: { get: (...args: unknown[]) => mockApiGet(...args) },
+}))
+
+describe('TaskSceneArtifacts — 图片产物点开看内容（灯箱）', () => {
+  /** jsdom 无 createObjectURL：桩住 blob URL 生成 */
+  function stubBlobUrl(): void {
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: vi.fn(() => 'blob:mock-img'),
+      revokeObjectURL: vi.fn(),
+    })
+  }
+
+  beforeEach(() => {
+    mockGlobalOpen.mockClear()
+    mockApiGet.mockReset()
+    stubBlobUrl()
+  })
+
+  it('PNG 行点文件名 → 鉴权 blob 取流 + 灯箱大图，点遮罩关闭', async () => {
+    mockApiGet.mockResolvedValueOnce({
+      data: new Blob(['png-bytes']),
+      headers: { 'content-type': 'image/png' },
+    })
+    const user = userEvent.setup()
+    render(
+      <TaskSceneArtifacts
+        taskId="ti1"
+        activities={[writeActivity({ path: 'out/plot.png', oldContent: '', newContent: '\x89PNG\r\n', size: 1024 })]}
+      />,
+    )
+    const name = screen.getByTestId('scene-change-name')
+    expect(name.tagName).toBe('BUTTON')
+    await user.click(name)
+    expect(mockApiGet).toHaveBeenCalledWith(
+      expect.stringContaining('workspaces/ti1/file-content'),
+      expect.objectContaining({ responseType: 'blob' }),
+    )
+    expect(mockApiGet).toHaveBeenCalledWith(
+      expect.stringContaining(encodeURIComponent('out/plot.png')),
+      expect.anything(),
+    )
+    // 灯箱大图（取流异步到位自动开）
+    expect(await screen.findByTestId('image-lightbox')).toBeInTheDocument()
+    await user.click(screen.getByTestId('image-lightbox'))
+    expect(screen.queryByTestId('image-lightbox')).toBeNull()
+  })
+
+  it('JPG 行同样可点开灯箱（第二组输入：扩展名路由判定不拟合单扩展名）', async () => {
+    mockApiGet.mockResolvedValueOnce({
+      data: new Blob(['jpg-bytes']),
+      headers: { 'content-type': 'image/jpeg' },
+    })
+    const user = userEvent.setup()
+    render(
+      <TaskSceneArtifacts
+        taskId="ti2"
+        activities={[writeActivity({ path: 'shots/photo.jpg', oldContent: '', newContent: 'bin', size: 2048 })]}
+      />,
+    )
+    await user.click(screen.getByTestId('scene-change-name'))
+    expect(await screen.findByTestId('image-lightbox')).toBeInTheDocument()
+  })
+
+  it('非图片行文件名保持纯展示：点击无取流、无灯箱', async () => {
+    const user = userEvent.setup()
+    render(
+      <TaskSceneArtifacts
+        taskId="ti3"
+        activities={[writeActivity({ path: 'docs/note.md', oldContent: '', newContent: 'x' })]}
+      />,
+    )
+    const name = screen.getByTestId('scene-change-name')
+    expect(name.tagName).toBe('SPAN')
+    await user.click(name)
+    expect(mockApiGet).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('image-lightbox')).toBeNull()
+  })
+
+  it('取流失败 → 点击文件名回落图片查看器（全局回调带任务坐标），不静默', async () => {
+    mockApiGet.mockRejectedValueOnce(new Error('404'))
+    const user = userEvent.setup()
+    render(
+      <TaskSceneArtifacts
+        taskId="ti4"
+        activities={[writeActivity({ path: 'out/gone.png', oldContent: '', newContent: 'bin' })]}
+      />,
+    )
+    await user.click(screen.getByTestId('scene-change-name'))
+    await waitFor(() =>
+      expect(mockGlobalOpen).toHaveBeenCalledWith('out/gone.png', 'ti4'),
+    )
+  })
+
+  it('失败态展开区有可见失败文案与「用图片查看器打开」按钮（点击走全局回调）', async () => {
+    mockApiGet.mockRejectedValueOnce(new Error('404'))
+    const user = userEvent.setup()
+    render(
+      <TaskSceneArtifacts
+        taskId="ti5"
+        activities={[writeActivity({ path: 'out/broken.png', oldContent: '', newContent: 'bin' })]}
+      />,
+    )
+    await user.click(within(screen.getByTestId('scene-change-row')).getByTestId('scene-change-toggle'))
+    expect(await screen.findByTestId('scene-image-failed')).toHaveTextContent('图片加载失败')
+    await user.click(screen.getByTestId('scene-image-open-viewer'))
+    expect(mockGlobalOpen).toHaveBeenCalledWith('out/broken.png', 'ti5')
+  })
+
+  it('非图片响应（JSON 错误信封）按失败处理，不把 JSON 字节渲染成破图', async () => {
+    mockApiGet.mockResolvedValueOnce({
+      data: new Blob(['{"success":false}']),
+      headers: { 'content-type': 'application/json' },
+    })
+    const user = userEvent.setup()
+    render(
+      <TaskSceneArtifacts
+        taskId="ti6"
+        activities={[writeActivity({ path: 'out/fake.png', oldContent: '', newContent: 'bin' })]}
+      />,
+    )
+    await user.click(screen.getByTestId('scene-change-name'))
+    await waitFor(() =>
+      expect(mockGlobalOpen).toHaveBeenCalledWith('out/fake.png', 'ti6'),
+    )
+  })
+
+  it('删除的图片行不取流不绑点击（删除只有路径，无内容可看）', async () => {
+    const user = userEvent.setup()
+    render(
+      <TaskSceneArtifacts
+        taskId="ti7"
+        activities={[deleteActivity('out/deleted.png')]}
+      />,
+    )
+    const row = screen.getByTestId('scene-change-row')
+    expect(within(row).getByTestId('scene-change-name').tagName).toBe('SPAN')
+    expect(within(row).queryByTestId('scene-change-open')).toBeNull()
+    await user.click(within(row).getByTestId('scene-change-name'))
+    expect(mockApiGet).not.toHaveBeenCalled()
   })
 })

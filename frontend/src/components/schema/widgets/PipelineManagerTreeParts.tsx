@@ -5,7 +5,7 @@
  * 传参、无主组件闭包依赖；主组件经 PipelineTree/PipelineTreeNode 导出消费。
  *
  * 条目行布局契约（方案 B，用户 2026-11-20 拍板 —— 勿按旧形态回退）：
- * - 行形态：[树chevron] [状态图标] [agent图标] 任务名称 … [发消息] [⋮]
+ * - 行形态：[树chevron] [状态图标] [agent图标] 任务名称 … [发消息] [删除] [⋮]
  *   状态图标 = 类型+状态合一、纯展示不可点；agent 图标替代名字文字，名字只进
  *   tooltip 与详情（图标规格取 agentIcon.ts 单一真值）。
  * - 展开/收起：**点任务名称**行内展开详情（手风琴，收起不占空间），名称以
@@ -14,8 +14,8 @@
  * - 响应式：**容器宽度驱动**（行根 @container/entry + @[520px] 断点），不用设备
  *   判断。宽度不足时实时状态（状态文字/时长/token/阶段/模式）整块掉第二行。
  *   辅助信息**单份渲染**——双份 DOM 会让读屏重复朗读。
- * - 常驻操作只两个（用户实测最高频）：发消息、⋮；其余（任务现场、工作空间、
- *   复制 ID、停止/继续、删除）全部下沉 ⋮ 菜单与行内详情。
+ * - 常驻操作三个：发消息、删除（全状态行内常驻，用户需求 2026-11-22）、⋮；
+ *   其余（任务现场、工作空间、复制 ID、停止/继续）下沉 ⋮ 菜单与行内详情。
  * - 删除在任何管道状态下都可用（用户明确要求，不受状态限制）。
  */
 import { useState } from 'react'
@@ -30,6 +30,7 @@ import {
   MessageSquare,
   MoreHorizontal,
   PauseCircle,
+  Trash2,
 } from '@/assets/icons'
 import { TabLabel } from '@/components/layout/TabLabel'
 import {
@@ -46,6 +47,7 @@ import { stopReasonLabel, suspendedReasonLabel, taskStatusLabel } from '@/types/
 import { resolveAgentIcon } from './agentIcon'
 import { ModeTagBadges } from './ModePanelBadge'
 import { formatLocalMinute, shortId, shortUuidsInText } from './pipelineDetailFormat'
+import { pipelineRowActions } from './pipelineRowLifecycle'
 import { entryShowsRunning, entryStatusIconKind, entryStatusVisual } from './pipelineStatusVisuals'
 import type { Session } from '@/types/models'
 import type { PipelineViewEntry } from '@/types/pipeline'
@@ -147,6 +149,34 @@ export function ensureAnchorNode(key: string, ctx: PipelineTreeAnchorContext): s
   ctx.nodeByKey.set(key, node)
   ctx.roots.push(node)
   return key
+}
+
+/** 收集「子树含运行中成员」的节点 key 集（先序，父→子）：运行子树默认
+ *  展开的自动键源。用户实报 2026-11-22：活跃会话旗下大量运行管道嵌套在
+ *  主管道行下而树默认收起，面板只见主管道一行——子树里有运行中成员的
+ *  节点整链收进来（不展开等于看不见）；纯完成子树不收（完成堆不撑爆
+ *  面板）。挂起（suspended）按运行算。两遍法：先标记活跃集，再按先序
+ *  输出（祖先先于子孙，顺序确定可断言）。 */
+// eslint-disable-next-line react-refresh/only-export-components -- 建树纯函数按冻结拆分归置随树部件同文件导出，非组件导出为有意为之
+export function collectSubtreeRunningKeys(nodes: PipelineTreeNode[]): string[] {
+  const active = new Set<string>()
+  const mark = (n: PipelineTreeNode): boolean => {
+    const childActive = n.children.some(mark)
+    const selfActive = n.entry.status === 'running' || n.entry.status === 'suspended'
+    if (selfActive || childActive) {
+      active.add(n.key)
+      return true
+    }
+    return false
+  }
+  for (const n of nodes) mark(n)
+  const out: string[] = []
+  const walkPre = (n: PipelineTreeNode): void => {
+    if (active.has(n.key)) out.push(n.key)
+    for (const c of n.children) walkPre(c)
+  }
+  for (const n of nodes) walkPre(n)
+  return out
 }
 
 export function PipelineTree({
@@ -425,6 +455,10 @@ function EntryActionsMenu({
   taskActing: boolean
   onAction: PipelineTreeCommonProps['onAction']
 }) {
+  // 统一判定（pipelineRowActions 单点）：task/session 管道行任何状态都出删除
+  // （用户裁定）；暂停/恢复仅运行态（终态无可暂停对象，语义合理保留）。
+  // session 行的动作执行走 pipelines 域端点（Widget handleAction 按 taskId 有无分流）。
+  const acts = pipelineRowActions(entry)
   return (
     <DropdownMenu open={open} onOpenChange={onOpenChange}>
               <DropdownMenuTrigger asChild>
@@ -452,25 +486,25 @@ function EntryActionsMenu({
                     复制管道 ID
                   </DropdownMenuItem>
                 )}
-                {entry.kind === 'task' && entry.taskId && (
+                {(acts.showDelete || acts.showPause || acts.showResume) && (
                   <>
                     <DropdownMenuSeparator />
-                    {entry.status === 'running' && (
+                    {acts.showPause && (
                       <DropdownMenuItem
                         className="min-h-9"
                         disabled={taskActing}
                         onSelect={() => onAction(entry, 'pause')}
                       >
-                        停止（暂停任务）
+                        {entry.kind === 'task' ? '停止（暂停任务）' : '停止（暂停管道）'}
                       </DropdownMenuItem>
                     )}
-                    {entry.status === 'suspended' && (
+                    {acts.showResume && (
                       <DropdownMenuItem
                         className="min-h-9"
                         disabled={taskActing}
                         onSelect={() => onAction(entry, 'resume')}
                       >
-                        继续（恢复任务）
+                        {entry.kind === 'task' ? '继续（恢复任务）' : '继续（恢复管道）'}
                       </DropdownMenuItem>
                     )}
                     {/* 删除：任何管道状态都可用（用户明确要求，不受状态限制） */}
@@ -533,7 +567,9 @@ function EntryRow({
   const tokenTotal = entryTokenTotal(entry)
   const isLocated = locatedKey === entry.key
   // 行级写操作进行中（pause/resume await 窗口）：真值源 = store 级 actingTaskIds
-  const taskActing = useTaskActing(entry.taskId)
+  // acting 键与写侧统一：任务行写 taskId（runTaskRowAction），session 行写
+  // pipelineId（runPipelineRowAction）——读侧同键回退，session 行 pending 生效
+  const taskActing = useTaskActing(entry.taskId ?? entry.pipelineId)
   /** 「⋮」动作菜单开合（行内低频操作的唯一常驻入口，任何宽度都不依赖 hover） */
   const [actionsOpen, setActionsOpen] = useState(false)
   /** agent 图标规格（emoji 文本 / 内置组件 / 缺省兜底；未配置不留空） */
@@ -655,7 +691,7 @@ function EntryRow({
             />
           </span>
 
-          {/* 常驻操作（用户实测最高频的两个；其余全部下沉详情与「⋮」） */}
+          {/* 常驻操作（用户实测最高频 + 删除全状态常驻；其余下沉详情与「⋮」） */}
           <span data-testid="pipeline-entry-actions" className="flex shrink-0 items-center gap-0.5">
             {entry.kind !== 'project' && (
               <button
@@ -670,6 +706,23 @@ function EntryRow({
                 data-testid={`pipeline-entry-message-${entry.key}`}
               >
                 <MessageSquare className="h-3.5 w-3.5" />
+              </button>
+            )}
+            {/* 行内删除（用户需求 2026-11-22：删除是管道任何状态都显示的选项按钮
+                ——不藏菜单、不依赖 hover、不受状态门控；点击走既有确认弹窗动作面） */}
+            {pipelineRowActions(entry).showDelete && (
+              <button
+                className="text-muted-foreground hover:bg-status-error/10 hover:text-status-error flex h-6 w-6 items-center justify-center rounded transition-colors"
+                onClick={(e) => {
+                  e.stopPropagation()
+                  onAction(entry, 'delete-pipeline')
+                }}
+                title="删除管道"
+                aria-label={`删除管道 ${entry.name}`}
+                tabIndex={-1}
+                data-testid={`pipeline-entry-delete-${entry.key}`}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
               </button>
             )}
             <EntryActionsMenu
@@ -751,6 +804,8 @@ function EntryDetail({
   const tokenTotal = entryTokenTotal(entry)
   // 详情标题：管道名 + 运行状态（面板自带标题，独立读时不必回看行首）
   const status = entryStatusVisual(entry)
+  // 操作条按钮统一判定（与「⋮」菜单/行内删除同源，pipelineRowActions 单点）
+  const acts = pipelineRowActions(entry)
   const rows: Array<{ kind: DetailRowKind; label: string; value: string }> =
     entry.kind === 'project'
       ? [
@@ -845,7 +900,7 @@ function EntryDetail({
           data-testid="pipeline-detail-actions"
           className="mb-1 flex flex-wrap items-center gap-1"
         >
-          {entry.kind === 'task' && entry.taskId && entry.status === 'running' && (
+          {acts.showPause && (
             <button
               type="button"
               className={actionBtn}
@@ -856,7 +911,7 @@ function EntryDetail({
               停止
             </button>
           )}
-          {entry.kind === 'task' && entry.taskId && entry.status === 'suspended' && (
+          {acts.showResume && (
             <button
               type="button"
               className={actionBtn}
@@ -875,8 +930,8 @@ function EntryDetail({
           >
             复制完整 ID
           </button>
-          {/* 删除：任何管道状态都可用（用户明确要求：不受状态限制） */}
-          {entry.kind === 'task' && entry.taskId && (
+          {/* 删除：任何管道状态都可用（用户明确要求：不受状态限制；统一判定同源） */}
+          {acts.showDelete && (
             <button
               type="button"
               className={`${actionBtn} text-status-error hover:bg-status-error/10`}

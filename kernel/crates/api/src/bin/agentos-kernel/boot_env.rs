@@ -202,6 +202,25 @@ pub fn resolve_bind_host() -> String {
     }
 }
 
+/// 探测目录可写：建目录 + 建删探针文件。Windows 上目录只读属性不拦创建、
+/// 装机只读是 TrustedInstaller ACL——真实建删是两平台唯一可信判据。
+/// （自 api::venv_provision 迁入：该模块随内核 venv 构建路径退役
+/// （ADR 2026-11-28-plugin-uv-provision-decouple-kernel D2），本探测唯一
+/// 消费点是 [`resolve_log_dir`] 的可写性入参，随迁 bin 启动环境面。）
+pub fn is_dir_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".venv-probe-{}", std::process::id()));
+    match std::fs::write(&probe, b"") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 /// 日志目录解析（装机态用户空间化，ADR 2026-09-28-venv-user-space-provisioning）。
 ///
 /// 解析序：① CWD 相对 `logs` 可写（dev 常态）→ 原样相对路径（dev 行为零变化）；

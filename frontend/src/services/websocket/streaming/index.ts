@@ -14,6 +14,7 @@ import {
   handleStreamError,
   handleStreamStart,
   handlePipelineRoundFinished,
+  handleGenerationSettled,
   handleRunFailed,
   handleTextDelta,
   handleToolCallDelta,
@@ -87,6 +88,11 @@ export function initStreamingEvents(): void {
   _handlers[WS_SERVER_EVENTS.PIPELINE_ROUND_FINISHED] = _logWrap(
     WS_SERVER_EVENTS.PIPELINE_ROUND_FINISHED,
     handlePipelineRoundFinished,
+  )
+  // 输出收敛早信号（ffdb6d087487）：生成观感先行消除，不等 run 级终态
+  _handlers[WS_SERVER_EVENTS.GENERATION_SETTLED] = _logWrap(
+    WS_SERVER_EVENTS.GENERATION_SETTLED,
+    handleGenerationSettled,
   )
   _handlers[WS_SERVER_EVENTS.STREAM_ERROR] = _logWrap(WS_SERVER_EVENTS.STREAM_ERROR, handleStreamError)
   _handlers[WS_SERVER_EVENTS.PLUGIN_ERROR] = _logWrap(WS_SERVER_EVENTS.PLUGIN_ERROR, handlePluginError)

@@ -44,6 +44,7 @@ if not any(os.path.abspath(p or ".") == _SHARED_ROOT for p in sys.path):
     sys.path.insert(0, _SHARED_ROOT)
 # 共享时间戳单点（task.ended_at 落 state，task_evaluate 同源）
 import events as _task_events  # noqa: E402 — 同插件平铺模块（reconcile/server 同款裸名导入）
+import reconcile as _task_reconcile  # noqa: E402 — 同插件平铺模块（读路径运行期治愈）
 from _root_api import (  # noqa: E402
     TaskBirthError,  # noqa: E402
     decode_body as _decode_body,
@@ -66,6 +67,16 @@ _PENDING_SUBTASK_PREFIX = "task.subtasks_pending."
 _TERMINAL_RUN_STATUSES = frozenset({"completed", "failed"})
 # 子任务仍在执行/等待：父挂起是在等它，不能对其重复派发父续跑轮。
 _ACTIVE_RUN_STATUSES = frozenset({"running", "pending", "suspended"})
+
+# 运行已收束的簿记词面（run_ended_at 的可信前提）：内核只在运行收束为这三词时
+# 随写 run_ended_at；新 run 起步已同事务真删上一轮终点（record_run_start），
+# 运行中行不携带该键。存量行的同名残留仍不得当终点采信。
+_RUN_ENDED_STATUSES = frozenset({"completed", "failed", "cancelled"})
+
+# 任务列表单次拉取上限（面板全量窗口）：list_tasks 每次调用都做一遍全量 state
+# 聚合与读路径治愈，成本与 limit 无关——上限放大 = 全量拉取的调用次数下降
+# （面板 30s 轮询一次拉全量，不按页数线性放大服务端成本）。
+TASKS_LIST_MAX_LIMIT = 1000
 
 
 # ════════════════════════════════════════════════════════════
@@ -131,6 +142,8 @@ class TaskResponse(BaseModel):
     error: str | None = None
     created_at: str = ""
     updated_at: str = ""
+    # 任务结束时刻（取值链见 derive_task_ended_at）；"" = 未结束或无真值
+    ended_at: str = ""
     metadata: dict[str, Any] | None = None
 
 
@@ -289,6 +302,7 @@ def _task_to_response(t: dict[str, Any]) -> TaskResponse:
         error=t.get("error"),
         created_at=t.get("created_at", ""),
         updated_at=t.get("updated_at", ""),
+        ended_at=t.get("ended_at", ""),
         metadata=meta,
     )
 
@@ -620,6 +634,24 @@ def derive_task_status(row: dict[str, Any]) -> str:
     return projected or "pending"
 
 
+def derive_task_ended_at(row: dict[str, Any]) -> str:
+    """任务结束时刻（列表/详情读面同源；"" = 未结束或无真值）。
+
+    - 未决投影 = 未结束（判据单源 derive_task_status：run 在飞时上一轮终态
+      投影也纠偏为 running——续跑轮快照可能带着上一轮终态注记，一并作废）；
+    - 否则取任务域终态随写的 ``task.ended_at``；
+    - 缺失时回退运行簿记终态时刻 ``run_ended_at``（仅运行已收束的行）。
+    """
+    if derive_task_status(row) in _task_reconcile._UNDECIDED_TASK_STATUSES:
+        return ""
+    ended_at = str(row.get("task.ended_at") or "")
+    if ended_at:
+        return ended_at
+    if str(row.get("run_status") or "") in _RUN_ENDED_STATUSES:
+        return str(row.get("run_ended_at") or "")
+    return ""
+
+
 async def _read_task_status(task_id: str) -> str | None:
     """读任务管道的 task.status 投影（恢复链仲裁依据）。
 
@@ -827,26 +859,6 @@ def _is_parking_stop_reason(reason: str) -> bool:
     return value == _CRASH_SWEEP_REASON or _is_drain_suspend_reason(value)
 
 
-async def _clear_crash_sweep_signature(state_cap: Any, pipeline_id: str) -> None:
-    """拉起成功后显式清 ``run_stop_reason=crash_swept``（旧 run 署名）。
-
-    内核 resume overlay 的 null 清键在装机实证未落库（2026-11-13 08:20
-    `1af174` running 仍带 crash_swept），插件侧补一刀确定性清除；写失败仅
-    告警，下一次 run 收尾的 terminal_run_fields 会覆写。
-    """
-    try:
-        await state_cap.call(
-            "update",
-            {"pipeline_id": pipeline_id, "fields": {"run_stop_reason": None}},
-        )
-    except Exception as exc:  # noqa: BLE001 — 恢复成功优先，清署名失败只留痕
-        logger.warning(
-            "[tasks http] 崩溃清扫署名清除失败 | task_id=%s | err=%s",
-            pipeline_id,
-            exc,
-        )
-
-
 async def _mark_relaunch_failed(
     state_cap: Any, pipeline_id: str, error: str
 ) -> None:
@@ -961,6 +973,9 @@ async def auto_resume_drained_tasks() -> list[dict[str, Any]]:
             allow_crash_swept=crash_swept,
         )
         if ok:
+            # 任务保持 running，不写任何 state 键：旧 run 的 crash_swept 署名由
+            # 内核在新 run 起步时覆写为未署名空串（record_run_start），插件侧
+            # 无须（也无写面权限）另写 run_stop_reason。
             resumed.append({"pipeline_id": pipeline_id, "dispatched": dispatched})
             logger.info(
                 "[tasks http] %s自动恢复 | task_id=%s | dispatched=%s",
@@ -968,9 +983,6 @@ async def auto_resume_drained_tasks() -> list[dict[str, Any]]:
                 pipeline_id,
                 dispatched,
             )
-            if crash_swept:
-                # 任务保持 running；旧 run 署名确定性清除（不依赖 kernel overlay）
-                await _clear_crash_sweep_signature(handle, pipeline_id)
         elif crash_swept:
             # 拉起失败才把任务置 failed（ADR 2026-11-13）；署名保留供下次启动重试
             await _mark_relaunch_failed(handle, pipeline_id, error)
@@ -1108,7 +1120,7 @@ async def list_tasks(
     if skip is not None:
         offset = skip
 
-    validate_pagination(limit, offset)
+    validate_pagination(limit, offset, max_limit=TASKS_LIST_MAX_LIMIT)
 
     tasks: list[dict[str, Any]] = []
     state_tasks = await _list_tasks_from_state()
@@ -1164,6 +1176,15 @@ async def _list_tasks_from_state() -> list[dict[str, Any]] | None:
     rows = resp if isinstance(resp, list) else None
     if not isinstance(rows, list):
         return None
+    # 读路径运行期治愈（丢事件对账，2026-11-22 审查立项）：投影未决 × 簿记
+    # 终态（事件随写丢失形态：处理器能力缺席/热重载窗口/总线故障）就地补
+    # 随写——面板每次拉取即对账，不等内核重启由启动对账兜底。非候选行零
+    # 成本（行内簿记镜像即判据，零额外调用）；治愈后行内投影就地一致，
+    # 本次拉取即见真值。写失败在执行器内降级留痕，不阻断列表。
+    try:
+        await _task_reconcile.reconcile_runtime_rows(handle, rows)
+    except Exception as exc:  # noqa: BLE001 — 对账是读面增益，不阻断列表
+        logger.warning("[tasks http] 读路径治愈执行失败（降级跳过）| err=%s", exc)
     out: list[dict[str, Any]] = []
     # 第一趟：普通任务行（task.* 自身键）——这些任务有自己的执行管道 state，
     # 归属（lineage 父）与状态以本管道行为准；收集 pid 供 owned 行去重。
@@ -1188,6 +1209,7 @@ async def _list_tasks_from_state() -> list[dict[str, Any]] | None:
                 "id": pid,
                 "title": str(row.get("task.goal") or pid),
                 "status": derive_task_status(row),
+                "ended_at": derive_task_ended_at(row),
                 "thread_id": _session_anchor(row),
                 "pipeline_run_id": pid,
                 "parent_task_id": str(row.get("lineage.parent_pipeline_id") or "") or None,
@@ -1632,6 +1654,106 @@ async def delete_task(
         task_id,
     )
     return {"message": "任务已删除"}
+
+
+async def delete_pipeline_entry(
+    pipeline_id: str,
+    _user: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """删除管道（任意形态行：任务管道与会话管道同权）。
+
+    与 delete_task 的差异只在存在性判定：任务域要求 state 行含任务字段，
+    本域按 pipeline_id 直删（内核 delete_pipeline 幂等：无记录返回 ok），
+    覆盖会话主管道 / 孤儿管道等无任务面的行——任务管理面板删除按钮全形态
+    行可见（用户裁定 2026-11-22：删除是管道任何状态都显示的选项按钮）。
+    """
+    try:
+        exec_handle = _capability("pipeline-executor")
+        await exec_handle.call("delete_pipeline", {"pipeline_id": pipeline_id})
+    except Exception as exc:  # noqa: BLE001 — 删除失败透传
+        logger.warning(
+            "[tasks http] delete_pipeline 失败 | pipeline_id=%s | err=%s",
+            pipeline_id,
+            exc,
+        )
+        raise APIError(
+            status_code=500,
+            error_code="PIPELINE_DELETE_FAILED",
+            message=f"管道删除失败: {exc}",
+        ) from exc
+    logger.info(
+        "用户 %s 删除管道（pipelines 域）: %s",
+        _current_user(_user).get("username", "system"),
+        pipeline_id,
+    )
+    return {"message": "管道已删除"}
+
+
+async def pause_pipeline_entry(
+    pipeline_id: str,
+    _user: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """暂停管道（suspend_pipeline，任意形态行；终态 run 内核幂等处理）。"""
+    try:
+        handle = _capability("pipeline-executor")
+        resp = await handle.call("suspend_pipeline", {"pipeline_id": pipeline_id})
+    except Exception as exc:  # noqa: BLE001 — 挂起失败透传
+        logger.warning(
+            "[tasks http] suspend_pipeline 失败 | pipeline_id=%s | err=%s",
+            pipeline_id,
+            exc,
+        )
+        raise APIError(
+            status_code=500,
+            error_code="PIPELINE_PAUSE_FAILED",
+            message=f"管道暂停失败: {exc}",
+        ) from exc
+    run_id = str((resp or {}).get("run_id") or "") if isinstance(resp, dict) else ""
+    logger.info(
+        "用户 %s 暂停管道（pipelines 域）: %s | run_id=%s",
+        _current_user(_user).get("username", "system"),
+        pipeline_id,
+        run_id,
+    )
+    return {"success": True, "pipeline_id": pipeline_id, "message": "管道已暂停"}
+
+
+async def resume_pipeline_entry(
+    pipeline_id: str,
+    _user: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """恢复管道（resume_pipeline，任意形态行）。
+
+    内核对孤儿管道（不挂真实会话）显式拒绝派发——语义冲突如实转 409，
+    不静默吞掉（前端 toast 展示内核描述）。
+    """
+    try:
+        handle = _capability("pipeline-executor")
+        resp = await handle.call("resume_pipeline", {"pipeline_id": pipeline_id})
+    except Exception as exc:  # noqa: BLE001 — 分级转译（拒绝 409 / 故障 500）
+        # 内核对孤儿/伪造 id 显式拒绝（错误消息含「拒绝派发」）→ 409 语义冲突；
+        # 其余（缺参/store 未注入/查询失败）为基础设施故障 → 500（可重试区间，
+        # 与 delete/pause 的 500 口径一致，前端 isRetryableError 命中自动重试）
+        rejected = "拒绝派发" in str(exc)
+        logger.warning(
+            "[tasks http] resume_pipeline %s | pipeline_id=%s | err=%s",
+            "拒绝" if rejected else "失败",
+            pipeline_id,
+            exc,
+        )
+        raise APIError(
+            status_code=409 if rejected else 500,
+            error_code="PIPELINE_RESUME_FAILED",
+            message=(f"管道恢复被拒绝: {exc}" if rejected else f"管道恢复失败: {exc}"),
+        ) from exc
+    run_id = str((resp or {}).get("run_id") or "") if isinstance(resp, dict) else ""
+    logger.info(
+        "用户 %s 恢复管道（pipelines 域）: %s | run_id=%s",
+        _current_user(_user).get("username", "system"),
+        pipeline_id,
+        run_id,
+    )
+    return {"success": True, "pipeline_id": pipeline_id, "message": "管道已恢复"}
 
 
 async def submit_task(
@@ -2468,6 +2590,33 @@ async def _route_task_actions(
     return await handler()
 
 
+async def _route_pipelines_domain(
+    sub: str, method: str, q: dict[str, str], raw_body: str, caller: dict[str, Any]
+) -> dict[str, Any] | None:
+    """pipelines 域路由（/ext/task_service/pipelines 后的 sub），未命中返回 None。
+
+    /{pipeline_id} DELETE；/{pipeline_id}/pause|resume POST——会话管道等
+    无任务面行的管理动作（任务行继续走 tasks 域既有链路，两条链路同一
+    内核能力背书）。
+    """
+    del q, raw_body  # 本域无 query/body 参数
+    if not (sub.startswith("/") and len(sub) > 1):
+        return None
+    parts = sub[1:].split("/")
+    pid = parts[0]
+    if len(parts) == 1 and method == "DELETE":
+        return _ok(_json_response(await delete_pipeline_entry(pid, caller)))
+    if len(parts) == 2 and method == "POST":
+        actions: dict[str, Any] = {
+            "pause": lambda: pause_pipeline_entry(pid, caller),
+            "resume": lambda: resume_pipeline_entry(pid, caller),
+        }
+        handler = actions.get(parts[1])
+        if handler is not None:
+            return _ok(_json_response(await handler()))
+    return None
+
+
 async def _route_tasks_domain(
     sub: str, method: str, q: dict[str, str], raw_body: str, caller: dict[str, Any]
 ) -> dict[str, Any] | None:
@@ -2522,6 +2671,12 @@ async def handle_http(
         if path.startswith(f"{_PREFIX}/projects"):
             resp = await _route_projects_domain(
                 path[len(f"{_PREFIX}/projects"):], method, q, raw_body, caller
+            )
+            if resp is not None:
+                return resp
+        if path.startswith(f"{_PREFIX}/pipelines"):
+            resp = await _route_pipelines_domain(
+                path[len(f"{_PREFIX}/pipelines"):], method, q, raw_body, caller
             )
             if resp is not None:
                 return resp

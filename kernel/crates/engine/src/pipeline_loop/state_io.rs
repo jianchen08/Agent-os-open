@@ -95,6 +95,37 @@ impl PipelineExecutor {
         );
     }
 
+    /// 并入运行中管道的外部写入（[`crate::live_writes`]）：取空该管道信箱，
+    /// 经首触实录并入工作态——外部写入因此进当步轨迹（凡变更必可追溯），
+    /// 随后的步后投影写出的也是并入后的值。
+    ///
+    /// 并行 for-each 迭代执行器不并入：迭代写面经父归并回父 state，信箱由
+    /// 父执行器在该 step 边界统一消费。
+    pub(crate) fn apply_live_writes(&self, state: &mut serde_json::Value) {
+        if self.iteration_depth > 0 {
+            return;
+        }
+        let writes = {
+            let Some(pipeline_id) = state.get("pipeline_id").and_then(|v| v.as_str()) else {
+                return;
+            };
+            crate::live_writes::drain(&self.default_tenant.tenant_id, pipeline_id)
+        };
+        if writes.is_empty() {
+            return;
+        }
+        let applied =
+            crate::live_writes::apply(state, writes, |s, key| self.journal_top_key(s, key));
+        debug!(
+            pipeline_id = state
+                .get("pipeline_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            keys = applied,
+            "外部写入已并入运行中工作态"
+        );
+    }
+
     /// 持久化写失败重试：失败后再试 2 次（退避 [`PERSIST_RETRY_BACKOFF_MS`]，
     /// 真实 sleep），仍失败则把最后一次错误上抛——持久化失败不允许静默丢段
     /// （DB 写失败时内存前进 = 重启后缺失段永久丢失且无对账，任务域禁止降级）。

@@ -169,21 +169,24 @@ class TestSpawnGateRetry:
         spawned = _install_stubs(monkeypatch, backend, [first, second])
         mgr = _make_manager(tmp_path)
 
-        pid, log_file = await mgr.start_process(
+        ref, log_file = await mgr.start_process(
             command="sleep 30",
             working_dir="/workspace",
             container_id="cid",
             exec_backend=_exec_backend(),
         )
 
-        assert pid == 1002
+        assert ref.pid == 1002
         assert spawned == [first, second]
         # 宿主级杀树：只杀 attempt1 的宿主客户端，绝不经后端传输通道杀
         assert backend.host_killed == [1001]
         assert backend.kill_calls == []
         assert backend.probe_calls == 1
-        # attempt1 日志留痕：超时 + 宿主级杀树
-        first_log = tmp_path / "logs" / "bash_1001.log"
+        # attempt1 日志留痕：超时 + 宿主级杀树（独占新建的一份，文件名含命令身份，
+        # 不与同 host pid 的其他命令日志同名）
+        first_logs = list((mgr.log_dir / mgr._NO_OWNER_DIR).glob("bash_1001_*.log"))
+        assert len(first_logs) == 1, "失败尝试的留痕日志必须独占新建且仅一份"
+        first_log = first_logs[0]
         assert first_log.exists()
         first_text = first_log.read_text(encoding="utf-8")
         assert "timed out" in first_text
@@ -206,14 +209,14 @@ class TestSpawnGateRetry:
         spawned = _install_stubs(monkeypatch, backend, [proc])
         mgr = _make_manager(tmp_path)
 
-        pid, _ = await mgr.start_process(
+        ref, _ = await mgr.start_process(
             command="false",
             working_dir="/workspace",
             container_id="cid",
             exec_backend=_exec_backend(),
         )
 
-        assert pid == 3001
+        assert ref.pid == 3001
         assert spawned == [proc]
         assert backend.probe_calls == 0
         assert backend.host_killed == []

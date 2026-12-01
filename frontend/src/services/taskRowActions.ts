@@ -9,6 +9,7 @@
  */
 import { toast } from '@/components/ui/sonner'
 import { invalidateLongTermTasks } from '@/hooks/queries/useLongTermTasksQuery'
+import { pausePipeline, resumePipeline } from '@/services/api/pipelines'
 import { pauseTask, resumeTask } from '@/services/api/tasks'
 import { useLongTermTaskStore } from '@/stores/longTermTaskStore'
 
@@ -27,5 +28,28 @@ export async function runTaskRowAction(taskId: string, action: 'pause' | 'resume
     })
   } finally {
     setTaskActing(taskId, false)
+  }
+}
+
+/** 管道行操作编排（无任务面行走管道域端点）：会话管道等行的暂停/恢复——
+ * 行级 pending 复用 store 级 actingTaskIds（key=pipelineId），失败 toast
+ * 落在操作点；invalidate 刷新任务列表（面板 30s 轮询兜底管道三源）。
+ * acting 键 = pipelineId（session 行无 taskId）；读侧 useTaskActing 以
+ * taskId ?? pipelineId 同键回退（TreeParts），pending/禁用对 session 行生效。 */
+export async function runPipelineRowAction(
+  pipelineId: string,
+  action: 'pause' | 'resume',
+): Promise<void> {
+  const { setTaskActing } = useLongTermTaskStore.getState()
+  setTaskActing(pipelineId, true)
+  try {
+    await (action === 'pause' ? pausePipeline(pipelineId) : resumePipeline(pipelineId))
+    invalidateLongTermTasks()
+  } catch (e) {
+    toast.error(action === 'pause' ? '暂停管道失败' : '恢复管道失败', {
+      description: (e as { message?: string })?.message ?? '请稍后重试',
+    })
+  } finally {
+    setTaskActing(pipelineId, false)
   }
 }

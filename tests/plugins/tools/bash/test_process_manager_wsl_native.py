@@ -89,7 +89,7 @@ class TestWslNativeStart:
     def test_start_argv_shape_and_metadata(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         argvs = _patch_exec(monkeypatch)
         pm = ProcessManager()
-        pid, log_file = _run(
+        ref, log_file = _run(
             pm.start_process(
                 "cargo build",
                 working_dir="/workspace",
@@ -98,7 +98,8 @@ class TestWslNativeStart:
                 exec_backend=dict(_BACKEND_BASE),
             )
         )
-        assert pid == 9999
+        assert ref.pid == 9999
+        assert ref.run_id, "返回值必须携带命令身份（命令引用 = 宿主 pid + run_id）"
         assert argvs, "wsl 进程未被启动"
         argv = argvs[0]
         # 传输前缀 + --cd 映射 + sh -c 包装（echo $$; exec <cmd>）
@@ -109,7 +110,7 @@ class TestWslNativeStart:
         assert argv[-3:-1] == ["bash", "-c"]
         assert argv[-1] == "echo $$; exec cargo build"
         # metadata：容器 pid 协议与 docker 路径一致
-        info = pm.active_processes.get(9999)
+        info = pm.active_processes.get(ref)
         assert info is not None
         assert info.metadata["container_id"] == "cua-ws1"
         assert info.metadata["container_pid"] == 4321
@@ -261,7 +262,7 @@ class TestWslNativeKillBackend:
     def test_kill_uses_wsl_transport(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_exec(monkeypatch)
         pm = ProcessManager()
-        _run(
+        ref, _ = _run(
             pm.start_process(
                 "sleep 100",
                 working_dir="/workspace",
@@ -270,7 +271,8 @@ class TestWslNativeKillBackend:
                 exec_backend=dict(_BACKEND_BASE),
             )
         )
-        info = pm.active_processes[9999]
+        info = pm.active_processes[ref]
+        assert ref.pid == 9999, "命令引用携带宿主 pid"
         calls: list[list[str]] = []
 
         async def fake_run_cmd(args: list[str], timeout: float = 30) -> tuple[int, bytes, bytes]:
@@ -287,7 +289,7 @@ class TestWslNativeKillBackend:
     def test_memory_sampling_skipped(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_exec(monkeypatch)
         pm = ProcessManager()
-        _run(
+        ref, _ = _run(
             pm.start_process(
                 "sleep 100",
                 working_dir="/workspace",
@@ -296,7 +298,8 @@ class TestWslNativeKillBackend:
                 exec_backend=dict(_BACKEND_BASE),
             )
         )
-        info = pm.active_processes[9999]
+        info = pm.active_processes[ref]
+        assert ref.pid == 9999, "命令引用携带宿主 pid"
         assert _run(info.backend.sample_memory()) is None
         unit = AsyncMock()
         unit.pid = 4321

@@ -68,6 +68,10 @@ BASE_TEST_PATHS: list[str] = [
     # CI 车道不收集（退役 id 长期无人拦）。目录内测试接线进插桩车道，缺此
     # 条目则契约闸在 CI 失效。
     "plugins/shared/mode_coding/",
+    # uv_provision 目录内测试接线（2026-11-28 刀5，stop_check 同一先例）：
+    # 供给归一/启动屏障的批量触发器与派生层改动行必须在插桩车道有覆盖，
+    # 缺此条目则 diff-coverage 对 scope 内改动文件 fail-loud（度量面漂移）。
+    "plugins/shared/uv_provision/",
     "plugins/shared/mode_godot/",
     # state_marker_parse 装载/审计步测试（2026-10-11 评审修复刀登记：目录内
     # RP 测试此前不在基集，plugin.py/rp_state_audit idem 派生行覆盖率失真——
@@ -341,6 +345,20 @@ BASE_TEST_PATHS: list[str] = [
     # sidecar http.handle/分发面缺口测试；缺此条目则 server.py 不进插桩度量面 →
     # plugins-diff-coverage 度量面漂移必红。
     "plugins/shared/ui_bridge/",
+    # bash 工具目录接线（2026-11-26 命令日志身份返修验收 D2）：目录内测试此前
+    # 不在插桩基集——tool.py 改动行在 CI 覆盖率采集外（plugins-diff-coverage
+    # 95.45%<100% 假红源），四工具层串扰复现测试与验收 V-F 测试在 CI 不运行。
+    # 目录整体接线：目录内 conftest.py 裸名模块守卫（与
+    # tests/tools/builtin/bash/conftest.py 同款惯例）防与其它插件的平铺同名
+    # 模块串扰；@pytest.mark.timing 用例仍由车道 MARKER_FILTER 排除。本次只
+    # 登记 bash 目录（其余未登记插件目录属既有缺口，见返修交回遗留，不扩做）。
+    "plugins/shared/bash/",
+    # uv 供给插件目录接线（2026-11-28 刀3 补刀1 遗留，ADR
+    # 2026-11-28-plugin-uv-provision-decouple-kernel）：uv_provision_core/
+    # server.py 改动行不进插桩度量面则 plugins-diff-coverage 度量面漂移必红。
+    # 测试文件自带 sys.path 装载 + 只 import 唯一裸名 uv_provision_core（不
+    # import 平铺 server），收集序在本清单尾部、不夺先行目录的裸名解析首位。
+    "plugins/shared/uv_provision/",
 ]
 
 # 车道 marker 过滤：@pytest.mark.timing 用例唯一归 timing-gate（独立 stage，

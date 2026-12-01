@@ -45,6 +45,8 @@ from human.models import (
 
 from agentos_plugin_sdk.approval_contract import (
     OptionSemantics,
+    derive_blocking,
+
     is_valid_semantics,
 )
 
@@ -234,7 +236,8 @@ class HumanInteractionService(IHumanInteractionService):
         """从请求记录构造审批 ticket（state 落盘形态，设计 §四）。
 
         category 由发起方显式传（decision/permission/generic 缺省），不由
-        后端按标题猜测；blocking 由调用路径判定（阻塞等待=True）。
+        后端按标题猜测；blocking 按 category 派生（permission=True 须当场
+        处理，decision/generic=False 非阻塞队列——M2a 修复轮用户裁定）。
         """
         msg = record.get("message_data") or {}
         return {
@@ -357,7 +360,7 @@ class HumanInteractionService(IHumanInteractionService):
         )
         return request_id
 
-    async def create_choice_request(
+    async def create_interaction_request(
         self,
         session_id: str,
         thread_id: str,
@@ -375,59 +378,86 @@ class HumanInteractionService(IHumanInteractionService):
         agent_name: str | None = None,
         memory_key: str | None = None,
         category: str | None = None,
+        presentation: str = "choice",
+        initial_message: str | None = None,
+        suggestions: list[str] | None = None,
     ) -> str:
-        """创建选择模式请求，返回 request_id。
+        """创建交互请求（统一入口，全仓唯一创建站点），返回 request_id。
 
-        BUG-14 有界等待：timeout_seconds 收敛到 choice 等待上限（默认 86400s=24h，
-        BUG-40 放宽），审批卡不再永久等待；超时按拒绝裁决（见 wait_for_choice/_handle_timeout）。
-        BUG-14 拒绝记忆：同记忆作用域的请求在拒绝记忆窗口内重试时，
-        不再弹卡（不通知前端、不建等待事件），直接落已拒绝终态——wait_for_choice
-        对其立即抛 InteractionDeniedError（携带终局反馈）。
-        记忆作用域（ADR 2026-10-01 决策 6 精确化）：创建方传入 memory_key
-        （工具+指纹）时按 (session, memory_key)，否则回退 (session, title)。
-        options 契约（决策 2，只增不改）：选项可携带 semantics 封闭枚举声明，
-        应答归一点据此映射；无声明的历史卡回退 label 表。
+        统一交互入口（用户裁定 2026-12-01）：问题 + 可选 options——options
+        为空 = 自由文本回复卡，非空 = 选项回复卡；``presentation`` 只承载
+        呈现面（choice=审批卡 chrome / conversation=统一交互卡含「进入对话」
+        通道），与阻塞语义无关——答案形态不影响 blocking 判定。
 
-        审批非阻塞 M1：``category`` 由发起方显式传（decision=决策审批 /
-        permission=权限审批 / generic=其余交互缺省），不由后端按标题猜测；
-        ``blocking`` 由调用路径判定（调用方将 wait_for_choice=阻塞等待）。
+        blocking 派生收归单点（SDK approval_contract.derive_blocking）：本签名
+        无 blocking 参数，permission=True 须当场处理，decision/generic（含缺省）
+        =False 非阻塞队列（M2a 修复轮用户裁定）；任何调用方不得自行判断阻塞性。
+
+        BUG-14 有界等待：timeout_seconds 收敛到 choice 等待上限（默认
+        86400s=24h，BUG-40 放宽），审批卡不再永久等待；超时按拒绝裁决
+        （见 wait_for_choice/_handle_timeout）。BUG-14 拒绝记忆（仅 choice
+        呈现面——审批族发起方语义）：同记忆作用域的请求在拒绝记忆窗口内
+        重试时不再弹卡，直接落已拒绝终态——wait_for_choice 对其立即抛
+        InteractionDeniedError。记忆作用域（ADR 2026-10-01 决策 6 精确化）：
+        memory_key（工具+指纹）优先，回退 (session, title)。options 契约
+        （决策 2，只增不改）：选项可携带 semantics 封闭枚举声明，应答归一点
+        据此映射；无声明的历史卡回退 label 表。
+
         创建后 ticket 经 state-writer 落 pipeline_state（best-effort，
-        pipeline_id 在场才写）。
+        pipeline_id 在场才写）。blocking=False 不建等待事件、工具立即返回
+        ——ticket 照常落、WS 通知照常发、超时照常安排（expired 终态，G5
+        绝不超时放行）。
         """
         request_id = str(uuid4())
+        mode = (
+            InteractionMode.CHOICE
+            if presentation == InteractionMode.CHOICE.value
+            else InteractionMode.CONVERSATION
+        )
+        # 单点派生：blocking 一律来自 SDK derive_blocking——本方法签名无
+        # blocking 参数，调用方无从注入自判结论（类型面排除漂移站点）。
+        blocking = derive_blocking(category)
         timeout: float = timeout_seconds or int(self._default_timeout)
         if self._choice_max_wait_seconds > 0:
             timeout = min(timeout, self._choice_max_wait_seconds)
 
         reject_scope = memory_key or title
 
+        extra: dict[str, Any] = {
+            "options": options,
+            "timeout_seconds": timeout,
+            "priority": priority.value,
+            "timeout_reminded": False,
+            "file_paths": file_paths,
+            "category": category or "generic",
+            # M2a 修复轮（用户裁定）：blocking 按 category 派生（单点）——
+            # 决策审批=非阻塞队列（用户可走开稍后批）、权限审批=须当场处理；
+            # 「须当场处理」只在权限行出现（修数据源，不换前端判据）
+            "blocking": blocking,
+            **({"memory_key": memory_key} if memory_key else {}),
+            **({"agent_level": agent_level} if agent_level else {}),
+            **({"pipeline_id": pipeline_id} if pipeline_id else {}),
+            **({"agent_name": agent_name} if agent_name else {}),
+        }
+        if mode is InteractionMode.CONVERSATION:
+            extra["initial_message"] = initial_message
+            extra["suggestions"] = suggestions
+
         record = self._make_request_record(
             request_id=request_id,
             session_id=session_id,
-            mode=InteractionMode.CHOICE,
+            mode=mode,
             title=title,
             description=description,
             thread_id=thread_id,
             tab_id=tab_id,
             user_id=user_id,
             agent_id=agent_id,
-            extra={
-                "options": options,
-                "timeout_seconds": timeout,
-                "priority": priority.value,
-                "timeout_reminded": False,
-                "file_paths": file_paths,
-                "category": category or "generic",
-                "blocking": True,
-                **({"memory_key": memory_key} if memory_key else {}),
-                **({"agent_level": agent_level} if agent_level else {}),
-                **({"pipeline_id": pipeline_id} if pipeline_id else {}),
-                **({"agent_name": agent_name} if agent_name else {}),
-            },
+            extra=extra,
         )
 
-        # 拒绝记忆命中：直接按拒绝裁决（滑窗刷新），不弹卡不等待
-        if self._reject_memory_hit(session_id, reject_scope):
+        # 拒绝记忆命中（choice 呈现面）：直接按拒绝裁决（滑窗刷新），不弹卡不等待
+        if mode is InteractionMode.CHOICE and self._reject_memory_hit(session_id, reject_scope):
             record["status"] = InteractionStatus.COMPLETED.value
             self._requests[request_id] = record
             self._responses[request_id] = self._make_response_record(
@@ -455,110 +485,34 @@ class HumanInteractionService(IHumanInteractionService):
         if pipeline_id:
             await self._persist_ticket(pipeline_id, self._make_ticket(record))
 
-        async with self._lock:
-            self._pending_events[request_id] = asyncio.Event()
-
-        if self._notifier:
-            await self._notifier.notify_request(record)
-
-        self._setup_timeout(request_id, timeout, thread_id)
-
-        logger.info(
-            "[HumanInteraction] 创建选择请求 | request_id=%s | title=%s",
-            request_id,
-            title,
-        )
-        return request_id
-
-    async def create_conversation_request(
-        self,
-        session_id: str,
-        thread_id: str,
-        tab_id: str,
-        title: str,
-        description: str = "",
-        initial_message: str | None = None,
-        suggestions: list[str] | None = None,
-        options: list[dict[str, Any]] | None = None,
-        timeout_seconds: int | None = None,
-        priority: Priority = Priority.NORMAL,
-        user_id: str | None = None,
-        agent_id: str | None = None,
-        file_paths: list[str] | None = None,
-        agent_level: str | None = None,
-        pipeline_id: str | None = None,
-        agent_name: str | None = None,
-        category: str | None = None,
-        blocking: bool = True,
-    ) -> str:
-        """创建统一交互请求（options 点选 / 文本 / 进入对话），返回 request_id。
-
-        2026-10-19 用户裁定：选择=对话，对话模式即统一交互态（超集），
-        选项/等待上限/优先级与 choice 记录同契约，卡片倒计时同数据面。
-
-        审批非阻塞 M1（设计 §三/§5.10，与 create_choice_request 同契约）：
-        ``category`` 由发起方显式传；``blocking=False``（mode=async）= 不建
-        等待事件、工具立即返回——ticket 照常落 pipeline_state（best-effort）、
-        WS 通知照常发、超时照常安排（expired 终态，G5 绝不超时放行）。
-        """
-        request_id = str(uuid4())
-        timeout: float = timeout_seconds or int(self._default_timeout)
-        if self._choice_max_wait_seconds > 0:
-            timeout = min(timeout, self._choice_max_wait_seconds)
-
-        record = self._make_request_record(
-            request_id=request_id,
-            session_id=session_id,
-            mode=InteractionMode.CONVERSATION,
-            title=title,
-            description=description,
-            thread_id=thread_id,
-            tab_id=tab_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            extra={
-                "initial_message": initial_message,
-                "suggestions": suggestions,
-                "options": options,
-                "timeout_seconds": timeout,
-                "priority": priority.value,
-                "timeout_reminded": False,
-                "file_paths": file_paths,
-                "category": category or "generic",
-                "blocking": blocking,
-                **({"agent_level": agent_level} if agent_level else {}),
-                **({"pipeline_id": pipeline_id} if pipeline_id else {}),
-                **({"agent_name": agent_name} if agent_name else {}),
-            },
-        )
-        self._requests[request_id] = record
-
-        # 审批非阻塞 M1：ticket 落 pipeline_state（best-effort，pipeline_id 在场
-        # 才写；写失败主链不受影响）。
-        if pipeline_id:
-            await self._persist_ticket(pipeline_id, self._make_ticket(record))
-
-        if blocking:
+        # 等待事件：choice 呈现面恒建（approval/security_check/triggers 自管
+        # wait_for_choice；创建→等待窗口期的用户响应经终态直读收敛，事件缺席
+        # 由 wait 惰性补建兜底）；conversation 呈现面按 blocking（非阻塞提交
+        # 不建事件、不占等待位——M1）。
+        if mode is InteractionMode.CHOICE or blocking:
             async with self._lock:
                 self._pending_events[request_id] = asyncio.Event()
 
         if self._notifier:
             await self._notifier.notify_request(record)
-            await self._notifier.notify_conversation_start(
-                thread_id=thread_id,
-                tab_id=tab_id,
-                title=title,
-                request_id=request_id,
-                initial_message=initial_message,
-                suggestions=suggestions,
-            )
+            if mode is InteractionMode.CONVERSATION:
+                await self._notifier.notify_conversation_start(
+                    thread_id=thread_id,
+                    tab_id=tab_id,
+                    title=title,
+                    request_id=request_id,
+                    initial_message=initial_message,
+                    suggestions=suggestions,
+                )
 
         self._setup_timeout(request_id, timeout, thread_id)
 
         logger.info(
-            "[HumanInteraction] 创建交互请求 | request_id=%s | thread_id=%s",
+            "[HumanInteraction] 创建交互请求 | request_id=%s | title=%s | mode=%s | blocking=%s",
             request_id,
-            thread_id,
+            title,
+            mode.value,
+            blocking,
         )
         return request_id
 

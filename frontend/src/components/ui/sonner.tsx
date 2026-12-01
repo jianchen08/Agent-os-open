@@ -46,6 +46,7 @@ export function Toaster() {
  * options.id：sonner 幂等键（同 id 重入更新不新增）——事件类 toast 以后端
  * record_id 作 id，重连重放不刷屏。
  */
+// eslint-disable-next-line react-refresh/only-export-components -- HACK: sonner 封装同文件导出 Toaster 与 toast，全仓广泛引用
 export const toast = {
   success: (message: string, options?: { description?: string; id?: string }) => {
     return sonnerToast.success(message, options)
@@ -59,7 +60,7 @@ export const toast = {
   warning: (message: string, options?: { description?: string; id?: string }) => {
     return sonnerToast.warning(message, options)
   },
-  loading: (message: string, options?: { description?: string }) => {
+  loading: (message: string, options?: { description?: string; id?: string }) => {
     return sonnerToast.loading(message, options)
   },
   dismiss: (id?: string) => {

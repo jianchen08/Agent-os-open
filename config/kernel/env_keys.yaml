@@ -109,8 +109,6 @@ production:
     description: 二级插件根目录（tier2 扫描起点，找含 plugin.json 的目录）。
   AGENTOS_PLUGIN_VENVS_DIR:
     description: 插件 venv 目录覆盖（spawn 期按 manifest id 端到端解析）。
-  AGENTOS_PLUGIN_VENV_AUTOPROVISION:
-    description: =1 允许 venv 自动供给（electron buildKernelEnv 注入）。
   AGENTOS_PURGE_DELAY_MS:
     description: mimalloc 清扫延迟（毫秒）传递面，显式 0 = 立即。
   AGENTOS_PY_SPY_BIN:
@@ -143,8 +141,6 @@ production:
     description: 用户插件目录覆盖。
   AGENTOS_USER_ROOT:
     description: 用户空间根目录覆盖（dev=user_root，装机=%APPDATA%\agentos）。
-  AGENTOS_UV_WHEELHOUSE:
-    description: 离线依赖库路径；设置时 venv sync 追加该来源。
   AGENTOS_WORKER_THREADS:
     description: tokio worker 线程数钉值（线程治理，显式钉值优先）。
 test_only:

@@ -56,17 +56,26 @@ const CopyBtn: FC<{ text: string }> = ({ text }) => {
 /**
  * 文件块：文件名 + 路径，点击打开文件（统一走全局文件打开回调）
  */
-const FileBlockView: FC<{ path: string }> = ({ path }) => {
+const FileBlockView: FC<{ path: string; containerTaskId?: string }> = ({
+  path,
+  containerTaskId,
+}) => {
   const fileName = path.split(/[/\\]/).pop() || path
   return (
     <button
-      onClick={() => getGlobalOpenFileCallback()(path)}
+      onClick={() =>
+        containerTaskId
+          ? getGlobalOpenFileCallback()(path, containerTaskId)
+          : getGlobalOpenFileCallback()(path)
+      }
       className="group flex max-w-full items-center gap-1.5 rounded px-1 py-0.5 text-left transition-colors hover:bg-[var(--hover-overlay)]"
       title={`点击打开文件: ${path}`}
     >
       <FileText className="text-muted-foreground h-icon-sm w-icon-sm flex-shrink-0" />
-      <span className="text-primary min-w-0 truncate font-medium group-hover:underline">{fileName}</span>
-      <span className="text-muted-foreground/70 min-w-0 max-w-[320px] truncate font-mono text-[11px]">
+      <span className="text-primary min-w-0 truncate font-medium group-hover:underline">
+        {fileName}
+      </span>
+      <span className="text-muted-foreground/70 max-w-[320px] min-w-0 truncate font-mono text-[11px]">
         {path}
       </span>
       <ExternalLink className="text-muted-foreground/50 h-icon-xs w-icon-xs flex-shrink-0" />
@@ -91,7 +100,7 @@ export const ImageLightbox: FC<{ src: string; alt?: string; onClose: () => void 
   onClose,
 }) => (
   <div
-    className="bg-[var(--overlay-strong)] fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center p-6"
+    className="fixed inset-0 z-50 flex cursor-zoom-out items-center justify-center bg-[var(--overlay-strong)] p-6"
     onClick={onClose}
     role="dialog"
     aria-modal="true"
@@ -124,7 +133,10 @@ function isDirectImageSrc(src: string): boolean {
   return /^(https?:|data:|blob:)/i.test(src) || src.startsWith('/')
 }
 
-const ImageBlockView: FC<{ src: string }> = ({ src }) => {
+const ImageBlockView: FC<{ src: string; containerTaskId?: string }> = ({
+  src,
+  containerTaskId,
+}) => {
   const [open, setOpen] = useState(false)
   const [decodeFailed, setDecodeFailed] = useState(false)
   // 取流失败与解码失败同走文件行降级（既有失败契约）
@@ -135,7 +147,7 @@ const ImageBlockView: FC<{ src: string }> = ({ src }) => {
   // 直接塞 <img> 必然破图，旧行为退化成纯文本文件行（点开也没接到统一打开入口）。
   // 这类来源的唯一正确落点是「统一文件打开入口」——按扩展名路由到图片查看器页签。
   if (!isDirectImageSrc(src) || failed) {
-    return <FileBlockView path={src} />
+    return <FileBlockView path={src} containerTaskId={containerTaskId} />
   }
 
   // 鉴权取流完成前不渲染（透传类 src 无此等待）
@@ -214,7 +226,10 @@ const TableBlockView: FC<{ columns: string[]; rows: string[][] }> = ({ columns, 
         {rows.map((row, ri) => (
           <tr key={`r-${ri}`} className="odd:bg-transparent even:bg-[var(--hover-overlay)]">
             {columns.map((_c, ci) => (
-              <td key={`c-${ci}`} className="text-foreground/90 max-w-[320px] truncate border-b border-border px-2 py-1 font-mono whitespace-nowrap">
+              <td
+                key={`c-${ci}`}
+                className="text-foreground/90 border-border max-w-[320px] truncate border-b px-2 py-1 font-mono whitespace-nowrap"
+              >
                 {row[ci] ?? ''}
               </td>
             ))}
@@ -239,9 +254,7 @@ const FormBlockView: FC<{
       {items.length > 0 && <KvBlockView items={items} />}
       {jsonItems.map((item, index) => {
         const text =
-          typeof item.content === 'string'
-            ? item.content
-            : JSON.stringify(item.content, null, 2)
+          typeof item.content === 'string' ? item.content : JSON.stringify(item.content, null, 2)
         const isExpanded = expandedKeys.has(item.label)
         return (
           <div key={`${item.label}-${index}`} className="bg-muted/30 rounded">
@@ -265,7 +278,9 @@ const FormBlockView: FC<{
               <span className="text-muted-foreground/60 ml-auto shrink-0">{text.length} 字符</span>
             </button>
             {isExpanded && (
-              <pre className={`${TOOL_CONTENT_SCROLL_CLASS} max-h-48 overflow-y-auto p-2 pt-0 font-mono text-xs whitespace-pre-wrap`}>
+              <pre
+                className={`${TOOL_CONTENT_SCROLL_CLASS} max-h-48 overflow-y-auto p-2 pt-0 font-mono text-xs whitespace-pre-wrap`}
+              >
                 {text}
               </pre>
             )}
@@ -290,11 +305,7 @@ const FormBlockInputView: FC<{
   submitLabel?: string
   readOnly?: boolean
 }> = ({ fields, endpoint, values, submitLabel, readOnly }) => (
-  <div
-    className="py-1"
-    onClick={(e) => e.stopPropagation()}
-    onSubmit={(e) => e.stopPropagation()}
-  >
+  <div className="py-1" onClick={(e) => e.stopPropagation()} onSubmit={(e) => e.stopPropagation()}>
     <FormWidget
       fields={fields}
       endpoint={readOnly ? undefined : endpoint}
@@ -344,18 +355,23 @@ const ReadBlockView: FC<{ read: NonNullable<ActivityDetailBlock['read']> }> = ({
   const windowed = lines.length < totalLines
   return (
     <div className="bg-muted/30 overflow-hidden rounded" data-testid="read-block">
-      <div className="text-muted-foreground flex items-center gap-2 border-b border-border px-2 py-1 text-xs">
-        {windowed && <span data-testid="read-window-count">{`显示 ${lines.length} / ${totalLines} 行`}</span>}
+      <div className="text-muted-foreground border-border flex items-center gap-2 border-b px-2 py-1 text-xs">
+        {windowed && (
+          <span data-testid="read-window-count">{`显示 ${lines.length} / ${totalLines} 行`}</span>
+        )}
         {lang && <span className="ml-auto">{lang}</span>}
         <CopyBtn text={raw} />
       </div>
       <div className={`${TOOL_CONTENT_SCROLL_CLASS} font-mono text-xs`}>
         {lines.map((line) => (
           <div key={line.number} className="flex">
-            <span className="text-muted-foreground/50 w-10 shrink-0 select-none border-r border-border px-1 text-right" aria-hidden>
+            <span
+              className="text-muted-foreground/50 border-border w-10 shrink-0 border-r px-1 text-right select-none"
+              aria-hidden
+            >
               {line.number}
             </span>
-            <span className="flex-1 px-1.5 whitespace-pre-wrap break-words">{line.text}</span>
+            <span className="flex-1 px-1.5 break-words whitespace-pre-wrap">{line.text}</span>
           </div>
         ))}
       </div>
@@ -369,28 +385,45 @@ const ReadBlockView: FC<{ read: NonNullable<ActivityDetailBlock['read']> }> = ({
  * 输出为纯文本——ANSI 转义序列由文本层兜底渲染（不解析配色），
  * 退出码非零时以状态色标注（失败可见）。
  */
-const TerminalBlockView: FC<{ terminal: NonNullable<ActivityDetailBlock['terminal']> }> = ({ terminal }) => {
+const TerminalBlockView: FC<{ terminal: NonNullable<ActivityDetailBlock['terminal']> }> = ({
+  terminal,
+}) => {
   const { command, cwd, output, exitCode, running } = terminal
   return (
     <div className="bg-muted/30 overflow-hidden rounded" data-testid="terminal-block">
-      <div className="flex items-center gap-2 border-b border-border px-2 py-1 font-mono text-xs">
-        <span className="min-w-0 flex-1 truncate" title={command}>
+      <div className="border-border flex items-start gap-2 border-b px-2 py-1 font-mono text-xs">
+        {/* 命令完整可见（缺陷A）：换行展示不单行截断——长命令只留 hover title
+            时用户看不到在干什么；break-all 保超长无空格串也能折行 */}
+        <span className="min-w-0 flex-1 break-all whitespace-pre-wrap" title={command}>
           <span className="text-muted-foreground/60 select-none">$ </span>
           {command}
         </span>
-        {cwd && <span className="text-muted-foreground/70 shrink-0 truncate max-w-[160px]">{cwd}</span>}
+        {cwd && (
+          <span className="text-muted-foreground/70 max-w-[160px] shrink-0 truncate">{cwd}</span>
+        )}
         {running ? (
           <Loader2 className="text-status-running h-icon-sm w-icon-sm shrink-0 animate-spin" />
         ) : exitCode !== undefined ? (
-          <span className={exitCode === 0 ? 'text-status-success shrink-0' : 'text-status-error shrink-0'}>
+          <span
+            className={
+              exitCode === 0 ? 'text-status-success shrink-0' : 'text-status-error shrink-0'
+            }
+          >
             {`exit ${exitCode}`}
           </span>
         ) : null}
       </div>
-      {output !== '' && (
+      {output !== '' ? (
         <div className="group relative">
           <pre className={`${TOOL_CONTENT_SCROLL_CLASS} p-2 pr-7 font-mono text-xs`}>{output}</pre>
           <CopyBtn text={output} />
+        </div>
+      ) : (
+        <div
+          className="text-muted-foreground/70 border-border/60 border-t px-2 py-1.5 font-mono text-[11px]"
+          data-testid="terminal-empty-state"
+        >
+          {running ? '执行中，暂无输出…' : '无输出（命令已结束，stdout/stderr 为空）'}
         </div>
       )}
     </div>
@@ -403,20 +436,26 @@ const TerminalBlockView: FC<{ terminal: NonNullable<ActivityDetailBlock['termina
  * 分组折叠默认展开首个文件组——命中集中在少数文件时免去逐组点击；
  * truncated 时展示「显示 X / 共 N」避免把截断结果当完整（对齐后端 total 字段）。
  */
-const SearchBlockView: FC<{ search: NonNullable<ActivityDetailBlock['search']> }> = ({ search }) => {
+const SearchBlockView: FC<{ search: NonNullable<ActivityDetailBlock['search']> }> = ({
+  search,
+}) => {
   const [collapsed, setCollapsed] = useState<Set<number>>(new Set())
 
   if (search.kind === 'paths') {
     const { paths, truncated, total } = search
     return (
       <div className="bg-muted/30 overflow-hidden rounded" data-testid="search-block">
-        <div className="text-muted-foreground flex items-center border-b border-border px-2 py-1 text-xs">
-          <span data-testid="search-count">{truncated ? `显示 ${paths.length} / 共 ${total} 个路径` : `${paths.length} 个路径`}</span>
+        <div className="text-muted-foreground border-border flex items-center border-b px-2 py-1 text-xs">
+          <span data-testid="search-count">
+            {truncated ? `显示 ${paths.length} / 共 ${total} 个路径` : `${paths.length} 个路径`}
+          </span>
           <CopyBtn text={paths.join('\n')} />
         </div>
         <div className={`${TOOL_CONTENT_SCROLL_CLASS} font-mono text-xs`}>
           {paths.map((p) => (
-            <div key={p} className="px-2 py-0.5 break-all">{p}</div>
+            <div key={p} className="px-2 py-0.5 break-all">
+              {p}
+            </div>
           ))}
         </div>
       </div>
@@ -425,11 +464,15 @@ const SearchBlockView: FC<{ search: NonNullable<ActivityDetailBlock['search']> }
 
   const { files, truncated, total } = search
   const shown = files.reduce((sum, f) => sum + f.matches.length, 0)
-  const copyText = files.map((f) => [f.path, ...f.matches.map((m) => `${m.lineNumber}: ${m.line}`)].join('\n')).join('\n\n')
+  const copyText = files
+    .map((f) => [f.path, ...f.matches.map((m) => `${m.lineNumber}: ${m.line}`)].join('\n'))
+    .join('\n\n')
   return (
     <div className="bg-muted/30 overflow-hidden rounded" data-testid="search-block">
-      <div className="text-muted-foreground flex items-center border-b border-border px-2 py-1 text-xs">
-        <span data-testid="search-count">{truncated ? `显示 ${shown} / 共 ${total} 条` : `${shown} 条匹配`}</span>
+      <div className="text-muted-foreground border-border flex items-center border-b px-2 py-1 text-xs">
+        <span data-testid="search-count">
+          {truncated ? `显示 ${shown} / 共 ${total} 条` : `${shown} 条匹配`}
+        </span>
         <CopyBtn text={copyText} />
       </div>
       <div className={`${TOOL_CONTENT_SCROLL_CLASS} text-xs`}>
@@ -447,19 +490,26 @@ const SearchBlockView: FC<{ search: NonNullable<ActivityDetailBlock['search']> }
                     return next
                   })
                 }
-                className="hover:bg-[var(--hover-overlay)] flex w-full items-center gap-1 px-1.5 py-0.5 text-left font-medium"
+                className="flex w-full items-center gap-1 px-1.5 py-0.5 text-left font-medium hover:bg-[var(--hover-overlay)]"
               >
-                {isCollapsed ? <ChevronRight className="h-icon-sm w-icon-sm" /> : <ChevronDown className="h-icon-sm w-icon-sm" />}
+                {isCollapsed ? (
+                  <ChevronRight className="h-icon-sm w-icon-sm" />
+                ) : (
+                  <ChevronDown className="h-icon-sm w-icon-sm" />
+                )}
                 <span className="text-primary min-w-0 truncate font-mono">{f.path}</span>
                 <span className="text-muted-foreground/70 shrink-0">{`${f.matches.length} 处`}</span>
               </button>
               {!isCollapsed &&
                 f.matches.map((m) => (
                   <div key={m.lineNumber} className="flex px-1.5 py-0.5 font-mono">
-                    <span className="text-muted-foreground/50 w-10 shrink-0 select-none text-right" aria-hidden>
+                    <span
+                      className="text-muted-foreground/50 w-10 shrink-0 text-right select-none"
+                      aria-hidden
+                    >
                       {m.lineNumber}
                     </span>
-                    <span className="flex-1 px-1.5 whitespace-pre-wrap break-words">{m.line}</span>
+                    <span className="flex-1 px-1.5 break-words whitespace-pre-wrap">{m.line}</span>
                   </div>
                 ))}
             </div>
@@ -481,14 +531,27 @@ const WebBlockView: FC<{ web: NonNullable<ActivityDetailBlock['web']> }> = ({ we
     const { url, statusCode, truncated } = web
     const ok = statusCode >= 200 && statusCode < 400
     return (
-      <div className="bg-muted/30 flex items-center gap-2 rounded p-2 text-xs" data-testid="web-block">
-        <span className={ok ? 'text-status-success shrink-0' : 'text-status-error shrink-0'}>{statusCode}</span>
+      <div
+        className="bg-muted/30 flex items-center gap-2 rounded p-2 text-xs"
+        data-testid="web-block"
+      >
+        <span className={ok ? 'text-status-success shrink-0' : 'text-status-error shrink-0'}>
+          {statusCode}
+        </span>
         {SAFE_HREF_RE.test(url) ? (
-          <a href={url} target="_blank" rel="noreferrer" className="text-primary min-w-0 flex-1 truncate hover:underline" title={url}>
+          <a
+            href={url}
+            target="_blank"
+            rel="noreferrer"
+            className="text-primary min-w-0 flex-1 truncate hover:underline"
+            title={url}
+          >
             {url}
           </a>
         ) : (
-          <span className="min-w-0 flex-1 truncate" title={url}>{url}</span>
+          <span className="min-w-0 flex-1 truncate" title={url}>
+            {url}
+          </span>
         )}
         {truncated && <span className="text-muted-foreground/70 shrink-0">已截断</span>}
       </div>
@@ -504,11 +567,19 @@ const WebBlockView: FC<{ web: NonNullable<ActivityDetailBlock['web']> }> = ({ we
         {sources.map((s, i) => (
           <div key={`${s.url}-${i}`} className="flex min-w-0 flex-col">
             {SAFE_HREF_RE.test(s.url) ? (
-              <a href={s.url} target="_blank" rel="noreferrer" className="text-primary truncate hover:underline" title={s.url}>
+              <a
+                href={s.url}
+                target="_blank"
+                rel="noreferrer"
+                className="text-primary truncate hover:underline"
+                title={s.url}
+              >
                 {s.title ?? s.url}
               </a>
             ) : (
-              <span className="truncate" title={s.url}>{s.title ?? s.url}</span>
+              <span className="truncate" title={s.url}>
+                {s.title ?? s.url}
+              </span>
             )}
             {s.snippet && <span className="text-muted-foreground line-clamp-2">{s.snippet}</span>}
           </div>
@@ -532,7 +603,7 @@ const DiffDetailView: FC<{ oldContent: string; newContent: string }> = ({
     <div className="bg-muted/30 overflow-x-auto rounded" data-testid="diff-detail-view">
       {newContent !== '' && (
         <div
-          className="flex items-center gap-1 border-b border-border px-2 py-1"
+          className="border-border flex items-center gap-1 border-b px-2 py-1"
           role="tablist"
           aria-label="差异视图切换"
         >
@@ -546,7 +617,7 @@ const DiffDetailView: FC<{ oldContent: string; newContent: string }> = ({
               className={cn(
                 'rounded px-2 py-0.5 text-xs transition-colors',
                 mode === m
-                  ? 'bg-[var(--hover-overlay)] font-medium text-foreground'
+                  ? 'text-foreground bg-[var(--hover-overlay)] font-medium'
                   : 'text-muted-foreground hover:text-foreground',
               )}
             >
@@ -561,7 +632,7 @@ const DiffDetailView: FC<{ oldContent: string; newContent: string }> = ({
         <div className="font-mono text-xs" data-testid="diff-full-content">
           {fullLines.map((line, i) => (
             <div key={i} className="flex" data-testid={`full-line-${i}`}>
-              <span className="text-muted-foreground/50 w-8 shrink-0 select-none border-r border-border px-1 text-right">
+              <span className="text-muted-foreground/50 border-border w-8 shrink-0 border-r px-1 text-right select-none">
                 {i + 1}
               </span>
               <span className="flex-1 px-1 break-all whitespace-pre-wrap">{line}</span>
@@ -650,7 +721,9 @@ export const DetailBlock: FC<{ block: ActivityDetailBlock }> = ({ block }) => {
       const text = JSON.stringify(content, null, 2)
       return (
         <div className="group relative">
-          <pre className={`bg-muted/30 ${TOOL_CONTENT_SCROLL_CLASS} rounded p-2 pr-7 font-mono text-xs`}>
+          <pre
+            className={`bg-muted/30 ${TOOL_CONTENT_SCROLL_CLASS} rounded p-2 pr-7 font-mono text-xs`}
+          >
             {text}
           </pre>
           <CopyBtn text={text} />
@@ -665,7 +738,9 @@ export const DetailBlock: FC<{ block: ActivityDetailBlock }> = ({ block }) => {
           const text = JSON.stringify(parsed, null, 2)
           return (
             <div className="group relative">
-              <pre className={`bg-muted/30 ${TOOL_CONTENT_SCROLL_CLASS} rounded p-2 pr-7 font-mono text-xs`}>
+              <pre
+                className={`bg-muted/30 ${TOOL_CONTENT_SCROLL_CLASS} rounded p-2 pr-7 font-mono text-xs`}
+              >
                 {text}
               </pre>
               <CopyBtn text={text} />
@@ -674,7 +749,9 @@ export const DetailBlock: FC<{ block: ActivityDetailBlock }> = ({ block }) => {
         } catch {
           return (
             <div className="group relative">
-              <pre className={`bg-muted/30 ${TOOL_CONTENT_SCROLL_CLASS} rounded p-2 pr-7 font-mono text-xs`}>
+              <pre
+                className={`bg-muted/30 ${TOOL_CONTENT_SCROLL_CLASS} rounded p-2 pr-7 font-mono text-xs`}
+              >
                 {content}
               </pre>
               <CopyBtn text={content} />
@@ -698,16 +775,13 @@ export const DetailBlock: FC<{ block: ActivityDetailBlock }> = ({ block }) => {
         )
 
       case 'diff':
-        return (
-          <DiffDetailView
-            oldContent={block.diffOld ?? ''}
-            newContent={block.diffNew ?? ''}
-          />
-        )
+        return <DiffDetailView oldContent={block.diffOld ?? ''} newContent={block.diffNew ?? ''} />
 
       case 'markdown':
         return (
-          <div className={`bg-muted/30 max-w-none rounded p-2 text-xs ${TOOL_CONTENT_SCROLL_CLASS}`}>
+          <div
+            className={`bg-muted/30 max-w-none rounded p-2 text-xs ${TOOL_CONTENT_SCROLL_CLASS}`}
+          >
             <MarkdownRenderer content={content} />
           </div>
         )
@@ -717,20 +791,21 @@ export const DetailBlock: FC<{ block: ActivityDetailBlock }> = ({ block }) => {
 
       case 'table':
         return (
-          <TableBlockView
-            columns={block.table?.columns ?? []}
-            rows={block.table?.rows ?? []}
-          />
+          <TableBlockView columns={block.table?.columns ?? []} rows={block.table?.rows ?? []} />
         )
 
       case 'form':
         return <FormBlockView items={block.kvItems ?? []} jsonItems={block.jsonItems ?? []} />
 
       case 'file':
-        return <FileBlockView path={block.path || content} />
+        return (
+          <FileBlockView path={block.path || content} containerTaskId={block.containerTaskId} />
+        )
 
       case 'image':
-        return <ImageBlockView src={block.path || content} />
+        return (
+          <ImageBlockView src={block.path || content} containerTaskId={block.containerTaskId} />
+        )
 
       case 'link':
         return <LinkBlockView url={block.url || content} />
@@ -783,4 +858,3 @@ export const DetailBlock: FC<{ block: ActivityDetailBlock }> = ({ block }) => {
     </div>
   )
 }
-

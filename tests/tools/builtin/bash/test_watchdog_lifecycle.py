@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from agentos_plugin_sdk.process_runtime import ProcessInfo, WorkUnit
+from agentos_plugin_sdk.process_runtime import ProcessInfo, ProcessRef, WorkUnit
 from agentos_plugin_sdk.process_runtime import (
     ContainerProcessBackend,
     LocalProcessBackend,
@@ -130,8 +130,16 @@ def _register(
         metadata=metadata or {},
         output_task=output_task,
     )
-    mgr.active_processes[pid] = info
+    mgr.active_processes[_ref(pid)] = info
     return info
+
+
+_RUN = "run-test"
+
+
+def _ref(pid: int) -> ProcessRef:
+    """进程表键统一取命令引用（ADR 2026-11-25：裸 pid 不是键）。"""
+    return ProcessRef(pid, _RUN)
 
 
 # ─────────────────────────── 看门狗判据链 ───────────────────────────
@@ -167,7 +175,7 @@ async def test_watchdog_check_once_kills_orphan_beyond_timeout(tmp_path) -> None
     await mgr._watchdog_check_once()
 
     assert (7, True) in backend.killed
-    assert mgr.active_processes[7].status == "terminated"
+    assert mgr.active_processes[_ref(7)].status == "terminated"
 
 
 async def test_unit_memory_cleanup_kills_over_limit_by_idle_order(tmp_path) -> None:
@@ -182,8 +190,8 @@ async def test_unit_memory_cleanup_kills_over_limit_by_idle_order(tmp_path) -> N
     _register(mgr, 13, backend=backend, last_access=now - 100)
 
     await mgr._cleanup_by_unit_memory(
-        [(11, mgr.active_processes[11]), (12, mgr.active_processes[12]),
-         (13, mgr.active_processes[13])],
+        [(11, mgr.active_processes[_ref(11)]), (12, mgr.active_processes[_ref(12)]),
+         (13, mgr.active_processes[_ref(13)])],
         now,
     )
 
@@ -281,7 +289,7 @@ async def test_watchdog_check_once_rechecks_memory_sample_failure(tmp_path) -> N
     await mgr._watchdog_check_once()
 
     assert backend.killed == []
-    assert mgr.active_processes[41].status == "running"
+    assert mgr.active_processes[_ref(41)].status == "running"
 
 
 async def test_watchdog_kill_with_backend_reaps_and_marks_terminated(tmp_path) -> None:
@@ -290,7 +298,7 @@ async def test_watchdog_kill_with_backend_reaps_and_marks_terminated(tmp_path) -
     proc = FakeProcess(pid=51, returncode=0)
     info = _register(mgr, 51, process=proc, backend=backend, metadata={"container_pid": 999})
 
-    await mgr._watchdog_kill(51, info, "unit_memory")
+    await mgr._watchdog_kill(_ref(51), info, "unit_memory")
 
     # 容器 pid 优先于 host pid
     assert backend.killed == [(999, True)]
@@ -303,7 +311,7 @@ async def test_watchdog_kill_backend_failure_is_contained(tmp_path) -> None:
     backend = FakeBackend(kill_error=RuntimeError("docker down"))
     info = _register(mgr, 52, process=FakeProcess(pid=52), backend=backend)
 
-    await mgr._watchdog_kill(52, info, "orphan")
+    await mgr._watchdog_kill(_ref(52), info, "orphan")
 
     assert info.status == "running"
 
@@ -319,7 +327,7 @@ async def test_watchdog_kill_reap_failure_keeps_status(tmp_path, caplog) -> None
     info = _register(mgr, 53, process=proc, backend=backend)
 
     with caplog.at_level(logging.ERROR):
-        await mgr._watchdog_kill(53, info, "orphan")
+        await mgr._watchdog_kill(_ref(53), info, "orphan")
 
     assert (53, True) in backend.killed
     assert info.status == "running"
@@ -332,7 +340,7 @@ async def test_reap_after_kill_force_kills_when_wait_times_out(tmp_path) -> None
     proc = FakeProcess(pid=61, wait_forever=True)
     info = _register(mgr, 61, process=proc)
 
-    await asyncio.wait_for(mgr._reap_after_kill(61, info, "unit_memory"), timeout=5.0)
+    await asyncio.wait_for(mgr._reap_after_kill(info, "unit_memory"), timeout=5.0)
 
     assert proc.kill_called == 1
     assert info.status == "terminated"
@@ -344,7 +352,7 @@ async def test_reap_after_kill_waits_clean_exit(tmp_path) -> None:
     proc = FakeProcess(pid=62, returncode=0)
     info = _register(mgr, 62, process=proc)
 
-    await mgr._reap_after_kill(62, info, "orphan")
+    await mgr._reap_after_kill(info, "orphan")
 
     assert proc.kill_called == 0
     assert info.status == "terminated"
@@ -361,9 +369,9 @@ async def test_shutdown_all_terminates_only_running_and_counts(tmp_path) -> None
     killed = await mgr.shutdown_all()
 
     assert killed == 2
-    assert mgr.active_processes[71].status == "terminated"
-    assert mgr.active_processes[72].status == "terminated"
-    assert mgr.active_processes[73].status == "completed"
+    assert mgr.active_processes[_ref(71)].status == "terminated"
+    assert mgr.active_processes[_ref(72)].status == "terminated"
+    assert mgr.active_processes[_ref(73)].status == "completed"
 
 
 async def test_shutdown_all_cancels_watchdog_task(tmp_path) -> None:
@@ -399,7 +407,7 @@ def test_ensure_watchdog_without_running_loop_is_noop(tmp_path) -> None:
 async def test_terminate_process_missing_pid(tmp_path) -> None:
     mgr = _make_manager(tmp_path)
 
-    ok, err = await mgr.terminate_process(12345)
+    ok, err = await mgr.terminate_process(_ref(12345))
 
     assert ok is False
     assert "不存在" in (err or "")
@@ -409,7 +417,7 @@ async def test_terminate_process_rejects_non_running(tmp_path) -> None:
     mgr = _make_manager(tmp_path)
     _register(mgr, 81, status="completed", process=FakeProcess(pid=81))
 
-    ok, err = await mgr.terminate_process(81)
+    ok, err = await mgr.terminate_process(_ref(81))
 
     assert ok is False
     assert err is not None
@@ -421,7 +429,7 @@ async def test_terminate_process_success_records_and_marks(tmp_path) -> None:
     info = _register(mgr, 82, process=FakeProcess(pid=82, returncode=0), backend=backend)
     info.log_file.write_text("# Bash Command Log\n", encoding="utf-8")
 
-    ok, err = await mgr.terminate_process(82, force=True)
+    ok, err = await mgr.terminate_process(_ref(82), force=True)
 
     assert (ok, err) == (True, None)
     assert info.status == "terminated"
@@ -436,7 +444,7 @@ async def test_terminate_process_swallows_process_lookup(tmp_path) -> None:
     proc.wait = lambda: (_ for _ in ()).throw(ProcessLookupError())  # type: ignore[method-assign]
     info = _register(mgr, 83, process=proc)
 
-    ok, err = await mgr.terminate_process(83)
+    ok, err = await mgr.terminate_process(_ref(83))
 
     assert (ok, err) == (True, None)
     assert info.status == "terminated"
@@ -447,7 +455,7 @@ async def test_terminate_process_reports_backend_failure(tmp_path) -> None:
     backend = FakeBackend(kill_error=RuntimeError("access denied"))
     info = _register(mgr, 84, process=FakeProcess(pid=84), backend=backend)
 
-    ok, err = await mgr.terminate_process(84)
+    ok, err = await mgr.terminate_process(_ref(84))
 
     assert ok is False
     assert "access denied" in (err or "")
@@ -474,9 +482,9 @@ async def test_send_input_reject_each_guard_branch(tmp_path) -> None:
     _register(mgr, 91, status="completed", process=FakeProcess(pid=91))
     _register(mgr, 92, process=None)
 
-    assert (await mgr.send_input(99, "hi"))[0] is False
-    assert "无法接受输入" in (await mgr.send_input(91, "hi"))[1]
-    assert "不可用" in (await mgr.send_input(92, "hi"))[1]
+    assert (await mgr.send_input(_ref(99), "hi"))[0] is False
+    assert "无法接受输入" in (await mgr.send_input(_ref(91), "hi"))[1]
+    assert "不可用" in (await mgr.send_input(_ref(92), "hi"))[1]
 
 
 async def test_send_input_rejects_closed_stdin(tmp_path) -> None:
@@ -485,7 +493,7 @@ async def test_send_input_rejects_closed_stdin(tmp_path) -> None:
     proc.stdin = None
     _register(mgr, 93, process=proc)
 
-    ok, err = await mgr.send_input(93, "hi")
+    ok, err = await mgr.send_input(_ref(93), "hi")
 
     assert ok is False
     assert "标准输入已关闭" in (err or "")
@@ -497,7 +505,7 @@ async def test_send_input_reports_broken_pipe(tmp_path) -> None:
     proc.stdin = _fake_stdin(error=BrokenPipeError("pipe closed"))
     info = _register(mgr, 94, process=proc)
 
-    ok, err = await mgr.send_input(94, "hi")
+    ok, err = await mgr.send_input(_ref(94), "hi")
 
     assert ok is False
     assert "管道已断开" in (err or "")
@@ -511,7 +519,7 @@ async def test_send_input_success_writes_masked_log(tmp_path) -> None:
     info = _register(mgr, 95, process=proc)
     info.log_file.write_text("", encoding="utf-8")
 
-    ok, err = await mgr.send_input(95, "echo hello")
+    ok, err = await mgr.send_input(_ref(95), "echo hello")
 
     assert (ok, err) == (True, None)
     assert "[INPUT]" in info.log_file.read_text(encoding="utf-8")
@@ -577,22 +585,26 @@ def test_cleanup_finished_removes_only_terminal_states(tmp_path) -> None:
 
     mgr.cleanup_finished()
 
-    assert set(mgr.active_processes) == {113}
+    assert set(mgr.active_processes) == {_ref(113)}
 
 
 def test_touch_access_updates_timestamp(tmp_path) -> None:
     mgr = _make_manager(tmp_path)
     info = _register(mgr, 121, last_access=0.0)
 
-    mgr._touch_access(121)
+    mgr._touch_access(_ref(121))
 
     assert info.last_access_time > 0
-    mgr._touch_access(404)  # 不存在的 pid 不抛
+    mgr._touch_access(_ref(404))  # 不存在的命令引用不抛
 
 
-def test_read_log_by_pid_parses_header_owner_and_exit_code(tmp_path) -> None:
+def test_read_log_parses_header_owner_and_exit_code(tmp_path) -> None:
+    """凭命令引用 + owner 落点读磁盘日志：command / owner / exit_code / output 齐全。"""
     mgr = _make_manager(tmp_path)
-    log = mgr.log_dir / "bash_131.log"
+    ref = ProcessRef(131, "run-131")
+    session_dir = mgr._session_log_dir(mgr.log_dir, "sess-a")
+    session_dir.mkdir(parents=True)
+    log = session_dir / "bash_131_run-131.log"
     log.write_text(
         "# Bash Command Log\n"
         "# Command: cargo build\n"
@@ -602,23 +614,31 @@ def test_read_log_by_pid_parses_header_owner_and_exit_code(tmp_path) -> None:
         encoding="utf-8",
     )
 
-    data = mgr.read_log_by_pid(131)
+    data = mgr.read_log(ref, owner="sess-a")
 
     assert data is not None
+    assert data["log_file"] == str(log)
     assert data["command"] == "cargo build"
     assert data["owner"] == "sess-a"
     assert data["exit_code"] == 3
     assert "compiling v1" in data["output"]
+    # 更强：同 pid、仅命令身份不同的引用读不到这份日志（定位不凭 pid）
+    assert mgr.read_log(ProcessRef(131, "run-other"), owner="sess-a") is None
 
 
-def test_read_log_by_pid_missing_returns_none(tmp_path) -> None:
+def test_read_log_missing_returns_none(tmp_path) -> None:
     mgr = _make_manager(tmp_path)
-    assert mgr.read_log_by_pid(999) is None
+    assert mgr.read_log(ProcessRef(999, "run-999")) is None
+    assert mgr.read_log(ProcessRef(999, "run-999"), owner="sess-a") is None
 
 
 def test_summary_from_disk_composes_degraded_summary(tmp_path) -> None:
+    """进程条目已退表：凭命令引用定位磁盘日志合成降级摘要（无身份命令落 _no_owner）。"""
     mgr = _make_manager(tmp_path)
-    log = mgr.log_dir / "bash_141.log"
+    ref = ProcessRef(141, "run-141")
+    session_dir = mgr._session_log_dir(mgr.log_dir, None)
+    session_dir.mkdir(parents=True)
+    log = session_dir / "bash_141_run-141.log"
     log.write_text(
         "# Command: pytest\n"
         "1 passed\n"
@@ -626,13 +646,15 @@ def test_summary_from_disk_composes_degraded_summary(tmp_path) -> None:
         encoding="utf-8",
     )
 
-    summary = mgr._summary_from_disk(141)
+    summary = mgr._summary_from_disk(ref)
 
     assert summary is not None
     assert summary["status"] == "completed"
     assert summary["exit_code"] == 0
     assert summary["pid"] == 141
-    assert mgr._summary_from_disk(999) is None
+    assert mgr._summary_from_disk(ProcessRef(999, "run-999")) is None
+    # 更强：同 pid、仅命令身份不同 → 查无此命令
+    assert mgr._summary_from_disk(ProcessRef(141, "run-other")) is None
 
 
 async def test_wait_output_settled_awaits_pending_task(tmp_path) -> None:
@@ -646,19 +668,19 @@ async def test_wait_output_settled_awaits_pending_task(tmp_path) -> None:
     task = asyncio.get_running_loop().create_task(_job())
     _register(mgr, 151, output_task=task)
 
-    await mgr.wait_output_settled(151, timeout=2.0)
+    await mgr.wait_output_settled(_ref(151), timeout=2.0)
 
     assert done.is_set()
 
 
 async def test_wait_output_settled_noop_for_missing_or_done(tmp_path) -> None:
     mgr = _make_manager(tmp_path)
-    await mgr.wait_output_settled(404)  # pid 不存在不抛
+    await mgr.wait_output_settled(_ref(404))  # 不存在的命令引用不抛
 
     done_task = asyncio.get_running_loop().create_task(asyncio.sleep(0))
     _register(mgr, 152, output_task=done_task)
     await done_task
-    await mgr.wait_output_settled(152)
+    await mgr.wait_output_settled(_ref(152))
 
 
 async def test_read_container_pid_never_falls_back_to_host_pid() -> None:
@@ -828,7 +850,13 @@ async def test_spawn_local_msys_bash_wraps_compound_with_pipefail(
     await shell_route.spawn_local_process("echo a && echo b", None, {}, is_windows=True)
 
     args = spawn_recorder.exec_calls[0]
-    assert args[:3] == ("bash", "-c", "set -o pipefail; echo a && echo b")
+    # 复合命令包装 = pipefail 前缀 + 141 退出码 trap（串扰修复轮进契约，
+    # provider 收敛测试同款口径），断言锁包装全形。
+    assert args[:3] == (
+        "bash",
+        "-c",
+        "set -o pipefail; trap 'rc=$?; if [ \"$rc\" -eq 141 ]; then exit 0; fi; exit \"$rc\"' EXIT; echo a && echo b",
+    )
 
 
 @pytest.mark.asyncio
@@ -848,7 +876,11 @@ async def test_spawn_local_posix_compound_uses_bash(tmp_path, monkeypatch, spawn
     await shell_route.spawn_local_process("echo a | wc -l", None, {}, is_windows=False)
 
     args = spawn_recorder.exec_calls[0]
-    assert args[:3] == ("bash", "-c", "set -o pipefail; echo a | wc -l")
+    assert args[:3] == (
+        "bash",
+        "-c",
+        "set -o pipefail; trap 'rc=$?; if [ \"$rc\" -eq 141 ]; then exit 0; fi; exit \"$rc\"' EXIT; echo a | wc -l",
+    )
 
 
 @pytest.mark.asyncio

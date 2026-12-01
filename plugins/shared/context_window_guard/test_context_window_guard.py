@@ -59,7 +59,8 @@ def _load_plugin_module() -> Any:
     if mod_name in sys.modules:
         del sys.modules[mod_name]
     spec = importlib.util.spec_from_file_location(mod_name, module_path)
-    assert spec is not None and spec.loader is not None, "Cannot load plugin.py"
+    assert spec is not None, "Cannot load plugin.py"
+    assert spec.loader is not None, "Cannot load plugin.py"
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
     spec.loader.exec_module(module)
@@ -232,8 +233,10 @@ class TestCompressAllHappy:
             compressor.compress_all(messages)
         )
         assert result is not None
-        assert "l1" in result and result["l1"]
-        assert "l2" in result and result["l2"]
+        assert "l1" in result
+        assert result["l1"]
+        assert "l2" in result
+        assert result["l2"]
         assert isinstance(result["keywords"], list)
         assert len(result["keywords"]) == 2
         assert isinstance(result["state_snapshot"], dict)
@@ -933,7 +936,6 @@ class TestSaveFailureFailOpen:
         result = _run(self._run_round(mod, _FlakyBackend(set(range(1, 100)))))
         assert result is not None, "写库失败不得阻塞压缩流程"
         compressed, deleted = result
-        by_seq = {m["seq"]: m for m in compressed if isinstance(m.get("seq"), int)}
         process_blocks = [
             m
             for m in compressed
@@ -1100,8 +1102,10 @@ class TestParallelBatchSaves:
         )
         assert result is not None
 
-        # 批次间不串行的可观察事实：第二批 LLM 调用发生在第一批落库完成之前
-        assert events.index("add-enter") < events.index("llm-2") < events.index("add-done")
+        # 批次间不串行的可观察事实 = 重叠：第一批落库完成之前第二批 LLM 调用
+        # 已经发出（串行形态下 add-done 全部先于 llm-2）。同批工件写入经
+        # gather 并发启动，进入后端比批次落库 task 晚一拍——不断言进入时序。
+        assert events.index("llm-2") < events.index("add-done")
         # execute 返回前所有 save task 已收割：每批 5 次 add（L1/L2/快照/2 memory_items）
         assert events.count("add-done") == 10
         # refs 照常回填（两块引用非空）

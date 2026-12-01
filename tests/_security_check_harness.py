@@ -43,7 +43,7 @@ def wire_approval_cap(
 
     class _FakeCap:
         async def call(self, name: str, params: dict, **kwargs: Any) -> Any:  # noqa: ARG002
-            if name == "create_choice":
+            if name == "create":
                 counter._count += 1  # noqa: SLF001
                 return {"request_id": f"req-{counter.calls}"}
             if name == "wait_for_choice":

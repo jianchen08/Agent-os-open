@@ -118,4 +118,26 @@ describe('FileTreeWidget fsbrowse 多端目录树', () => {
     expect(await screen.findByTestId('file-tree-error')).toBeInTheDocument()
     expect(screen.getByText(/目录不存在/)).toBeInTheDocument()
   })
+  it('箭头点击展开目录同样触发懒加载（chevron 与行点击同语义）', async () => {
+    const BS = String.fromCharCode(92)
+    const DIR = 'D:' + BS + 'data'
+    mockGet
+      .mockResolvedValueOnce({
+        data: { entries: [{ name: DIR, type: 'directory', path: DIR }], truncated: false },
+      })
+      .mockResolvedValueOnce({
+        data: { entries: [{ name: 'logs', type: 'directory', path: DIR + BS + 'logs' }], truncated: false },
+      })
+
+    render(<FileTreeWidget dataSource={FS_ENDPOINT} nodeTitleField="name" expandLevel={0} />)
+    expect(await screen.findByText(DIR)).toBeInTheDocument()
+
+    const chevron = screen.getByText(DIR).closest('div.group')?.querySelector('button')
+    if (!chevron) throw new Error('chevron button not found')
+    fireEvent.click(chevron)
+
+    await waitFor(() => expect(screen.getByText('logs')).toBeInTheDocument(), { timeout: 5000 })
+    expect(mockGet).toHaveBeenNthCalledWith(2, FS_ENDPOINT, { params: { path: DIR } })
+  })
+
 })

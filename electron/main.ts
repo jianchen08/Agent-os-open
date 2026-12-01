@@ -38,10 +38,16 @@ import {
   KERNEL_HEALTH_URL,
   kernelResourcePaths,
   managedKernelLogDir,
-  patrolPluginVenvs,
+  resolvePackagedUserRoot,
   shutdownManagedKernel,
   TOKEN_SECRET_FILE,
 } from "./kernel-manager";
+import {
+  runVenvProvisionBatch,
+  startPostBootProvisionWatch,
+  summarizeBatchResult,
+  VENV_PROVISION_BARRIER_TIMEOUT_MS,
+} from "./plugin-venv-provision";
 import { initDiagLog, logDiag } from "./diag-log";
 import { ensureTier2Provisioned } from "./plugin-tier2-provision";
 import {
@@ -549,6 +555,35 @@ export async function bootPackagedKernelThenLoad(
       `[deploy-verify] ${deployVerify.status} version=${deployVerify.manifest?.version ?? "?"} ` +
         `buildHead=${deployVerify.manifest?.build_head || "?"} criticalFailures=${deployVerify.failures.length}`,
     );
+    // venv 供给屏障（刀5 供给归一+启动屏障，ADR 2026-11-28 D1/D4）：spawn 内核
+    // **之前**同步触发 uv_provision 批量供给并等待完成——G2 首 spawning 跑在
+    // venv 就绪之后，消灭刀4 实测的首启竞态窗（合宿双组熔断 + 13 件 awaiting
+    // + 窗内 502 + 必须二次重启）。构建动作全在 uv_provision 插件内（electron
+    // 零 uv/venv 构建逻辑）；失败/超时降级放行（插件走内核复验链 + boot 后
+    // 自愈巡检），不反噬启动。缓存键化（D3）：重装 uv.lock 未变 → 登记处命中
+    // 实体拷贝近零时长，屏障秒过。
+    let provisionPluginsDir = "";
+    let provisionUserRoot = "";
+    try {
+      provisionPluginsDir = kernelResourcePaths(process.resourcesPath).pluginsDir;
+      provisionUserRoot = resolvePackagedUserRoot(
+        process.env,
+        app.getPath("appData"),
+      );
+      const barrier = await runVenvProvisionBatch({
+        pluginsDir: provisionPluginsDir,
+        resourcesPath: process.resourcesPath,
+        userRoot: provisionUserRoot,
+        env: process.env,
+        timeoutMs: VENV_PROVISION_BARRIER_TIMEOUT_MS,
+        log: logDiag,
+      });
+      logDiag(
+        `[venv-provision] 屏障完成（先于内核 spawn）: ${summarizeBatchResult(barrier)}`,
+      );
+    } catch (provisionErr) {
+      logDiag(`[venv-provision] 屏障异常（降级放行，插件走复验链）: ${String(provisionErr)}`);
+    }
     const result = await ensurePackagedKernelRunning({
       resourcesPath: process.resourcesPath,
       // token 签名密钥持久化（认证身份目录，机器级跨安装稳定）：刷新令牌跨
@@ -570,25 +605,23 @@ export async function bootPackagedKernelThenLoad(
     } catch (livenessErr) {
       logDiag(`[kernel-liveness] 启动跳过: ${String(livenessErr)}`);
     }
-    // 插件 venv 健康巡检（boot 后台，不阻塞前端加载）：断言「解释器在 + SDK 可
-    // import」，不健康即补装并再断言。venv 重建成功≠可用（装机 2026-10-18 三犯：
-    // 残缺 venv 无断言静默传播→合宿组全灭 50 分钟），此处是 launcher 侧断言面；
-    // uv 缺席/失败仅日志降级（与内核 autoprovision 同语义）。观测面失败不反噬
+    // 插件 venv 自愈巡检（boot 后台，不阻塞前端加载；刀5 接线）：屏障放行后
+    // 仍可能残留 awaiting/粘滞插件（屏障轮个别构建失败等）——每轮补供给（幂等）
+    // + 观察 contract-status awaiting_provision 清零 + 对 venv 已在位的粘滞
+    // 插件重发 enable 复活（G2 复核+重注册，免二次重启）。观测面失败不反噬
     // 启动主流程——独立兜底，失败只留日志。
     try {
-      const pluginsDir = kernelResourcePaths(process.resourcesPath).pluginsDir;
-      void patrolPluginVenvs({ pluginsDir }).then((report) => {
-        const broken = report.broken.map((b) => b.key);
-        logDiag(
-          `[venv-patrol] ok=${report.ok.length} repaired=${report.repaired.length} ` +
-            `broken=${JSON.stringify(broken)}`,
-        );
-        if (broken.length > 0) {
-          logDiag(`[venv-patrol] 仍故障: ${broken.join(",")}（详见上方 [VenvPatrol] 行）`);
-        }
+      startPostBootProvisionWatch({
+        pluginsDir: provisionPluginsDir,
+        resourcesPath: process.resourcesPath,
+        userRoot: provisionUserRoot,
+        env: process.env,
+        baseUrl: KERNEL_HEALTH_URL.replace(/\/health$/, ""),
+        credential: getPackagedAdminCredential(),
+        log: logDiag,
       });
-    } catch (patrolErr) {
-      logDiag(`[venv-patrol] 启动跳过（插件根解析失败）: ${String(patrolErr)}`);
+    } catch (watchErr) {
+      logDiag(`[venv-provision] boot 后巡检启动跳过: ${String(watchErr)}`);
     }
     // 全量回读（异步、只报告）：清单 files 逐文件哈希 + 与上一版清单做差，
     // 日志直接回答「本次更新变更 N 项 / 未落地 M 项」。状态文件命中同清单
@@ -964,6 +997,14 @@ function registerIpcHandlers(): void {
   // 事实源，无回写通道（应用内改密由内核「env 不符即重置」语义对齐）。
   ipcMain.handle("auth:admin-credential:load", () => {
     return app.isPackaged ? getPackagedAdminCredential() : null;
+  });
+
+  // 内核日志判活快照轻量查询（登录链放弃判定消费：600s 窗耗尽时心跳是否
+  // 新鲜决定「内核未起」与「内核运行中但登录未通」两种终态，见 LoginModal）。
+  // 轮询器 boot 后才有快照；未起/不可知 = KERNEL_LIVENESS_UNKNOWN（healthy:false，
+  // 渲染侧按无证据回落现行为，不假绿）。
+  ipcMain.handle("kernel:liveness:get", () => {
+    return currentKernelLiveness();
   });
 
   // ===== P2/P3 多窗口 IPC（ipcMain.handle,支持 async 返回）=====

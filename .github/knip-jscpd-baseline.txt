@@ -6,5 +6,11 @@
 # 修复存量后用 --init 收紧并 commit 留归因；禁止上调。
 # 收紧 2026-09-24（执行方案 0-1）：清偿批 5 提交后 Windows pnpm 口径实测
 # knip 118→99、jscpd 558→547；Linux CI 观察态比对见 ci.yml frontend job
+# 2026-11-22 knip.json 增补 ignore 口径（严格 JSON 无注释位，原因记此）：
+#   autoprefixer/jscpd = 构建链工具（postcss/tailwind 管道与 jscpd 门禁自用），
+#     源码零 import 属工具性误报；postcss-load-config = postcss.config.js 顶层
+#     import（knip 不把 config 文件当入口）；left-pad = 单测文件断言用（未声明
+#     依赖，按裁定不动 package.json）；tasklist = measure-renderer-rss.mjs 的
+#     Windows 系统二进制（ignoreBinaries）。
 knip_findings=99
 jscpd_clones=547

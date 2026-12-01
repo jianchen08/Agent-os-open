@@ -1,3 +1,4 @@
+// @feature: FP-0.2.一 插件协议 venv 解释器解析（spawn 期单源） | @ci: rust-test
 //! venv 解释器解析纯函数族：插件目录/用户空间登记处两形态探测、裸 python
 //! 判定与 venv 解释器 spawn 形态守门（恒等透传，防翻回说明见
 //! [`resolve_venv_direct_interpreter`]）。
@@ -11,10 +12,10 @@ use std::path::Path;
 /// 两平台分支皆可测）。
 ///
 /// `venv_root` 是**直接含 Scripts|bin 的 venv 根**；插件目录形态（`.venv` 子目录）
-/// 与用户空间登记处形态（登记项本身即 venv 根）共用本布局。跨 crate 消费：
-/// `api::venv_provision` 辅助 venv 装配改引本函数（多端平台差异普查 ⚠️-1
-/// 收敛——api/invoker 两 crate 不再各写一份 `Scripts\python.exe` vs
-/// `bin/python`），改动布局先过本单点。
+/// 与用户空间登记处形态（登记项本身即 venv 根）共用本布局。布局单源（多端
+/// 平台差异普查 ⚠️-1 收敛——不再各写一份 `Scripts\python.exe` vs `bin/python`；
+/// 内核侧 venv 装配面已退役（ADR 2026-11-28-plugin-uv-provision-decouple-kernel），
+/// Python 侧 uv_provision 插件按同布局落盘），改动布局先过本单点。
 pub fn interpreter_layout(venv_root: &Path, windows: bool) -> std::path::PathBuf {
     if windows {
         venv_root.join("Scripts").join("python.exe")
@@ -31,7 +32,8 @@ pub(super) fn venv_interpreter_layout(plugin_dir: &Path, windows: bool) -> std::
 
 /// 探测插件目录的 venv 解释器：按本平台布局优先，另一平台布局作回退
 /// （探测无害——命中即返回绝对路径，缺失返回 None，不执行解释器）。
-/// pub：boot 期 venv 自愈（api::venv_provision）与 spawn 期解析共用同一探测。
+/// pub：spawn 期解析与 watcher 可用性检查共用同一探测（boot 期内核自愈面
+/// 已退役，ADR 2026-11-28-plugin-uv-provision-decouple-kernel）。
 pub fn find_venv_interpreter(plugin_dir: &Path) -> Option<std::path::PathBuf> {
     [
         venv_interpreter_layout(plugin_dir, cfg!(windows)),
@@ -42,8 +44,8 @@ pub fn find_venv_interpreter(plugin_dir: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// 探测用户空间 venv 登记处的一个登记项（登记项本身即 venv 根，无 `.venv`
-/// 中间层——`UV_PROJECT_ENVIRONMENT` 重定向的原生落点形态）。布局探测序与
-/// [`find_venv_interpreter`] 同源。
+/// 中间层——uv_provision 插件构建落盘与 spawn 期回退共用的登记形态）。布局
+/// 探测序与 [`find_venv_interpreter`] 同源。
 pub fn find_registered_venv_interpreter(venv_dir: &Path) -> Option<std::path::PathBuf> {
     [
         interpreter_layout(venv_dir, cfg!(windows)),

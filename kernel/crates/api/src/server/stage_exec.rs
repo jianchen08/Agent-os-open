@@ -380,6 +380,18 @@ pub(crate) async fn stage_finalize(
         let reg = agentos_session::global_registry();
         let mut persisted = final_state.clone();
         strip_non_resident_keys(&mut persisted);
+        // 外部写入收尾并入：run 交回 final_state 之后到达的 pipeline-state.update
+        // 写入已在 DB 与 registry 生效，并入常驻快照——registry 回写不得让内存
+        // 面回吐比 DB 更旧的值（这些键不再进轨迹：run 已结束，无步骤窗口）。
+        let pending = agentos_engine::live_writes::drain(tenant_id, effective_pipeline_id);
+        if !pending.is_empty() {
+            let keys = agentos_engine::live_writes::apply(&mut persisted, pending, |_, _| {});
+            debug!(
+                pipeline_id = %effective_pipeline_id,
+                keys,
+                "外部写入已并入收尾常驻快照"
+            );
+        }
         // 失败不进消息流（ADR 2026-10-27-pipeline-error-notification-channel，
         // 用户裁定，替代缺陷 ④-A 的失败回复直写契约）：失败是管道域事实，不
         // 是对话内容——合成 assistant 错误消息（synthetic=true）曾直写

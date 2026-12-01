@@ -35,8 +35,13 @@ merge_notes / context_usage——triggers_ext 的父任务通知注入器
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
+
+import timer_manager  # noqa: E402 — 同插件平铺模块（硬超时兜底单例挂载/取消）
 
 logger = logging.getLogger(__name__)
 
@@ -288,6 +293,65 @@ def pending_registration_clear_fields(tags: dict[str, Any]) -> dict[str, Any] | 
     return {f"task.subtasks_pending.{task_id}": None}
 
 
+# ── 失败归因词表（自 reconcile.py 上移：事件随写与启动对账补写共用单源）──
+# failed 侧补写的失败归因：原样透传 run 署名，不猜测（评估体系全景 §10.2
+# 「复盘分诊只认终局归因声明，不从错误堆反推」——本域是 kill 方未随写时的
+# 归因执笔者，写猜测文案即等于伪造归因）。
+#
+# 事故 2026-10-17：墙钟超时（run_stop_reason=timeout）被一律报成「运行进程
+# 异常终止（run 簿记由启动清扫标记 failed）」，而当日唯一的启动清扫在 6 小时
+# 前、reap 的是另一批 run——归因与事实无关，把排查方向带偏。
+_FAILURE_CLASS_RUN_SIGNED = "run_stopped"
+_FAILURE_CLASS_RUN_ABORTED = "run_aborted"
+
+# 内核契约停机词（core::types::RunStatus::FAILED_STOP_REASONS）→ 人话。
+# 插件经 manifest capabilities.stop_reasons 声明的署名词不在此表——不猜其
+# 语义，原词透传（归因以「知道是谁署的」为准，不以「说得像」为准）。
+# 例外：duplicate_check 声明的 model_unavailable / llm_fail_loop 两词是本域
+# 掌握语义的第一方署名（ADR 2026-10-20-model-hot-swap-inflight-guard），收录
+# 入表给出如实中文归因。
+_SIGNATURE_REASONS: dict[str, str] = {
+    "timeout": "墙钟预算耗尽，引擎强制终态化",
+    "max_iterations": "轮次预算耗尽",
+    "budget_exhausted": "预算耗尽",
+    "elapsed_cap": "时长上限触发",
+    "iteration_cap": "轮次上限触发",
+    "stalled": "执行停滞",
+    "duplicate_loop": "重复循环",
+    "tool_fail_loop": "工具连续失败循环",
+    "dropped_tool_calls": "工具调用被丢弃",
+    "empty_reply_exhausted": "空回复耗尽",
+    "task_failed": "任务判定失败",
+    "model_unavailable": "模型不可用（配置面缺失/未命中，拒绝静默回落）",
+    "llm_fail_loop": "LLM 连续同类失败循环",
+}
+
+
+def failure_attribution(run_stop_reason: str) -> tuple[str, str]:
+    """run 终态署名 → (failure_class, failure_reason)。
+
+    签名即证据：有署名就原样带出（词表内译人话，词表外原词透传），没有署名
+    就如实说「未记录」——**不得用任何具体成因回填**（进程异常终止、启动清扫
+    都只是猜测，未署名形态下二者都可能，也可能都不是）。
+
+    Args:
+        run_stop_reason: 内核终态落库键 ``run_stop_reason``（终局签名；空串
+            = 未署名）。跨 run 每次终态都写，无上一轮残留。
+
+    Returns:
+        ``(failure_class, failure_reason)`` 元组。
+    """
+    word = (run_stop_reason or "").strip()
+    if not word:
+        return (
+            _FAILURE_CLASS_RUN_ABORTED,
+            "运行终止但未记录原因（run 簿记 failed 且无 stop_reason 署名）",
+        )
+    described = _SIGNATURE_REASONS.get(word)
+    detail = described if described else f"署名 {word}（插件声明停机词）"
+    return (_FAILURE_CLASS_RUN_SIGNED, f"运行终止（{detail}）")
+
+
 def terminal_follow_write_plan(
     event_name: str, tags: dict[str, Any], row: dict[str, Any]
 ) -> list[dict[str, Any]]:
@@ -297,6 +361,13 @@ def terminal_follow_write_plan(
     任务自身 ``task.status`` 投影必须随写为对应终态。两个消费方（前端任务
     列表、父会话状态视角）读的都是投影，投影不随写 = 僵尸 running（事故
     2026-10-20：管道 3f968d0d946f 终态 failed，投影停在 running）。
+
+    task_failed 随写另带死因引用（failure_class/failure_reason 经
+    :func:`failure_attribution` 从 run 署名 ``run_stop_reason`` 原样透传）
+    与 task.ended_at（取 run 簿记镜像键 ``run_ended_at``）——上级通知标签
+    组装（tags 读 ``task.failure_class``）与前端失败卡直接消费这两个键，
+    只写 status 不写归因 = 失败通知无死因（2026-11-22 读路径对账审查实证）。
+    字段词表与启动对账补写面（reconcile._follow_write_failed）同形状。
 
     写面纪律：
     - 自身投影已是该终态 → 不重复写（幂等省写）。
@@ -308,7 +379,7 @@ def terminal_follow_write_plan(
     Args:
         event_name: 任务域终态事件名（task_failed / task_completed）。
         tags: 派生标签（pipeline_id / task_id / parent_pipeline_id）。
-        row: 终态 state 行（取自身投影现值）。
+        row: 终态 state 行（取自身投影现值；含 run 簿记镜像键）。
 
     Returns:
         写面计划列表 [{"pipeline_id": ..., "fields": {...}}]；空 = 无需写。
@@ -320,9 +391,17 @@ def terminal_follow_write_plan(
     # 自身投影写面 = 任务自身管道
     child_pipeline_id = str(tags.get("pipeline_id") or "")
     if child_pipeline_id and str(row.get("task.status") or "") != status:
-        plan.append(
-            {"pipeline_id": child_pipeline_id, "fields": {"task.status": status}}
-        )
+        fields: dict[str, Any] = {"task.status": status}
+        if event_name == "task_failed":
+            failure_class, failure_reason = failure_attribution(
+                str(row.get("run_stop_reason") or "")
+            )
+            fields["task.failure_class"] = failure_class
+            fields["task.failure_reason"] = failure_reason
+            ended_at = str(row.get("run_ended_at") or "")
+            if ended_at:
+                fields["task.ended_at"] = ended_at
+        plan.append({"pipeline_id": child_pipeline_id, "fields": fields})
     return plan
 
 
@@ -434,6 +513,14 @@ async def _lookup_state_row(
     )
 
 
+# 复位同批清的失败/结束注记键（与 task 插件 retry 写面 _TERMINAL_NOTE_KEYS
+# 同词表对齐，tool.py:98）：复活 = 新的一次尝试，上一轮死因不得附着到新轮
+# ——tags 组装读 task.failure_class/failure_reason（通知标签）、前端消费
+# task.ended_at，复位只翻 status 不清注记 = 复活任务顶着旧死因继续跑，
+# 下一次成功通知会被旧失败归因污染（2026-11-22 读路径对账审查实证）。
+_RESET_NOTE_CLEAR_KEYS = ("task.ended_at", "task.failure_class", "task.failure_reason")
+
+
 async def handle_run_started_event(params: dict[str, Any], state_capability: Any) -> bool:
     """新 run 启动 → 任务激活：task.status 复位 running（复活语义单点）。
 
@@ -441,6 +528,10 @@ async def handle_run_started_event(params: dict[str, Any], state_capability: Any
     必须是 running。task.status 的聚合投影承载上一次运行的终态（failed 等），
     state 聚合读面（stop_check 判死依据）不随新 run 启动自动刷新——历史
     终态会把刚启动的新 run 立即判死，故任务激活时在此单点复位。
+
+    复位同批清失败/结束注记键（``_RESET_NOTE_CLEAR_KEYS`` 置 null——
+    pipeline-state.update 无键删除语义，null = 注记缺席）：与 retry/返工重开
+    写面「终态翻转统一清」同形状，新的一次尝试不继承上一轮的死因与终点。
 
     写面 = pipeline-state.update（DB pipeline_state 表 + 内存 registry，聚合
     读面同源）。running 不重复写（幂等省写）；用户侧终态豁免（completed =
@@ -467,10 +558,14 @@ async def handle_run_started_event(params: dict[str, Any], state_capability: Any
     status = str(row.get("task.status") or "")
     if status == "running" or status in _USER_TERMINAL_STATUSES:
         return False
+    fields: dict[str, Any] = {
+        "task.status": "running",
+        **dict.fromkeys(_RESET_NOTE_CLEAR_KEYS, None),
+    }
     try:
         await state_capability.call(
             "update",
-            {"pipeline_id": pipeline_id, "fields": {"task.status": "running"}},
+            {"pipeline_id": pipeline_id, "fields": fields},
         )
     except Exception:  # noqa: BLE001
         logger.warning(
@@ -525,6 +620,59 @@ def task_terminal_ws_frame(event_name: str, tags: dict[str, Any]) -> tuple[str, 
             if value:
                 payload[key] = value
     return (event_name, payload)
+
+
+_TASK_STATUS_UPDATE_TERMINAL_STATUSES = frozenset(
+    {"completed", "failed", "deleted", "cancelled"}
+)
+
+
+def task_status_update_frame(
+    task_id: str, old_status: str, new_status: str
+) -> tuple[str, dict[str, Any]] | None:
+    """将任务非终态状态变更构造为前端 WS 帧（task_status_update 信道）。
+
+    覆盖 pending→running、stopped、evaluating 等中间态转换。路由坐标取任务自身
+    管道（thread_id=pipeline_id=task_id，与 task_terminal_ws_frame 同构）；
+    task_id 或 new_status 为空时不出帧。
+    终态（completed/failed/deleted/cancelled）由独立终态帧覆盖，本函数返回 None。
+    """
+    tid = str(task_id or "")
+    normalized_new = str(new_status or "")
+    if not tid or not normalized_new or normalized_new in _TASK_STATUS_UPDATE_TERMINAL_STATUSES:
+        return None
+    payload: dict[str, Any] = {
+        "task_id": tid,
+        "old_status": str(old_status or ""),
+        "new_status": normalized_new,
+        # 路由键：内核 frontend.emit 对 thread_id 空即丢帧（capability_router）
+        "thread_id": tid,
+        "pipeline_id": tid,
+    }
+    return ("task_status_update", payload)
+
+
+def make_task_status_pusher(
+    emitter: Any,
+) -> Callable[[str, str, str], Awaitable[None]]:
+    """构造 TaskService 状态变更回调，向前端推送 task_status_update 帧。
+
+    注册到 TaskService.register_state_callback 后，非终态转换经 frontend.emit
+    推给前端 useRealtimeEvents（增量更新任务缓存并递增工作区版本）；终态转换由
+    task_status_update_frame 过滤并返回 None，交由终态帧路径处理。
+
+    emitter 为 None 或 available=False 时为空操作；回调异常由 _emit_state_change
+    隔离，推送失败不阻断状态转换。emitter 形参采用 duck-typing（available + emit），
+    保持本模块零 SDK 导入（平铺布局播种副本仅保证同目录模块可达）。
+    """
+
+    async def _push_task_status_update(task_id: str, old_status: str, new_status: str) -> None:
+        frame = task_status_update_frame(task_id, old_status, new_status)
+        if frame is None or emitter is None or not getattr(emitter, "available", False):
+            return
+        await emitter.emit(*frame)
+
+    return _push_task_status_update
 
 
 def _parent_wakeup_blocked(parent_row: dict[str, Any] | None) -> bool:
@@ -701,3 +849,229 @@ async def handle_run_terminal_event(
         # 回执照写照走（送达闭环在直接父，注入目标在冒泡终点——两件事分离）。
         await _clear_parent_registration(tags, state_capability)
     return emitted
+
+
+
+# ── 任务级硬超时兜底（f9e86ac54f7c 设计 §2.6：进展检测失效后的最终防线）──
+
+# 到点裁决跳过集：真终态（completed/failed）+ 用户侧裁决（stopped/deleted）。
+# 终态不可覆盖（与 ADR 2026-08-28 复查面同款）——墙钟兜底只收场未被任何
+# 判定收场的任务，不推翻既有裁决。
+_HARD_TIMEOUT_SKIP_STATUSES = (
+    _USER_TERMINAL_STATUSES | _PARENT_WAKE_BLOCKED_STATUSES | {"stopped"}
+)
+
+
+def _hard_timeout_level_secs(mgr: Any, agent_level: str | None) -> int | None:
+    """按行内 agent_level 取总墙钟；缺失/未知层级按 L2 档兜底。
+
+    不走 task_max_duration_for_level 的 3600s 兼容缺省——该缺省对合法长任务
+    是误杀面，不入兜底执法（f9e86ac54f7c 设计 §2.6）。
+    """
+    level = agent_level if agent_level in ("L1", "L2", "L3") else "L2"
+    return mgr.task_max_duration_for_level(level)
+
+
+# 到点裁决后台任务强引用（asyncio.create_task 返回值不持引用时 CPython 只存
+# 弱引用，任务可能被 GC 静默取消——timer_manager._background_tasks 同款问题），
+# 完成 done callback 自移除。
+_hard_timeout_tasks: set[asyncio.Task[None]] = set()
+
+
+def _make_hard_timeout_callback(
+    task_id: str,
+    state_capability: Any,
+    bus_capability: Any | None,
+):
+    """构造同步超时回调：桥接 asyncio。
+
+    事件循环内（生产：call_later 在运行循环触发）→ create_task 异步执行；
+    无运行循环（测试直接调 callback）→ asyncio.run 同步跑完，断言即时有效。
+    """
+
+    def _on_hard_timeout(tid: str) -> None:
+        coro = _hard_timeout_expiry(tid, state_capability, bus_capability)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(coro)
+            return
+        loop.create_task(coro)
+
+    return _on_hard_timeout
+
+
+async def arm_task_hard_timeout(
+    pipeline_id: str,
+    state_capability: Any,
+    bus_capability: Any | None = None,
+) -> bool:
+    """run.started 挂载任务总墙钟硬超时（幂等，不重置）。
+
+    兜底定位：进展检测（task_reminder stall）失效后的最终防线，防任务永久
+    卡死。分级取值见 :func:`_hard_timeout_level_secs`（L1 主调度层不设限）。
+
+    幂等语义：已有活跃 timer 不重置——总墙钟跨 run 累计，重启→resume 打转
+    循环不吃重置红利（f9e86ac54f7c 设计 §2.4-6 同源语义）。
+
+    Returns:
+        是否发生了挂载（False = 幂等跳过/会话行/行缺失/L1 无限制）。
+    """
+    pipeline_id = str(pipeline_id or "")
+    if not pipeline_id:
+        return False
+    mgr = timer_manager.TimerManager.get_instance()
+    existing = mgr.get_timer_status(pipeline_id)
+    if existing is not None:
+        if existing.is_active():
+            # 幂等：已有活跃 timer 不重置——总墙钟跨 run 累计，重启→resume
+            # 打转循环不吃重置红利。
+            return False
+        # 过期/取消残留：清除后重建——被超时收场的任务经用户 continue 复活
+        # 是新生命周期，重新起算总墙钟（旧 EXPIRED 残留不得吞掉新兜底）。
+        await mgr.cancel_timer(pipeline_id)
+    row = await _lookup_state_row(pipeline_id, state_capability)
+    if row is None or not is_task_state(row) or not is_task_pipeline_row(row):
+        logger.info(
+            "[task_service] 硬超时挂载跳过（行缺失/会话管道）| pipeline=%s",
+            pipeline_id,
+        )
+        return False
+    level = str(row.get("agent_level") or "")
+    timeout = _hard_timeout_level_secs(mgr, level or None)
+    if timeout is None:
+        # L1 主调度层不设总墙钟。
+        return False
+    await mgr.create_timer(
+        pipeline_id,
+        timeout=float(timeout),
+        callback=_make_hard_timeout_callback(pipeline_id, state_capability, bus_capability),
+    )
+    logger.info(
+        "[task_service] 任务硬超时兜底挂载 | pipeline=%s | level=%s | %ss",
+        pipeline_id,
+        level or "L2(fallback)",
+        timeout,
+    )
+    return True
+
+
+async def cancel_task_hard_timeout(pipeline_id: str) -> None:
+    """run 真终态（completed/failed 派生）与用户停止时解除硬超时计时器。
+
+    计时器缺席静默返回（未挂载过/L1/会话行均无 timer——解除是收敛动作，
+    缺席不是错误）。解除失败仅留痕，不阻断主流程。
+    """
+    try:
+        removed = await timer_manager.TimerManager.get_instance().cancel_timer(
+            str(pipeline_id or "")
+        )
+    except Exception:  # noqa: BLE001 — 兜底面不阻断主流程
+        logger.warning(
+            "[task_service] 硬超时计时器解除失败 | pipeline=%s",
+            pipeline_id,
+            exc_info=True,
+        )
+        return
+    if removed:
+        logger.info("[task_service] 任务硬超时兜底解除 | pipeline=%s", pipeline_id)
+
+
+async def _hard_timeout_expiry(
+    task_id: str,
+    state_capability: Any,
+    bus_capability: Any | None,
+) -> None:
+    """硬超时到点裁决：非终态任务行写 failed + hard_timeout 归因并派生 task_failed。
+
+    复用既有终态通路（父挂号清除 → 自身投影随写 → emit_domain task_failed），
+    上级按既有收账路径被唤醒。真终态/用户裁决不覆盖
+    （:data:`_HARD_TIMEOUT_SKIP_STATUSES`）；读/写面故障降级留痕不抛。
+    """
+    task_id = str(task_id or "")
+    if not task_id:
+        return
+    row = await _lookup_state_row(task_id, state_capability)
+    if row is None or not is_task_state(row) or not is_task_pipeline_row(row):
+        logger.info(
+            "[task_service] 硬超时到点跳过（行缺失/会话管道）| pipeline=%s", task_id
+        )
+        return
+    status = str(row.get("task.status") or "")
+    if status in _HARD_TIMEOUT_SKIP_STATUSES:
+        logger.info(
+            "[task_service] 硬超时到点跳过（任务已 %s——终态/用户裁决不覆盖）| pipeline=%s",
+            status,
+            task_id,
+        )
+        return
+    mgr = timer_manager.TimerManager.get_instance()
+    level = str(row.get("agent_level") or "")
+    timeout_secs = _hard_timeout_level_secs(mgr, level or None)
+    reason = (
+        f"任务总时长硬超时：超过 {timeout_secs}s 无终态"
+        "（进展检测之后的最终兜底，墙钟强制结算）"
+    )
+    parent = str(row.get("lineage.parent_pipeline_id") or "")
+    # 1) 父管道挂号键清除（信号③回执先行——父不再等一个已被墙钟收场的子任务）
+    clear = pending_registration_clear_fields(
+        {"task_id": task_id, "parent_pipeline_id": parent}
+    )
+    if clear:
+        try:
+            await state_capability.call(
+                "update", {"pipeline_id": parent, "fields": clear}
+            )
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "[task_service] 硬超时父挂号清除失败 | parent=%s", parent, exc_info=True
+            )
+    # 2) 自身投影随写（谁终态谁随写——写面先于通知）
+    fields = {
+        "task.status": "failed",
+        "task.failure_class": "hard_timeout",
+        "task.failure_reason": reason,
+        "task.ended_at": datetime.now(UTC).isoformat(),
+    }
+    try:
+        await state_capability.call("update", {"pipeline_id": task_id, "fields": fields})
+    except Exception:  # noqa: BLE001
+        logger.warning(
+            "[task_service] 硬超时终态随写失败 | pipeline=%s", task_id, exc_info=True
+        )
+        return
+    logger.warning(
+        "[task_service] 任务硬超时兜底裁决 | pipeline=%s | level=%s | %ss",
+        task_id,
+        level or "L2(fallback)",
+        timeout_secs,
+    )
+    # 3) 派生 task_failed 唤醒上级（tags 契约与 derive_task_terminal_events 同面）
+    if bus_capability is None:
+        logger.warning(
+            "[task_service] event-bus 能力缺席，硬超时只落投影不派生 | pipeline=%s",
+            task_id,
+        )
+        return
+    tags = {
+        "pipeline_id": task_id,
+        "thread_id": _tag(row, "thread_id"),
+        "task_id": task_id,
+        "parent_pipeline_id": parent,
+        "user_id": _tag(row, "task.submitted_by"),
+        "title": _tag(row, "task.goal"),
+        "error": reason,
+        "failure_class": "hard_timeout",
+        "failure_reason": reason,
+        "retry_count": _tag(row, "task.eval_total_calls"),
+        "eval_summary": _tag(row, "task.eval_summary"),
+        "merge_notes": _tag(row, "task.merge_notes"),
+        "context_usage": _context_usage(row),
+    }
+    try:
+        await bus_capability.call("emit_domain", {"event": "task_failed", "tags": tags})
+    except Exception:  # noqa: BLE001
+        logger.exception(
+            "[task_service] 硬超时 emit_domain 失败 | event=task_failed | pipeline=%s",
+            task_id,
+        )

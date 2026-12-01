@@ -1553,6 +1553,7 @@ fn llm_fail_loop_max_builder_zero_falls_back_to_default() {
     assert_eq!(executor.llm_fail_loop_max, DEFAULT_LLM_FAIL_LOOP_MAX);
 }
 
+mod live_writes;
 mod messages_and_recovery;
 mod persist_and_gates;
 mod pipeline_core;

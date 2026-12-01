@@ -172,6 +172,35 @@ class TestAvailability:
         assert ok is False
 
 
+class TestExecutorRelativeResolution:
+    """相对 executor 锚定 provider 系统根（_repo_root），不按 sidecar CWD。
+
+    sidecar 进程 CWD = 插件目录（mcp client current_dir 强制），相对路径按
+    CWD 解析恒落空（dev 实测 2026-11-24，fail-closed 拦掉全部隔离 bash）；
+    配置值入库禁本机绝对路径，故相对形态必须以系统根锚定——dev
+    （build/mxc-runtime/x64/）与打包（mxc/x64/）两态同源。
+    """
+
+    def test_relative_path_anchored_at_repo_root(self, tmp_path: Path) -> None:
+        provider = _provider(tmp_path, executor="tools/x64/wxc-exec.exe")
+        provider._repo_root = tmp_path
+        exe = tmp_path / "tools" / "x64" / "wxc-exec.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_text("", encoding="utf-8")
+        assert provider._resolve_executor() == str(exe)
+
+    def test_relative_path_missing_under_repo_root_is_none(self, tmp_path: Path) -> None:
+        provider = _provider(tmp_path, executor="tools/x64/wxc-exec.exe")
+        provider._repo_root = tmp_path
+        assert provider._resolve_executor() is None
+
+    def test_absolute_path_unchanged(self, tmp_path: Path) -> None:
+        exe = tmp_path / "wxc-exec.exe"
+        exe.write_text("", encoding="utf-8")
+        provider = _provider(tmp_path, executor=str(exe))
+        assert provider._resolve_executor() == str(exe)
+
+
 class TestCreateEnvironment:
     def test_unregistered_profile_error_env(self, tmp_path: Path) -> None:
         provider = _provider(tmp_path, backends={"native-win": "processcontainer"})

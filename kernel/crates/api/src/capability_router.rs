@@ -1,3 +1,4 @@
+// @feature: FP-0.2.一 插件协议 | @ci: rust-test
 //! Capability 路由器实现——处理 sidecar 插件反向调用内核能力。
 //!
 //! 把 sidecar 的 `<capability>.<method>` 反向调用路由到内核实现：
@@ -356,6 +357,7 @@ impl KernelCapabilityRouter {
     ) -> Option<Result<Value, McpError>> {
         match method {
             "list" => Some(self.handle_pipeline_state_list().await),
+            "get" => Some(self.handle_pipeline_state_get(params.clone()).await),
             "update" => Some(self.handle_pipeline_state_update(params.clone()).await),
             _ => None,
         }
@@ -1498,12 +1500,14 @@ impl KernelCapabilityRouter {
     /// lineage.* 经 STATE_SUMMARY_KEYS 出口）——内存 registry 热行为主，DB 冷数据
     /// 兜底；messages 全文不出口。CONDITION 求值上下文数据源（GAP-2）。
     async fn handle_pipeline_state_list(&self) -> Result<Value, McpError> {
+        let started = std::time::Instant::now();
         let tenant_id = agentos_tenant::current_or_default("default").tenant_id;
         let export = self
             .export_fields_lookup
             .as_ref()
             .map(|f| f())
             .unwrap_or_default();
+        let export_keys = crate::routes::state_export_keys(&export);
         let registry = agentos_session::pipeline_state_registry::global_registry();
         let mut rows: Vec<Value> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1538,7 +1542,10 @@ impl KernelCapabilityRouter {
         // （内存已有键不覆盖——运行时态权威）。
         if let Some(store) = &self.store {
             for (pid, idx) in &memory_row_idx {
-                let fields = match store.load_pipeline_state(pid, &tenant_id).await {
+                let fields = match store
+                    .load_pipeline_state_keys(pid, &tenant_id, &export_keys)
+                    .await
+                {
                     Ok(f) => f,
                     Err(e) => {
                         // 补齐失败必须可观测：内存行将缺任务域键，下游 worktree
@@ -1595,7 +1602,8 @@ impl KernelCapabilityRouter {
                 // 如实出口；投影缺失即如实缺键——读面不补写不伪造（谁终态谁
                 // 随写，runs 退役收尾 ADR 2026-10-08，旧 runs 表权威 overlay
                 // 已废：fill-if-absent 会把簿记缺键 fabrication 成 running）。
-                let Some(merged) = crate::routes::merge_cold_state(store, &pid, &tenant_id).await
+                let Some(merged) =
+                    crate::routes::merge_cold_state(store, &pid, &tenant_id, &export_keys).await
                 else {
                     continue; // checkpoint 与表行双空的真孤儿不出口（表行可独立兜底）
                 };
@@ -1608,7 +1616,261 @@ impl KernelCapabilityRouter {
                 rows.push(row);
             }
         }
+        let memory_rows = memory_row_idx.len();
+        self.record_list_duration(started.elapsed(), rows.len(), memory_rows);
         Ok(Value::Array(rows))
+    }
+
+    /// `pipeline-state.list` 单次耗时直方图（秒）：成本随库内管道总数增长，
+    /// 修复前后以此指标对比（Prometheus /metrics 与 metrics-admin 读面同源）。
+    const LIST_DURATION_METRIC: &str = "pipeline_state.list_duration_seconds";
+
+    /// `pipeline-state.get` 单次耗时直方图（秒）：与 list 指标并排看，验证
+    /// 「按 id 点查不随库内管道总数增长」。
+    const GET_DURATION_METRIC: &str = "pipeline_state.get_duration_seconds";
+
+    /// 慢调用告警阈值：正常规模（数十条管道）为毫秒级，装机实测 240 条管道
+    /// 单次 2.69 秒；越过即 warn 留痕（带行数构成，可检索）。
+    const LIST_SLOW_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(1000);
+
+    /// `pipeline-state.list` 耗时度量：每次调用记一个直方图样本；越过
+    /// [`Self::LIST_SLOW_THRESHOLD`] 另发结构化告警（行数构成定位成本来源）。
+    fn record_list_duration(&self, elapsed: std::time::Duration, rows: usize, memory_rows: usize) {
+        self.record_state_read_duration(
+            Self::LIST_DURATION_METRIC,
+            "pipeline-state.list 单次调用耗时",
+            "pipeline-state.list 慢调用（全库聚合，成本随管道总数增长）",
+            elapsed,
+            rows,
+            memory_rows,
+        );
+    }
+
+    /// `pipeline-state.get` 耗时度量：与 list 同款（一样本 + 慢调用告警）。
+    fn record_get_duration(&self, elapsed: std::time::Duration, rows: usize, memory_rows: usize) {
+        self.record_state_read_duration(
+            Self::GET_DURATION_METRIC,
+            "pipeline-state.get 单次调用耗时",
+            "pipeline-state.get 慢调用（按 id 点查，成本只随请求行数与键数增长）",
+            elapsed,
+            rows,
+            memory_rows,
+        );
+    }
+
+    /// state 读面（list / get）耗时度量的共用实现：每次调用记一个直方图样本；
+    /// 越过 [`Self::LIST_SLOW_THRESHOLD`] 另发结构化告警（行数构成定位成本来源）。
+    fn record_state_read_duration(
+        &self,
+        metric: &'static str,
+        help: &'static str,
+        slow_message: &'static str,
+        elapsed: std::time::Duration,
+        rows: usize,
+        memory_rows: usize,
+    ) {
+        let cold_rows = rows.saturating_sub(memory_rows);
+        let elapsed_ms = elapsed.as_millis() as u64;
+        if elapsed >= Self::LIST_SLOW_THRESHOLD {
+            warn!(
+                target: "capability_router",
+                elapsed_ms,
+                rows,
+                memory_rows,
+                cold_rows,
+                "{slow_message}"
+            );
+        }
+        if let Some(agg) = self.metrics.as_ref() {
+            agg.record(
+                "kernel",
+                metric,
+                MetricType::Histogram,
+                elapsed.as_secs_f64(),
+                &Labels::new(),
+                Some("s"),
+                Some(help),
+            );
+        }
+    }
+
+    /// pipeline-state.get 单次请求的管道 id 数上限：点查是「若干条指定管道」，
+    /// 要全量走 list。
+    const STATE_GET_MAX_IDS: usize = 256;
+
+    /// pipeline-state.get 单次请求的键数上限。
+    const STATE_GET_MAX_KEYS: usize = 64;
+
+    /// pipeline-state.get：按管道 id 取多行、按键取列的点查读面。
+    ///
+    /// 给「确需本管道以外数据」的调用方（子任务行、父任务行），替代「全量 list
+    /// 再按 id 过滤」：存储读取次数 ∝ 请求的 id 数，与库内管道总数无关。本管道
+    /// 自己的数据不走这里——唯一合法路径是 manifest `state.reads` 声明 + 引擎
+    /// 切片投喂。
+    ///
+    /// - `pipeline_ids`：非空数组（至多 [`Self::STATE_GET_MAX_IDS`]），按请求序出行；
+    ///   或 `pipeline_id`：单 id 简写形（单行点查的调用方用，与数组形二选一，
+    ///   同给即拒）；
+    /// - `keys`：非空数组（至多 [`Self::STATE_GET_MAX_KEYS`]），行内只带这些键。
+    ///   出口与租户口径和 list 同源：行先过同一个 [`crate::routes::summarize_state`]
+    ///   （内核基线键 ∪ 插件 `export_fields`），再挑请求键——出口外的键如实缺席，
+    ///   不报错；租户取调用上下文，查询一律带租户键；
+    /// - 行来源：registry 命中 = 内存行（缺的请求键才回表补齐，与 list 的
+    ///   「DB 任务域镜像补齐」同语义）；未命中 = 冷管道，落库读（与 list 同一
+    ///   冷读合并）。两处皆无（含他租户 id、不存在的 id）不出行、不报错。
+    async fn handle_pipeline_state_get(&self, params: Value) -> Result<Value, McpError> {
+        let started = std::time::Instant::now();
+        let ids = Self::state_get_pipeline_ids(&params)?;
+        let keys = Self::state_get_str_list(&params, "keys", Self::STATE_GET_MAX_KEYS)?;
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let tenant_id = agentos_tenant::current_or_default("default").tenant_id;
+        let export = self
+            .export_fields_lookup
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_default();
+        let export_keys = crate::routes::state_export_keys(&export);
+        let registry = agentos_session::pipeline_state_registry::global_registry();
+        let mut rows: Vec<Value> = Vec::with_capacity(ids.len());
+        let mut memory_rows = 0usize;
+        for pid in &ids {
+            let (summarized, from_memory) = match registry.get(&tenant_id, pid) {
+                Some(entry) => {
+                    let summarized = {
+                        let state = entry.read();
+                        crate::routes::summarize_state(&state.state, &export)
+                    };
+                    (summarized, true)
+                }
+                // 冷管道：落库读（带租户键；他租户 id 与不存在的 id 同样查无）
+                None => match self.store.as_ref() {
+                    Some(store) => {
+                        match crate::routes::merge_cold_state(store, pid, &tenant_id, &export_keys)
+                            .await
+                        {
+                            Some(cold) => (crate::routes::summarize_state(&cold, &export), false),
+                            None => continue,
+                        }
+                    }
+                    None => continue,
+                },
+            };
+            let mut row = Self::pick_state_keys(summarized, &key_refs);
+            if from_memory {
+                memory_rows += 1;
+                // 内存行缺的请求键：从 pipeline_state 表补齐（只补仍缺的键）
+                let missing: Vec<&str> = key_refs
+                    .iter()
+                    .copied()
+                    .filter(|key| !row.contains_key(*key))
+                    .collect();
+                if !missing.is_empty() {
+                    if let Some(store) = &self.store {
+                        match store
+                            .load_pipeline_state_keys(pid, &tenant_id, &export_keys)
+                            .await
+                        {
+                            Ok(fields) => {
+                                let table = Value::Object(fields.into_iter().collect());
+                                for (key, value) in Self::pick_state_keys(
+                                    crate::routes::summarize_state(&table, &export),
+                                    &missing,
+                                ) {
+                                    row.insert(key, value);
+                                }
+                            }
+                            Err(e) => warn!(
+                                target: "capability_router",
+                                pipeline_id = %pid,
+                                error = %e,
+                                "pipeline-state.get 内存行缺键，DB 补齐失败（行照出，缺键如实缺）"
+                            ),
+                        }
+                    }
+                }
+            }
+            row.insert("pipeline_id".to_string(), json!(pid));
+            row.insert(
+                "source".to_string(),
+                json!(if from_memory { "memory" } else { "checkpoint" }),
+            );
+            rows.push(Value::Object(row));
+        }
+        self.record_get_duration(started.elapsed(), rows.len(), memory_rows);
+        Ok(Value::Array(rows))
+    }
+
+    /// 从摘要行里挑出请求的键（缺的键不造）。
+    fn pick_state_keys(summarized: Value, keys: &[&str]) -> serde_json::Map<String, Value> {
+        let mut row = serde_json::Map::new();
+        if let Some(obj) = summarized.as_object() {
+            for key in keys {
+                if let Some(value) = obj.get(*key) {
+                    row.insert((*key).to_string(), value.clone());
+                }
+            }
+        }
+        row
+    }
+
+    /// pipeline-state.get 的 id 参数解析：`pipeline_ids` 非空数组或 `pipeline_id`
+    /// 非空单 id，二选一（同给/双缺显式拒绝，不静默降级）。
+    fn state_get_pipeline_ids(params: &Value) -> Result<Vec<String>, McpError> {
+        let plural = params.get("pipeline_ids");
+        let singular = params.get("pipeline_id");
+        match (plural, singular) {
+            (Some(_), Some(_)) => Err(McpError::Protocol {
+                message: "pipeline-state.get 的 pipeline_ids 与 pipeline_id 二选一，不同时给"
+                    .to_string(),
+            }),
+            (None, None) => Err(McpError::Protocol {
+                message: "pipeline-state.get 需要 pipeline_ids 非空数组或 pipeline_id 非空字符串"
+                    .to_string(),
+            }),
+            (Some(_), None) => {
+                Self::state_get_str_list(params, "pipeline_ids", Self::STATE_GET_MAX_IDS)
+            }
+            (None, Some(single)) => {
+                let pid = single.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                    McpError::Protocol {
+                        message: "pipeline-state.get pipeline_id 必须是非空字符串".to_string(),
+                    }
+                })?;
+                Ok(vec![pid.to_string()])
+            }
+        }
+    }
+
+    /// pipeline-state.get 的字符串数组参数解析：字段须为非空数组、元素须为非空
+    /// 字符串、长度不越上限（类型不符显式拒绝，不静默降级成缺省）。
+    fn state_get_str_list(
+        params: &Value,
+        field: &str,
+        max: usize,
+    ) -> Result<Vec<String>, McpError> {
+        let items = params
+            .get(field)
+            .and_then(|v| v.as_array())
+            .filter(|items| !items.is_empty())
+            .ok_or_else(|| McpError::Protocol {
+                message: format!("pipeline-state.get 需要 {field} 非空数组"),
+            })?;
+        if items.len() > max {
+            return Err(McpError::Protocol {
+                message: format!("pipeline-state.get {field} 超过上限 {max}（要全量走 list）"),
+            });
+        }
+        items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .ok_or_else(|| McpError::Protocol {
+                        message: format!("pipeline-state.get {field} 元素必须是非空字符串"),
+                    })
+            })
+            .collect()
     }
 
     /// pipeline-state.update：持久写面（ADR 2026-10-02 声明制）。按调用方
@@ -1711,15 +1973,25 @@ impl KernelCapabilityRouter {
                     })?;
             }
             // 键真删（同一 DB 权威落点）：幂等，不存在的键跳过；返回实际删除
-            // 的键，not_found = 请求键 − 实际删除键。
+            // 的键，not_found = 请求键 − 实际删除键。键删失败时上方 upsert 已落库
+            // ——这部分写入照常投递托盘（DB 先行：落库成功即对运行中管道可见），
+            // 未落库的键删不投。
             let mut deleted: Vec<String> = Vec::new();
             if !delete_keys.is_empty() {
-                deleted = store
+                deleted = match store
                     .delete_state_fields(pipeline_id, &tenant_id, &delete_keys)
                     .await
-                    .map_err(|e| McpError::Protocol {
-                        message: format!("pipeline-state.update 删除持久化失败: {e}"),
-                    })?;
+                {
+                    Ok(d) => d,
+                    Err(e) => {
+                        if !fields.is_empty() {
+                            Self::forward_live_write(&tenant_id, pipeline_id, &fields, &[]);
+                        }
+                        return Err(McpError::Protocol {
+                            message: format!("pipeline-state.update 删除持久化失败: {e}"),
+                        });
+                    }
+                };
             }
             // ② 热路径：内存 registry（未注册则跳过——冷管道由表行兜底）。
             // DB 批量成功后才写内存；store 缺席（无持久化装配）时内存即唯一落点。
@@ -1740,6 +2012,7 @@ impl KernelCapabilityRouter {
                     }
                 }
             }
+            Self::forward_live_write(&tenant_id, pipeline_id, &fields, &delete_keys);
             if !delete_keys.is_empty() {
                 // ③ 审计 trace（update 单一路径约束：所有 state 变更经 update 留痕）。
                 // 引擎侧 journal diff 只覆盖插件 state_updates 的 merge 路径，capability
@@ -1808,6 +2081,7 @@ impl KernelCapabilityRouter {
                         .collect();
                 }
             }
+            Self::forward_live_write(&tenant_id, pipeline_id, &fields, &delete_keys);
             if !delete_keys.is_empty() {
                 let not_found: Vec<String> = delete_keys
                     .iter()
@@ -1829,6 +2103,28 @@ impl KernelCapabilityRouter {
             }
         }
         Ok(json!({"status": "updated", "pipeline_id": pipeline_id}))
+    }
+
+    /// 把一次外部写入（`pipeline-state.update` 的落库内容，或 `chat.send_message
+    /// no_dispatch` 的登记 overlay）投递到运行中管道的外部写信托盘
+    /// （[`agentos_engine::live_writes`]）：该管道有 run 在飞时，引擎在步骤
+    /// 边界把它并入工作态，读自己管道的插件经 state.reads 切片即可见到。
+    /// 托盘未开窗（无 run 在飞）即不投——写入已落 DB 与 registry，后续 run
+    /// 从它们恢复初始 state。
+    pub(crate) fn forward_live_write(
+        tenant_id: &str,
+        pipeline_id: &str,
+        fields: &serde_json::Map<String, Value>,
+        delete_keys: &[String],
+    ) {
+        agentos_engine::live_writes::push(
+            tenant_id,
+            pipeline_id,
+            agentos_engine::live_writes::LiveWrite {
+                fields: fields.clone(),
+                delete_keys: delete_keys.to_vec(),
+            },
+        );
     }
 
     // ── transient.*：插件中间态内存寄存器四方法（ADR 2026-08-27 方案 §2.3）──
@@ -1993,6 +2289,12 @@ mod service_registry;
 mod session;
 mod tool_executor;
 
+#[cfg(test)]
+mod list_duration_tests;
+#[cfg(test)]
+mod live_write_tests;
+#[cfg(test)]
+mod state_get_tests;
 #[cfg(test)]
 mod tests;
 

@@ -295,7 +295,7 @@ class TestWaitForChoiceUnknownRequest:
         service = _load(_HUMAN_DIR / "service.py", "human_service_gap_under_test")
 
         svc = service.HumanInteractionService()
-        rid = await svc.create_choice_request(
+        rid = await svc.create_interaction_request(
             "s1", "t1", "tab1", "标题", description="描述", options=[{"id": "1", "label": "批准"}]
         )
         assert rid in svc._pending_events and rid in svc._requests
@@ -309,7 +309,7 @@ class TestWaitForChoiceUnknownRequest:
         service = _load(_HUMAN_DIR / "service.py", "human_service_gap_under_test")
 
         svc = service.HumanInteractionService()
-        rid = await svc.create_choice_request(
+        rid = await svc.create_interaction_request(
             "s1", "t1", "tab1", "标题", description="描述", options=[{"id": "1", "label": "批准"}]
         )
         svc._pending_events.pop(rid)  # 模拟事件登记丢失

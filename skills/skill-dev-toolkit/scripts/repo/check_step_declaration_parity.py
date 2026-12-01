@@ -32,8 +32,10 @@ from pathlib import Path
 # 播种副本/依赖树不属声明面源码
 SKIP_DIRS = {"node_modules", ".venv", "__pycache__", "runtime", "test_workspace"}
 
-# @plugin.step("x") / plugin.step('x') ——装饰器与方法调用两种形态等价注册
-_STEP_REGISTER_RE = re.compile(r"\.step\(\s*([\"'])([^\"']+)\1")
+# @plugin.step("x") / plugin.step('x') ——装饰器与方法调用两种形态等价注册；
+# 名字捕获限同行（[^"'\n]）：跨行捕获曾把文档性文本整段吞进名字（假红且
+# 消息体泄漏多行源码）
+_STEP_REGISTER_RE = re.compile(r"\.step\(\s*([\"'])([^\"'\n]+)\1")
 
 
 def declared_steps(manifest: dict) -> list[str]:
@@ -105,6 +107,11 @@ def scan_plugins(plugins_root: Path) -> list[str]:
         declared = declared_steps(manifest)
         py_sources = {}
         for p in _pruned_walk(manifest_path.parent, "*.py"):
+            if p.name.startswith("test_") or p.name == "conftest.py":
+                # 注册面 = 生产源码：测试内的 .step( 字面串是文档/断言文本，
+                # 不是装载面（test_manifest_state_writes.py 的 "plugin.step("
+                # in line 字面串曾致跨行误匹配假红）
+                continue
             try:
                 py_sources[str(p.relative_to(manifest_path.parent))] = p.read_text(encoding="utf-8", errors="replace")
             except (FileNotFoundError, PermissionError):

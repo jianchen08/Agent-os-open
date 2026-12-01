@@ -140,7 +140,15 @@ export const SceneHistory: FC<SceneHistoryProps> = ({ activities, instances }) =
 
   return (
     <section
-      className="border-border flex flex-shrink-0 flex-col border-t"
+      className={cn(
+        'border-border flex flex-col border-t',
+        // 展开态 min-h-[200px] 保底：560px 页签档扣除固定开销（头部+实例板
+        // 218px）后产物区仍余 142px（变更列表内部滚动泄压），历史时间线可视
+        // ≥139px（≈4-5 行）——内容可见性门禁断言（timeline ≥120px / 可见行 ≥3）
+        // 兜底，仅入口可点不够（R2 残留 A：曾 64px 保底下时间线视口 2px）；
+        // 短面板（≤418px）由产物区 overflow-hidden 裁切让渡，不出可见溢出
+        expanded ? 'min-h-[200px] flex-1' : 'flex-shrink-0',
+      )}
       aria-label="活动历史"
       data-testid="task-scene-history"
       data-expanded={expanded}

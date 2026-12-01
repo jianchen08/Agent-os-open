@@ -1,3 +1,4 @@
+// @feature: FP-0.2.〇 管道引擎与插件执行模型 | @ci: rust-test
 //! 管道阶段：初始 state 构建 + overlay 合并 + 标量恢复。
 
 use super::engine_dispatch::merge_message_execution_context;
@@ -325,6 +326,42 @@ mod merge_recovered_scalars_tests {
             "声明键属 per-run 工具面，跨轮残留 = schema 滞留"
         );
         assert_eq!(initial["task.id"], "t2");
+    }
+
+    /// 真删型 run 簿记键不回流新 run：恢复源带上一轮的 run_ended_at /
+    /// suspended_reason 时一律跳过（表行是唯一真值，恢复副本只是上一轮的影子
+    /// ——回流会让收尾快照再带出上一轮终点与挂起归因）；对照：同源的插件域键
+    /// （task.status）照常恢复。两种恢复源形态各验一遍：字符串标量、null 墓碑。
+    /// run_stop_reason 不在本列（随收尾快照落档的既有契约），它会被恢复合并
+    /// 带回上一轮署名，由引擎终态映射点写回本轮值顶替。
+    #[test]
+    fn skips_true_deleted_run_bookkeeping_keys_but_keeps_plugin_domain_keys() {
+        for prior in [
+            serde_json::json!({
+                "run_ended_at": "2026-11-25T00:00:00+00:00",
+                "suspended_reason": "system/restart: manual",
+                "task.status": "running",
+            }),
+            serde_json::json!({
+                "run_ended_at": null,
+                "suspended_reason": null,
+                "task.status": "stopped",
+            }),
+        ] {
+            let mut initial = serde_json::json!({"message": "m"});
+            merge_recovered_scalars(&mut initial, &prior, &Default::default());
+            for key in ["run_ended_at", "suspended_reason"] {
+                assert!(
+                    initial.get(key).is_none(),
+                    "run 簿记键 {key} 不得回流新 run，实际 {}",
+                    initial[key]
+                );
+            }
+            assert_eq!(
+                initial["task.status"], prior["task.status"],
+                "同源的插件域键照常恢复"
+            );
+        }
     }
 
     /// execution_context 是每轮声明组装键（1a 会话级 + 1a2 消息级先行注入），

@@ -1,4 +1,4 @@
-# @feature: channel_api 拆迁批次1/3 | @ci: python-coverage
+# @feature: FP-0.2.〇 管道引擎与插件执行模型 | @ci: python-coverage
 """tasks 插件自持 HTTP 面测试（http_api.handle_http 分发 + projects 接真生命周期）。
 
 测试置于 tests/plugins/system/（插桩车道）：tasks 插件整体在 plugins-heavy
@@ -207,10 +207,10 @@ def _state_row(pid: str, title: str, status: str, **extra: Any) -> dict[str, Any
 class TestManifestHttpEndpoints:
     """plugin.json http_endpoints 声明与分发语义一致。"""
 
-    def test_declares_27_endpoints(self) -> None:
+    def test_declares_30_endpoints(self) -> None:
         manifest = json.loads((_PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
         eps = manifest["http_endpoints"]
-        assert len(eps) == 27, f"tasks(20)+projects(7)=27（containers 已随容器任务退役），实际 {len(eps)}"
+        assert len(eps) == 30, f"tasks(20)+projects(7)+pipelines(3)=30，实际 {len(eps)}"
 
     def test_namespace_auth_timeout(self) -> None:
         manifest = json.loads((_PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
@@ -234,6 +234,10 @@ class TestManifestHttpEndpoints:
         assert ("POST", "/ext/task_service/projects") in paths
         assert ("POST", "/ext/task_service/projects/{project_id}/auto-execute") in paths
         assert ("DELETE", "/ext/task_service/projects/{project_id}") in paths
+        # pipelines 域（2026-11-22 面板删除/暂停/恢复全形态行：session 行无任务面）
+        assert ("DELETE", "/ext/task_service/pipelines/{pipeline_id}") in paths
+        assert ("POST", "/ext/task_service/pipelines/{pipeline_id}/pause") in paths
+        assert ("POST", "/ext/task_service/pipelines/{pipeline_id}/resume") in paths
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1234,8 +1238,9 @@ class TestEdgeAndDegradedBranches:
         resp = await _http(monkeypatch, hub, "/ext/task_service/tasks",
                            query={"limit": "0"})
         assert resp["status"] == 400
+        # 上限 = 面板全量窗口（TASKS_LIST_MAX_LIMIT=1000），之上仍 400
         resp = await _http(monkeypatch, hub, "/ext/task_service/tasks",
-                           query={"limit": "500"})
+                           query={"limit": "1001"})
         assert resp["status"] == 400
         resp = await _http(monkeypatch, hub, "/ext/task_service/tasks",
                            query={"offset": "-1"})
@@ -1649,3 +1654,396 @@ class TestCoverageRemainingBranches:
         assert result["data"]["status"] == 404
         payload = json.loads(base64.b64decode(result["data"]["body"]).decode("utf-8"))
         assert payload == {"detail": "gone-ish"}
+
+
+# ── 读路径运行期治愈挂账（丢事件对账，2026-11-22 审查立项）──────────────
+#
+# 盲区：事件随写（主路径）与启动对账（兜底）之间的运行期窗口——订阅处理器
+# 能力句柄缺席丢事件/热重载窗口/总线故障。前端任务列表读取即对账（判据单源
+# = reconcile.runtime_heal_plan），不等内核重启。
+
+
+def _heal_diverged_row() -> dict[str, Any]:
+    """投影未决 × 簿记 failed（llm_fail_loop 署名）的分歧行。"""
+    return {
+        "pipeline_id": "p-heal",
+        "task.id": "p-heal",
+        "task.goal": "写周报",
+        "task.status": "running",
+        "lineage.origin.kind": "root",
+        "run_status": "failed",
+        "run_stop_reason": "llm_fail_loop",
+        "run_ended_at": "2026-11-21T18:33:17+00:00",
+    }
+
+
+async def test_list_tasks_state_heals_divergence_on_read(monkeypatch, hub):
+    """list 读路径挂账：读取即补随写（死因引用透传）+ 本次响应直接反映治愈后
+    状态（行内就地一致，无需二次拉取）。"""
+    import http_api  # noqa: PLC0415 — 平铺模块懒导入（本文件既有口径）
+
+    _install(monkeypatch, hub)
+    _seed_state(hub, [_heal_diverged_row()])
+    hub._responses["pipeline-state"]["update"] = {"status": "updated"}
+    resp = await http_api.list_tasks()
+    assert resp.total == 1
+    assert resp.items[0].status == "failed", "本次拉取即见治愈后状态"
+    updates = [p for m, p in hub.handles["pipeline-state"].calls if m == "update"]
+    assert any(
+        p.get("pipeline_id") == "p-heal"
+        and p.get("fields", {}).get("task.failure_class") == "run_stopped"
+        and p.get("fields", {}).get("task.status") == "failed"
+        for p in updates
+    ), "读取即对账：补随写带死因引用（llm_fail_loop 署名透传）"
+
+
+async def test_list_tasks_state_heal_write_failure_degrades(monkeypatch, hub):
+    """治愈写面故障（fake update 未预置 → KeyError）→ 执行器内部降级留痕，
+    列表照常返回；写失败行本次按原投影返回，下次读取重试。"""
+    import http_api  # noqa: PLC0415 — 平铺模块懒导入（本文件既有口径）
+
+    _install(monkeypatch, hub)
+    _seed_state(hub, [_heal_diverged_row()])
+    resp = await http_api.list_tasks()
+    assert resp.total == 1
+    assert resp.items[0].status == "running", "写失败行本次按原投影返回"
+
+
+async def test_list_tasks_state_heal_executor_crash_degrades(monkeypatch, hub):
+    """治愈执行器自身异常（编程缺陷面）→ 外层降级跳过，列表不阻断。"""
+    import http_api  # noqa: PLC0415 — 平铺模块懒导入（本文件既有口径）
+
+    import http_api  # noqa: PLC0415 — 平铺模块懒导入（本文件既有口径）
+
+    _install(monkeypatch, hub)
+    _seed_state(hub, [_heal_diverged_row()])
+
+    async def _boom(cap, rows):
+        raise RuntimeError("executor down")
+
+    import reconcile as _rec
+
+    monkeypatch.setattr(_rec, "reconcile_runtime_rows", _boom)
+    resp = await http_api.list_tasks()
+    assert resp.total == 1, "外层降级兜住，列表照常返回"
+
+
+class TestPipelinesDomain:
+    """pipelines 域（任意形态行含会话管道）：面板行级删除/暂停/恢复的 HTTP 面。
+
+    主判据（2026-11-22 面板按钮一致性修复）：session 行（无任务面）此前全状态
+    无管理入口——本域按 pipeline_id 直调内核能力，不做任务字段存在性要求。
+    """
+
+    async def test_delete_session_pipeline_without_task_face(self, monkeypatch, hub):
+        """会话管道行（state 无任务字段）删除成功并落到内核 delete_pipeline。
+
+        与 delete_task 的行为分野：delete_task 要求 state 行含任务字段（缺 →
+        404），本域不要求——播种空 state（无任何行）仍删除成功，证明 session
+        行（会话主管道/孤儿管道）可用。
+        """
+        _seed_state(hub, [])  # state 面为空 = 无任务管道行（纯会话管道形态）
+        hub._responses["pipeline-executor"] = {"delete_pipeline": {"status": "deleted"}}
+        resp = await _http(monkeypatch, hub, "/ext/task_service/pipelines/sess-pipe-1",
+                           method="DELETE")
+        assert resp["status"] == 200
+        assert resp["payload"]["message"] == "管道已删除"
+        calls = hub.handles["pipeline-executor"].calls
+        assert ("delete_pipeline", {"pipeline_id": "sess-pipe-1"}) in calls
+
+    async def test_delete_task_shaped_pipeline_same_domain(self, monkeypatch, hub):
+        """任务形态管道 id 走同域同样成功（同一内核能力，两条链路一个出口）。"""
+        hub._responses["pipeline-executor"] = {"delete_pipeline": {"status": "deleted"}}
+        resp = await _http(monkeypatch, hub, "/ext/task_service/pipelines/task-pipe-9",
+                           method="DELETE")
+        assert resp["status"] == 200
+        assert hub.handles["pipeline-executor"].calls == [
+            ("delete_pipeline", {"pipeline_id": "task-pipe-9"}),
+        ]
+
+    async def test_pause_pipeline_calls_suspend(self, monkeypatch, hub):
+        """暂停管道 = suspend_pipeline（running 与终态同参数面，内核幂等）。"""
+        hub._responses["pipeline-executor"] = {
+            "suspend_pipeline": {"status": "suspended", "pipeline_id": "p-1", "run_id": "r-1"},
+        }
+        resp = await _http(monkeypatch, hub, "/ext/task_service/pipelines/p-1/pause",
+                           method="POST")
+        assert resp["status"] == 200
+        assert resp["payload"]["success"] is True
+        assert hub.handles["pipeline-executor"].calls == [
+            ("suspend_pipeline", {"pipeline_id": "p-1"}),
+        ]
+
+    async def test_resume_pipeline_calls_resume(self, monkeypatch, hub):
+        """恢复管道 = resume_pipeline（续跑轮簿记由内核按 run 状态三分）。"""
+        hub._responses["pipeline-executor"] = {
+            "resume_pipeline": {"status": "resumed", "pipeline_id": "p-2", "run_id": "r-2",
+                                 "dispatched": True},
+        }
+        resp = await _http(monkeypatch, hub, "/ext/task_service/pipelines/p-2/resume",
+                           method="POST")
+        assert resp["status"] == 200
+        assert resp["payload"]["success"] is True
+        assert hub.handles["pipeline-executor"].calls == [
+            ("resume_pipeline", {"pipeline_id": "p-2"}),
+        ]
+
+    async def test_resume_orphan_pipeline_409_not_silent(self, monkeypatch, hub):
+        """孤儿/伪造 id 被内核拒绝：如实转 409，不静默吞掉（降级提示语义）。"""
+        import http_api as http_api_mod
+
+        class _RejectingHandle:
+            async def call(self, method, params, timeout=None):
+                raise RuntimeError(
+                    "resume_pipeline 的 pipeline_id 不属于任何会话：孤儿或伪造 id，拒绝派发"
+                )
+
+        monkeypatch.setattr(http_api_mod, "_capability", lambda _name: _RejectingHandle())
+        result = await http_api_mod.handle_http(
+            "/ext/task_service/pipelines/orphan-1/resume", "POST", "", {}, None,
+        )
+        assert result.get("success") is True
+        payload = json.loads(base64.b64decode(result["data"]["body"]).decode("utf-8"))
+        # HTTP 状态在响应信封（data.status），payload 体只含 {"detail": ...}
+        assert result["data"]["status"] == 409
+        # _http_exc_response 形状：APIError message 进 detail（str(exc) = message）
+        assert "拒绝" in str(payload.get("detail"))
+
+    async def test_unknown_pipeline_subroute_falls_through_404(self, monkeypatch, hub):
+        """未声明的子路由（如 /{id}/other）不落入 pipelines 域 → 404。"""
+        resp = await _http(monkeypatch, hub, "/ext/task_service/pipelines/p-1/other",
+                           method="POST")
+        assert resp["status"] == 404
+
+
+# ── 任务列表读面：结束时刻出口 + 面板全量窗口（任务管理面板耗时/全量显示修复）──
+#
+# 耗时口径：面板任务行耗时 = 任务结束时刻 − 任务创建时刻（已结束定格，不随
+# 拉取时刻增长）。此前任务行只出口 created_at——结束时刻在聚合行组装时丢失
+# （updated_at 恒空串）→ 面板按「现在 − 创建」无限累加。
+# 全量窗口：面板要持有服务端全部任务（任务行 = 面板任务面权威源），此前单次
+# 上限 100 → 窗口外任务行整行丢失任务面。
+
+
+def _listed_task_row(pid: str, status: str = "running", **extra: Any) -> dict[str, Any]:
+    """任务管道 state 聚合行（task.* 自身声明；extra = run 簿记/终态注记键）。"""
+    return {
+        "pipeline_id": pid,
+        "task.id": pid,
+        "task.goal": f"任务 {pid}",
+        "task.status": status,
+        "task.created_at": "2026-10-14T21:50:00+00:00",
+        **extra,
+    }
+
+
+@pytest.mark.parametrize(
+    ("row", "expected"),
+    [
+        # 任务域终态随写的结束时刻在场 → 原值（簿记时刻不抢）
+        (
+            _listed_task_row(
+                "p-task-note",
+                "completed",
+                **{
+                    "task.ended_at": "2026-10-14T21:59:32+00:00",
+                    "run_status": "completed",
+                    "run_ended_at": "2026-10-14T22:00:00+00:00",
+                },
+            ),
+            "2026-10-14T21:59:32+00:00",
+        ),
+        # 用户停止 = 暂停放那里：停止时刻随写在场、运行簿记为挂起 → 仍取任务域注记
+        # （挂起不是「在飞」，注记不作废）
+        (
+            _listed_task_row(
+                "p-stopped-note",
+                "stopped",
+                **{"task.ended_at": "2026-10-14T21:55:00+00:00", "run_status": "suspended"},
+            ),
+            "2026-10-14T21:55:00+00:00",
+        ),
+        # 结束注记缺失（旧行空串）× 运行簿记终态 → 回退簿记终态时刻
+        (
+            _listed_task_row(
+                "p-fallback-failed",
+                "failed",
+                **{
+                    "task.ended_at": "",
+                    "run_status": "failed",
+                    "run_ended_at": "2026-10-14T22:00:00+00:00",
+                },
+            ),
+            "2026-10-14T22:00:00+00:00",
+        ),
+        (
+            _listed_task_row(
+                "p-fallback-cancelled",
+                "stopped",
+                run_status="cancelled",
+                run_ended_at="2026-10-14T22:00:00+00:00",
+            ),
+            "2026-10-14T22:00:00+00:00",
+        ),
+        # 运行在飞 → 未结束：上一轮注记（任务域/簿记）都不作数
+        (
+            _listed_task_row(
+                "p-rerun",
+                "stopped",
+                **{
+                    "task.ended_at": "2026-10-13T09:00:00+00:00",
+                    "run_status": "running",
+                    "run_ended_at": "2026-10-13T09:00:00+00:00",
+                },
+            ),
+            "",
+        ),
+        # 未决投影 × 残留注记（复位丢写的分歧形态）→ 未决即未结束，注记不作终点
+        (
+            _listed_task_row(
+                "p-undecided-note",
+                "running",
+                **{"task.ended_at": "2026-10-13T09:00:00+00:00"},
+            ),
+            "",
+        ),
+        # 任务域真终态 × run 在飞（僵尸续跑形态）：任务域裁决权威，在飞不推翻已结束
+        (
+            _listed_task_row(
+                "p-zombie",
+                "completed",
+                **{"task.ended_at": "2026-10-14T21:59:32+00:00", "run_status": "running"},
+            ),
+            "2026-10-14T21:59:32+00:00",
+        ),
+        # 非终态运行（挂起）× 无任务域结束时刻 → 未结束（非终态行上的簿记残留不采信）
+        (
+            _listed_task_row(
+                "p-drained",
+                "stopped",
+                run_status="suspended",
+                run_ended_at="2026-10-13T09:00:00+00:00",
+            ),
+            "",
+        ),
+        (_listed_task_row("p-never-started", "running"), ""),
+    ],
+)
+def test_task_end_time_prefers_task_note_then_terminal_run_bookkeeping(row, expected):
+    """任务结束时刻：任务域注记优先 → 运行终态簿记时刻回退；运行在飞恒未结束。"""
+    import http_api  # noqa: PLC0415 — 平铺模块懒导入（本文件既有口径）
+
+    assert http_api.derive_task_ended_at(row) == expected
+
+
+async def test_list_tasks_rows_carry_end_time_next_to_created(monkeypatch, hub):
+    """列表行出口结束时刻（与创建时刻并列）：已结束行带值，在飞行为空串。"""
+    import http_api  # noqa: PLC0415 — 平铺模块懒导入（本文件既有口径）
+
+    _install(monkeypatch, hub)
+    _seed_state(
+        hub,
+        [
+            _listed_task_row(
+                "p-done",
+                "completed",
+                **{"task.ended_at": "2026-10-14T21:59:32+00:00", "run_status": "completed"},
+            ),
+            _listed_task_row("p-live", "running", run_status="running"),
+        ],
+    )
+    resp = await http_api.list_tasks()
+    by_id = {t.id: t for t in resp.items}
+    assert by_id["p-done"].created_at == "2026-10-14T21:50:00+00:00"
+    assert by_id["p-done"].ended_at == "2026-10-14T21:59:32+00:00"
+    assert by_id["p-live"].ended_at == ""
+
+
+async def test_get_task_carries_same_end_time_as_list(monkeypatch, hub):
+    """详情与列表同源：同一任务的结束时刻两读面一致。"""
+    _install(monkeypatch, hub)
+    _seed_state(
+        hub,
+        [
+            _listed_task_row(
+                "p-done",
+                "failed",
+                run_status="failed",
+                run_ended_at="2026-10-14T22:00:00+00:00",
+                **{"task.submitted_by": "u-1"},
+            ),
+        ],
+    )
+    headers = {"Authorization": f"Bearer {_make_token('u-1')}"}
+    resp = await _http(monkeypatch, hub, "/ext/task_service/tasks/p-done", headers=headers)
+    assert resp["status"] == 200
+    assert resp["payload"]["ended_at"] == "2026-10-14T22:00:00+00:00"
+
+
+async def test_list_tasks_serves_panel_window_in_one_call(monkeypatch, hub):
+    """面板全量窗口：150 条任务单次调用取全（此前上限 100 → 第 101 条起 400）。"""
+    import http_api  # noqa: PLC0415 — 平铺模块懒导入（本文件既有口径）
+
+    _install(monkeypatch, hub)
+    _seed_state(hub, [_listed_task_row(f"p-{i:04d}", "completed") for i in range(150)])
+    resp = await http_api.list_tasks(limit=150)
+    assert resp.total == 150
+    assert len(resp.items) == 150
+    assert {t.id for t in resp.items} == {f"p-{i:04d}" for i in range(150)}
+
+
+async def test_list_tasks_pages_past_single_call_cap_without_gap_or_overlap(monkeypatch, hub):
+    """超出单次上限：余页经 offset 取齐（total 恒为全量数，两页不重不漏）。"""
+    import http_api  # noqa: PLC0415 — 平铺模块懒导入（本文件既有口径）
+
+    cap = 1000
+    total = cap + 5
+    _install(monkeypatch, hub)
+    _seed_state(hub, [_listed_task_row(f"p-{i:05d}", "completed") for i in range(total)])
+    first = await http_api.list_tasks(limit=cap)
+    rest = await http_api.list_tasks(limit=cap, skip=cap)
+    assert first.total == total
+    assert len(first.items) == cap
+    assert rest.total == total
+    assert len(rest.items) == total - cap
+    ids = [t.id for t in first.items] + [t.id for t in rest.items]
+    assert len(ids) == len(set(ids)), "两页不重"
+    assert len(ids) == total, "两页不漏"
+
+
+async def test_list_tasks_still_rejects_limit_above_cap(monkeypatch, hub):
+    """窗口放大不废越界校验：上限之上仍 400。"""
+    import http_api  # noqa: PLC0415 — 平铺模块懒导入（本文件既有口径）
+
+    _install(monkeypatch, hub)
+    with pytest.raises(http_api.APIError) as excinfo:
+        await http_api.list_tasks(limit=1001)
+    assert excinfo.value.status_code == 400
+
+
+def test_manifest_exports_run_ended_at_for_end_time_fallback():
+    """结束时刻回退读 ``run_ended_at``：该键不在内核摘要基线出口，须由本插件
+    manifest 声明——未声明 = 摘要行恒缺该键，回退永不命中。"""
+    manifest = json.loads((_PLUGIN_DIR / "plugin.json").read_text(encoding="utf-8"))
+    assert "run_ended_at" in manifest["export_fields"]
+
+class TestResumeErrorClassification:
+    """resume 异常分级回归锁（审查问题 3）：内核显式拒绝→409 语义冲突；
+    基础设施故障→500 可重试区间（与 delete/pause 口径一致）。"""
+
+    async def test_resume_infra_failure_maps_500_not_409(self, monkeypatch, hub):
+        """基础设施故障（非内核显式拒绝）转 500——可重试区间，与 delete/pause 口径一致。"""
+        import http_api as http_api_mod
+
+        class _InfraFailHandle:
+            async def call(self, method, params, timeout=None):
+                raise RuntimeError("resume_pipeline disabled: kernel store not injected")
+
+        monkeypatch.setattr(http_api_mod, "_capability", lambda _name: _InfraFailHandle())
+        result = await http_api_mod.handle_http(
+            "/ext/task_service/pipelines/p-infra/resume", "POST", "", {}, None,
+        )
+        assert result.get("success") is True
+        payload = json.loads(base64.b64decode(result["data"]["body"]).decode("utf-8"))
+        assert result["data"]["status"] == 500
+        assert "管道恢复失败" in str(payload.get("detail"))

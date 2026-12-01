@@ -1,0 +1,5 @@
+# 引用闭包基线棘轮（只减不增）：R1/R2 孤儿数与 R3 重复声明组数上限。
+# 消费方：scripts/check_ref_closure.py（经 config/ref_closure.yaml baseline_file 间接读取）。
+# 冻结口径：2026-12-01 全仓首扫（受管 8006，任务 55ce96a6bacb）；存量待收敛批次清理后手动下调。
+orphans: 2157
+duplicate_decl_groups: 0

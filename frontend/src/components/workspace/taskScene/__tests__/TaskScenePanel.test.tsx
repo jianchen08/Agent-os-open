@@ -450,3 +450,38 @@ describe('TaskScenePanel — 七类筛选恒在 + 设备/软件条目可筛（�
     expect(filtered[0]?.getAttribute('data-scene-kind')).toBe('desktop')
   })
 })
+
+describe('TaskScenePanel — 历史不完整提示接线（审查 59451e3d1e99 问题 7）', () => {
+  beforeEach(() => {
+    useLayoutModeStore.setState({ workspaceTabs: [], visitedTabIds: [] })
+    usePipelineMessageStore.setState({
+      messagesByPipeline: {},
+      pipelines: {},
+      initialLoadingByPipeline: {},
+    })
+  })
+
+  it('hasMoreOlderByPipeline=true → 亮「历史未完整」徽标，空态如实指向更早历史（不谎称没有写入）', () => {
+    usePipelineMessageStore.setState({
+      messagesByPipeline: { 'task-hist': [] },
+      hasMoreOlderByPipeline: { 'task-hist': true },
+    })
+    render(<TaskScenePanel taskId='task-hist' />)
+
+    expect(screen.getByTestId('scene-history-incomplete')).toBeInTheDocument()
+    expect(screen.queryByText('这个任务还没有写入或删除任何文件')).toBeNull()
+    expect(screen.getByText(/更早的历史消息未加载/)).toBeInTheDocument()
+  })
+
+  it('hasMoreOlderByPipeline=false → 无徽标，空态维持默认文案', () => {
+    usePipelineMessageStore.setState({
+      messagesByPipeline: { 'task-full': [] },
+      hasMoreOlderByPipeline: { 'task-full': false },
+    })
+    render(<TaskScenePanel taskId='task-full' />)
+
+    expect(screen.queryByTestId('scene-history-incomplete')).toBeNull()
+    expect(screen.getByText('这个任务还没有写入或删除任何文件')).toBeInTheDocument()
+  })
+})
+

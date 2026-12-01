@@ -280,6 +280,8 @@ pub async fn validate_all_plugins_handler(
                     drift: has_hard,
                     soft_drift: !has_hard && !mismatches.is_empty(),
                     spawn_failed: false,
+                    // validate-all 巡检不经历 spawn 观测，无供给未完成分类可言。
+                    observe_awaiting_provision: false,
                     smoke_failed: false,
                     // 巡检只报告不处置：账本记 drift（不冒充 sanitized），
                     // 但被拒工具同样武装调用显式失败闸（ADR 2026-11-12）。

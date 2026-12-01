@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from datetime import UTC, datetime
 from typing import Any
 
@@ -54,6 +55,55 @@ _DEFAULT_MAX_REMINDERS_TOTAL = 10
 # 失败轮短路标记：execute 包装层消费后摘除，不会进入 state 合并
 # （下划线键被引擎 merge 过滤，双保险）。
 _FAILURE_ROUND_FLAG = "_system_failure_round"
+
+# ── 卡死检测（任务活性判据，任务书 91c0e6883e46）──
+# 计数/基线键跨 run 持久（persistent_fields 声明）：内核重启→resume 打转
+# 循环跨 run 进行，若计数随 run 重置则永远拦不住（样本 2ce2ccc5494d 跑
+# 11h25m 全靠重启循环，run 换了若干轮而动作签名从未变过）。
+_STALL_COUNT_KEY = "stall_window_count"
+_STALL_SIG_KEY = "stall_last_signatures"
+_STALL_EVIDENCE_KEY = "task.stall_evidence"
+# 卡死裁决窗口数：窗口 = 工具轮 output 采样（每迭代轮至多一个），非墙钟——
+# 长测试/深调试静默期不产生窗口，结构上不误杀「静默但在跑」。
+_STALL_WINDOW_LIMIT = 6
+
+# 动作签名噪声：UUID / ISO 日期时间 / ≥10 位长数字（epoch 毫秒等）。
+# 短数字保留语义（如分页 limit=10 vs 20 是真实不同的动作）。
+_ACTION_NOISE_RE = re.compile(
+    r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+    r"|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?"
+    r"|\d{10,}"
+)
+
+
+def normalize_action_fingerprint(raw_tool_calls: Any) -> str:
+    """工具动作稳定签名：工具名保留，参数剥时间/标识符噪声。
+
+    「原地打转」形态必须识别为无进展：重启内核循环每轮只差时间戳参数
+    （样本 2ce2ccc5494d），归一化后签名相同 → 无变化。输入为 raw_tool_calls
+    结构（OpenAI 信封 ``{"function": {"name", "arguments"}}``），字符串形态
+    同样归一化。None/空列表 = 无工具调用（与空同签）。
+    """
+    if raw_tool_calls is None:
+        raw_tool_calls = []
+    if isinstance(raw_tool_calls, str):
+        text = raw_tool_calls
+    else:
+        try:
+            text = json.dumps(
+                raw_tool_calls, ensure_ascii=False, sort_keys=True, default=str
+            )
+        except (TypeError, ValueError):
+            text = str(raw_tool_calls)
+    cleaned = _ACTION_NOISE_RE.sub("<noise>", text)
+    return hashlib.sha1(cleaned.encode("utf-8", "replace")).hexdigest()
+
+
+def _todo_fingerprint(todo_text: Any) -> str:
+    """待办清单稳定指纹：剥行尾空白差异，实质内容变化才算进展。"""
+    lines = [ln.rstrip() for ln in str(todo_text or "").splitlines()]
+    normalized = "\n".join(lines).strip()
+    return hashlib.sha1(normalized.encode("utf-8", "replace")).hexdigest()
 
 
 class TaskReminder(IOutputPlugin):
@@ -254,7 +304,15 @@ class TaskReminder(IOutputPlugin):
         # 三信号判据原语义）。混合轮（文本+工具调用）同样按①放行工具执行；
         # 工具重复调用/死循环防护由 duplicate_check 按「同工具+相同参数」
         # 签名承接（ADR 2026-08-30-retire-tool-fail-streak-gate）。──
+        # 卡死检测采样（任务活性判据，任务书 91c0e6883e46）：仅任务管道工具
+        # 轮采样，窗口 = 一次迭代轮 output 采样（非墙钟）。达连续 N 窗口无
+        # 实质进展 → 产出卡死裁决；否则记账后照常按①放行。
         if has_tool_calls:
+            stall = self._sample_stall_window(
+                state, iteration=iteration, db_completed=db_completed,
+            )
+            if stall is not None:
+                return stall
             return OutputResult()
 
         if not has_text:
@@ -698,6 +756,128 @@ class TaskReminder(IOutputPlugin):
         state_updates["_has_new_llm_input"] = False
         state_updates["ended"] = True
         return OutputResult(state_updates=state_updates)
+
+    @staticmethod
+    def _tool_call_names(raw_tool_calls: Any) -> list[str]:
+        """提取本轮工具名列表（OpenAI 信封与扁平形态都识别），现场证据用。"""
+        names: list[str] = []
+        if isinstance(raw_tool_calls, list):
+            for call in raw_tool_calls:
+                if not isinstance(call, dict):
+                    continue
+                fn = call.get("function")
+                if isinstance(fn, dict):
+                    name = str(fn.get("name") or "")
+                else:
+                    name = str(call.get("name") or "")
+                if name:
+                    names.append(name)
+        return names
+
+    def _sample_stall_window(
+        self,
+        state: dict[str, Any],
+        *,
+        iteration: Any,
+        db_completed: bool = False,
+    ) -> OutputResult | None:
+        """卡死检测采样：仅任务管道工具轮（信号①预路由）调用。
+
+        采样豁免：会话管道（无 ``task.id``）/ 评估者模式（评估域有自有的
+        tool-only 阈值与提醒预算判据，且强制提醒循环属正常收敛过程）。
+
+        进展判据 = 动作签名变化 ∪ 待办变化（叙述文本变化不算进展——11h
+        样本每轮换措辞但重复同一动作，「有活动」不等于「有推进」）。计数
+        跨 run 持久（不按 run_id 重置）。达 :data:`_STALL_WINDOW_LIMIT`
+        连续窗口无进展 → 返回卡死裁决；否则返回 None（记账 updates 已携带，
+        照常按信号①放行）。
+        """
+        task_id = str(state.get("task.id") or "")
+        if not task_id or self._is_evaluation_mode(state):
+            return None
+        current = {
+            "action": normalize_action_fingerprint(state.get("raw_tool_calls")),
+            "todo": _todo_fingerprint(state.get("context.todo_text")),
+        }
+        stored = state.get(_STALL_SIG_KEY)
+        if isinstance(stored, dict) and stored:
+            count = (
+                int(state.get(_STALL_COUNT_KEY) or 0) + 1
+                if current == stored
+                else 0
+            )
+        else:
+            # 首次采样：无可比基线，记窗口 1。
+            count = 1
+        updates: dict[str, Any] = {_STALL_SIG_KEY: current, _STALL_COUNT_KEY: count}
+        if count < _STALL_WINDOW_LIMIT:
+            return OutputResult(state_updates=updates)
+        return self._stall_verdict_result(
+            state,
+            updates=updates,
+            count=count,
+            iteration=iteration,
+            task_id=task_id,
+            db_completed=db_completed,
+        )
+
+    def _stall_verdict_result(
+        self,
+        state: dict[str, Any],
+        *,
+        updates: dict[str, Any],
+        count: int,
+        iteration: Any,
+        task_id: str,
+        db_completed: bool = False,
+    ) -> OutputResult:
+        """卡死裁决（连续 N 窗口无实质进展）：任务活性判据的终局面。
+
+        判定行为（任务书 AC4）：task.status=failed + failure_class=task_stalled
+        + 可解释 failure_reason（连续窗口数 + 重复动作名）+ 结构化现场
+        ``task.stall_evidence``。上报复用既有终态派生通路（run 终态 →
+        derive_task_terminal_events → task_failed 携 parent_pipeline_id 唤醒
+        上级），零新增通知面。复查完成证据（与提醒耗尽裁决同一复查面）：
+        任一在场不得覆盖终态，只收束本轮。
+        """
+        last_actions = self._tool_call_names(state.get("raw_tool_calls"))
+        evidence = {
+            "consecutive_no_progress_windows": count,
+            "stall_window_limit": _STALL_WINDOW_LIMIT,
+            "last_actions": last_actions,
+            "last_iteration": str(iteration),
+            "action_signature": (updates.get(_STALL_SIG_KEY) or {}).get("action"),
+        }
+        actions_desc = ",".join(last_actions) if last_actions else "无工具调用"
+        reason = (
+            f"任务卡死：连续 {count} 个窗口无实质进展（待办与动作签名均无变化，"
+            f"最后动作全部为 {actions_desc} 的重复）；「有活动」不等于「有推进」，"
+            "重复同一动作且结果不变判定为原地打转。请人工介入或调整任务指令后重提。"
+        )
+        if task_id and not (self._has_completion_evidence(state) or db_completed):
+            updates["task.status"] = "failed"
+            updates["task.ended_at"] = datetime.now(UTC).isoformat()
+            updates["task.failure_class"] = "task_stalled"
+            updates["task.failure_reason"] = reason
+            updates[_STALL_EVIDENCE_KEY] = evidence
+            logger.warning(
+                "TaskReminder[iter=%s][task=%s]: stall verdict (%d no-progress "
+                "windows, last_actions=%s), task.status -> failed",
+                iteration,
+                task_id,
+                count,
+                actions_desc,
+            )
+        else:
+            logger.warning(
+                "TaskReminder[iter=%s][task=%s]: stall threshold reached but "
+                "completion evidence present, closing round without failed verdict",
+                iteration,
+                task_id,
+            )
+        updates["_has_new_llm_input"] = False
+        updates["ended"] = True
+        return OutputResult(state_updates=updates)
 
     def _repetition_exhausted_result(
         self,

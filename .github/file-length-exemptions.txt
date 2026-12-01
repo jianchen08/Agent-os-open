@@ -6,7 +6,7 @@ kernel/crates/api/src/bin/agentos-kernel/main.rs  # 触线 2528>2500（启动装
 kernel/crates/api/src/capability_router/tests.rs  # 触线 5128>5000（路由测试矩阵扩张；拆分候选=按域分文件）
 kernel/crates/api/src/ws_session.rs  # 冻结件越顶 3421>3178（会话治理功能增长；拆分候选=按消息面/生命周期分组）
 kernel/crates/engine/src/store.rs  # 冻结件越顶 5769>5190（水位监控/存储面增长；拆分候选=run 读写面分文件）
-plugins/shared/context_window_guard/plugin.py  # 冻结件越顶 2806>2631（裁剪证据源改造增长；拆分候选=裁剪策略分组）
+plugins/shared/context_window_guard/plugin.py  # 冻结件越顶 2822>2631（裁剪证据源改造+状态单件收敛调用面增长；拆分候选=裁剪策略分组）
 plugins/shared/security_check/plugin.py  # 触线 2535>2500（参数级危险判定扩展；拆分候选=规则面分文件）
 plugins/shared/task/tool.py  # 触线 2572>2500（前台派发防假成功+负耗时修复；拆分候选=action 分组）
 plugins/shared/tasks/http_api.py  # 触线 2547>2500（HTTP 面持续扩张；拆分候选=按资源域分路由文件）

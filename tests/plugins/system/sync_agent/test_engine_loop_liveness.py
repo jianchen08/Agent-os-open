@@ -186,3 +186,46 @@ async def test_capture_git_failure_still_sets_last_error(tmp_path: Path) -> None
 def test_tick_is_coroutine() -> None:
     """tick 保持协程面（下放不改变调用契约）。"""
     assert inspect.iscoroutinefunction(SyncAgentEngine.tick)
+
+
+
+# ============================================================
+# config 捕获臂：capture_local_changes 出事件循环（1.4s 地板从犯三）
+# ============================================================
+
+
+class _SlowSnapshotWatcher:
+    """config 捕获臂假身：snapshot 同步阻塞（真实 = config 树 glob + sha256）。"""
+
+    def __init__(self, inner: Any, delay: float) -> None:
+        self._inner = inner
+        self._delay = delay
+        self.calls = 0
+
+    def snapshot(self) -> dict[str, str]:
+        self.calls += 1
+        time.sleep(self._delay)
+        return self._inner.snapshot()
+
+    def read(self, rel_path: str) -> bytes | None:
+        return self._inner.read(rel_path)
+
+
+async def test_tick_offloads_config_capture(tmp_path: Path) -> None:
+    """config 捕获臂 snapshot（0.3s×2）出事件循环；自举出站面照旧。
+
+    单拍内两处 snapshot（bootstrap 基线 1 次 + capture_local_changes 1 次），
+    同步执行合计 0.6s 必破 MAX_TICK_GAP；下放后心跳持续打点。
+    """
+    engine, relay = _engine(tmp_path)
+    slow_watcher = _SlowSnapshotWatcher(engine._watcher, 0.3)
+    engine._watcher = slow_watcher  # type: ignore[assignment]
+
+    async with LoopTicker() as ticker:
+        await engine.tick()
+
+    assert ticker.max_gap < MAX_TICK_GAP, (
+        f"config 捕获阻塞事件循环 {ticker.max_gap:.3f}s ≥ {MAX_TICK_GAP}s"
+    )
+    assert slow_watcher.calls >= 2, "config 捕获未执行（实现走形：跳过采样）"
+    assert relay.posted, "自举出站面照旧"

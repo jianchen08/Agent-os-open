@@ -8,7 +8,9 @@
 
 另有 http.handle REST 面：GET /ext/browser_tool/page/browser-live 出直播页 HTML，
 GET /ext/browser_tool/live 换直播票（工作区「浏览器」页签经 Bridge 直连 MJPEG
-投屏，ADR 2026-10-21）。
+投屏，ADR 2026-10-21）。GET /ext/browser_tool/frame 为直播帧中继：一次性截图转 data URL——srcdoc 沙箱 iframe 继承壳层 CSP 并取交集，直连
+Bridge origin 的 <img> 在壳层 img-src 不含该 origin 时被拦（failure='csp'）；
+中继走 /ext 同源面 + data:（基线 CSP 恒放行），直播页直连 onerror 即切本端点。
 """
 from __future__ import annotations
 
@@ -39,8 +41,58 @@ plugin = AgentOSPlugin("browser_tool")
 _browser_tool_cls: Any = None
 
 _LIVE_ROUTE = "/ext/browser_tool/live"
+_FRAME_ROUTE = "/ext/browser_tool/frame"
 _LIVE_PAGE_ENDPOINT = "/ext/browser_tool/page/browser-live"
 _LIVE_PAGE_HTML_PATH = str(Path(__file__).resolve().parent / "webview" / "browser_live.html")
+
+# 帧中继取帧语义：不用 MJPEG 流——screencast 在静态页静默期停发帧，轮询模式下
+# 每次轮询开新流既慢又与工具面/其他观看者争抢上游（实测 15s 零帧）；一次性截图
+# （CDP 截图语义，实测百毫秒级）无流无票，轮询安全。
+_FRAME_RPC_TIMEOUT_SECS = 20
+
+
+def _fetch_single_frame(config: dict[str, Any]) -> dict[str, Any]:
+    """单帧中继：Bridge 一次性截图（browser_take_screenshot）→ data URL。
+
+    返回 {"available", "data_url"?, "page_url"?, "error"?}——失败不抛异常，
+    available=false + 原因（直播页按 reason 分轮询节奏，与换票端点同口径）。
+    page_url 取自换票响应（本地 GET，票不消费自然过期），兼作运行时探活。
+    """
+    # 截图 RPC 等待钳到短预算：内核路由 15s 超时会先掐断 HTTP 侧，插件线程
+    # 不吃 BridgeClient 默认 120s 长等待（并发 4 路由槽不被挂起请求占满）。
+    short_config = dict(config)
+    try:
+        short_config["timeout_secs"] = min(float(config.get("timeout_secs", 120)), _FRAME_RPC_TIMEOUT_SECS)
+    except (TypeError, ValueError):
+        short_config["timeout_secs"] = _FRAME_RPC_TIMEOUT_SECS
+    try:
+        client = BridgeClient(short_config)
+        ticket = client.live_ticket()
+    except BridgeClientError as e:
+        return {"available": False, "reason": "runtime_down", "error": str(e)}
+    if not ticket.get("ok"):
+        body = ticket.get("body") or {}
+        status = int(ticket.get("status") or 0)
+        message = str(body.get("error") or f"换票失败(status={status})")
+        # 运行时未启用/不可达：截图同样会失败，按换票口径归因直接返回
+        return {"available": False, "reason": _live_reason(status, message), "error": message}
+    page_url = str((ticket.get("body") or {}).get("page_url") or "")
+    try:
+        result = client.call("browser_take_screenshot", {"type": "jpeg", "scale": "css"})
+    except BridgeClientError as e:
+        return {"available": False, "reason": "runtime_down", "error": str(e)}
+    image_b64 = ""
+    for item in (result or {}).get("content") or []:
+        if isinstance(item, dict) and item.get("type") == "image":
+            image_b64 = str(item.get("data") or "")
+            break
+    if not image_b64:
+        return {"available": False, "reason": "runtime_down", "error": "截图响应无图像内容"}
+    return {
+        "available": True,
+        "data_url": "data:image/jpeg;base64," + image_b64,
+        "page_url": page_url,
+    }
 
 
 def _load_browser_tool() -> Any:
@@ -242,6 +294,11 @@ async def http_handle(
             # 正常"当前不可用"结果，非错误吞没）。
             return _ok(_json_response(_live_unavailable(_live_reason(status, message), message), 200))
         return _ok(_json_response(result.get("body") or {}, 200))
+    if path == _FRAME_ROUTE and method == "GET":
+        # 单帧中继（读流有预算上限，仍走 to_thread 防饿死合宿宿主循环，
+        # 与 live 换票同口径，审计 P2-10）
+        frame_result = await asyncio.to_thread(_fetch_single_frame, _bridge_config())
+        return _ok(_json_response(frame_result, 200))
     return _error(f"browser_tool 未知端点: {path}", 404)
 
 
