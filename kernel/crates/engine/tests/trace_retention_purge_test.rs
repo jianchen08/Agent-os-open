@@ -61,6 +61,24 @@ fn insert_slot(
         .unwrap();
 }
 
+/// 登记孤儿候选（生产侧由引用删除点写入；测试直插模拟）。
+fn mark_candidate(store: &SqliteStore, blob_id: &str) {
+    store
+        .with_conn::<_, StorageError>(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO blob_gc_candidates (blob_id, marked_at) \
+                 VALUES (?1, '2026-09-11T00:00:00+00:00')",
+                rusqlite::params![blob_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn candidate_count(store: &SqliteStore) -> i64 {
+    scalar(store, "SELECT COUNT(*) FROM blob_gc_candidates")
+}
+
 fn scalar(store: &SqliteStore, sql: &str) -> i64 {
     store
         .with_conn::<_, StorageError>(|conn| {
@@ -79,6 +97,37 @@ fn surviving_trace_ids(store: &SqliteStore) -> Vec<String> {
             Ok(out)
         })
         .unwrap()
+}
+
+/// 批删跨批：过期行数超过单批上限时全部清完、计数正确、新鲜行保留、幂等。
+#[tokio::test]
+async fn purge_traces_older_than_deletes_across_batches() {
+    let store = SqliteStore::open_memory().unwrap();
+    insert_trace(&store, "t-fresh", "2099-01-01T00:00:00+00:00", "default");
+    for i in 0..1200 {
+        insert_trace(
+            &store,
+            &format!("t-old-{i:04}"),
+            "2020-01-01T00:00:00+00:00",
+            "default",
+        );
+    }
+
+    let purged = store
+        .purge_traces_older_than(chrono::Utc::now())
+        .await
+        .unwrap();
+
+    assert_eq!(purged, 1200, "返回计数 = 全部过期行（跨批累加）");
+    assert_eq!(scalar(&store, "SELECT COUNT(*) FROM traces"), 1);
+    assert_eq!(
+        store
+            .purge_traces_older_than(chrono::Utc::now())
+            .await
+            .unwrap(),
+        0,
+        "二次清扫零删除（幂等）"
+    );
 }
 
 /// 过期行消失、恰在 cutoff（边界，严格小于语义）与新鲜的行完好、返回计数
@@ -119,7 +168,7 @@ async fn purge_traces_older_than_keeps_boundary_and_fresh_drops_expired_across_t
 }
 
 /// 孤儿 blob 消失、被 message_slots 引用的 blob（跨租户）内容完好、NULL
-/// blob_id 槽位不碍清扫、返回计数正确、幂等。
+/// blob_id 槽位不碍清扫、返回计数正确、幂等；被登记但仍有引用的候选只出队不删。
 #[tokio::test]
 async fn purge_orphan_blobs_drops_unreferenced_keeps_slot_referenced_across_tenants() {
     let store = SqliteStore::open_memory().unwrap();
@@ -130,11 +179,15 @@ async fn purge_orphan_blobs_drops_unreferenced_keeps_slot_referenced_across_tena
     insert_slot(&store, "tenant-b", "pipe-1", 0, Some("blob-ref-tenant-b"));
     // blob_id 为空的槽位是合法形态：不构成引用，也不构成清扫障碍
     insert_slot(&store, "default", "pipe-1", 1, None);
+    mark_candidate(&store, "blob-orphan");
+    // 内容寻址去重下共享 blob 也可能被登记成候选：复核后必须保留并出队
+    mark_candidate(&store, "blob-ref-default");
 
     let purged = store.purge_orphan_blobs().await.unwrap();
 
     assert_eq!(purged, 1, "返回计数 = 实删孤儿 blob 行数");
     assert_eq!(scalar(&store, "SELECT COUNT(*) FROM blobs"), 2);
+    assert_eq!(candidate_count(&store), 0, "候选处理完出队（被引者不删）");
     let kept: Vec<u8> = store
         .with_conn::<_, StorageError>(|conn| {
             conn.query_row(
@@ -153,6 +206,76 @@ async fn purge_orphan_blobs_drops_unreferenced_keeps_slot_referenced_across_tena
         store.purge_orphan_blobs().await.unwrap(),
         0,
         "孤儿已清空，二次清扫零删除（幂等）"
+    );
+}
+
+/// 段引用面：members_blob_id 本体与它 JSON 列表里的成员 blob 都算活引用；
+/// 被登记的候选复核后保留，只有真正无人引用的 blob 被清。
+#[tokio::test]
+async fn purge_orphan_blobs_keeps_segment_member_references() {
+    let store = SqliteStore::open_memory().unwrap();
+    insert_blob(
+        &store,
+        "blob-members",
+        br#"["blob-member-a","blob-member-b"]"#,
+    );
+    insert_blob(&store, "blob-member-a", b"member-a");
+    insert_blob(&store, "blob-member-b", b"member-b");
+    insert_blob(&store, "blob-orphan", b"orphan");
+    store
+        .with_conn::<_, StorageError>(|conn| {
+            conn.execute(
+                "INSERT INTO message_segments (id, tenant_id, pipeline_id, base_seq, base_len, \
+                 members_blob_id, visible_to, preview, created_at) \
+                 VALUES ('seg-1', 'default', 'pipe-1', 0, 2, 'blob-members', '', NULL, \
+                 '2026-09-11T00:00:00+00:00')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    mark_candidate(&store, "blob-members");
+    mark_candidate(&store, "blob-member-a");
+    mark_candidate(&store, "blob-orphan");
+
+    let purged = store.purge_orphan_blobs().await.unwrap();
+
+    assert_eq!(purged, 1, "只清除段引用面之外的孤儿 blob");
+    assert_eq!(
+        scalar(&store, "SELECT COUNT(*) FROM blobs"),
+        3,
+        "段本体 blob + 两个成员 blob 全部存活"
+    );
+    assert_eq!(candidate_count(&store), 0, "候选复核后全部出队");
+    assert_eq!(
+        store.purge_orphan_blobs().await.unwrap(),
+        0,
+        "二次清扫零删除（幂等）"
+    );
+}
+
+/// 批删跨批：候选行数超过单批上限时全部处理完、计数正确、被引 blob 不被误删。
+#[tokio::test]
+async fn purge_orphan_blobs_deletes_across_batches() {
+    let store = SqliteStore::open_memory().unwrap();
+    insert_blob(&store, "blob-ref", b"referenced");
+    insert_slot(&store, "default", "pipe-1", 0, Some("blob-ref"));
+    // 超过单批上限（500）的候选孤儿，强制走多批循环
+    for i in 0..1200 {
+        let blob_id = format!("blob-orphan-{i:04}");
+        insert_blob(&store, &blob_id, b"orphan");
+        mark_candidate(&store, &blob_id);
+    }
+
+    let purged = store.purge_orphan_blobs().await.unwrap();
+
+    assert_eq!(purged, 1200, "返回计数 = 全部孤儿行（跨批累加）");
+    assert_eq!(scalar(&store, "SELECT COUNT(*) FROM blobs"), 1);
+    assert_eq!(candidate_count(&store), 0, "候选全部处理完");
+    assert_eq!(
+        store.purge_orphan_blobs().await.unwrap(),
+        0,
+        "二次清扫零删除（幂等）"
     );
 }
 

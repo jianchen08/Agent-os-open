@@ -22,6 +22,7 @@ import socket
 import subprocess
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 from agentos_plugin_sdk import bridge_gateway
@@ -172,7 +173,9 @@ class BridgeClient:
         req.add_header("Authorization", f"Bearer {self._token}")
         req.add_header("X-Bridge-Session", self._session)
         req.add_header("X-Bridge-Caller", self._caller)
-        return self._open_with_errors(req, timeout=min(self._timeout, 15.0))
+        return self._send_with_connect_heal(
+            lambda: self._open_with_errors(req, timeout=min(self._timeout, 15.0))
+        )
 
     def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": 1, "method": method}
@@ -201,30 +204,56 @@ class BridgeClient:
         用户该处理的事——本机地址就地拉起网关再试一次，远端地址交给
         ``bridge_gateway`` 报明确原因，不做无效重试。
         """
-        result = self._dispatch(payload)
+        return self._send_with_connect_heal(
+            lambda: self._dispatch(payload),
+            timeout_note="以免非幂等操作重复执行",
+            ambiguous_note="以免重复执行",
+        )
+
+    def _send_with_connect_heal(
+        self,
+        attempt: Callable[[], dict[str, Any]],
+        timeout_note: str = "",
+        ambiguous_note: str = "",
+    ) -> dict[str, Any]:
+        """连接层自愈骨架：失败按 kind 分流，connect 类拉起网关重试一次。
+
+        MCP 调用（_send）与直播换票（live_ticket）共用同一套语义——网关没跑
+        是"生命周期缺位"而非调用本身的问题：就地 ensure_gateway 再试一次，
+        拉起失败把原始连接错误与拉起原因一并报出（页面据此如实归因）。
+        timeout / 非 connect 类是确定性结果，不重试（下方注释保留原因）。
+
+        Args:
+            attempt: 单次发送动作（MCP dispatch 或 REST 直发）。
+            timeout_note / ambiguous_note: 不重试时的原因补语（MCP 面补
+                "非幂等"语义；REST 换票只读无副作用，留空）。
+        """
+        result = attempt()
         if result.get("ok") or result.get("status") != 0:
             return result
         kind = _failure_kind(result)
         if kind == "timeout":
-            # 已建立连接但读超时：工具调用可能已在上游执行（browser_click 等非幂等），
+            # 已建立连接但读超时：请求可能已在上游执行（browser_click 等非幂等），
             # 重发等于让同一次操作发生两遍——不重试，把超时原样报出。
+            suffix = f"，{timeout_note}" if timeout_note else ""
             return {
                 "ok": False,
                 "status": 0,
-                "body": {"error": f"{_error_text(result)}（请求超时，未自动重试以免非幂等操作重复执行）"},
+                "body": {"error": f"{_error_text(result)}（请求超时，未自动重试{suffix}）"},
             }
         if kind != "connect":
             # 不可判（连接复位/中断等）：保守不重试，避免不确定的双发。
+            suffix = f"，{ambiguous_note}" if ambiguous_note else ""
             return {
                 "ok": False,
                 "status": 0,
-                "body": {"error": f"{_error_text(result)}（连接状态不可判，未自动重试以免重复执行）"},
+                "body": {"error": f"{_error_text(result)}（连接状态不可判，未自动重试{suffix}）"},
             }
         try:
             bridge_gateway.ensure_gateway(self._base, self._token)
         except bridge_gateway.BridgeGatewayError as exc:
             return {"ok": False, "status": 0, "body": {"error": f"{_error_text(result)}；自动拉起未成功：{exc}"}}
-        retried = self._dispatch(payload)
+        retried = attempt()
         if retried.get("ok") or retried.get("status") != 0:
             return retried
         return {

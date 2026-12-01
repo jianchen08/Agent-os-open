@@ -72,6 +72,15 @@ export interface ElectronAPI {
   adminCredential: {
     load(): Promise<{ username: string; password: string } | null>;
   };
+  /** 内核日志判活快照（kernel-liveness.ts 轮询面；快照形态与其 KernelLivenessSnapshot
+   *  同构，禁 import 兄弟模块故就地声明——改任一侧必须同步另一侧） */
+  kernelLiveness: {
+    get(): Promise<{
+      markerFound: boolean;
+      lastOkWriteAgeMs: number | null;
+      healthy: boolean;
+    }>;
+  };
   /** 远端内核实时通道中继（app:// 安全源发 ws:// 远端属混合内容被浏览器拦） */
   wsRelay: {
     /** 声明当前内核基址（中继只转发到它，非开放代理） */
@@ -209,6 +218,15 @@ contextBridge.exposeInMainWorld("electronAPI", {
         username: string;
         password: string;
       } | null>;
+    },
+  },
+  kernelLiveness: {
+    get: () => {
+      return ipcRenderer.invoke("kernel:liveness:get") as Promise<{
+        markerFound: boolean;
+        lastOkWriteAgeMs: number | null;
+        healthy: boolean;
+      }>;
     },
   },
 

@@ -871,6 +871,7 @@ impl agentos_core::traits::PluginInvoker for RecordingInvoker {
                 "pipeline_id": tag("pipeline_id"),
                 "task_id": tag("task_id"),
                 "parent_pipeline_id": tag("parent_pipeline_id"),
+                "state": tag("state"),
             }),
         ));
         Ok(())
@@ -2179,6 +2180,7 @@ async fn test_process_via_engine_state_overlay_reaches_plugin_context() {
 // task_completed/task_failed 由 task_service 插件订阅 run.* 后按任务域语义
 // 派生（插件侧测试覆盖），内核对 task.*/task.status 词汇零知识。
 
+mod run_bookkeeping_payload;
 mod run_terminal_events;
 
 #[tokio::test]

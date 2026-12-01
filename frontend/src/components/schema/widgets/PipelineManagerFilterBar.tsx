@@ -10,12 +10,13 @@
  */
 import { Search, X as XIcon } from '@/assets/icons'
 import { sanitizeSessionTitle } from '@/utils/sessionTitle'
+import { entryStatusFilterKey, type StatusFilterKey } from './pipelineStatusVisuals'
 import type { Session } from '@/types/models'
 import type { PipelineViewEntry } from '@/types/pipeline'
 
-/** 状态筛选值 → 展示标签（键对齐管道状态词表；标签组与空态提示共用；
- *  空集 = 全部） */
-export const STATUS_FILTER_LABELS: Record<string, string> = {
+/** 状态筛选值 → 展示标签（键集 = StatusFilterKey：行显示状态经 entryStatusFilterKey
+ *  归到的筛选档；标签组与空态提示共用；空集 = 全部） */
+export const STATUS_FILTER_LABELS: Record<StatusFilterKey, string> = {
   running: '运行中',
   suspended: '已暂停',
   completed: '已完成',
@@ -48,10 +49,11 @@ export function matchesEntryFilters(entry: PipelineViewEntry, filters: PipelineE
   // 维度（状态/类型/会话）阻挡——否则终态管道在缺省「运行中」档下搜 ID 恒空，
   // 用户以为「不能按 ID 搜」（用户实测 2026-11-19）。文字命中照旧与其余维度 AND
   if (idHit) return true
-  // 状态：键对齐条目状态词表，空集 = 全部。链活跃聚合：勾了「运行中」时，
+  // 状态：按行上显示的状态判定（entryStatusFilterKey——与行标签同一套折算的两个
+  // 投影），空集 = 全部。链活跃聚合：勾了「运行中」时，
   // 下辖有运行中子孙的祖先条目一并保留——否则「A 派 B、B 派 C，C 在跑」这条
   // 活链在只看运行中时被整条滤掉（用户实测 2026-11-19）
-  if (statusFilters.size > 0 && !statusFilters.has(entry.status ?? '')) {
+  if (statusFilters.size > 0 && !statusFilters.has(entryStatusFilterKey(entry) ?? '')) {
     const chainRunning = statusFilters.has('running') && runningChainKeys?.has(entry.key) === true
     if (!chainRunning) return false
   }

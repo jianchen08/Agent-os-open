@@ -58,6 +58,7 @@ import {
   PIPELINE_MESSAGE_ACCOUNT_RESET,
   markAwaitingReplyFlag,
   setInitialLoadingFlag,
+  setGenerationSettledFlag,
 } from './pipelineMessageState'
 import type { PipelineMessageState, PipelineMeta } from './pipelineMessageState'
 import type { MessagePart, ToolCallPart } from '@/types/messageParts'
@@ -608,6 +609,9 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
       return { stoppingByPipeline: next }
     })
   },
+  /** 输出收敛标记（写面挂 pipelineMessageState 契约文件同源，冻结件收缩） */
+  setGenerationSettled: (pipelineId, settled) =>
+    setGenerationSettledFlag(set, get, pipelineId, settled),
 
   /** 等待 AI 响应壳置位/清除（行为挂 pipelineMessageState 契约文件同源，
    *  ADR 2026-11-17-awaiting-reply-render-shell） */

@@ -1,22 +1,35 @@
 #!/usr/bin/env python3
-"""pre-commit 车道感知触发器（用户裁定 2026-10-30：所有提交都能触发 CI）。
+"""pre-commit 提交通道（用户裁定 2026-10-30：所有提交都能触发 CI；执行面按
+ADR 2026-11-25-precommit-incremental-neighborhood 改为「提交时增量、CI 全量」）。
 
-原则「CI 跟随执行空间」的提交面执法：每个 git commit 都触发与其改动车道
-对应的本地 CI——文档提交触发文档检查，kernel 提交触发 kernel 快检；构建
-产物/超限大文件**爆红不让提交**（阻断式，非事后 CI 才发现）。分层：
+原则「CI 跟随执行空间」的提交面执法：每个 git commit 都触发与其改动车道对应的
+本地检查——文档提交触发文档检查，kernel 提交触发 kernel 快检；构建产物 / 超限
+大文件**爆红不让提交**（阻断式，非事后 CI 才发现）。分层（提交快、合并严）：
 
-- 本钩子（pre-commit，阻断式）：产物红闸（每次提交必跑）+ 改动车道的
-  快门禁（run_gates 同一注册表，秒级到分钟级）；
-- 打包链链首：run_gates --mode ci 全量 60 门禁（check_ci_gate --local）；
+- 本钩子（pre-commit，阻断式）：产物红闸（每次提交必跑，只看暂存 blob）+ 提交通道
+  快检——**只检查检查集**：本次提交涉及的文件 ∪ 文档双链图 / 代码依赖图各扩 N 跳
+  （双向，默认 1，``AGENTOS_GATE_HOPS`` / ``--hops`` 可配）；
+- 必须全量件不占提交时间：索引新鲜度、全景图聚合、基线棘轮族、kernel-clippy、
+  frontend-lint-type 由 CI 车道 + nightly 全量承载，一条不删；本地一键 ``--full``；
+  frontend-lint 回归提交通道（快车道检查集零容忍，
+  ADR 2026-11-30-frontend-lint-two-tier-fast-lane）；
+- 打包链链首：run_gates --mode ci 全量（check_ci_gate --local）；
 - 推远端：远端 Actions（push 触发，车道判定 changes job）。
 
-车道映射（单源 = run_gates 注册表 id，与 CI 同一套门禁定义）：
-  docs 面(.md)      → doc-baseline-sync, doc-paths, traceability-gate, graph-check, working-index-fresh
-  kernel/           → kernel-fmt, kernel-clippy
-  plugins/shared/**.py + plugins/sdk → plugins-lint
-  scripts/          → scripts-lint
-  config/           → config-static
-  frontend/src      → frontend-lint
+为什么只查检查集：共享工作树里多个任务并行，全仓扫描会把别人的在途文件算进来——
+他任务的草稿（frontmatter 非法字段、未标 @feature）就能阻断任何人的提交。
+
+车道映射与分流真源 = :mod:`gate_neighborhood`（本文件只 re-export，保持既有接口）：
+  docs 面(.md)                  → 提交通道 doc-paths / traceability-gate / doc-frontmatter
+                                  （必须全量：doc-baseline-sync / graph-check / working-index-fresh）
+  测试文件(tests/、test_*.py、*.test.ts) → traceability-gate
+  kernel/                       → 提交通道 kernel-fmt（必须全量：kernel-clippy）
+  plugins/shared/               → plugins-lint
+  plugins/sdk/                  → sdk-lint
+  scripts/                      → scripts-lint
+  config/                       → config-static
+  frontend/                     → frontend-lint（快车道：检查集零容忍）
+                                  （必须全量：frontend-lint-type）
 
 产物红闸单源 = check_no_build_artifacts（ADR 2026-10-29-build-artifact-
 commit-guard 的 PATH_DENY_PATTERNS + MAX_TRACKED_BYTES），扫描对象从 HEAD
@@ -26,14 +39,17 @@ commit-guard 的 PATH_DENY_PATTERNS + MAX_TRACKED_BYTES），扫描对象从 HEA
 绕过：`git commit --no-verify`（真例外专用，绕过即自留无证记录）。
 
 用法：
-  python scripts/check_pre_commit.py [--repo <仓库根>] [--dry-run]
+    python scripts/check_pre_commit.py [--repo <仓库根>] [--dry-run] [--hops N]
+    python scripts/check_pre_commit.py --full        # 本地跑完整车道（含必须全量件，不裁检查集）
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -42,29 +58,12 @@ if _scripts not in sys.path:
     sys.path.insert(0, _scripts)
 
 import check_no_build_artifacts as guard  # noqa: E402
+import gate_neighborhood as gn  # noqa: E402 —— 车道映射 / 检查集 / 分流真源（单一来源）
 
-#: 车道 → 快门禁 id（run_gates 注册表子集，秒级~分钟级；全量留给打包链）。
-LANE_GATES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    # (车道名, 匹配前缀或后缀规则描述, 门禁 ids)
-    (
-        "docs",
-        ".md",
-        (
-            "doc-baseline-sync",
-            "doc-paths",
-            "traceability-gate",
-            "graph-check",
-            "doc-frontmatter",
-            "working-index-fresh",
-        ),
-    ),
-    ("kernel", "kernel/", ("kernel-fmt", "kernel-clippy")),
-    ("plugins", "plugins/shared/", ("plugins-lint",)),
-    ("sdk", "plugins/sdk/", ("sdk-lint",)),
-    ("scripts", "scripts/", ("scripts-lint",)),
-    ("config", "config/", ("config-static",)),
-    ("frontend", "frontend/src/", ("frontend-lint",)),
-)
+#: 车道 → 门禁 id（完整车道映射，含必须全量件）。re-export 保既有接口；真源在 gate_neighborhood。
+LANE_GATES = gn.LANE_GATES
+#: 必须全量车道（不占提交时间）：同 gate_neighborhood.FULL_ONLY_GATES。
+FULL_ONLY_GATES = gn.FULL_ONLY_GATES
 
 _DOC_SUFFIX = ".md"
 
@@ -95,18 +94,13 @@ def staged_blob_size(repo: Path, path: str) -> int | None:
 
 
 def classify_lanes(paths: list[str]) -> dict[str, tuple[str, ...]]:
-    """按路径分车道 → 去重后的门禁 id 集（保序）。"""
-    selected: list[str] = []
-    for _name, rule, gate_ids in LANE_GATES:
-        if rule.startswith("."):
-            hit = any(p.endswith(rule) for p in paths)
-        else:
-            hit = any(p.startswith(rule) for p in paths)
-        if hit:
-            for g in gate_ids:
-                if g not in selected:
-                    selected.append(g)
-    return {"gates": tuple(selected)}
+    """按路径分车道 → 去重后的门禁 id 集（保序；完整车道映射，含必须全量件）。"""
+    return gn.classify_lanes(paths)
+
+
+def commit_lane_gates(paths: list[str]) -> tuple[str, ...]:
+    """提交通道门禁 = 车道映射剔除必须全量件。"""
+    return gn.commit_lane_gates(paths)
 
 
 def check_staged_artifacts(repo: Path, paths: list[str]) -> list[str]:
@@ -126,22 +120,41 @@ def check_staged_artifacts(repo: Path, paths: list[str]) -> list[str]:
     return reds
 
 
-def run_lane_gates(gate_ids: tuple[str, ...], repo: Path) -> int:
-    """跑车道快门禁（run_gates --filter，同一注册表单源）。"""
+def run_lane_gates(gate_ids: tuple[str, ...], repo: Path, check_set_file: Path | None = None) -> int:
+    """跑车道快检（run_gates --filter，同一注册表单源）。
+
+    ``check_set_file`` 非空 = 检查集子集模式：经环境变量下传给支持子集的检查器
+    （run_gates 与子进程环境自动透传，零改动）；为空时显式清掉该旋钮——``--full``
+    不得继承外界残留的子集设置。
+    """
     if not gate_ids:
         return 0
+    env = dict(os.environ)
+    if check_set_file is not None:
+        env[gn.CHECK_SET_ENV] = str(check_set_file)
+    else:
+        env.pop(gn.CHECK_SET_ENV, None)
     proc = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "run_gates.py"), "--filter", ",".join(gate_ids)],
         cwd=repo,
+        env=env,
         check=False,
     )
     return proc.returncode
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="pre-commit 车道感知 CI 触发器（产物红闸+车道快检）")
+    parser = argparse.ArgumentParser(description="pre-commit 提交通道（产物红闸 + 按检查集的增量快检）")
     parser.add_argument("--repo", help="仓库根（缺省脚本所在仓）")
     parser.add_argument("--dry-run", action="store_true", help="只打印将执行的检查，不实际执行")
+    parser.add_argument(
+        "--hops", type=int, default=None, help=f"检查集邻域扩展跳数（默认 {gn.DEFAULT_HOPS}；env {gn.HOPS_ENV}）"
+    )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="本地跑完整车道（含必须全量件，不裁检查集）——被移出提交通道的门禁的本地执行入口",
+    )
     ns = parser.parse_args(argv)
     repo = Path(ns.repo).resolve() if ns.repo else ROOT
 
@@ -162,18 +175,33 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {r}")
         print("[pre-commit] 处置：产物不入库（gitignore/删出暂存区）；真例外走 --no-verify 自留无证记录")
         return 1
-
-    # ② 车道快检
-    gates = classify_lanes(paths)["gates"]
     print(f"[pre-commit] 产物红闸 PASS（{len(paths)} 个暂存路径）")
+
+    # ② 车道快检：提交通道 = 车道映射 − 必须全量件；检查集 = 暂存 ∪ 邻域
+    lanes = classify_lanes(paths)["gates"]
+    if ns.full:
+        gates, moved = list(lanes), ()
+        check_set: set[str] | None = None
+    else:
+        moved = tuple(g for g in lanes if g in FULL_ONLY_GATES)
+        gates = [g for g in lanes if g not in FULL_ONLY_GATES]
+        check_set = gn.neighborhood(repo, paths, hops=ns.hops)
+    if moved:
+        print(f"[pre-commit] 必须全量件不占提交时间（CI 车道 / --full / nightly 承载）: {','.join(moved)}")
     if ns.dry_run:
-        print(f"[pre-commit] DRY-RUN 将执行车道快检: {','.join(gates) if gates else '（无匹配车道）'}")
+        detail = "" if check_set is None else f"；检查集 {len(check_set)} 件（hops={gn.resolve_hops(ns.hops)}）"
+        print(f"[pre-commit] DRY-RUN 将执行车道快检: {','.join(gates) if gates else '（无匹配车道）'}{detail}")
         return 0
     if not gates:
         print("[pre-commit] PASS 无匹配车道快检（产物红闸已覆盖）")
         return 0
-    print(f"[pre-commit] 车道快检: {','.join(gates)}")
-    rc = run_lane_gates(gates, repo)
+    if check_set is None:
+        rc = run_lane_gates(tuple(gates), repo)
+    else:
+        print(f"[pre-commit] 检查集 {len(check_set)} 件（暂存 {len(paths)} ∪ 邻域 {gn.resolve_hops(ns.hops)} 跳）")
+        with tempfile.TemporaryDirectory(prefix="precommit_check_set_") as tmp:
+            check_set_file = gn.dump_check_set(check_set, Path(tmp))
+            rc = run_lane_gates(tuple(gates), repo, check_set_file)
     if rc != 0:
         print("[pre-commit] ❌ 车道快检红——按上面车道输出逐项清后再提交")
         return 1

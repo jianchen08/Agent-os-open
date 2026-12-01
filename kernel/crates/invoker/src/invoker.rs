@@ -81,7 +81,7 @@ use host_key::{
     cohost_packing_domain, diff_member_fingerprints, group_host_key, host_start_timeout,
     is_valid_group_name, light_host_max_members, namespaced_tool_name, parse_group_slot,
     scoped_router_identity, slot_capacity_for_tier, solo_host_key, union_fingerprint_of,
-    MemberFingerprintDiff,
+    MemberFingerprintDiff, PLUGIN_FINGERPRINT_TTL,
 };
 use inflight_gc::InflightSinceRegistry;
 #[cfg(test)]

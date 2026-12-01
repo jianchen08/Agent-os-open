@@ -95,7 +95,12 @@ def test_s1_any_host_context_fails_closed():
 
 
 def test_s1_isolation_guard_marks_host_context_not_isolated():
-    """isolation_guard 写面：host provider 的 context 不承载免审批默认。"""
+    """isolation_guard 写面：宿主「命令执行类」context 不承载免审批默认。
+
+    2026-11-22 用户裁定收窄：宿主路由的非命令执行类 context（fs 族，写容器
+    锚定的同一工作空间，不逃逸边界）保持 task_isolated=True，纯宿主辅助批
+    回归隔离免审批默认；宿主 bash（command_in_container）与 tool_name 缺失
+    的未知形态仍剥旗 fail-closed（S1 保持）。"""
     ig_dir = str(Path(_THIS_DIR).parents[0] / "isolation_guard")
     spec = importlib.util.spec_from_file_location(
         "isolation_guard_hardening",
@@ -110,17 +115,75 @@ def test_s1_isolation_guard_marks_host_context_not_isolated():
     spec.loader.exec_module(ig_mod)
 
     plugin = object.__new__(ig_mod.IsolationGuard)
-    # S1 写面直测：host context 不承载免审批默认，容器 context 保持
+    plugin._decider = ig_mod.IsolationDecider()
+    # S1 写面直测：容器 context 保持；宿主命令执行类 / 未知形态剥旗
     contexts = [
-        {"provider": "docker", "level": "isolated"},
+        {"tool_name": "bash", "provider": "docker", "level": "isolated"},
+        {"tool_name": "bash", "provider": "host", "level": "non_isolated"},
         {"provider": "host", "level": "non_isolated"},
     ]
     plugin._apply_task_isolation(contexts, task_isolated=True)
     assert contexts[0]["task_isolated"] is True
     assert contexts[1]["task_isolated"] is False
+    assert contexts[2]["task_isolated"] is False
     # 任务本身非隔离 → 全部 False
     plugin._apply_task_isolation(contexts, task_isolated=False)
     assert all(c["task_isolated"] is False for c in contexts)
+
+
+def test_s1_isolation_guard_keeps_host_aux_context_isolated():
+    """isolation_guard 写面（2026-11-22 收窄）：宿主 fs 族辅助 context 保持
+    task_isolated=True——写的是容器锚定的同一工作空间，不逃逸隔离边界。"""
+    ig_dir = str(Path(_THIS_DIR).parents[0] / "isolation_guard")
+    spec = importlib.util.spec_from_file_location(
+        "isolation_guard_hardening_aux",
+        str(Path(ig_dir) / "plugin.py"),
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    ig_mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("isolation_guard_hardening_aux", ig_mod)
+    if ig_dir not in sys.path:
+        sys.path.insert(0, ig_dir)
+    spec.loader.exec_module(ig_mod)
+
+    plugin = object.__new__(ig_mod.IsolationGuard)
+    plugin._decider = ig_mod.IsolationDecider()
+    contexts = [
+        {"tool_name": "file_write", "provider": "host", "level": "non_isolated"},
+        {"tool_name": "file_read", "provider": "host", "level": "non_isolated"},
+    ]
+    plugin._apply_task_isolation(contexts, task_isolated=True)
+    assert all(c["task_isolated"] is True for c in contexts)
+    # 任务本身非隔离 → 全部 False
+    plugin._apply_task_isolation(contexts, task_isolated=False)
+    assert all(c["task_isolated"] is False for c in contexts)
+
+
+def test_s1_isolation_guard_fail_closed_when_policy_resolve_raises():
+    """策略解析异常 → 宿主 context 一律按执行平面处置（fail-closed）。"""
+    ig_dir = str(Path(_THIS_DIR).parents[0] / "isolation_guard")
+    spec = importlib.util.spec_from_file_location(
+        "isolation_guard_hardening_policy_err",
+        str(Path(ig_dir) / "plugin.py"),
+    )
+    assert spec is not None
+    assert spec.loader is not None
+    ig_mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault("isolation_guard_hardening_policy_err", ig_mod)
+    if ig_dir not in sys.path:
+        sys.path.insert(0, ig_dir)
+    spec.loader.exec_module(ig_mod)
+
+    plugin = object.__new__(ig_mod.IsolationGuard)
+
+    def _raise(tool_name: str, tool_category: str | None = None) -> None:
+        raise RuntimeError("policy loader down")
+
+    plugin._decider = types.SimpleNamespace(resolve=_raise)
+    contexts = [{"tool_name": "file_write", "provider": "host", "level": "non_isolated"}]
+    plugin._apply_task_isolation(contexts, task_isolated=True)
+    assert contexts[0]["task_isolated"] is False
 
 
 # ── S2：降级态处置 = 拍板 D7（撤码留档）────────────────────────────

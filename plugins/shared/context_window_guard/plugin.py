@@ -22,6 +22,9 @@
 压缩块消息化（ADR 2026-08-28-compression-block-pointer-indirection）：
 - 压缩 = 对 message 序列的一次原地编辑：被压批次头部原位变为压缩块消息
   （过程块 + 快照块，普通 system 消息形态），中段槽位删除留 gap，后段不动；
+    - 状态单件收敛（current_state 每轮覆盖写只留一份，不随过程累积）：快照块
+      只保留最后成功批次的一份，同轮早批次快照与序列既有旧快照随新快照产出
+      淘汰（进删除列表）；本轮无新快照时既有快照原样保留；
 - 每条块消息自带 metadata.compression_ref 引用元数据（指向记忆库落库锚点，
   供回溯/展开/审计；LLM 输入只消费块消息自身的摘要内容）；块消息随消息
   序列经引擎 messages ops 与普通消息同机制持久化（message_slots/blobs 账本），
@@ -42,6 +45,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from _libs.outbound_history import project_outbound_history
 from _libs.pipeline_base.plugin import IInputPlugin, PluginContext, PluginResult
 from _libs.pipeline_base.types import StateKeys
 from _root_api import now_iso_utc as _now_iso
@@ -54,12 +58,16 @@ from compress_support import (  # noqa: PLC0415  平铺同目录
     CONTEXT_FORM_RECALL,
     CONTEXT_FORM_RELAY,  # noqa: F401 —— 测试符号面保留（re-export）
     CONTEXT_FORM_SNAPSHOT,
+    CompressResponse,  # noqa: F401 —— 测试符号面保留（re-export）
     _build_compress_llm_call_fn,
     _compress_capability_timeout,  # noqa: F401 —— 测试符号面保留（re-export）
     _compression_status_payload,
     _make_minimal_ctx,  # noqa: F401 —— 测试符号面保留（re-export）
     _resolve_compress_model,
+    compression_artifact_writes,
+    converge_snapshot_singleton,
     estimate_message_tokens,
+    note_compression_call,
 )
 
 logger = logging.getLogger(__name__)
@@ -434,6 +442,9 @@ L2 是 L1 的紧凑概括（每个字段一两句话）。降级才有意义。
         self._llm_call_fn = llm_call_fn
         self.config = config or CompressionConfig()
         self.budgets = self.config.get_budgets()
+        # 最近一次压缩调用的用量（input/cached/output/total_tokens + elapsed_s）；
+        # 响应未携带用量（测试桩返回裸 str）时为 None，每次调用重置
+        self.last_call_metrics: dict[str, Any] | None = None
 
     def set_llm_call_fn(self, llm_call_fn: LLMCallFn) -> None:
         """延迟注入 LLM 调用函数。
@@ -494,6 +505,7 @@ L2 是 L1 的紧凑概括（每个字段一两句话）。降级才有意义。
 
         try:
             response = await self._call_llm(fork_messages)
+            self._record_call_metrics(response)
             if not response or not response.strip():
                 logger.warning("[ContextCompressor] LLM 返回空响应，跳过压缩")
                 return None
@@ -559,6 +571,10 @@ L2 是 L1 的紧凑概括（每个字段一两句话）。降级才有意义。
         except Exception as e:
             logger.error("[ContextCompressor] 一次性压缩失败 | error=%s", e)
             raise RuntimeError(f"压缩失败: {e}") from e
+
+    def _record_call_metrics(self, response: str) -> None:
+        """记录本次压缩调用的用量（实现见 compress_support.note_compression_call）。"""
+        note_compression_call(self, response, logger)
 
     def _truncate_to_budget(self, text: str, max_tokens: int) -> str:
         """截断文本到预算内，保持 JSON 结构完整。
@@ -839,8 +855,6 @@ def freeze_segment_op(
         "preview": str(batch[0].get("content", ""))[:200],
         "members": list(batch),
     }
-
-
 class CompressionService:
     """压缩服务：在 ContextCompressor 之上叠加预算切分、多轮、落库。
 
@@ -892,6 +906,13 @@ class CompressionService:
         # 被压原文冻结为 [user] 段，与块写入同一 messages._ops 批次落库（消息段
         # 模型 §2.6 不变量 2：冻结与建块同事务——只写块不冻结 = 原文丢失）
         self._last_freeze_ops: list[dict[str, Any]] = []
+        # 最近一次 compress_messages 各批压缩调用的用量清单（按调用序）
+        self._last_llm_calls: list[dict[str, Any]] = []
+
+    @property
+    def last_llm_calls(self) -> list[dict[str, Any]]:
+        """最近一次 compress_messages 各批压缩调用的用量清单（只读视图）。"""
+        return list(self._last_llm_calls)
 
     def set_llm_call_fn(self, llm_call_fn: LLMCallFn) -> None:
         """延迟注入 LLM 调用函数。
@@ -990,6 +1011,7 @@ class CompressionService:
         self._last_deleted_seqs = []
         self._last_block_msgs = []
         self._last_freeze_ops = []
+        self._last_llm_calls = []
 
         if not self._llm_call_fn:
             logger.warning("[CompressionService] 跳过压缩：未提供 LLM 调用函数")
@@ -1046,7 +1068,9 @@ class CompressionService:
 
         被压批次原位编辑（ADR 2026-08-28 压缩块消息化）：批次头部槽位变为
         过程块消息，次槽变为快照块消息（批次仅 1 条时快照引用并入过程块），
-        其余被压槽位删除留 gap，recent 段不动。
+        其余被压槽位删除留 gap，recent 段不动。轮末状态单件收敛：快照只
+        保留最后成功批次的一份（早批次与序列既有快照淘汰进删除列表），
+        无新快照产出时既有快照原样保留。
 
         Args:
             messages: 当前消息列表
@@ -1104,6 +1128,12 @@ class CompressionService:
             if isinstance(m.get("metadata"), dict) and "compression_ref" in m["metadata"]
         ]
 
+        # fork 读入面 = 出站投影后的批次：与执行请求（llm_core._build_messages）
+        # 同一投影，token 前缀才对得上供应商缓存。投影决策按完整历史算
+        # （「已消费」取决于通知之后是否有工具调用，不因 recent 切分失真）；
+        # 只裁压缩模型的读入面——被压区间（删除 ops / 段冻结）仍是完整批次。
+        outbound_ids = {id(m) for m in project_outbound_history(other_msgs)}
+
         # 分批压缩（按压缩模型窗口的 0.5 切片，防止单批超压缩模型上下文）
         old_tokens = sum(self._estimate_msg_tokens(m) for m in old_msgs)
         batch_ratio = 0.5
@@ -1134,10 +1164,13 @@ class CompressionService:
                 continue
 
             comp_result = await self._build_compression_content(
-                batch,
+                self._fork_batch(batch, outbound_ids),
                 system_message,
                 prior_blocks,
             )
+            call_metrics = self._compressor.last_call_metrics
+            if call_metrics:
+                self._last_llm_calls.append(call_metrics)
             if not comp_result:
                 logger.warning("[CompressionService] 第 %d 批压缩失败", batch_idx + 1)
                 continue
@@ -1160,7 +1193,7 @@ class CompressionService:
         # 收割全部落库 task（本方法返回前不留悬挂 task）后统一建块：
         # refs 用各自 save 的返回；save 失败批次引用留空、块消息照常产出
         save_results = await asyncio.gather(*pending_saves, return_exceptions=True)
-        for (batch, comp_result, _task), save_outcome in zip(save_pairs, save_results):
+        for (batch, comp_result, _task), save_outcome in zip(save_pairs, save_results, strict=True):
             refs = CompressionService._save_outcome_refs(save_outcome)
             batch_blocks = self._build_batch_blocks(batch, comp_result, refs)
             # 段冻结（消息段模型 §5 写路径 2）：每成功批次一个段——被压原文以
@@ -1185,6 +1218,15 @@ class CompressionService:
         deleted_seqs.extend(
             m["seq"] for m in old_blocks if isinstance(m.get("seq"), int)
         )
+
+        # 状态单件收敛：current_state 每轮覆盖写只留一份，不随过程累积——
+        # 最后成功批次的快照保留，同轮早批次与序列既有旧快照淘汰进删除列表；
+        # 跨轮块登记同步摘除（防 execute 块槽位守卫吞收敛删除 op）；实现见
+        # compress_support.converge_snapshot_singleton（文件长度闸平移面）。
+        converge_snapshot_singleton(
+            block_msgs, deleted_seqs, pure_system_msgs, registered_blocks=self._last_block_msgs
+        )
+
         self._last_block_msgs.extend(block_msgs)
 
         assembled = sorted(
@@ -1192,6 +1234,21 @@ class CompressionService:
             key=lambda m: m["seq"] if isinstance(m.get("seq"), int) else float("inf"),
         )
         return assembled, deleted_seqs
+
+    @staticmethod
+    def _fork_batch(
+        batch: list[dict[str, Any]], outbound_ids: set[int]
+    ) -> list[dict[str, Any]]:
+        """压缩模型的读入批次：出站投影保留的那部分（保序子列表）。
+
+        Args:
+            batch: 被压的原消息批次（升序）
+            outbound_ids: 完整历史经 project_outbound_history 投影后保留消息的 id 集
+
+        Returns:
+            批次中会发给压缩模型的消息（已衰减的通知/合成失败消息不在内）
+        """
+        return [m for m in batch if id(m) in outbound_ids]
 
     def _build_batch_blocks(
         self,
@@ -1340,6 +1397,10 @@ class CompressionService:
         并 warning，块消息以内联摘要照常产出，流程不阻塞（fail-open，
         ADR 2026-08-28-compression-block-pointer-indirection）。
 
+        直存与并发：压缩 LLM 已完成抽取，产物落库一律 ``extract=False``
+        直存——不再过 hindsight 的 LLM 事实抽取（压缩即抽取，压缩后直存）；
+        同批工件并发写入，落库阶段的等待面 ≈ 单次写入。
+
         Args:
             old_msgs: 本批被压缩的旧消息（用于算 sequence 范围）
             comp_result: compress_all 产出的 5 部分字典
@@ -1349,114 +1410,61 @@ class CompressionService:
 
         Returns:
             成功落库工件的引用清单 [{"level": "L1"|"L2"|"state_snapshot",
-            "id": <memory id>}, ...]（按落库顺序）；写失败的工件不出现在
-            清单中。
+            "id": <memory id>}, ...]（按工件固定序 L1 → L2 → 快照，与完成
+            先后无关）；写失败的工件不出现在清单中。
         """
-        refs: list[dict[str, str]] = []
         backend = self._backend
         if backend is None:
-            return refs
+            return []
 
-        import json  # noqa: PLC0415
-
-        l1_content = comp_result.get("l1", "")
-        l2_content = comp_result.get("l2", "")
-        state_snapshot = comp_result.get("state_snapshot", {})
-        memory_items = comp_result.get("memory_items", {})
-
-        # sequence 范围（打 tags 供 _estimate_assembled_tokens / clean_if_window_changed
-        # 检索消费）。零兼容：统一用引擎分配的消息自带 seq 字段（_record_sequence 已退役）。
         sequences = [
             m["seq"] for m in old_msgs if isinstance(m.get("seq"), int)
         ]
         sequence_start = min(sequences) if sequences else 1
         sequence_end = max(sequences) if sequences else (sequence_start + len(old_msgs) - 1)
-
         user_id = self._user_id or session_id or pipeline_id or "default"
 
-        async def _add_ref(level: str, content: str, memory_type: str, tags: list[str]) -> None:
-            try:
-                memory_id = await backend.add(
+        # 工件清单按固定序（L1 → L2 → 快照 → 记忆条目）
+        writes = compression_artifact_writes(
+            comp_result, pipeline_id, context_window, sequence_start, sequence_end
+        )
+
+        # 压缩即抽取（2026-11-24 用户裁定）：产物落库一律直存，不再过 LLM 事实
+        # 抽取。工件写入并发——一件挂起/失败不阻塞其余，落库阶段的等待面 ≈
+        # 单次写入（串行形态下存储后端故障的等待随工件数线性放大）。
+        outcomes = await asyncio.gather(
+            *(
+                backend.add(
                     user_id=user_id,
                     content=content,
                     memory_type=memory_type,
                     tags=tags,
                     source="compression",
+                    extract=False,
                 )
-            except Exception as exc:
-                logger.warning(
-                    "[CompressionService] %s 落库失败（引用留空，块内联摘要不受影响）: %s",
-                    level,
-                    exc,
-                )
-                return
-            refs.append({"level": level, "id": memory_id})
+                for _kind, _label, content, memory_type, tags in writes
+            ),
+            return_exceptions=True,
+        )
 
-        # L1 块
-        if l1_content:
-            await _add_ref(
-                "L1",
-                l1_content,
-                "chunk",
-                [
-                    "L1",
-                    f"pipeline:{pipeline_id}",
-                    f"seq:{sequence_start}-{sequence_end}",
-                    f"ctx:{context_window}",
-                ],
-            )
-
-        # L2 块
-        if l2_content:
-            await _add_ref(
-                "L2",
-                l2_content,
-                "chunk",
-                [
-                    "L2",
-                    f"pipeline:{pipeline_id}",
-                    f"seq:{sequence_start}-{sequence_end}",
-                ],
-            )
-
-        # STATE_SNAPSHOT（最新快照追加落库，引用随快照块进入序列）
-        if state_snapshot:
-            ss_content = json.dumps(state_snapshot, ensure_ascii=False, indent=2)
-            await _add_ref(
-                "state_snapshot",
-                ss_content,
-                "chunk",
-                [
-                    "STATE_SNAPSHOT",
-                    f"pipeline:{pipeline_id}",
-                    f"seq_end:{sequence_end}",
-                ],
-            )
-
-        # memory_items → semantic（长期记忆，不属于块引用面）
-        if memory_items and isinstance(memory_items, dict):
-            tag_map = {
-                "user_profile_updates": "user_profile",
-                "project_knowledge_updates": "project_knowledge",
-                "experience_updates": "experience",
-            }
-            for key, value in memory_items.items():
-                if value and value != "null":
-                    try:
-                        await backend.add(
-                            user_id=user_id,
-                            content=str(value),
-                            memory_type="semantic",
-                            tags=[tag_map.get(key, key)],
-                            source="compression",
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "[CompressionService] memory_items.%s 落库失败（跳过）: %s",
-                            key,
-                            exc,
-                        )
-
+        refs: list[dict[str, str]] = []
+        for (kind, label, _content, _memory_type, _tags), outcome in zip(writes, outcomes, strict=True):
+            if isinstance(outcome, BaseException):
+                if kind == "ref":
+                    logger.warning(
+                        "[CompressionService] %s 落库失败（引用留空，块内联摘要不受影响）: %s",
+                        label,
+                        outcome,
+                    )
+                else:
+                    logger.warning(
+                        "[CompressionService] memory_items.%s 落库失败（跳过）: %s",
+                        label,
+                        outcome,
+                    )
+                continue
+            if kind == "ref":
+                refs.append({"level": label, "id": outcome})
         return refs
 
     async def _save_batch_refs(
@@ -2237,6 +2245,12 @@ class ContextWindowGuardPlugin(IInputPlugin):
             await self._notify_compress_ended(ctx, status="failed", reason=str(exc)[:200])
             compressed = None
 
+        # 压缩调用量清单随终态留痕（管道状态可查：缓存命中率/生成耗时）；
+        # 服务为 duck-typed，非 list 形态归空
+        llm_calls = getattr(service, "last_llm_calls", None)
+        if not isinstance(llm_calls, list):
+            llm_calls = []
+
         # 成功判据 = 估算 token 收缩（压缩块消息原位替换被压消息后，条数可能
         # 不减——如单条超大消息被替换为一条块消息——token 收缩才是压缩的
         # 可观察不变量）。
@@ -2303,6 +2317,7 @@ class ContextWindowGuardPlugin(IInputPlugin):
                         compressed_tokens=compressed_tokens,
                         message_count_before=len(messages),
                         message_count_after=len(compressed),
+                        llm_calls=llm_calls,
                     ),
                 }
             )
@@ -2340,6 +2355,7 @@ class ContextWindowGuardPlugin(IInputPlugin):
             original_tokens=original_tokens,
             compressed_tokens=compressed_tokens,
             message_count_before=len(messages),
+            llm_calls=llm_calls,
         )
         await self._notify_compress_failure(ctx)
         await self._notify_compress_ended(

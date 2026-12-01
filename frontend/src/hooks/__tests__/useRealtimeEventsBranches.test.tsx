@@ -48,6 +48,7 @@ vi.mock('@/services/auth/tokenLifecycle', () => ({
 import { useRealtimeEvents } from '@/hooks/useRealtimeEvents'
 import { queryClient } from '@/services/query/queryClient'
 import { queryKeys } from '@/services/query/queryKeys'
+import { handleStreamStart } from '@/services/websocket/streaming/handlers'
 import { useChatInputStore } from '@/stores/chatInputStore'
 import { useLayoutModeStore } from '@/stores/layoutModeStore'
 import { useLongTermTaskStore } from '@/stores/longTermTaskStore'
@@ -808,6 +809,51 @@ describe('useRealtimeEvents — 通知类事件', () => {
     act(() => emit(WS_SERVER_EVENTS.PIPELINE_ROUND_FINISHED, { data: { pipeline_id: 'p9' } }))
     expect(usePipelineMessageStore.getState().isCompressing('p9')).toBe(false)
     unmount()
+  })
+
+  it('compression_ended 重新武装流式看门狗：压缩期豁免后按新预算恢复护栏', () => {
+    // 装机 2026-11-24 实证：压缩 4 分钟，90s 看门狗在压缩中途撤掉「压缩中」
+    // 占位气泡。压缩时长取非 90s 整周期（200s），区分「按新预算重置」与
+    // 「沿用压缩前的续期节拍」。
+    vi.useFakeTimers()
+    const pipelineId = 'p-wd-rearm'
+    const prevActive = usePipelineMessageStore.getState().activePipelineId
+    usePipelineMessageStore.setState({ activePipelineId: pipelineId })
+    const { unmount } = renderHook(() => useRealtimeEvents())
+    const streaming = () =>
+      !!usePipelineMessageStore.getState().streamingState[pipelineId]?.isStreaming
+
+    act(() =>
+      handleStreamStart({
+        type: 'stream_start',
+        data: { pipeline_id: pipelineId, _threadId: 'T1', message_id: 'm-wd-rearm' },
+      }),
+    )
+    expect(streaming()).toBe(true)
+    act(() => emit(WS_SERVER_EVENTS.COMPRESSION_STARTED, { data: { pipeline_id: pipelineId } }))
+    act(() => vi.advanceTimersByTime(200_000))
+    expect(streaming()).toBe(true)
+
+    act(() =>
+      emit(WS_SERVER_EVENTS.COMPRESSION_ENDED, {
+        data: { pipeline_id: pipelineId, status: 'applied' },
+      }),
+    )
+    act(() => vi.advanceTimersByTime(80_000))
+    expect(streaming()).toBe(true)
+    act(() => vi.advanceTimersByTime(10_000))
+    expect(streaming()).toBe(false)
+
+    unmount()
+    const { [pipelineId]: _msgs, ...restMsgs } = usePipelineMessageStore.getState().messagesByPipeline
+    const { [pipelineId]: _stream, ...restStreaming } = usePipelineMessageStore.getState().streamingState
+    usePipelineMessageStore.setState({
+      activePipelineId: prevActive,
+      messagesByPipeline: restMsgs,
+      streamingState: restStreaming,
+      compressingByPipeline: {},
+    })
+    vi.useRealTimers()
   })
 
   it('kicked_by_replacement 发常驻（autoDismissMs=0）高优通知', () => {

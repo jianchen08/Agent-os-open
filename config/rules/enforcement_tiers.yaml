@@ -1,4 +1,4 @@
-version: 1
+version: 2
 # 规范执法档位注册表（方案 AI辅助编程体系落地AgentOS_20261022 §3.6 件 4）
 # 执法器：scripts/check_rule_enforcement_tier.py —— 无档位的规范不得入库。
 #
@@ -29,13 +29,17 @@ rules:
       报告类产出的验收检查表（无独立机械 gate）。
   - path: per_domain/coding_domain_rules.md
     tier: mixed
-    gates: [file-length-baseline, plugins-lint, kernel-clippy, kernel-fmt, frontend-lint]
+    gates: [file-length-baseline, plugins-lint, kernel-clippy, kernel-fmt, frontend-lint, pipeline-step-io]
     metrics: [antipattern_scan, human_review]
     review_docs: [docs/working/规则语义档审查检查表.md]
     note: 编程域规则 mixed 档（提案 P-05/E3-4）。机械子集=Must Fix 文件行数闸与
-      lint 家族（调试残留/CJK 行宽/风格红线）；指标子集=antipattern_scan L0 反模式
-      扫描（空 except/调试残留/硬编码密钥）+ human_review 语义条款审查；语义子集
-      可勾选清单=review_docs 检查表（需求第一/最小输出/复用边界/行为测试/防拟合）。
+      lint 家族（调试残留/CJK 行宽/风格红线）+ 管道步骤存储读取守卫（pipeline-step-io：
+      反模式红线「每轮执行路径做全库聚合读 / 常规插件查库」的执法面，ADR
+      2026-11-25-pipeline-step-io-on-demand-gate；执行时长 SLO ≥95% 属运维度量，
+      入口 scripts/measure_pipeline_phase_share.py，不是 CI 门禁）；指标子集=
+      antipattern_scan L0 反模式扫描（空 except/调试残留/硬编码密钥）+ human_review
+      语义条款审查；语义子集可勾选清单=review_docs 检查表（需求第一/最小输出/复用
+      边界/行为测试/防拟合）。
   - path: testing_rules.md
     tier: mixed
     gates: [plugins-heavy, plugins-coverage, sdk-test]
@@ -54,3 +58,10 @@ rules:
       软约束；门禁冲突以基线与 run_gates 接线为准」由 gate-wiring 元门禁承载；语义
       子集=P0-P3 级序与同级源序裁决，执法面=审查 AI 冲突裁决时按此执行
       （human_review + 检查表）。
+  - path: dispatcher_rules_exec.md
+    tier: review
+    note: 派发纪律 review 档（方法论 P3.2 流程接线，2026-11-30）。派发两问（这次
+      改动对应哪条 RQ / 断言落在哪个载体）是派发前的行为纪律——任务书为自由文本，
+      无机械判定面；执法面=派发方自查 + 审查 AI 法定检查（缺两问的任务书视为未过
+      两卡点，先回需求结构化流程补齐）。依据 docs/req/README.md 卡点1/卡点2 与
+      断言三元组口径。

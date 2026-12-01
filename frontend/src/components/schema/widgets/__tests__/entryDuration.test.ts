@@ -34,4 +34,15 @@ describe('entryDurationMs', () => {
     const d = entryDurationMs({ startedAt: '2026-09-11T01:59:50Z' }, NOW)
     expect(d).toBe(10_000)
   })
+
+  it('已结束但无结束时刻真值（endedAtUnknown）→ null（耗时不按进行中累加）', () => {
+    expect(
+      entryDurationMs({ startedAt: '2026-09-11T01:00:00Z', endedAtUnknown: true }, NOW),
+    ).toBeNull()
+  })
+
+  it('对照：带 endedAtUnknown 以外的同起点行照常 now 起算', () => {
+    const d = entryDurationMs({ startedAt: '2026-09-11T01:00:00Z', endedAtUnknown: false }, NOW)
+    expect(d).toBe(3_600_000)
+  })
 })

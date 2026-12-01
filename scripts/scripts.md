@@ -32,6 +32,7 @@ traceability-gate 等 job 只装 CPython，不装第三方依赖），需要第�
 | graph_extract.py | 全景图代码半边/文档半边机械提取：按路径分派提取器，产出单文件事实 | 2026-10-28 |
 | graph_aggregate.py | 全景图增量聚合 + 落盘 graph.js + 调校验（三合一入口，run_gates fast 档命令） | 2026-10-28 |
 | graph_check.py | 全景图校验纯函数：frontmatter schema / 双链悬空 / status 矩阵（无独立 CLI） | 2026-10-28 |
+| check_ref_closure.py | 引用闭包门禁：零引用孤儿棘轮 / 决策点声明唯一 / 需求引用测试硬阻断（判据真值 docs/guides/引用闭包门禁通用规则.md，配置 config/ref_closure.yaml） | 2026-12-01 |
 
 关联测试（`tests/gates/`，该目录无独立模块文档，随本清单登记）：
 `test_graph_model.py`（模型层行为）、`test_graph_pipeline.py`（提取→聚合→校验端到端）。

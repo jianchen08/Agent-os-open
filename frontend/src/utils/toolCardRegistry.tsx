@@ -250,9 +250,10 @@ function applyCardMeta(
 ): ActivityData {
   const ctx = buildRenderContext(toolCall)
   // 声明意图优先；数据路由分支（applyDataDrivenIntent 产物）按数据形状重推
-  const intent = getRenderIntent(base.toolName!) ?? inferRenderIntent(ctx)
+  const baseToolName = base.toolName ?? ''
+  const intent = getRenderIntent(baseToolName) ?? inferRenderIntent(ctx)
   const meta = intent ? deriveCardMeta(ctx, intent) : {}
-  const humanizedTitle = enhanced.title === base.title ? humanizeToolName(base.toolName!) : enhanced.title
+  const humanizedTitle = enhanced.title === base.title ? humanizeToolName(baseToolName) : enhanced.title
   const result: ActivityData = {
     ...enhanced,
     // render 分支不改标题：沿用工具名人性化（与 L0/契约视图口径一致）；
@@ -719,6 +720,19 @@ function inferDefaultDetails(toolCall: MessageToolCall): ActivityDetailBlock[] {
       contentType: 'log',
       collapsible: false,
     })
+  }
+
+  // L0/file 推断块补任务坐标：本函数是 L0 与 call_tool 动态转发两条无声明
+  // 路由的块产出单点（有声明路由在 renderIntent/chatCardInterpreter 各自接
+  // 线）——file/image 块缺 containerTaskId 时点击落 _local 项目根，打开错
+  // 文件（2026-11-26 审查 59451e3d1e99 Must Fix 1）。坐标只此一处可得。
+  const ctid = toolCall.containerTaskId
+  if (ctid) {
+    for (const d of details) {
+      if ((d.contentType === 'file' || d.contentType === 'image') && !d.containerTaskId) {
+        d.containerTaskId = ctid
+      }
+    }
   }
 
   return details

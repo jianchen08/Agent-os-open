@@ -681,7 +681,10 @@ class TestShellRouteConvergence:
         _run(shell_route.spawn_local_process(command, None, {}, True))
 
         # provider 路径与 bash 工具路径（同函数直调）spawn 形态逐字一致：
-        # MSYS bash 分支复合命令带 pipefail 前缀
-        expected = ("bash", "-c", "set -o pipefail; echo a && echo b")
-        assert captured[0] == expected
-        assert captured[-1] == expected
+        # MSYS bash 分支复合命令带 pipefail 前缀；141 退出码 trap 包装随串扰
+        # 修复轮进入两侧共同路径——收敛断言取两侧互等 + 解释器/前缀/命令在位，
+        # 不耦合包装字面量（包装再演化时本用例仍锁「两侧一致」这一真契约）。
+        assert captured[0] == captured[-1]
+        assert captured[0][0] == "bash" and captured[0][1] == "-c"
+        assert captured[0][2].startswith("set -o pipefail; ")
+        assert "echo a && echo b" in captured[0][2]

@@ -61,7 +61,15 @@ function seedTask(overrides: Record<string, unknown> = {}) {
       raw_error: LONG_ERROR,
     },
   }
-  pmSeed.tasks.push({ id: 't-1', title: '收纳测试任务', status: 'completed', pipeline_run_id: 'pipe-1' })
+  // 任务行时间界取任务端点 created_at/ended_at（不借 run 起止——两数据源分支同口径）
+  pmSeed.tasks.push({
+    id: 't-1',
+    title: '收纳测试任务',
+    status: 'completed',
+    pipeline_run_id: 'pipe-1',
+    created_at: '2026-11-13T18:09:05.771+00:00',
+    ended_at: '2026-11-13T18:23:11.794+00:00',
+  })
 }
 
 async function openDetail() {

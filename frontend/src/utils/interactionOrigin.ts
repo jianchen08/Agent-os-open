@@ -7,11 +7,15 @@
  * 用户裁定（2026-10-01）：所有弹给用户的交互卡都必须显示完整来源——
  * 哪个 agent（名称+级别）、哪个会话、哪个管道（id+名称）、什么时间；
  * 后端 payload 缺权威名时回退前端缓存解析，再缺省该段不显示。
+ * 用户裁定（2026-11-22，审批来源行）：管道标题在前（主位），会话标题在后
+ * 作归属说明（带「会话：」前缀）——见 formatApprovalSourceLine。
  */
 
 import { readAgents } from '@/hooks/queries/useAgentsQuery'
+import { readPipelineStates } from '@/hooks/queries/usePipelineRunsQuery'
 import { readSessions } from '@/hooks/queries/useSessionsQuery'
 import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
+import { formatApprovalSourceParts } from '@/utils/approvalGroups'
 import { sanitizeSessionTitle } from '@/utils/sessionTitle'
 import type { PendingInteraction } from '@/stores/interactionStore'
 
@@ -61,13 +65,20 @@ function resolveAgentDisplayName(input: InteractionOriginInput): string {
 }
 
 /** 管道显示名：管道元数据的 agentName（管道名 = 运行该管道的 agent 名） */
-function resolvePipelineDisplayName(pipelineId?: string): string {
+export function resolvePipelineDisplayName(pipelineId?: string): string {
   if (!pipelineId) return ''
   return usePipelineMessageStore.getState().pipelines[pipelineId]?.agentName || ''
 }
 
+/** 管道标题（state.title，ADR 2026-10-27-pipeline-title-field）：用户可读的任务级
+ * 标题；缓存缺失/空回空串（调用方回退 agent 名，绝不回退裸 pipeline_id） */
+export function resolvePipelineTitle(pipelineId?: string): string {
+  if (!pipelineId) return ''
+  return readPipelineStates()[pipelineId]?.state.title || ''
+}
+
 /** 会话标题：payload sessionId → 管道元数据 sessionId → threadId，逐级查会话缓存 */
-function resolveSessionTitle(input: InteractionOriginInput): string {
+export function resolveSessionTitle(input: InteractionOriginInput): string {
   const pipelineMeta = input.pipelineId
     ? usePipelineMessageStore.getState().pipelines[input.pipelineId]
     : undefined
@@ -118,6 +129,19 @@ export function resolveInteractionOriginDetail(
 /** 完整来源行文本：非空段去重后以 " · " 连接；全空返回空串（不显示来源行） */
 export function formatInteractionOriginLabel(detail: InteractionOriginDetail): string {
   return [...new Set([detail.agent, detail.pipeline, detail.session, detail.time])].filter(Boolean).join(' · ')
+}
+
+/**
+ * 审批来源行（用户裁定 2026-11-22）：管道标题在前（主位），会话标题后置
+ * 带「会话：」前缀作归属说明。管道段解析链 = state.title（任务级可读标题）
+ * → 管道元数据 agent 名；两段全缺返回空串（不显示来源行）。
+ * 刻意不显示裸 12 位 hex 管道 ID（设计 §1.2 口径）；agent 名不放主位。
+ */
+export function formatApprovalSourceLine(input: InteractionOriginInput): string {
+  const pipelineName =
+    resolvePipelineTitle(input.pipelineId) || resolvePipelineDisplayName(input.pipelineId)
+  const sessionTitle = resolveSessionTitle(input)
+    return formatApprovalSourceParts(pipelineName, sessionTitle).join(' · ')
 }
 
 /** 归属标签（PendingInteraction 入口）：Agent(级别) · 管道 · 会话 · 时间 */

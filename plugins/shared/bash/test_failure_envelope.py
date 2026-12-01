@@ -24,6 +24,8 @@ from typing import Any
 
 import pytest
 
+from agentos_plugin_sdk.process_runtime import ProcessRef
+
 pytestmark = pytest.mark.unit
 
 _PLUGIN_DIR = Path(__file__).resolve().parent
@@ -95,10 +97,10 @@ class _StubProcessManager:
         self._output = output
         self.started: dict[str, Any] = {}
 
-    async def start_process(self, **kwargs: Any) -> tuple[int, Path]:
+    async def start_process(self, **kwargs: Any) -> tuple[ProcessRef, Path]:
         self.started = kwargs
         log_file = (Path(kwargs.get("log_dir") or ".")) / "bash_1.log"
-        return 1, log_file
+        return ProcessRef(1, "run-1"), log_file
 
     def get_process_info(self, pid: int) -> Any:
         import types

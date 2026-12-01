@@ -79,16 +79,17 @@ def run(cmd, cwd=None, check=True, capture=False):
 
 
 def get_source_files(src_repo):
-    """从源仓库获取文件清单(已跟踪 + 未忽略的未跟踪文件),用 git -z 规避中文转义。"""
+    """从源仓库获取文件清单(**仅 git 跟踪文件**),用 git -z 规避中文转义。
+
+    历史口径曾并入「未忽略的未跟踪文件」——会把工作区临时大件（app-mobile
+    打包 rar、ndk/pbs 工具链压缩包等未提交产物）扫进开源仓（2026-11-22 实测
+    60MB+ 大件触发 GitHub pre-receive 拒收）。构建产物不入 git 即不入开源
+    （ADR 2026-10-16 同口径），收集面收敛为已跟踪集。
+    """
     tracked = (
         subprocess.check_output(["git", "ls-files", "-z"], cwd=src_repo).decode("utf-8", "surrogateescape").split("\0")
     )
-    others = (
-        subprocess.check_output(["git", "ls-files", "-z", "--others", "--exclude-standard"], cwd=src_repo)
-        .decode("utf-8", "surrogateescape")
-        .split("\0")
-    )
-    allf = sorted({t for t in tracked + others if t})
+    allf = sorted({t for t in tracked if t})
     return allf
 
 
@@ -169,6 +170,10 @@ def is_excluded(path):
         return True
     # 调试/运行产物(诊断脚本、临时项目目录)
     if path.startswith("outputs/"):
+        return True
+    # 宣传物料(渲染脚本可留源仓;音频/视频/onnx 语音模型等大二进制与成品
+    # 不入开源——GitHub 50MB 警戒/100MB 硬限,2026-11-22 实测 60MB onnx 被拒收)
+    if path.startswith("promo/"):
         return True
     # 过程设计文档(.gitignore 注释口径=本地工作区)。档案区落点 B7 迁移后
     # 为 docs/project/(原 .project/ 排除随迁移同款保留,防公开镜像纳新落点产物)

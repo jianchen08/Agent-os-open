@@ -10,7 +10,7 @@ from agentos_plugin_sdk.bootstrap import bootstrap_plugin
 
 bootstrap_plugin(__file__)  # 插件目录（本地 plugin.py）+ plugins/shared 根入 sys.path
 
-from plugin import WorkspaceLifecyclePlugin, set_state_reader, set_task_state_writer  # noqa: E402
+from plugin import WorkspaceLifecyclePlugin, set_parent_row_reader, set_task_state_writer  # noqa: E402
 
 from agentos_plugin_sdk import AgentOSPlugin  # noqa: E402
 
@@ -27,16 +27,33 @@ def get_instance() -> WorkspaceLifecyclePlugin:
 
 @plugin.on_load
 async def _on_load(params: dict) -> None:
-    # 注入 state 聚合读取器（task_tree 直读实现的数据源）
+    # 注入父管道行点查读面（pipeline-state.get）：父链工作空间解析补继承缺失
+    # 时取父行的 task.ws_meta / ws_meta——确需本管道以外数据的唯一读取（用户
+    # 裁定 2026-11-25：确需本管道以外数据的插件直接拿管道 id 查 state 的相应
+    # 端）。本管道键全在引擎投喂的 state 里（manifest state.reads 声明），
+    # 这里不做任何聚合读。
     try:
-        async def _read_state_rows() -> list[dict[str, Any]]:
-            handle = plugin.get_capability("pipeline-state")
-            rows = await handle.call("list", {})
-            return rows if isinstance(rows, list) else []
 
-        set_state_reader(_read_state_rows)
+        async def _read_parent_row(parent_pipeline_id: str) -> dict[str, Any] | None:
+            handle = plugin.get_capability("pipeline-state")
+            rows = await handle.call(
+                "get",
+                {
+                    "pipeline_id": parent_pipeline_id,
+                    "keys": [
+                        "task.ws_meta",
+                        "ws_meta",
+                        "lineage.parent_pipeline_id",
+                    ],
+                },
+            )
+            if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+                return rows[0]
+            return None
+
+        set_parent_row_reader(_read_parent_row)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("[workspace_lifecycle] state reader 注入失败: %s", exc)
+        logger.warning("[workspace_lifecycle] parent row reader 注入失败: %s", exc)
 
     # 注入 task.* 写面（pipeline-state.update）：init 创建工作空间后把坐标
     # 写进单键 task.ws_meta——update 写直入 state 注册表，运行中即时可见

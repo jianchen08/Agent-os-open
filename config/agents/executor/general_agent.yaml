@@ -69,6 +69,9 @@ tool_ids:
 - log
 - input
 - kill
+- browser_navigate
+- browser_snapshot
+- browser_take_screenshot
 - enhanced_search
 - memory
 - task_evaluate
@@ -98,7 +101,7 @@ soft_constraints:
 - 每个工具只需调用一次，不要重复调用相同的工具
 deliverables:
 - name: execution_report
-  description: 执行报告，包含任务概述、执行记录、产出物索引、修改记录、已知问题与建议
+  description: 执行报告，包含任务概述、执行记录、产出物索引、修改记录、遗留问题与建议
   output_path: '{{workspace}}/reports/{{task_id}}_report.md'
   type: markdown
   template_source: knowledge

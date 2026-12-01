@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -1071,3 +1072,112 @@ class TestDynamicFailBreaker:
         assert "router.dynamic_tool_fail_streak" not in updates
         assert "tool_ids" not in updates
         assert "router.tool_fail_banned" not in updates
+
+
+# ═══════════════════════════════════════════════════════════
+# 警告文案参数截断（2026-11-26 用户裁定：参数截断不全量回灌）
+# ═══════════════════════════════════════════════════════════
+
+
+class TestWarningArgsTruncation:
+    """重复警告里的工具参数必须截断（省略标记+原始长度），不全量回灌给模型。
+
+    场景：bash/git commit 等工具单参数动辄上千字符，重复警告全文回灌既
+    浪费 token 又不可读。截断形态保留可辨识前缀（命令名/路径开头）+
+    省略标记 + 原始长度，仍足以判断是不是真的重复。短参数原样保留。
+    """
+
+    def _hint_content_with_args(self, args: Any) -> str:
+        """构造同参重复调用触发一级软提示，返回合并后的提示正文。"""
+        plugin = DuplicateCheckPlugin(config={"max_duplicate_calls": 99})
+        state = _tool_state([{"name": "bash", "arguments": args}])
+        _merge_updates(state, _execute(plugin, state).state_updates)
+        _merge_updates(state, _execute(plugin, state).state_updates)  # 第 2 次 → count=1 提示
+        return state["messages"][-1]["content"]
+
+    def test_long_command_truncated_with_prefix_and_length(self) -> None:
+        """超长参数（1000+ 字符）→ 截断形态：前缀保留、省略标记、原始长度。"""
+        long_cmd = "cd /mnt/d/myproject && " + "x" * 1000
+        content = self._hint_content_with_args({"command": long_cmd})
+        assert long_cmd not in content, "超长参数不得全文回灌"
+        assert "cd /mnt/d/myproject" in content, "可辨识前缀必须保留"
+        assert re.search(r"省略 \d+ 字符", content), "须含省略标记+原始长度"
+
+    @pytest.mark.parametrize("field", ["command", "content", "path"])
+    def test_all_long_value_fields_truncated(self, field: str) -> None:
+        """所有可能长的参数字段走同一套截断（不限 command）。"""
+        content = self._hint_content_with_args({field: "y" * 500})
+        assert "y" * 500 not in content
+        assert re.search(r"省略 \d+ 字符", content)
+
+    def test_short_args_not_truncated(self) -> None:
+        """短参数原样保留，不被无意义截断。"""
+        content = self._hint_content_with_args({"cmd": "ls -la"})
+        assert "bash(cmd=ls -la)" in content
+        assert "省略" not in content
+
+    def test_string_arguments_long_value_truncated(self) -> None:
+        """str 形态参数（JSON 串）超长同样截断且保留前缀。"""
+        long_json = '{"cmd": "' + "z" * 900 + '"}'
+        content = self._hint_content_with_args(long_json)
+        assert long_json not in content
+        assert '{"cmd": "' in content, "str 参数的可辨识前缀必须保留"
+        assert re.search(r"省略 \d+ 字符", content)
+
+    def test_level2_warning_also_truncated(self) -> None:
+        """二级拦截警告同样截断（同一描述函数消费）。"""
+        plugin = DuplicateCheckPlugin(config={"max_duplicate_calls": 1})
+        long_cmd = 'git commit -m "' + "m" * 800 + '"'
+        state = _tool_state([{"name": "bash", "arguments": {"command": long_cmd}}])
+        _merge_updates(state, _execute(plugin, state).state_updates)
+        state["messages"] = []
+        _merge_updates(state, _execute(plugin, state).state_updates)  # 达阈值 → 拦截
+        content = state["messages"][-1]["content"]
+        assert "已跳过执行" in content, "二级警告正文在位"
+        assert long_cmd not in content, "拦截警告同样不得全文回灌"
+        assert "git commit" in content, "可辨识前缀保留"
+
+    def test_clip_helper_contract(self) -> None:
+        """截断工具函数契约钉死：超长=前缀+…+（省略 N 字符）；短文原样返回。"""
+        clip = _MOD._clip_text
+        out = clip("a" * 300, 100)
+        assert out == "a" * 100 + "…（省略 200 字符）"
+        assert clip("short", 100) == "short"
+        assert clip("恰好一百", 1000) == "恰好一百"
+
+    def test_multi_short_params_hit_total_cap_only(self) -> None:
+        """多短参数累计超长 → 仅单调用描述总上限兜底（变异防护）。
+
+        50 个 18 字符值各自低于值级阈值，值级截断不触发；拼接总量 ~1200 字符
+        只能由 600 总上限拦住——若删掉总上限本例必红（删值实验口径，审查 MF#1）。
+        """
+        args = {f"p{i}": "v" * 18 for i in range(50)}
+        content = self._hint_content_with_args(args)
+        assert "省略" in content
+        assert len(content) < 800, f"总上限未生效：提示全长 {len(content)}"
+        assert "p49" not in content, "总上限应截掉尾部参数"
+
+    def test_level3_terminate_reason_truncated_and_marker_unified(self) -> None:
+        """三级终止：失败归因字段不含参数全文（SF#2）且省略标记词汇统一（SF#3）。
+
+        终止文案经 _terminate_pipeline 写 task.failure_reason / task.error，
+        直接进失败归因与上级任务视图——参数全文回灌风险最高的一档。
+        """
+        plugin = DuplicateCheckPlugin(config={"max_duplicate_calls": 1, "hard_limit_intercepts": 1})
+        long_cmd = 'git commit -m "' + "m" * 800 + '"'
+        call = {"name": "bash", "arguments": {"command": long_cmd}}
+        state = _tool_state([call], **{"task.id": "t1", "agent_level": "L1"})
+        _merge_updates(state, _execute(plugin, state).state_updates)  # 首次：签名入窗
+        state["raw_tool_calls"] = [call]  # 引擎从模型重新获得同一调用
+        _merge_updates(state, _execute(plugin, state).state_updates)  # count=1 → 二级拦截
+        state["raw_tool_calls"] = [call]
+        result = _execute(plugin, state)  # intercepts(1) >= hard_limit(1) → 三级终止
+        updates = result.state_updates
+        assert updates.get("should_stop") is True, "达硬上限应终止"
+        reason = updates.get("task.failure_reason", "")
+        err = updates.get("task.error", "")
+        assert long_cmd not in reason, "failure_reason 不得含参数全文"
+        assert long_cmd not in err, "task.error 不得含参数全文"
+        assert "git commit" in reason, "可辨识前缀保留"
+        assert "省略" in reason
+        assert "……" not in err, "省略标记词汇须统一（_error_detail 与 _clip_text 同族）"

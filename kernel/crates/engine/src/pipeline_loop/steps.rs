@@ -223,6 +223,11 @@ impl PipelineExecutor {
         // 归属（流式窗口 = 本 step invoke 期间），守卫在 step 收尾自动清除。
         let _binding = self.bind_step_message(state, &step.id);
 
+        // 外部写入并入·步首：上一步步末并入之后（步后落库等待点）到达的写入，
+        // 先于本步插件执行并入。本步的步门在此之前已求值，读到的是上一步
+        // 步末并入后的工作态。
+        self.apply_live_writes(state);
+
         // 1. context 注入：渲染 step.context 模板（模板原文保留，动态点），merge 进 state
         let rendered = render_value(
             &serde_json::to_value(&step.context)
@@ -256,6 +261,7 @@ impl PipelineExecutor {
                 if loop_cfg.over.is_some() {
                     self.execute_parallel_for(step, body_id, state, compiled, ignore_ended)
                         .await?;
+                    self.apply_live_writes(state);
                     // 与串行循环分支同一收尾路径：step 级轨迹
                     self.persist_step_trace(&step.id, &compiled.checkpoint, state)
                         .await?;
@@ -294,6 +300,8 @@ impl PipelineExecutor {
                         break;
                     }
                 }
+                // 外部写入并入·步末：步内到达的写入先于步后轨迹与投影并入
+                self.apply_live_writes(state);
                 // 循环 step 执行完，落 step 级轨迹后返回（循环内路由不参与跳转）
                 self.persist_step_trace(&step.id, &compiled.checkpoint, state)
                     .await?;
@@ -311,6 +319,9 @@ impl PipelineExecutor {
             check_trigger.as_ref(),
         )
         .await?;
+
+        // 外部写入并入·步末：步内到达的写入先于步路由、轨迹与投影并入
+        self.apply_live_writes(state);
 
         // 4. 路由处理：返回命中结果（Step 跳转由 execute_steps 消费）
         let routed = if !step.routes.is_empty() {

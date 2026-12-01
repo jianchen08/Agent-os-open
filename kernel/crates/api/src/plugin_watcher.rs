@@ -1,3 +1,4 @@
+// @feature: FP-0.2.一 插件协议 插件热发现与 G2 契约观测（venv 检查语义收窄刀2） | @ci: rust-test
 //! 插件目录运行时自动发现（hot-discover）。
 //!
 //! 启动期一次性扫描之后，内核原先不会感知运行时新增的插件目录：只有客户端显式
@@ -339,11 +340,32 @@ pub struct G2VerifyOutcome {
     pub soft_drift: bool,
     /// spawn/tools-list 本身失败（区别于"比对出漂移"）。
     pub spawn_failed: bool,
+    /// 观测失败为 **venv 解释器缺失**类（首启 uv_provision 插件供给未完成态，
+    /// 可自愈——非「插件真坏」）。仅 `spawn_failed` 为真时有意义；是 G2 复验
+    /// 预算豁免的依据（此类失败不烧预算、不落 verify_failed 终态，venv 就绪
+    /// 后逐轮复验自动转正），同时是插件状态 awaiting_provision 标记的来源
+    /// （内核构建退役后的供给对接缝，ADR 2026-11-28-plugin-uv-provision-decouple-kernel）。
+    pub observe_awaiting_provision: bool,
     /// 注册闸冒烟（smoke:true 工具）有调用失败被拒。
     pub smoke_failed: bool,
     /// 拒绝工具已按「声明 schema 保留在工具面 + 调用时显式失败」处置
     /// （注册/复验路径 true；validate-all 巡检只报告不处置 false）。
     pub stub_armed: bool,
+}
+
+/// 观测失败分类：是否 venv 解释器缺失（uv_provision 插件可自愈的
+/// 「供给未完成」态，区别于「插件真坏」；内核不再自建 venv，此分类即
+/// watcher 的 venv 可用性检查语义——不可用侧的判定面）。
+///
+/// 双口径识别：直败错误带结构化 code
+/// （[`agentos_invoker::VENV_INTERPRETER_MISSING_CODE`]）；经 spawn 退避/熔断
+/// 账本包装后外层 code 换成 `HOST_SPAWN_BACKOFF`/`HOST_SPAWN_BREAKER_OPEN`、
+/// 原 code 丢失只留「末次错误: …」内嵌文本，以 message 标记
+/// （[`agentos_invoker::VENV_INTERPRETER_MISSING_MSG_MARKER`]）兜底。
+fn observe_failure_awaiting_provision(e: &PluginError) -> bool {
+    e.code.as_deref() == Some(agentos_invoker::VENV_INTERPRETER_MISSING_CODE)
+        || e.message
+            .contains(agentos_invoker::VENV_INTERPRETER_MISSING_MSG_MARKER)
 }
 
 /// 从 JSON Schema 生成一条代表性样例输入（注册闸冒烟用）。
@@ -575,6 +597,7 @@ pub async fn g2_verify_and_sanitize(
             drift: false,
             soft_drift: false,
             spawn_failed: false,
+            observe_awaiting_provision: false,
             smoke_failed: false,
             stub_armed: false,
         };
@@ -645,6 +668,7 @@ pub async fn g2_verify_and_sanitize(
                     drift: false,
                     soft_drift: false,
                     spawn_failed: false,
+                    observe_awaiting_provision: false,
                     smoke_failed: false,
                     stub_armed: false,
                 };
@@ -691,6 +715,7 @@ pub async fn g2_verify_and_sanitize(
                 drift: hard_drift,
                 soft_drift,
                 spawn_failed: false,
+                observe_awaiting_provision: false,
                 smoke_failed: false,
                 stub_armed: false,
             };
@@ -737,9 +762,13 @@ pub async fn g2_verify_and_sanitize(
         Err(e) => {
             // 观测失败 ≠ 判定失败：探测通道自身故障，不是"实现缺了声明的工具"
             // ——保留声明注册（spawn_failed 供账本标记"校验未完成"，调用方复验）。
+            // venv 解释器缺失（uv_provision 插件供给未完成）单独分类：复验预算
+            // 豁免依据，供给完成后逐轮复验自动转正（首启供给时序缝，2026-11-26）。
+            let awaiting_provision = observe_failure_awaiting_provision(&e);
             warn!(
                 target: "plugin_watcher",
                 plugin = %manifest.id,
+                awaiting_provision,
                 error = %e.message,
                 "G2 观测失败（spawn/上报不可用，重试后仍失败）——保留声明注册，待复验"
             );
@@ -752,6 +781,7 @@ pub async fn g2_verify_and_sanitize(
                 drift: false,
                 soft_drift: false,
                 spawn_failed: true,
+                observe_awaiting_provision: awaiting_provision,
                 smoke_failed: false,
                 stub_armed: false,
             }
@@ -859,6 +889,7 @@ pub async fn g2_boot_verify_all(
             warn!(
                 target: "plugin-g2-boot",
                 plugin = %manifest.id,
+                awaiting_provision = outcome.observe_awaiting_provision,
                 "注册闸 G2（boot）：观测失败（重试后仍 spawn/tools-list 失败）——保留声明注册，30s 后复验"
             );
             continue;
@@ -1499,7 +1530,7 @@ async fn sync_reverify_changed(
         {
             continue;
         }
-        sync_reverify_apply(
+        let observe_awaiting_provision = sync_reverify_apply(
             invoker,
             registry,
             scopes,
@@ -1518,7 +1549,14 @@ async fn sync_reverify_changed(
         // BUG-51 复验连击记账：本轮复验后账本仍在校验未完成/终态 = 观测失败
         // → 连击 +1（达上限跨线时落 verify_failed 终态并告警一次）；观测成功
         // （ok/drift/sanitized 任一判定）→ 预算清零。
-        if g2_verify_pending {
+        // 豁免：venv 解释器缺失类观测失败 = uv_provision 插件「供给未完成」
+        // 自愈态，不是「插件真坏」——不烧预算、不落终态（终态唯一重开触发是
+        // 声明/代码指纹变化，而 venv 供给落用户空间 plugin-venvs/ 不触碰插件
+        // 文件，终态永不重开 → 门禁 503 死锁到重启；2026-11-26 r297 装机首启
+        // 实证）。逐轮重观测对 venv 缺失是 spawn 前解释器存在性检查的近零成本，
+        // venv 就绪即复验转正解除门禁。内核构建已退役：供给节奏由 uv_provision
+        // 插件承载（消费 awaiting_provision 状态面），watcher 只按检查语义续验。
+        if g2_verify_pending && !observe_awaiting_provision {
             match contract_states
                 .and_then(|ledger| ledger.get(&m.id))
                 .map(|st| st.gates.g2_consistency)
@@ -1633,6 +1671,8 @@ async fn notify_verify_failed_crossings(
 
 /// 复验执行段：代码变更驱逐宿主（force_unload）→ G2 复验/声明重注册 →
 /// 共享 store 落磁盘声明（未净化，防 enable 热路径剔除死锁）。
+/// 返回值 = G2 观测失败是否为 venv 供给未完成类（复验预算豁免依据；
+/// 非 G2 路径恒 false）。
 #[allow(clippy::too_many_arguments)]
 async fn sync_reverify_apply(
     invoker: &dyn PluginInvoker,
@@ -1648,7 +1688,7 @@ async fn sync_reverify_apply(
     contract_states: Option<&crate::contract::ContractLedger>,
     manifests_store: Option<&ManifestsStore>,
     report: &mut SyncReport,
-) {
+) -> bool {
     // B15-R1：代码变化 → 让宿主重载该成员。两段式（成员粒度优先）：
     // ① 合宿组员 → invoker.reload_member 进程内单成员重载（带应答），成功则
     //    其余成员进程不动——驱逐爆炸半径收缩到单成员（BUG-3 504 的根治面）；
@@ -1686,7 +1726,7 @@ async fn sync_reverify_apply(
             }
         }
     }
-    let (tools, http_routes) = if g2_applicable || dynamic_import {
+    let (tools, http_routes, observe_awaiting_provision) = if g2_applicable || dynamic_import {
         let outcome = g2_verify_and_sanitize(invoker, m.clone()).await;
         if let Some(ledger) = contract_states {
             ledger.upsert(crate::contract::PluginContractState::derived(
@@ -1707,7 +1747,7 @@ async fn sync_reverify_apply(
             report.drifted_plugins.push(m.id.clone());
         } else if outcome.soft_drift {
             // 软漂移留痕（undeclared 多暴露 / 描述文本漂移）——不拒绝注册、
-            // 不染红插件状态，validate-all 报告可见（ADR 2026-11-18 分档）
+            // 不染红插件级契约状态，validate-all 报告可见（ADR 2026-11-18 分档）
             warn!(
                 target: "plugin_watcher",
                 plugin = %m.id,
@@ -1715,15 +1755,33 @@ async fn sync_reverify_apply(
             );
         }
         if outcome.spawn_failed {
-            warn!(
-                target: "plugin_watcher",
-                plugin = %m.id,
-                "G2 复验观测失败（重试后仍 spawn/上报不可用）——按声明重注册，账本标记校验未完成，待复验"
-            );
+            if outcome.observe_awaiting_provision {
+                // venv 供给未完成（uv_provision 插件构建进行中）：预算豁免、
+                // 逐轮续跑，venv 就绪即自动转正——预期中的首启过渡态，info 留痕。
+                info!(
+                    target: "plugin_watcher",
+                    plugin = %m.id,
+                    "G2 复验观测失败：venv 解释器缺失（待 uv_provision 插件供给）——保持声明注册，预算豁免续验，供给完成即自动转正"
+                );
+            } else {
+                warn!(
+                    target: "plugin_watcher",
+                    plugin = %m.id,
+                    "G2 复验观测失败（重试后仍 spawn/上报不可用）——按声明重注册，账本标记校验未完成，待复验"
+                );
+            }
         }
-        crate::plugin_lifecycle::reenable_plugin_capabilities(&outcome.manifest, registry, scopes)
+        let awaiting = outcome.spawn_failed && outcome.observe_awaiting_provision;
+        let (tools, http_routes) = crate::plugin_lifecycle::reenable_plugin_capabilities(
+            &outcome.manifest,
+            registry,
+            scopes,
+        );
+        (tools, http_routes, awaiting)
     } else {
-        crate::plugin_lifecycle::reenable_plugin_capabilities(m, registry, scopes)
+        let (tools, http_routes) =
+            crate::plugin_lifecycle::reenable_plugin_capabilities(m, registry, scopes);
+        (tools, http_routes, false)
     };
     // 共享 store（AppState.manifests）落**磁盘声明**（未净化）——净化版只存于
     // 注册面/账本；若净化版覆盖 store，enable 热路径读到空工具声明→永远复验
@@ -1742,6 +1800,7 @@ async fn sync_reverify_apply(
         decl_changed, code_changed,
         "插件变更已复验重注册（无需重启内核）"
     );
+    observe_awaiting_provision
 }
 
 /// 收尾：新注册插件指纹基线补齐（or_insert 不覆盖）+ 共享 store 增量合并

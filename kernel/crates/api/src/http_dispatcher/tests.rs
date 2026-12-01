@@ -1919,6 +1919,7 @@ fn ledger_entry(id: &str, g2_consistency: &str) -> crate::contract::PluginContra
             sanitized: None,
             reverified_ts: None,
             registry_disk_diffs: None,
+            awaiting_provision: None,
         },
         last_scan_ts: 0,
     }

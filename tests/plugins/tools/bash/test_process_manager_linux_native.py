@@ -105,7 +105,7 @@ class TestLinuxNativeStart:
     def test_start_argv_shape_and_metadata(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         argvs = _patch_exec(monkeypatch)
         pm = ProcessManager()
-        pid, log_file = _run(
+        ref, log_file = _run(
             pm.start_process(
                 "cargo build",
                 working_dir="/workspace",
@@ -114,7 +114,8 @@ class TestLinuxNativeStart:
                 exec_backend=dict(_BACKEND_BASE),
             )
         )
-        assert pid == 9999
+        assert ref.pid == 9999
+        assert ref.run_id, "返回值必须携带命令身份（命令引用 = 宿主 pid + run_id）"
         assert argvs, "bwrap 沙箱进程未被启动"
         argv = argvs[0]
         # sandbox_prefix 原样透传（模板单点在 provider，本侧不重建）
@@ -124,7 +125,7 @@ class TestLinuxNativeStart:
         # 无 pid 上报协议：包装不含 echo $$
         assert argv[-1] == "exec cargo build"
         # metadata：无 container_pid（宿主 pid 即杀灭键）+ exec_backend 携带
-        info = pm.active_processes.get(9999)
+        info = pm.active_processes.get(ref)
         assert info is not None
         assert info.metadata["container_id"] == "cua-ws1"
         assert "container_pid" not in info.metadata
@@ -133,7 +134,7 @@ class TestLinuxNativeStart:
     def test_owner_recorded_in_metadata(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         argvs = _patch_exec(monkeypatch)
         pm = ProcessManager()
-        _run(
+        ref, _ = _run(
             pm.start_process(
                 "ls",
                 working_dir=None,
@@ -143,14 +144,16 @@ class TestLinuxNativeStart:
                 exec_backend=dict(_BACKEND_BASE),
             )
         )
-        info = pm.active_processes[9999]
+        info = pm.active_processes[ref]
+        assert ref.pid == 9999, "命令引用携带宿主 pid"
+        assert info.pid == 9999
         assert info.metadata["owner"] == "session-1"
 
     def test_backend_is_local_psutil_tree_kill(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """杀灭走宿主侧本地后端（psutil 整树杀）——沙箱即宿主进程树。"""
         argvs = _patch_exec(monkeypatch)
         pm = ProcessManager()
-        _run(
+        ref, _ = _run(
             pm.start_process(
                 "sleep 100",
                 working_dir=None,
@@ -159,7 +162,8 @@ class TestLinuxNativeStart:
                 exec_backend=dict(_BACKEND_BASE),
             )
         )
-        info = pm.active_processes[9999]
+        info = pm.active_processes[ref]
+        assert ref.pid == 9999, "命令引用携带宿主 pid"
         assert isinstance(info.backend, LocalProcessBackend)
 
     def test_working_dir_mapping(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

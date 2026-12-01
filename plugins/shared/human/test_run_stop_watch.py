@@ -264,7 +264,7 @@ class _StubService:
         self.cancelled: list[tuple[str, str | None]] = []
         self.conversations: list[dict[str, Any]] = []
 
-    async def create_conversation_request(self, **kwargs: Any) -> str:
+    async def create_interaction_request(self, **kwargs: Any) -> str:
         self.conversations.append(kwargs)
         return "rid-stop"
 

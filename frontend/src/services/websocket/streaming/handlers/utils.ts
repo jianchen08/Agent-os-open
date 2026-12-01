@@ -200,6 +200,9 @@ export function extractMessageId(eventData: any): string | null {
 // 事件仍压制生成态（内容照常追加，不做数据丢弃）；新一轮 stream_start
 // （不同 message_id）到达即解除；TTL 兜底防泄漏。
 const STOP_REQUEST_TTL_MS = 15_000
+
+/** 单消息流式看门狗周期：消息挂 streaming 超过该时长仍未收尾即强制收尾。 */
+const STREAM_WATCHDOG_MS = 90_000
 const stopRequestedByPipeline = new Map<string, { messageId: string; at: number }>()
 
 // 停止受理 TTL 翻转定时器（pipelineId → timer）：点停后护栏 TTL 过期仍无终态
@@ -277,34 +280,80 @@ export function startPipelineStreaming(
     pipelineStore.getState().startStreaming(pipelineId, messageId)
   }
   if (isRunStart) noteRunStartedAt(pipelineId, Date.now())
+  setTimeout(() => enforceStreamWatchdog(pipelineId, messageId), STREAM_WATCHDOG_MS)
+}
 
-  // 轮次级安全兜底：单个消息的流式若超过 90s 仍未结束（说明 stream_end/new_message
-  // 事件漏接或与 pipeline 未对齐），强制收尾，避免 UI 永久卡在
-  // "思考中"。**按 messageId 命中**：仅当当前 streamingState 仍是本条消息时才清理，
-  // 因此不会误杀后续新轮次（新轮次 messageId 不同）。后端数据已持久化，强制收尾后
-  // 内容仍可正常渲染/刷新恢复。
-  // 工具执行轮间豁免：本条消息已随轮收尾 completed/被移除而生成态仍挂着时，
-  // 说明 run 仍在跑（生成态由 pipeline_round_finished 终结）——只有消息还挂在
-  // streaming 状态（chunk 断流真卡死）才强制收尾，不得掐断轮间生成态。
-  const turnMsgId = messageId
-  setTimeout(() => {
-    const ps = pipelineStore.getState()
-    const cur = (ps as any).streamingState?.[pipelineId]
-    if (!(cur?.isStreaming && cur?.messageId === turnMsgId)) return
-    const msg = ps.getMessages(pipelineId).find((m: any) => m.id === turnMsgId)
-    if (!msg || msg.status !== 'streaming') {
-      loggers.websocket.info(
-        '[STREAM-TIMEOUT] 轮间生成态维持（消息已收尾，run 未结束）: pipeline=%s msg=%s',
-        pipelineId?.slice(0, 12), turnMsgId?.slice(0, 12),
-      )
-      return
-    }
-    loggers.websocket.warn(
-      '[STREAM-TIMEOUT] 单消息流式超过 90s 未结束，强制收尾防卡死: pipeline=%s msg=%s',
+// 压缩豁免的续期定时器（pipelineId → timer）：每管道至多一个在途续期；
+// compression_ended 重置预算时先撤下它，压缩前的节拍不在压缩后提前触发。
+const compressionWatchdogTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+/** 看门狗判定体（startPipelineStreaming 的周期定时器与压缩续期共用）。
+ *
+ * 轮次级安全兜底：单个消息的流式若超过一个周期仍未结束（说明 stream_end/
+ * new_message 事件漏接或与 pipeline 未对齐），强制收尾，避免 UI 永久卡在
+ * 「思考中」。按 messageId 命中：仅当当前 streamingState 仍是本条消息时才
+ * 清理，因此不会误杀后续新轮次（新轮次 messageId 不同）。后端数据已持久化，
+ * 强制收尾后内容仍可正常渲染/刷新恢复。
+ *
+ * 工具执行轮间豁免：本条消息已随轮收尾 completed/被移除而生成态仍挂着时，
+ * 说明 run 仍在跑（生成态由 pipeline_round_finished 终结）——只有消息还挂在
+ * streaming 状态（chunk 断流真卡死）才强制收尾，不得掐断轮间生成态。
+ *
+ * 压缩豁免：上下文压缩是分钟级无流式产出的合法阶段（prepare 步内同步调用，
+ * 发生在轮次开始之后、LLM 首块之前），「消息挂 streaming」在此不是断流证据
+ * ——不掐，续期重查；compression_ended 到达时 rearmStreamWatchdog 撤下续期
+ * 并按新预算重置。续期只保留一个在途（同消息的多个周期定时器相继到点不
+ * 叠加）；ended 事件丢失时续期在压缩标记清除后的下个周期恢复护栏。
+ */
+function enforceStreamWatchdog(pipelineId: string, turnMsgId: string): void {
+  const ps = pipelineStore.getState()
+  const cur = (ps as any).streamingState?.[pipelineId]
+  if (!(cur?.isStreaming && cur?.messageId === turnMsgId)) return
+  if (ps.isCompressing(pipelineId)) {
+    if (compressionWatchdogTimers.has(pipelineId)) return
+    compressionWatchdogTimers.set(
+      pipelineId,
+      setTimeout(() => {
+        compressionWatchdogTimers.delete(pipelineId)
+        enforceStreamWatchdog(pipelineId, turnMsgId)
+      }, STREAM_WATCHDOG_MS),
+    )
+    return
+  }
+  const msg = ps.getMessages(pipelineId).find((m: any) => m.id === turnMsgId)
+  if (!msg || msg.status !== 'streaming') {
+    loggers.websocket.info(
+      '[STREAM-TIMEOUT] 轮间生成态维持（消息已收尾，run 未结束）: pipeline=%s msg=%s',
       pipelineId?.slice(0, 12), turnMsgId?.slice(0, 12),
     )
-    ps.stopStreaming(pipelineId)
-  }, 90000)
+    return
+  }
+  loggers.websocket.warn(
+    '[STREAM-TIMEOUT] 单消息流式超过 90s 未结束，强制收尾防卡死: pipeline=%s msg=%s',
+    pipelineId?.slice(0, 12), turnMsgId?.slice(0, 12),
+  )
+  ps.stopStreaming(pipelineId)
+}
+
+/** 压缩结束后重置看门狗预算（compression_ended 驱动）。
+ *
+ *  撤下压缩期的续期定时器，按当前流式消息重新计一个完整周期——压缩后的
+ *  模型等待期拿到完整预算，而不是沿用压缩前的节拍。管道不在流式态时只清理。
+ */
+export function rearmStreamWatchdog(pipelineId: string): void {
+  const pending = compressionWatchdogTimers.get(pipelineId)
+  if (pending !== undefined) clearTimeout(pending)
+  compressionWatchdogTimers.delete(pipelineId)
+  const cur = (pipelineStore.getState() as any).streamingState?.[pipelineId]
+  if (!cur?.isStreaming || !cur.messageId) return
+  const turnMsgId: string = cur.messageId
+  compressionWatchdogTimers.set(
+    pipelineId,
+    setTimeout(() => {
+      compressionWatchdogTimers.delete(pipelineId)
+      enforceStreamWatchdog(pipelineId, turnMsgId)
+    }, STREAM_WATCHDOG_MS),
+  )
 }
 
 /** 停止管道流式传输——只清事件明确归属的管道。

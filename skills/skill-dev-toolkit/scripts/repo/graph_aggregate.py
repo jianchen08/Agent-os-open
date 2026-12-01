@@ -236,6 +236,45 @@ def _sorted_nodes(nodes: dict[str, gm.Node]) -> list[gm.Node]:
     return sorted(nodes.values(), key=lambda n: (n.type, n.id))
 
 
+def build_backlinks(data: dict) -> dict:
+    """边集反转 → 反链投影（纯内存遍历，毫秒级；不新增扫描，复用同一遍装配的边集）。
+
+    返回 ``{meta, by_target, path_to_id, id_to_path}``：
+
+    - ``by_target``：目标节点 id → 反链条目列表（按 ``(s, k, note)`` 排序保证确定性）。
+      条目只带 ``s/label/path/k/note`` 五字段——**不带正文**（graph.js 已因 4KB
+      正文膨胀到 8 MB，反链数据面不重复搬运，调研报告 §5.4）；
+    - ``path_to_id``：节点 path → 节点 id——前端侧栏用"当前打开文件的仓库相对
+      路径"定位节点 id（doc_id 形态与路径形态双链经装配解析后已收敛到同一节点）；
+    - ``id_to_path``：反查节点 id → 真实仓库路径——doc_id 形态双链点击跳转的唯一
+      解析真值（渲染层不发明目录约定，审查 MF-1 修复面）。
+    """
+    nodes_by_id: dict[str, dict] = {n["id"]: n for n in data["nodes"]}
+    by_target: dict[str, list[dict]] = {}
+    for edge in sorted(
+        data["edges"],
+        key=lambda e: (e["s"], e["k"], e.get("note", "")),
+    ):
+        source = nodes_by_id.get(edge["s"])
+        by_target.setdefault(edge["t"], []).append(
+            {
+                "s": edge["s"],
+                "label": source["label"] if source else edge["s"],
+                "path": source["path"] if source else "",
+                "k": edge["k"],
+                "note": edge.get("note", ""),
+            }
+        )
+    path_to_id = {n["path"]: n["id"] for n in data["nodes"] if n.get("path")}
+    id_to_path = {n["id"]: n["path"] for n in data["nodes"] if n.get("path")}
+    return {
+        "meta": data.get("meta", {}),
+        "by_target": by_target,
+        "path_to_id": path_to_id,
+        "id_to_path": id_to_path,
+    }
+
+
 def _resolve_link(
     target: str,
     nodes: dict[str, gm.Node],
@@ -379,6 +418,14 @@ def aggregate(root: Path, out_path: Path, state_path: Path) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     payload = "window.GRAPH_DATA = " + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + ";\n"
     out_path.write_text(payload, encoding="utf-8")
+
+    # 反链投影随 graph.js 同批落盘（out 同目录；双链侧栏数据面，见 build_backlinks），
+    # 副产物语义同 graph.js：校验红仍落盘（图/索引永远有新鲜数据，红绿由退出码表达）。
+    backlinks_path = out_path.parent / "backlinks.json"
+    backlinks_path.write_text(
+        json.dumps(build_backlinks(data), ensure_ascii=False, separators=(",", ":")),
+        encoding="utf-8",
+    )
 
     state_path.parent.mkdir(parents=True, exist_ok=True)
     state_path.write_text(

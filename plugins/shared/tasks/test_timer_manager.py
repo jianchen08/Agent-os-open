@@ -105,8 +105,8 @@ class TestSingletonAndConfig:
     def test_default_config_values(self, mgr: Any) -> None:
         assert mgr.task_max_duration == 3600
         assert mgr.task_max_duration_for_level("L1") is None
-        assert mgr.task_max_duration_for_level("L2") == 9000
-        assert mgr.task_max_duration_for_level("L3") == 3600
+        assert mgr.task_max_duration_for_level("L2") == 86400  # 兜底量级 24h
+        assert mgr.task_max_duration_for_level("L3") == 86400
         assert mgr.task_max_duration_for_level("UNKNOWN") == 3600  # 未知层级兜底
         assert mgr.task_max_duration_for_level(None) == 3600
         assert mgr.idle_threshold == 600

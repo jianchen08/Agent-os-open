@@ -25,6 +25,9 @@
 | 12 | **信息架构分层契约**：分清共有特征与模式特有特征并分层放置——共有特征区（标题→状态→运行时长→token，位置恒定可扫读对比）与模式/执行者次要区（模式标记+agent 短名+循环体阶段）并列且次要区在后，模式信息不插入共有区内部 | 用户裁定 2026-10-26 | ✅ 已落地 | `PipelineManagerTreeParts.tsx` `EntryRow` 双层信息区 |
 | 13 | 会话维度驱动源：入口下线后由活跃会话驱动（切换会话即跟随） | 契约 10 的连带 | ✅ 已落地 | `PipelineManagerWidget.tsx` 会话筛选效应 |
 | 14 | 状态组全可叠加：「运行中」与其余状态可同选取并集（顶掉契约 5 的独占档；缺省无会话只看运行中不变） | 用户裁定 2026-11-13 | ✅ 已落地 | `PipelineManagerFilterBar.tsx` `toggleStatusFilterSet`；契约测试 `PipelineManagerWidget.gaps.test.tsx` 状态筛选用例 |
+| 15 | **行内删除按钮全状态常驻**：任务条目行内直接可见删除按钮（不藏菜单、不依赖 hover、不受管道状态门控——running/completed/failed/suspended/pending/unknown 全状态在场；门控只看条目形态 kind==='task' 且 taskId 在场——taskId 缺失即无删除对象，不渲染按钮（形态门控，非状态门控））；点击走既有删除确认弹窗；项目登记行不出行内删除（项目删除仍在「⋮」菜单） | 用户需求 2026-11-22（「删除也应该在管道任何状态都显示的一个选项按钮」再次强调）；2026-11-23 审查 MF-1 收敛：门控表述精确化（taskId 缺失不渲染） | ✅ 已落地 | `PipelineManagerTreeParts.tsx` `EntryRow` 行内动作区；契约测试 `PipelineManagerTreeParts.entryActions.test.tsx`「行内删除按钮全状态可见」 |
+| 16 | **会话主管道行名优先会话标题**：主管道（`session.pipelineIds[0]`）行名取会话列表真值标题——标题属会话域（ADR 2026-10-27 出生写入/改名传播），但默认名出生（「灵汐」）与传播前旧数据会陈旧，行名以会话标题纠正；子管道/任务条目仍用统一管道标题单字段（无键不落短 ID，契约见用户裁定 2026-11-06） | 用户实报 2026-11-22（「会话管道不显示会话标题或者主管道的标题」） | ✅ 已落地 | `PipelineManagerWidget.tsx` 条目派生（runs/state 两源 `isSessionMain` 判定）；契约测试 `PipelineManagerWidget.test.tsx` 行名族两例 |
+| 17 | **运行子树默认展开**：子树含运行中成员（running/suspended，含子孙）的节点首次出现即自动展开——会话旗下大量管道嵌套在主管道行下而树默认收起时，用户只见主管道一行（装机实证：一会话 155 子管道折叠不可见）；纯完成子树保持折叠（完成堆不撑爆面板）；每个 key 每挂载周期只自动展开一次，用户手动收起后不再被自动翻开 | 用户实报 2026-11-22（「当前活跃会话下面也有大量管道但只显示了一个」） | ✅ 已落地 | `PipelineManagerTreeParts.tsx` `collectSubtreeRunningKeys`（纯函数）+ `PipelineManagerWidget.tsx` 自动展开效应；契约测试 `PipelineManagerTreeParts.anchorGuards.test.ts` 键源四例 + `PipelineManagerWidget.test.tsx` 展开两例 |
 
 > **落地史（供追溯）**：契约 10/11/12 的初版实现曾只存在于任务分支（未合入主仓），
 > 主仓长期缺该三族契约的用户可见效果；2026-10-27 按用户需求真值补齐并落测试契约载体。
@@ -71,8 +74,8 @@
 |------|------|---------|
 | `PipelineManagerWidget.tsx` | 面板主组件：数据装配（runs/states/任务/会话/项目）、筛选模型（状态/类型/关键词/会话）、详情与树展开状态、打开链与工作空间动作 | 2026-08-16 |
 | `PipelineManagerTreeParts.tsx` | 树族渲染部件（PipelineTree/TreeGroup/TreeChildren/EntryRow/EntryDetail）：条目行信息分层与详情面板 | 2026-09-23 |
-| `PipelineManagerFilterBar.tsx` | 筛选工具条：状态/类型可叠加标签组、关键词搜索、会话筛选 chip | 2026-10-09 |
-| `PipelineManagerEntryOpen.ts` | 打开链纯逻辑（条目→会话/子标签解析与导航参数） | 2026-10-14 |
+| `PipelineManagerFilterBar.tsx` | 筛选工具条：状态/类型可叠加标签组、关键词搜索、会话筛选 chip（类型维 2026-11-20 退役） | 2026-10-09 |
+| `PipelineManagerEntryOpen.ts` | 打开链纯逻辑（条目→会话/子标签解析与导航参数）+ 点击时刻 runs 缓存首屏预热（`buildPrewarmRunPatch` 纯函数，只补缺不覆盖） | 2026-10-14 |
 | `ModePanelBadge.tsx` | 模式徽标与模式标签集渲染（纯文字单形态，模式 ID 只显短名） | 2026-09-15 |
 | `pipelineStatusVisuals.tsx` | 管道运行状态展示（文案/颜色/终态集） | 2026-09-16 |
 | `pipelineShortLabel.ts` | 短名解析（末段）：条目行 agent 名与模式 ID 共用的单一来源 | 2026-10-27 |

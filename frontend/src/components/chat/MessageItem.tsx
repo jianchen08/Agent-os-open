@@ -9,8 +9,6 @@ import {
   FileCode,
   FileText,
   FileIcon as FileGeneric,
-  MessageSquare,
-  Sparkles,
   User,
 } from '@/assets/icons'
 import { CitationFloatBar } from '@/components/chat/CitationFloatBar'
@@ -19,7 +17,6 @@ import { LobeChatMarkdown } from '@/components/chat/LobeChatMarkdown'
 import { ImageGallery } from '@/components/media/ImageGallery'
 import { ErrorSourceBadge } from '@/components/shared/ErrorSourceBadge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
-import { useAgentsQuery } from '@/hooks/queries/useAgentsQuery'
 import { useMessageStateCard } from '@/hooks/queries/useMessageStateCard'
 import { cn } from '@/lib/utils'
 import { usePresenterProfile } from '@/services/api/presenterProfiles'
@@ -32,7 +29,6 @@ import { primaryModeTag, type PersonaPossession } from '@/services/schema/modeOp
 import { loadSessionExecutionOptions } from '@/services/sessionExecutionOptions'
 import { useAgentTabStore } from '@/stores/agentTabStore'
 import { useChatInputStore } from '@/stores/chatInputStore'
-import { useInteractionStore } from '@/stores/interactionStore'
 import { usePersonaPossessStore } from '@/stores/personaPossessStore'
 import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
 import { useSessionStore } from '@/stores/sessionStore'
@@ -141,6 +137,8 @@ function PresenterAvatarBadge({ name, avatar }: { name: string; avatar: Presente
     <div
       className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-lg shadow-sm"
       data-testid="presenter-avatar"
+      // 主题令牌动态取色，类名承载不了 var() 组合
+      // eslint-disable-next-line no-restricted-syntax
       style={{
         background: emoji ? 'var(--secondary)' : (pair?.bg ?? 'var(--secondary)'),
         color: emoji ? undefined : (pair?.fg ?? 'var(--secondary-foreground)'),
@@ -187,28 +185,21 @@ function AvatarSlot({ isUser, isSystemMessage }: { isUser: boolean; isSystemMess
 }
 
 /**
- * assistant 徽标：呈现命中 → 档案名（emoji 形态并入徽标前位，色对/null 形态仅
- * 卡名，不动徽标底色）；未命中 → 注册表徽标（Sparkles+agent 名，原样）。
- * presenter 与 agent 双未命中不渲染。
+ * assistant 徽标（呈现档案专属）：presenter 命中 → 档案名（emoji 形态并入徽标
+ * 前位，色对/null 形态仅卡名，不动徽标底色）；未命中不渲染。注册表 agent 名
+ * 回退已退役（2026-11-26 用户裁定：回退徽标随消息 agent_id 有无而时有时无，
+ * 且与头像/会话身份展示重复）——徽标只服务呈现档案（RP 卡名/附身名），
+ * 显示规则由此统一。
  */
-function PresenterAwareBadge({ agent }: { agent: { name: string } | null }) {
+function PresenterAwareBadge() {
   const presenter = useContext(PresenterContext)
-  if (!presenter && !agent) return null
+  if (!presenter) return null
   return (
     <span className="inline-flex items-center gap-1 rounded-lg bg-[var(--badge-info-bg)] px-2 py-0.5 text-xs text-[var(--badge-info-text)]">
-      {presenter ? (
-        <>
-          {typeof presenter.avatar === 'string' && presenter.avatar && (
-            <span aria-hidden="true">{presenter.avatar}</span>
-          )}
-          <span className="font-medium">{presenter.name}</span>
-        </>
-      ) : (
-        <>
-          <Sparkles className="h-icon-xs w-icon-xs" />
-          <span className="font-medium">{agent?.name}</span>
-        </>
+      {typeof presenter.avatar === 'string' && presenter.avatar && (
+        <span aria-hidden="true">{presenter.avatar}</span>
       )}
+      <span className="font-medium">{presenter.name}</span>
     </span>
   )
 }
@@ -376,9 +367,6 @@ export const MessageItem = memo(function MessageItem({
     return pipelineId ? !!s.compressingByPipeline[pipelineId] : false
   })
 
-  const { data: agents = [] } = useAgentsQuery()
-  const agent = message.agentId ? agents.find((a) => a.id === message.agentId) : null
-
   // 附身态订阅：选择器直返 possessed，null 恒稳定引用，未附身零额外重渲染
   const possessed = usePersonaPossessStore((s) => s.possessed)
   // 附身作用域：消息对象无管道归属字段，以「消息 session === 活跃管道所属
@@ -392,15 +380,6 @@ export const MessageItem = memo(function MessageItem({
   })
   /** 附身覆盖生效 = 附身激活且消息属活跃管道会话 */
   const possessActive = possessed !== null && possessInScope
-
-  const hasPendingInteraction = useInteractionStore(
-    (s) =>
-      s.pendingInteractions.some(
-        (i) =>
-          (i.threadId === message.sessionId || i.threadId === activeSessionId) &&
-          i.status === 'pending',
-      ),
-  )
 
   const handleContentUpdate = (newContent: string) => {
     setVersionContent(newContent)
@@ -477,7 +456,6 @@ export const MessageItem = memo(function MessageItem({
   )
   const bubbleDegraded =
     message.status === 'error' || message.status === 'failed' || message.status === 'interrupted'
-  const bubbleWaitingEmpty = isAssistant && hasPendingInteraction && !message.content.trim()
   const bubbleRefParsed =
     isUser ? parseReferenceMessage(renderContext.displayContent || message.content) : null
   const bubbleHasExtras =
@@ -492,7 +470,6 @@ export const MessageItem = memo(function MessageItem({
     !isMessageStreaming &&
     !isEditing &&
     !bubbleDegraded &&
-    !bubbleWaitingEmpty &&
     !bubbleHasExtras &&
     bubbleContent.trim() !== ''
 
@@ -625,15 +602,15 @@ export const MessageItem = memo(function MessageItem({
         isUser ? 'flex-row-reverse' : '',
       )}
     >
-      {isAssistant && <PresenterAwareBadge agent={agent ?? null} />}
+      {isAssistant && <PresenterAwareBadge />}
 
       <span className="text-muted-foreground/70" data-testid="message-time">{formatTimestamp(message.timestamp)}</span>
 
       {!readOnly && activeSessionId && (
         <div className="flex items-center gap-2">
-          {/* 操作组（复制/编辑/回退/重新生成）hover 才显形；‹i/n› 分支切换器
-              常驻可见（它是到达历史代版本的唯一入口，藏进 hover 组内等于
-              「没有入口」——用户实证：重试多次仍找不到左右切换按钮） */}
+          {/* 操作组（复制/编辑/回退/重新生成）常驻显示，不依赖 hover（按钮始终
+                占位渲染无塌陷）；‹i/n› 分支切换器同为常驻——它是到达历史代版本的
+                唯一入口，藏进 hover 组内等于「没有入口」 */}
           <MessageActions
             message={message}
             sessionId={message.sessionId || activeSessionId}
@@ -648,6 +625,14 @@ export const MessageItem = memo(function MessageItem({
             segmentSwitcherBaseSeq={segmentSwitcherBaseSeq}
           />
         </div>
+      )}
+
+      {/* 最新 AI 消息：任务现场入口 + 现场预览，与上方操作组同行（用户需求
+          2026-11-22：任务现场按钮与复制按钮排在同一行）。执行中指示不在此行——
+          气泡内已恒有（2026-11-26 用户裁定：执行中指示只在气泡内，2ce2ccc5494d
+          的连带迁移属需求误读已回退） */}
+      {isLast && isAssistant && (
+        <TaskSceneStatusRow taskId={taskId} />
       )}
     </div>
   )
@@ -675,6 +660,8 @@ export const MessageItem = memo(function MessageItem({
         {isEditing ? (
           <div
             className="w-full max-w-full p-3"
+            // 气泡令牌可能 linear-gradient 形态，须 background 简写消费 var()（AwaitingReplyShell 同先例）
+            // eslint-disable-next-line no-restricted-syntax
             style={{
               background: isUser ? 'var(--bubble-user-bg)' : 'var(--bubble-ai-bg)',
               color: isUser ? 'var(--bubble-user-text)' : 'var(--bubble-ai-text)',
@@ -821,6 +808,8 @@ export const MessageItem = memo(function MessageItem({
                     ref={bubbleRef}
                     onMouseUp={handleBubbleMouseUp}
                     className={bubbleCls}
+                    // bubbleStyle 为插件消息卡贡献的动态样式对象
+                    // eslint-disable-next-line no-restricted-syntax
                     style={bubbleStyle}
                     data-bubble={isUser ? 'user' : 'ai'}
                   >
@@ -884,9 +873,6 @@ export const MessageItem = memo(function MessageItem({
               const _rawFallback = renderContext.displayContent || stateCardMessage.content
               const _displayFallback = _rawFallback?.trim() ? _rawFallback : ''
 
-              // 挂起等待用户交互的 assistant 消息（工具阻塞中、无文本输出）不能整块隐藏：
-              // 否则只剩头像/时间戳的空气泡，用户看不到"agent 正在等我审批"。
-              const _waitingInteraction = isAssistant && hasPendingInteraction
               // 失败/中断消息不能隐藏：stream_error 标记 error 且无内容时，
               // 隐藏会导致消息凭空消失（错误透传收口）；interrupted（服务端
               // 停止/中断半截消息）同理。
@@ -899,7 +885,6 @@ export const MessageItem = memo(function MessageItem({
                 !isMessageStreaming &&
                 renderContext.fragments.length === 0 &&
                 !_displayFallback &&
-                !_waitingInteraction &&
                 !_isFailedMessage
               ) {
                 return null
@@ -910,23 +895,18 @@ export const MessageItem = memo(function MessageItem({
                   ref={bubbleRef}
                   onMouseUp={handleBubbleMouseUp}
                   className={bubbleCls}
+                  // bubbleStyle 为插件消息卡贡献的动态样式对象
+                  // eslint-disable-next-line no-restricted-syntax
                   style={bubbleStyle}
                   data-bubble={isUser ? 'user' : 'ai'}
                 >
                   {renderContext.fragments.length === 0 ? (
-                    isMessageStreaming || _waitingInteraction ? (
+                    isMessageStreaming ? (
                       <div className="flex items-center gap-2">
-                        {hasPendingInteraction ? (
-                          <>
-                            <MessageSquare className="h-icon-md w-icon-md text-status-info" />
-                            <span className="text-sm text-status-info">等待用户响应...</span>
-                          </>
-                        ) : (
-                          <StreamActivityIndicator
-                            label={isCompressing ? '压缩中' : '执行中'}
-                            anchorMs={streamAnchorMs}
-                          />
-                        )}
+                        <StreamActivityIndicator
+                          label={isCompressing ? '压缩中' : '执行中'}
+                          anchorMs={streamAnchorMs}
+                        />
                       </div>
                     ) : _isFailedMessage ? (
                       <div className="flex items-center gap-2">
@@ -947,22 +927,11 @@ export const MessageItem = memo(function MessageItem({
                       streamAnchorMs={streamAnchorMs}
                     />
                   )}
-                  {/* 空内容占位已承载「执行中」；仅在有可见片段时补底部活动行，
-                      避免同一消息出现两条执行中指示（规格三） */}
+                  {/* 空内容占位已承载「执行中」；仅在有可见片段时补气泡内活动行，
+                      避免同一气泡出现两条执行中指示（规格三）。执行中指示只在此处
+                      （气泡内）——2026-11-26 用户裁定，迁移到气泡下方属需求误读 */}
                   {renderContext.fragments.length > 0 && (
-                    (isLast && isAssistant ? (
-                        // 最新 AI 气泡：状态行兼作任务现场主入口 + 一条现场预览
-                        // （用户裁定 2026-11-20：消息流为任务现场主入口）
-                        <TaskSceneStatusRow
-                          taskId={taskId}
-                          streaming={renderContext.isStreaming}
-                          pendingInteraction={hasPendingInteraction}
-                          compressing={isCompressing}
-                          streamAnchorMs={streamAnchorMs}
-                        />
-                      ) : (
-                        <ToolTailActivity streaming={renderContext.isStreaming} parts={message.parts} pendingInteraction={hasPendingInteraction} compressing={isCompressing} streamAnchorMs={streamAnchorMs} />
-                      ))
+                    <ToolTailActivity streaming={renderContext.isStreaming} compressing={isCompressing} streamAnchorMs={streamAnchorMs} />
                   )}
                 </div>
               )

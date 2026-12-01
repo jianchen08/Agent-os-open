@@ -4,7 +4,7 @@
     "packaging"
   ],
   "name": "Hindsight Memory Service",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "aux_venvs": [
     {
       "dir": ".venv-hindsight",
@@ -136,6 +136,11 @@
                 "append"
               ],
               "description": "Optional update semantics for same document_id (replace/append)"
+            },
+            "extract": {
+              "type": "boolean",
+              "default": true,
+              "description": "Run hindsight's LLM fact extraction on store. Set false to store the content as-is (no LLM call) when the caller already did the extraction itself (e.g. context compression)."
             }
           },
           "required": [

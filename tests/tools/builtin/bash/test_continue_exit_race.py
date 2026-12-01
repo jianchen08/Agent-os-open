@@ -22,15 +22,26 @@ from pathlib import Path
 import pytest
 from tool import BashTool, encode_handle
 
-from agentos_plugin_sdk.process_runtime import ProcessInfo, ProcessManager
+from agentos_plugin_sdk.process_runtime import ProcessInfo, ProcessManager, ProcessRef
 
 pytestmark = pytest.mark.unit
 
+# 合成命令的命令身份：句柄、进程表键、日志文件名三处同源
+_RUN = "run-x"
+
+
+def _ref(pid: int) -> ProcessRef:
+    return ProcessRef(pid, _RUN)
+
 
 def _write_log(manager: ProcessManager, pid: int, command: str, body: str) -> Path:
-    """按 ProcessManager 命名约定写日志文件（含尾部退出码标记）。"""
-    manager.log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = manager.log_dir / f"bash_{pid}.log"
+    """按 ProcessManager 落盘约定写日志文件（含尾部退出码标记）。
+
+    owner 缺失的命令落 <根>/_no_owner/，文件名带命令身份。
+    """
+    session_dir = manager._session_log_dir(manager.log_dir, None)
+    session_dir.mkdir(parents=True, exist_ok=True)
+    log_file = session_dir / f"bash_{pid}_{_RUN}.log"
     log_file.write_text(
         "# Bash Command Log\n"
         f"# Command: {command}\n"
@@ -61,20 +72,20 @@ def _register(tool: BashTool, pid: int, log_file: Path, command: str) -> Process
         status="running",
         exit_code=None,
     )
-    tool.process_manager.active_processes[pid] = info
+    tool.process_manager.active_processes[_ref(pid)] = info
     return info
 
 
 def _stage_after_first_poll(tool: BashTool, pid: int, mutate) -> None:
     """入口探测返回 running（进循环），循环内探测前先执行 mutate 再观察。
 
-    实例属性赋值不绑定 self——补丁签名与真实方法一致（单个 pid 参数）。
+    实例属性赋值不绑定 self——补丁签名与真实方法一致（单个命令引用参数）。
     这是对「进程在循环期间转终态」的确定性编排，不是对被测逻辑的替身。
     """
     real = tool.process_manager.get_process_info
     calls = {"n": 0}
 
-    def _staged(pid_: int):
+    def _staged(pid_: ProcessRef):
         calls["n"] += 1
         if calls["n"] > 1:
             mutate()
@@ -94,9 +105,9 @@ async def test_wait_loop_record_cleared_reads_exit_code_from_disk(tool, tmp_path
     pid = 501
     log_file = _write_log(tool.process_manager, pid, "sleep 1; echo done", "done from disk")
     _register(tool, pid, log_file, "sleep 1; echo done")
-    _stage_after_first_poll(tool, pid, lambda: tool.process_manager.active_processes.pop(pid, None))
+    _stage_after_first_poll(tool, pid, lambda: tool.process_manager.active_processes.pop(_ref(pid), None))
 
-    result = await tool.read_log({"handle": encode_handle(pid, None), "block": True})
+    result = await tool.read_log({"handle": encode_handle(pid, None, _RUN), "block": True})
 
     assert result.success, result.error
     assert result.output["status"] == "completed"
@@ -109,10 +120,12 @@ async def test_wait_loop_record_cleared_reads_exit_code_from_disk(tool, tmp_path
 async def test_wait_loop_record_cleared_without_log_fails_explicitly(tool, tmp_path):
     """等待循环跨过清理时点且磁盘无日志 → 显式 PROCESS_NOT_FOUND。"""
     pid = 502
-    _register(tool, pid, tool.process_manager.log_dir / f"bash_{pid}.log", "gone")
-    _stage_after_first_poll(tool, pid, lambda: tool.process_manager.active_processes.pop(pid, None))
+    _register(
+        tool, pid, tool.process_manager._session_log_dir(tool.process_manager.log_dir, None) / f"bash_{pid}_{_RUN}.log", "gone"
+    )
+    _stage_after_first_poll(tool, pid, lambda: tool.process_manager.active_processes.pop(_ref(pid), None))
 
-    result = await tool.read_log({"handle": encode_handle(pid, None), "block": True})
+    result = await tool.read_log({"handle": encode_handle(pid, None, _RUN), "block": True})
 
     assert not result.success
     assert result.error_code == "PROCESS_NOT_FOUND"
@@ -132,7 +145,7 @@ async def test_completed_after_wait_loop_returns_output_and_elapsed(tool, tmp_pa
 
     _stage_after_first_poll(tool, pid, _complete)
 
-    result = await tool.read_log({"handle": encode_handle(pid, None), "block": True})
+    result = await tool.read_log({"handle": encode_handle(pid, None, _RUN), "block": True})
 
     assert result.success, result.error
     assert result.output["status"] == "completed"
@@ -154,7 +167,7 @@ async def test_completed_after_wait_loop_nonzero_exit_reports_failure(tool, tmp_
 
     _stage_after_first_poll(tool, pid, _fail)
 
-    result = await tool.read_log({"handle": encode_handle(pid, None), "block": True})
+    result = await tool.read_log({"handle": encode_handle(pid, None, _RUN), "block": True})
 
     assert not result.success
     assert result.error_code == "COMMAND_FAILED"

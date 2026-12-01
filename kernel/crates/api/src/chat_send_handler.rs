@@ -1,3 +1,4 @@
+// @feature: FP-0.2.一 插件协议 | @ci: rust-test
 //! `chat` namespace capability handler——把"向会话投递消息并跑管道"暴露给 sidecar。
 //!
 //! 触发器（trigger_setup_tool）等 sidecar 到期触发时，经 `chat.send_message`
@@ -609,8 +610,8 @@ impl ChatSendHandler {
 
     /// 阶段四：no_dispatch 只写 state 不派发（容器任务等"只登记不执行"的
     /// 声明写入）。目标管道 state 并入 overlay（registry 热路径 + pipeline_state
-    /// 表冷兜底），不产生消息、不触发引擎执行——提交者管道自持 task.owned.*，
-    /// 本管道插件也能读它处理它。返回 `recorded` 响应。
+    /// 表冷兜底 + 运行中管道的外部写信托盘），不产生消息、不触发引擎执行——
+    /// 提交者管道自持 task.owned.*，本管道插件也能读它处理它。返回 `recorded` 响应。
     async fn record_no_dispatch(
         &self,
         p: &SendParams<'_>,
@@ -704,6 +705,16 @@ impl ChatSendHandler {
                 serde_json::Value::Object(base),
             );
         }
+        // 写透运行中管道：登记在 DB（或无持久化装配时的内存落点）生效后，经与
+        // pipeline-state.update 同一投递面进托盘——目标管道有 run 在飞时，引擎在
+        // 步骤边界把登记键并入工作态，提交者管道当轮即可读到 task.owned.* 等
+        // 登记键。窗口未开不投：DB 与 registry 侧已生效，后续 run 从它们恢复。
+        crate::capability_router::KernelCapabilityRouter::forward_live_write(
+            &tenant_id,
+            pipeline_id,
+            overlay.as_object().unwrap_or(&serde_json::Map::new()),
+            &[],
+        );
         Ok(json!({
             "status": "recorded",
             "pipeline_id": pipeline_id,

@@ -28,11 +28,39 @@ llm.complete_stream 流式协议翻译——DSH 8 事件形态（块索引化）
 """
 from __future__ import annotations
 
+import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
-from simurg import CORRUPT, SUSPECT, Simurg
+from simurg import CORRUPT, SUSPECT, Simurg, features as _simurg_features
 from simurg.core import REGISTRY
+
+# ── simurg 运行期补丁：装饰字符游程排除（2026-11-24 误杀根因）────────────
+# 上游 `_RUN_EXCLUDE` 只排单线制表符（─ U+2500 / │ U+2502）与少量 ASCII 装饰，
+# 同属 Unicode Box Drawing 的双线制表符（═ 等）未排。模型画双线拓扑图时
+# `════════...`（≥20 连发）命中 rules 的 `max_char_run >= 0.5` 分支（0.7 分
+# 单飞越过杀线 0.600001）；且 max_char_run 在引擎内单调累积——一次 `═` 游程
+# 之后每个检查点都复报 `long same-char run`，同流后续合法内容（Markdown 表格
+# 等）随下一检查点被整段截断。2026-11-24 装机会话 7fb38fe89e82 一天 19 次
+# 零产出失败、23 条截断留证，正文留证 `channel=text chars=355
+# reasons="long same-char run"`，原文为 `├═══ S0 产品层 ═══...`。
+# 排除语义与上游对 ─/│ 的处理同构：装饰线游程不是退化证据；真退化仍由
+# repeat_rate+zlib 硬复读线与其余四检测器兜底，emoji/字母/数字游程不受影响。
+_RUN_DECOR_CHARS = frozenset(chr(cp) for cp in range(0x2500, 0x2580))
+"""Unicode Box Drawing 全块（U+2500–U+257F）：装饰性线条，不计退化游程。"""
+
+
+def _extend_simurg_run_exclude() -> None:
+    """把装饰字符并入 simurg 游程排除集（幂等；上游集缺失即 fail-fast）。"""
+    excluded = getattr(_simurg_features, "_RUN_EXCLUDE", None)
+    if not isinstance(excluded, set):
+        raise RuntimeError(
+            "simurg._RUN_EXCLUDE 缺失或非 set：退化检测游程口径契约漂移，拒绝静默降级"
+        )
+    excluded |= _RUN_DECOR_CHARS
+
+
+_extend_simurg_run_exclude()
 
 
 @dataclass(frozen=True)
@@ -85,6 +113,18 @@ _HOLD_CHARS = 350
 350 字符处做首检并冻结干净前缀基线。"""
 _CHECK_EVERY_CHARS = 400
 """检查点间隔（引擎默认，字符）：检测延迟上界。"""
+_CORRUPT_AT = 0.80
+"""融合杀线覆盖（校准件原值 0.600001；2026-11-24 用户裁定：误判率优先）。
+
+融合 p = 最强单检测器分 + 双路独立佐证 0.12（simurg ``ConformalEnsemble.fuse``）。
+0.80 的取值语义：**单一中等信号只标 suspect、不杀；两路独立佐证或 rules 硬线
+（≥0.85）才杀**。依据：rules 非硬分支上限 0.75（structural artifacts），单飞
+0.70~0.75（数字倾倒/长游程/词表崩塌/结构伪迹）恰是误判高发带；佐证带
+0.70+0.12=0.82 与硬线 0.85 均在线上，强判据零延迟。代价（用户已接受）：只停在
+0.70~0.79 的真退化要靠后续累积升级（repeat_rate/zlib/entropy 随重复加深自会
+涨过线）——「多跑几轮再杀」，不再首检即杀。校准件 learned_weight 等其余参数
+不动（Simurg 构造后改 fusion 属性生效；构造参数会被校准件覆盖，见 ADR
+2026-11-12-degen-detector-simurg-adoption）。"""
 
 # ── 结构豁免仲裁（旧守卫唯一保留资产）───────────────────────────────
 # simurg 无结构内容豁免：schema/代码模板倾倒（合法重复）会被拦（调研文档 §D，
@@ -116,6 +156,26 @@ _THINKING_SOFT_REASONS = (
 思考面不面向用户，这些非复读统计信号单独出现时降级 suspect；复读/词汇崩塌/
 同字符长串仍按原判据杀断（正文通道不豁免）。
 """
+_THINKING_HARD_REPEAT_MARKS = (
+    "repetition loop",
+    "vocabulary collapse",
+    "long same-char run",
+)
+"""思考通道硬复读判据标记（rules 检测器，全部带 zlib/词汇佐证）：命中任一
+即真退化，不适用统计类豁免。"""
+_TAIL_ZLIB_WINDOW_CHARS = 600
+"""豁免压缩比测量窗（与 simurg StreamFeatures 尾窗同宽 600 字符）。"""
+_TAIL_ZLIB_MIN_CHARS = 120
+"""压缩比测量最小字符数（features.py 的 zlib 下限同款；不足按 0=不豁免）。"""
+_THINKING_SKETCH_ZLIB_BAR = 0.25
+"""thinking 通道统计类信号（sketch 累计 + rules 中等复读）判杀豁免的尾部压缩比下限。
+
+实测分界（2026-11-22 dev 留证 + 合成对照，zlib level 6 / 600 字符窗）：
+真退化环 0.03~0.18（emoji 0.03 / 13 字符短语 0.058 / 时间戳模板 0.149 /
+中文逐字环 0.18）；枚举型长思考 0.317~0.482（ev15/ev16 同族尾部 + 合成
+枚举流 kill 点 0.357）。0.25 居中：漏放真退化余量 ~0.07，误杀枚举余量
+~0.067。判据语义与 rules 硬复读线的 ``zlib < 0.32`` 佐证同构——sketch
+检测器缺这层佐证是本次误判根因。"""
 _VETO_THRESHOLD = 0.10
 """重复单元结构符号占比的豁免线（可调）。实测分开线：schema 单元 ~0.19 /
 代码单元 ~0.13 要放，模板 ~0.05 / 块复读 ~0.02 / emoji 0.000 要拦。"""
@@ -183,14 +243,70 @@ def _thinking_soft_verdict(reasons: list[str]) -> bool:
     )
 
 
+def _thinking_stat_soft_verdict(reasons: list[str]) -> bool:
+    """思考通道判定是否只含统计类复读信号与软信号（无硬复读佐证）。
+
+    统计类信号两类（都缺压缩比佐证，都可能被枚举型长内容自然触发）：
+    - sketch 检测器的 Count-Min 计数只增不减，12 字符 shingle 在逐项核对式
+      长思考（枚举坐标/文件/条目）中自然复现（2026-11-16 dev ev15/ev16 与
+      装机 74835 同族误杀现场）；reason 恒带 ``maxcount`` 标记。
+    - rules 的中等复读分支 ``repetition rate=0.7x``（不带 zlib/maxcount）：
+      长枚举流上 repeat_rate 同样会自然爬过 0.72（2026-11-24 合成枚举实测
+      rate=0.72、尾部 zlib=0.383 仍属健康内容），且 0.80 杀线下它只在与
+      sketch 双路佐证时才 kill。
+
+    判别面：``_THINKING_HARD_REPEAT_MARKS`` 三类（含 ``repetition loop`` 的
+    zlib 佐证线）与未知硬信号（foreign-script 等）出现即不豁免；通过者还要
+    过 ``_THINKING_SKETCH_ZLIB_BAR`` 尾部压缩比门槛才降级 suspect。
+    """
+    if not reasons:
+        return False
+    for reason in reasons:
+        if any(mark in reason for mark in _THINKING_HARD_REPEAT_MARKS):
+            return False
+        if "repetition" in reason and "maxcount" not in reason:
+            continue  # rules 中等复读分支：统计类，交 zlib 门槛裁决
+        if "maxcount" not in reason and not any(
+            tag in reason for tag in _THINKING_SOFT_REASONS
+        ):
+            return False
+    return True
+
+
+def _tail_compress_ratio(buffer: str) -> float:
+    """尾部压缩比（zlib level 6；窗宽与最小长度见常量）。
+
+    低熵逐字环的尾部高度可压缩（<0.2），枚举/推敲型长思考的信息密度健康
+    （>0.3）——两者在该度量上天然分离，是区分「真退化」与「正常长思考」
+    的主判据（rules 硬复读线同款思路：repeat_rate 佐证 zlib < 0.32）。
+    """
+    raw = buffer[-_TAIL_ZLIB_WINDOW_CHARS:].encode("utf-8", "ignore")
+    if len(raw) < _TAIL_ZLIB_MIN_CHARS:
+        return 0.0
+    return len(zlib.compress(raw, 6)) / max(1, len(raw))
+
+
+def _apply_kill_line(fusion: Any) -> None:
+    """覆盖融合杀线为 ``_CORRUPT_AT``，并保证 suspect 带在杀线以下。
+
+    必须在引擎实例化后改 fusion 属性：Simurg 构造参数会被自动加载的校准件
+    覆盖（死参数，ADR 2026-11-12 已记录）。
+    """
+    fusion.corrupt_at = _CORRUPT_AT
+    if fusion.suspect_at >= _CORRUPT_AT:
+        fusion.suspect_at = _CORRUPT_AT - 0.05
+
+
 def _make_engine() -> Simurg:
     """构造一个 simurg 引擎实例（必带配置在此单点收敛）。"""
-    return Simurg(
+    engine = Simurg(
         expected_scripts=_EXPECTED_SCRIPTS,
         hold=_HOLD_CHARS,
         check_every=_CHECK_EVERY_CHARS,
         detectors=REGISTRY.build(list(_SIMURG_DETECTORS)),
     )
+    _apply_kill_line(engine.fusion)
+    return engine
 
 
 @dataclass
@@ -208,6 +324,8 @@ class _ChannelVerdict:
     """重复单元结构符号占比（豁免度量；未导出单元时为 None）。"""
     unit_period: int | None = None
     """重复单元周期（字符）。"""
+    tail_zlib: float | None = None
+    """corrupt 判定点的尾部压缩比（sketch 豁免门槛度量；仅 corrupt 仲裁填写）。"""
 
 
 class DegenerationDetector:
@@ -229,6 +347,12 @@ class DegenerationDetector:
     semantic drift / structural artifacts / surprise collapse）构成 → 降级
     suspect 放行（编号清单/哈希/技术英文/构建脚本属合法思考内容，2026-11-12
     装机误杀现场）；复读/词汇崩塌/同字符长串仍杀，正文通道保留原判据。
+
+    思考通道 sketch 累计豁免：corrupt 原因只含 sketch 计数信号（maxcount）
+    与软信号、且尾部压缩比 ≥ ``_THINKING_SKETCH_ZLIB_BAR`` → 降级 suspect
+    放行（CMS 计数器在长流上自然累积，逐项核对式长思考被误杀，2026-11-16
+    dev ev15/ev16 与装机 74835 同族现场）；硬复读佐证在场或压缩比低于门槛
+    （低熵逐字环）仍杀。
 
     按通道独立计度（思考先退化不代表正文退化），每通道一个 simurg 实例。
     检测器只判不杀：kill 位置由路径决定——网关侧 on_chunk 返回 ``"stop"``
@@ -312,6 +436,12 @@ class DegenerationDetector:
         unit_ratio = _structural_ratio(unit) if unit is not None else None
         repetition_driven = any("repetition" in r for r in reasons)
         soft_thinking = channel == "thinking" and _thinking_soft_verdict(reasons)
+        tail_ratio = _tail_compress_ratio(self._buffers.get(channel, ""))
+        stat_soft_thinking = (
+            channel == "thinking"
+            and _thinking_stat_soft_verdict(reasons)
+            and tail_ratio >= _THINKING_SKETCH_ZLIB_BAR
+        )
         exempted = bool(
             (
                 repetition_driven
@@ -320,6 +450,7 @@ class DegenerationDetector:
                 and unit_ratio >= _VETO_THRESHOLD
             )
             or soft_thinking
+            or stat_soft_thinking
         )
         info = _ChannelVerdict(
             state=SUSPECT if exempted else CORRUPT,
@@ -329,6 +460,7 @@ class DegenerationDetector:
             exempted=exempted,
             unit_structural_ratio=unit_ratio,
             unit_period=period,
+            tail_zlib=tail_ratio,
         )
         self._verdicts[channel] = info
         if exempted:
@@ -543,6 +675,7 @@ class StreamTranslator:
             "reasons": list(info.reasons) if info else [],
             "onset_char": info.onset_char if info else None,
             "exempted": info.exempted if info else False,
+            "tail_zlib": info.tail_zlib if info else None,
             "unit_structural_ratio": info.unit_structural_ratio if info else None,
             "unit_period": info.unit_period if info else None,
             "suspect_channels": {

@@ -9,6 +9,10 @@ ADR 2026-08-30：终止经状态键 should_stop/ended 表达，引擎轮边界�
    署名（ADR 2026-10-30 收权：不再写 task.status，裁决权归任务域；
    stopped 暂停任务不触发驱停）
 
+State 读取路径：只读引擎投喂的 state（manifest state.reads 声明）。外部终态
+写入（task_evaluate 经 pipeline-state.update 写 task.status）由内核在步骤
+边界并入运行中工作态，这里按声明即可读到——不调任何 capability 读面。
+
 State 命名空间：
     - router.stop_reason : 终止署名键（引擎收尾映射终态的唯一依据）
     - run_started_at : run 起点墙钟（内核 run_init 写入，执行超时闸门的计时锚）
@@ -16,7 +20,6 @@ State 命名空间：
 
 from __future__ import annotations
 
-import inspect
 import logging
 import re
 import time
@@ -25,22 +28,6 @@ from typing import Any
 
 from _libs.pipeline_base.plugin import IOutputPlugin, OutputResult, PluginContext
 from _libs.pipeline_base.types import StateKeys
-
-# state 聚合读取器（server.py on_load 经 pipeline-state capability 注入）：
-# 任务实时状态的唯一可靠来源——外部终态写入（task_evaluate 经
-# pipeline-state.update 写 task.status）对运行中循环的内存态不可见，
-# 停止检测必须走聚合读面（用户裁定：任务终态当轮停止，不允许空转）。
-_state_reader: Any = None
-
-
-def set_state_reader(reader: Any) -> None:
-    """注入 state 聚合读取器（约定 () -> list[dict] | None，sync/async 均可）。"""
-    global _state_reader  # noqa: PLW0603
-    _state_reader = reader
-
-
-def _get_state_reader() -> Any:
-    return _state_reader
 
 logger = logging.getLogger(__name__)
 
@@ -233,18 +220,14 @@ class StopCheckPlugin(IOutputPlugin):
         if eval_stop:
             return eval_stop
 
-        # 4. 任务状态检测（state 缓存 + TaskService 实际查询）
+        # 4. 任务终态检测（投喂 state 的终态键）
         if self._check_task_status:
-            task_status = await self._check_task_terminal_status(ctx)
+            task_status = self._check_task_terminal_status(ctx)
             if task_status:
-                # 判定源打点（B13① 诊断）：cached = ctx.state 缓存键命中，
-                # aggregated = state 聚合实时读——残留终态定位依据。
-                source = "cached" if self._cached_terminal_hit(ctx) else "aggregated"
                 logger.info(
-                    "[%s] Task terminal status detected: %s (source=%s)",
+                    "[%s] Task terminal status detected: %s",
                     self.name,
                     task_status,
-                    source,
                 )
                 # 终态收束两键一次写全（state_updates 带内平铺键，SDK 契约）：
                 # - ended=true：引擎循环在本轮末立即 break（任务终态当轮停止，
@@ -323,7 +306,6 @@ class StopCheckPlugin(IOutputPlugin):
                 continue
             result = metadata.get("result", "")
             if result in ("completed", "failed"):
-                message = metadata.get("message", f"task_evaluate: {result}")
                 logger.info(
                     "[%s] task_evaluate result: %s",
                     self.name,
@@ -344,26 +326,14 @@ class StopCheckPlugin(IOutputPlugin):
     # 改名会误折 Completed。
     _TERMINAL_STATUSES = frozenset({"completed", "failed"})
 
-    def set_state_reader(self, reader: Any) -> None:
-        """注入 state 聚合读取器（server.py on_load 经单例调用）。"""
-        set_state_reader(reader)
-
-    def _cached_terminal_hit(self, ctx: PluginContext) -> bool:
-        """ctx.state 缓存键（task_status/task.status）是否命中终态（诊断打点用）。"""
-        for key in ("task_status", "task.status"):
-            if ctx.state.get(key, "") in self._TERMINAL_STATUSES:
-                return True
-        return False
-
-    async def _check_task_terminal_status(self, ctx: PluginContext) -> str:
+    def _check_task_terminal_status(self, ctx: PluginContext) -> str:
         """检查任务是否已到达真终态（完成/失败；stopped 暂停不驱动停）。
 
-        两个检测路径：
-        1. ctx.state 缓存键 task_status / task.status（进程内可见的写入）
-        2. state 聚合行 task.status 实时读（0.2 单一真值——外部终态写入
-           （task_evaluate 经 pipeline-state.update）对运行中循环的内存态
-           不可见，聚合是唯一实时来源；用户裁定：任务到达终态当轮停止，
-           不允许空转）
+        判据 = 投喂 state 的 task_status / task.status（manifest state.reads
+        声明，引擎切片投喂）。外部终态写入（task_evaluate 经
+        pipeline-state.update 写 task.status）由内核在步骤边界并入运行中
+        工作态，这里是唯一读取路径（用户裁定：任务到达终态当轮停止，
+        不允许空转）。键缺席或取值在终态集外 = 未终态。
 
         Args:
             ctx: 插件执行上下文
@@ -372,80 +342,9 @@ class StopCheckPlugin(IOutputPlugin):
             任务终态字符串，空字符串表示正常运行
         """
         for key in ("task_status", "task.status"):
-            cached_status = ctx.state.get(key, "")
-            if cached_status in self._TERMINAL_STATUSES:
-                return cached_status
-
-        actual_status = await self._check_task_actual_status(ctx)
-        if actual_status:
-            return actual_status
-
-        return ""
-
-    async def _check_task_actual_status(self, ctx: PluginContext) -> str:
-        """从 state 聚合读任务实时状态（0.2 单一真值；每轮查，无节流）。
-
-        外部终态写入（task_evaluate 经 pipeline-state.update 写 task.status）
-        对运行中管道的循环内存态不可见，聚合读面是唯一可靠的实时来源——
-        任务到达终态必须当轮停止（用户裁定：成功/失败都立即结束，不允许
-        空转）。桥未就绪/读取失败按未终态继续（与既有降级语义一致）。
-
-        Args:
-            ctx: 插件执行上下文
-
-        Returns:
-            任务终态字符串，空字符串表示正常运行或查询失败
-        """
-        task_id = ctx.state.get(StateKeys.TASK_ID, "")
-        if not task_id:
-            return ""
-
-        reader = _get_state_reader()
-        if reader is None:
-            return ""
-
-        try:
-            rows = reader()
-            if inspect.isawaitable(rows):
-                rows = await rows
-        except Exception as exc:
-            logger.warning(
-                "[%s] state 聚合读取失败，本轮按未终态继续 | task=%s | %s: %s",
-                self.name,
-                task_id,
-                type(exc).__name__,
-                exc,
-            )
-            return ""
-
-        if not isinstance(rows, list):
-            return ""
-
-        row = next(
-            (
-                r
-                for r in rows
-                if isinstance(r, dict)
-                and (
-                    str(r.get("task.id") or "") == task_id
-                    or str(r.get("pipeline_id") or "") == task_id
-                )
-            ),
-            None,
-        )
-        if row is None:
-            return ""
-
-        status = str(row.get("task.status") or "")
-
-        if status in self._TERMINAL_STATUSES:
-            logger.info(
-                "[%s] Task actual status is terminal: %s (task=%s, detected via state aggregation)",
-                self.name,
-                status,
-                task_id,
-            )
-            return status
+            status = ctx.state.get(key, "")
+            if status in self._TERMINAL_STATUSES:
+                return status
 
         return ""
 

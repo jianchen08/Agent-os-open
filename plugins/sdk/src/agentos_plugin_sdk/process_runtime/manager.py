@@ -15,6 +15,8 @@ import re
 import shlex
 import shutil
 import time
+import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,10 +48,19 @@ from agentos_plugin_sdk.process_runtime.transports import (
 from agentos_plugin_sdk.process_runtime.types import (
     ProcessBackend,
     ProcessInfo,
+    ProcessRef,
     WorkUnit,
 )
 
 logger = logging.getLogger(__name__)
+
+
+class ProcessLogCreateError(RuntimeError):
+    """命令日志独占创建失败（日志身份拿不到）。
+
+    一条命令的日志文件必须独占新建：拿不到独占路径 = 该命令的输出无处安放
+    且会与别的命令共写，spawn 收尾终止进程后向上抛出。
+"""
 
 
 class ProcessLogReadError(RuntimeError):
@@ -130,8 +141,14 @@ class ProcessManager:
         else:
             self.log_dir = self._ensure_log_dir(self._default_log_root())
 
-        # 活跃进程映射: pid -> ProcessInfo
-        self.active_processes: dict[int, ProcessInfo] = {}
+        # 活跃进程映射: 命令引用（pid + run_id，全局唯一）-> ProcessInfo。
+        # 键不取裸 pid：宿主 pid 会被复用（Windows 分钟级），裸 pid 作键会让
+        # 先后两条命令互相覆盖条目、reader 收尾互相改写状态。
+        self.active_processes: dict[ProcessRef, ProcessInfo] = {}
+
+        # 已收尾命令的日志登记（命令引用 -> 日志绝对路径，有界先进先出）：
+        # 进程条目退表后 get_summary/get_output 磁盘降级凭此精确定位本命令日志。
+        self._finished_logs: OrderedDict[ProcessRef, Path] = OrderedDict()
 
         # 日志压缩器
         self.log_compressor = LogCompressor(max_lines=200)
@@ -203,6 +220,13 @@ class ProcessManager:
     _SESSION_KEY_MAX_LEN: ClassVar[int] = 80
     # 击杀后等待输出任务排空（EOF 驱动）的上限：终止行必须落在全部已产生输出之后
     _KILL_DRAIN_TIMEOUT_SECONDS: ClassVar[float] = 5.0
+    # 会话键缺失（owner 未注入）时命令日志的落点目录名（日志根下的专用子目录）：
+    # 不落日志根平铺——根目录平铺会让所有无身份调用方的日志混在一处。
+    _NO_OWNER_DIR: ClassVar[str] = "_no_owner"
+    # 一条命令的日志文件独占创建的尝试次数（路径已存在即换 run_id 重试）
+    _LOG_CREATE_ATTEMPTS: ClassVar[int] = 5
+    # 已收尾命令日志登记的容量上限（先进先出淘汰最旧）
+    _FINISHED_LOGS_MAX: ClassVar[int] = 4096
 
     @classmethod
     def _default_log_root(cls) -> Path:
@@ -231,13 +255,14 @@ class ProcessManager:
         return key[: ProcessManager._SESSION_KEY_MAX_LEN]
 
     def _session_log_dir(self, root: Path, owner: str | None) -> Path:
-        """按会话键归位日志目录：键缺失退化到根目录（缺省目录，平铺布局）。
+        """按会话键归位日志目录：键缺失落专用子目录（_NO_OWNER_DIR）。
 
-        假设：键缺失退化 = 根目录本身（与历史平铺布局同形，read_log_by_pid
-        根目录直查即覆盖），不另设 default 子目录。
+        键缺失不得落日志根目录本身——根目录平铺会让所有无身份调用方的日志
+        混在一处；专用子目录把它们与其余调用方隔开（同目录内仍靠文件名
+        全局唯一区分，见 _log_filename）。缺键的告警留痕在调用侧 start_process。
         """
         key = self._session_key(owner)
-        return root / key if key else root
+        return root / (key if key else self._NO_OWNER_DIR)
 
     def _sweep_stale_logs(self) -> None:
         """清扫超过保留期（7 天）的 bash_*.log（一次性行，带数量汇总）。
@@ -267,24 +292,56 @@ class ProcessManager:
             f"| removed={removed} | retention_days={int(self._LOG_SWEEP_MAX_AGE_SECONDS // 86400)}"
         )
 
-    def _generate_log_filename(self, command: str, pid: int) -> str:
-        """生成日志文件名（pid 派生）。
+    @staticmethod
+    def _log_filename(pid: int, run_id: str) -> str:
+        """日志文件名 = bash_<宿主pid>_<run_id>.log。
 
-        pid 是 LLM 调用 execute/continue 时永远拿到的稳定标识，直接做文件名。
-        read_log 只认 pid 即可按规则算路径读磁盘——LLM 不需要额外记 log_file 路径，
-        也不依赖 active_processes（进程结束后内存条目被清，但磁盘日志仍在）。
-
-        文件名必须由 pid 独自派生（不含 hash 等调用方算不出的成分），
-        保证进程结束后 read_log 任何时候都能回读；pid 在 OS 层唯一，不会冲突。
+        run_id 是命令身份（全局唯一，见 _create_log）；pid 前缀仅供人工排障
+        对照日志头 ``# PID:``。文件名不得只由 pid 派生——pid 在任何 pid 空间
+        里都会被复用（宿主 pid 分钟级即复用），只凭 pid 派生会让先后两条命令
+        共写同一个文件。
         """
-        return f"bash_{pid}.log"
+        return f"bash_{pid}_{run_id}.log"
+
+    def _create_log(self, log_dir: Path, pid: int, command: str, owner: str | None) -> tuple[str, Path]:
+        """为一条命令新建日志文件并写头，返回 (run_id, 日志路径)。
+
+        run_id 取 uuid4（不依赖 pid / 时钟 / 会话键）。文件以独占创建落盘：
+        日志文件本身已存在即判该身份已被占用，换 run_id 重试——绝不覆盖或
+        追加到别的命令的日志；尝试次数用尽仍占用抛 ProcessLogCreateError。
+        日志链路不可写（目录建不出来 / 文件建不出来）不属「身份被占用」：按
+        既有口径容错放行，命令照常托管（日志写入失败不影响命令执行）。
+        """
+        for _attempt in range(self._LOG_CREATE_ATTEMPTS):
+            run_id = uuid.uuid4().hex
+            log_file = log_dir / self._log_filename(pid, run_id)
+            try:
+                log_file.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                # 目录建不出来（路径被文件占住 / 无权限）：mkdir 抛的 FileExistsError
+                # 不代表命令身份被占用，不得计入重试。
+                logger.warning(f"日志目录创建失败（不影响命令执行） | dir={log_file.parent} | error={e}")
+            else:
+                try:
+                    with open(log_file, "x", encoding="utf-8"):
+                        pass
+                except FileExistsError:
+                    continue
+                except OSError as e:
+                    logger.warning(f"日志文件创建失败（不影响命令执行） | file={log_file} | error={e}")
+            self._write_log_header(log_file, command, pid, owner=owner)
+            return run_id, log_file
+        raise ProcessLogCreateError(
+            f"命令日志独占创建失败（{self._LOG_CREATE_ATTEMPTS} 次均命中已存在路径）| dir={log_dir} | pid={pid}"
+        )
 
     def _write_log_header(self, log_file: Path, command: str, pid: int, owner: str | None = None) -> None:
         """写入日志头部（容错：日志写入失败不影响命令执行）。
 
         命令先经 _mask_secrets 掩码（Authorization/Bearer/API key/密码等取值），
         避免日志落盘泄露敏感信息。owner（会话身份）一并写入头部，
-        供进程清理后的磁盘降级路径（read_log_by_pid）做越权校验。
+        供进程清理后的磁盘降级路径（read_log）做越权校验。
+        调用方保证 log_file 是本命令独占新建的（见 _create_log）。
         """
         try:
             log_file.parent.mkdir(parents=True, exist_ok=True)
@@ -298,7 +355,7 @@ class ProcessManager:
                 "",
             ]
             if owner is not None:
-                # 插到 Started 之前，read_log_by_pid 解析头部时按行序读取
+                # 插到 Started 之前，read_log 解析头部时按行序读取
                 header.insert(3, f"# Owner: {owner}")
             with open(log_file, "w", encoding="utf-8") as f:
                 f.write("\n".join(header))
@@ -429,8 +486,12 @@ class ProcessManager:
         owner: str | None = None,
         on_output: Callable[[str], None] | None = None,
         exec_backend: dict[str, Any] | None = None,
-    ) -> tuple[int, Path]:
-        """启动新进程。
+    ) -> tuple[ProcessRef, Path]:
+        """启动新进程，返回 (命令引用, 日志文件)。
+
+        命令引用（pid + run_id）是后续 get_process_info / get_summary /
+        get_output / send_input / terminate_process / read_log 的定位键，全局
+        唯一：宿主 pid 被复用出的另一条命令是另一个引用，两者互不可达。
 
         container_id 非空时走容器路径：用 `docker exec` 起进程，命令包装成
         `echo $$; exec <cmd>` 以便从 stdout 第一行读出**容器内 pid**。
@@ -451,11 +512,19 @@ class ProcessManager:
         进度推送。ProgressReporter.report，自带 1KB/2s 节流；None 时零开销）。
         """
         effective_log_dir = self._prepare_log_dir(log_dir)
-        # 按会话键归位：日志落 <根>/<会话键>/bash_<pid>.log（键缺失退化根目录）。
+        # 按会话键归位：日志落 <根>/<会话键>/bash_<pid>_<run_id>.log（键缺失落
+        # 专用子目录，见 _session_log_dir）。
         # 三后端一致（ADR 2026-11-07 决策 6）：local/container/wsl_native 的
         # stdout/stderr 均经管道由宿主侧 reader 落盘，捕获路径恒为宿主绝对路径，
         # 容器内 CWD/mount 语义不影响捕获（ContainerProcessBackend 无需路径适配）。
         session_log_dir = self._session_log_dir(effective_log_dir, owner)
+        if self._session_key(owner) is None:
+            logger.warning(
+                "命令日志缺少会话身份（owner 未注入），落专用目录 %s | dir=%s | cmd=%.60s",
+                self._NO_OWNER_DIR,
+                session_log_dir,
+                self._mask_secrets(command),
+            )
         merged_env = {**os.environ, **(env or {})}
         is_windows = platform.system() == "Windows"
 
@@ -493,7 +562,7 @@ class ProcessManager:
         session_log_dir: Path,
         on_output: Callable[[str], None] | None,
         exec_backend: dict[str, Any] | None,
-    ) -> tuple[int, Path]:
+    ) -> tuple[ProcessRef, Path]:
         """隔离后端 spawn 门控：首行超时 → 宿主级杀树 → 探测门控重试/熔断。
 
         判据边界：门控只在「首行 pid 上报未到达」时生效（命令未确认启动）。
@@ -576,7 +645,7 @@ class ProcessManager:
         attempt: int,
         max_attempts: int,
         retry_note: str | None,
-    ) -> tuple[int, Path]:
+    ) -> tuple[ProcessRef, Path]:
         """按 exec_backend 分派到具体隔离后端 spawn。"""
         if exec_backend and exec_backend.get("backend") == "wsl_native":
             return await self._start_wsl_native_process(
@@ -663,7 +732,7 @@ class ProcessManager:
 
     def _prepare_log_dir(self, log_dir: Path | None) -> Path:
         """归一化日志目录；收到外部 log_dir 时同步 self.log_dir——
-        start_process 写入目录与 read_log_by_pid/get_summary 降级读取必须用
+        start_process 写入目录与 read_log/get_summary 降级读取必须用
         同一目录，否则即时清理后降级读磁盘找不到文件 → SUMMARY_ERROR
         （生产 bug 根因）。"""
         effective_log_dir = self._ensure_log_dir(log_dir) if log_dir else self.log_dir
@@ -690,7 +759,7 @@ class ProcessManager:
         attempt: int = 1,
         max_attempts: int = 1,
         retry_note: str | None = None,
-    ) -> tuple[int, Path]:
+    ) -> tuple[ProcessRef, Path]:
         """容器路径：docker exec 起进程，返回 (宿主句柄 pid, 日志文件)。"""
         # working_dir 必须是容器内 POSIX 绝对路径（以 / 开头）。BashTool.get_working_dir
         # 返回的是宿主 task workspace（如 D:\myproject\xxx），直接传给
@@ -738,7 +807,7 @@ class ProcessManager:
         attempt: int = 1,
         max_attempts: int = 1,
         retry_note: str | None = None,
-    ) -> tuple[int, Path]:
+    ) -> tuple[ProcessRef, Path]:
         """wsl_native 路径：wsl 传输起进程，pid 协议与 docker 路径一致。
 
         argv 形状（与 WslNativeProvider._build_exec_argv 同语义，漂移由
@@ -791,7 +860,7 @@ class ProcessManager:
         session_log_dir: Path,
         on_output: Callable[[str], None] | None,
         exec_backend: dict[str, Any],
-    ) -> tuple[int, Path]:
+    ) -> tuple[ProcessRef, Path]:
         """linux_native 路径：bwrap 沙箱进程（宿主本地进程树）。
 
         argv 形状（隔离模板单点在 LinuxNativeProvider._sandbox_prefix，经
@@ -844,7 +913,7 @@ class ProcessManager:
         session_log_dir: Path,
         on_output: Callable[[str], None] | None,
         exec_backend: dict[str, Any],
-    ) -> tuple[int, Path]:
+    ) -> tuple[ProcessRef, Path]:
         """mxc_native 路径：一次性 MXC 执行器子进程（宿主进程树）。
 
         argv 形状：``[executor] + executor_args``（``{request}`` 替换为请求
@@ -878,7 +947,11 @@ class ProcessManager:
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                stdin=asyncio.subprocess.PIPE,
+                # stdin=DEVNULL（不接管道）：MXC 一次性执行器不消费 stdin，
+                # 持续打开的 stdin 管道会把 wslc 会话挂住——echo 类命令不出、
+                # 进程随父退出才 EOF 收场，日志面零输出（dev 实测 2026-11-24，
+                # stdin 显式关闭后同请求回包 rc=0 输出正确）。
+                stdin=asyncio.subprocess.DEVNULL,
             )
         except OSError:
             try:
@@ -957,7 +1030,7 @@ class ProcessManager:
         attempt: int = 1,
         max_attempts: int = 1,
         retry_note: str | None = None,
-    ) -> tuple[int, Path]:
+    ) -> tuple[ProcessRef, Path]:
         """容器/wsl 共用的注册收尾：读容器内 pid、写日志头、登记进程。
 
         首行门控（2026-11-17 WSL 挂死事故直修）：``echo $$`` 的 pid 行是
@@ -967,21 +1040,19 @@ class ProcessManager:
         决定探测门控重试或快速失败。
         """
         host_pid = process.pid
-        # 先按 host pid 派生日志文件名（read_log 靠此规则），失败路径也要留痕。
-        log_file = session_log_dir / self._generate_log_filename(command, host_pid)
         container_pid = await self._read_container_pid(
             process, timeout=self._spawn_first_line_timeout
         )
         if container_pid is None:
-            self._write_log_header(log_file, command, host_pid, owner=owner)
+            # 先收尾再留痕：宿主级杀树不依赖日志；留痕日志独占新建（不覆盖
+            # 同 host pid 的其他命令日志）。
+            await self._kill_host_spawn(process, backend)
+            _run_id, log_file = self._create_log(session_log_dir, host_pid, command, owner)
             self._append_to_log(
                 log_file,
                 f"\n# Spawn attempt {attempt}/{max_attempts} timed out: "
-                f"no pid line within {self._spawn_first_line_timeout:.1f}s\n",
-            )
-            await self._kill_host_spawn(process, backend)
-            self._append_to_log(
-                log_file, "# Host client tree killed (transport kill not attempted)\n"
+                f"no pid line within {self._spawn_first_line_timeout:.1f}s\n"
+                "# Host client tree killed (transport kill not attempted)\n",
             )
             raise SpawnFirstLineTimeoutError(
                 attempt=attempt,
@@ -990,7 +1061,6 @@ class ProcessManager:
                 host_pid=host_pid,
                 log_file=log_file,
             )
-        self._write_log_header(log_file, command, host_pid, owner=owner)
         metadata: dict[str, Any] = {
             "container_id": container_id,
             "container_pid": container_pid,
@@ -998,7 +1068,7 @@ class ProcessManager:
         }
         if owner is not None:
             metadata["owner"] = owner
-        pid, registered_log = self._register_process(
+        ref, registered_log = self._register_process(
             command,
             process,
             session_log_dir,
@@ -1007,11 +1077,10 @@ class ProcessManager:
             backend=backend,
             metadata=metadata,
         )
-        # 重试来源留痕必须落在 _register_process 之后：注册收尾会重写日志头
-        # （mode=w），写在前面会被覆盖。
+        # 重试来源留痕必须落在 _register_process 之后：注册收尾才新建日志并写头。
         if retry_note:
             self._append_to_log(registered_log, retry_note + "\n")
-        return pid, registered_log
+        return ref, registered_log
 
     def _normalize_local_command(self, command: str, is_windows: bool) -> str:
         r"""WSL 环境下自动将 Windows 路径转换为 WSL 路径（D:\path → /mnt/d/path，
@@ -1030,20 +1099,24 @@ class ProcessManager:
         backend: Any,
         metadata: dict[str, Any],
         owner: str | None = None,
-    ) -> tuple[int, Path]:
-        """注册已拉起的进程：派生日志文件、启动读取任务、入活跃表、
-        确保看门狗运行。返回 (pid, log_file)。"""
+    ) -> tuple[ProcessRef, Path]:
+        """注册已拉起的进程：新建命令日志、启动读取任务、入活跃表、
+        确保看门狗运行。返回 (命令引用, log_file)。"""
         pid = process.pid
 
-        # 先启动 process 拿到 pid，再按 pid 派生日志文件名（read_log 靠此规则）。
-        log_file = session_log_dir / self._generate_log_filename(command, pid)
-        # 写入日志头部（命令经掩码；owner 供磁盘降级路径越权校验）
-        self._write_log_header(log_file, command, pid, owner=owner)
+        # 每条命令独占新建一份日志（run_id 即命令身份）；拿不到独占路径 =
+        # 该命令的输出无处安放，同步终止已拉起的进程，不留无主进程。
+        try:
+            run_id, log_file = self._create_log(session_log_dir, pid, command, owner)
+        except ProcessLogCreateError:
+            process.kill()
+            raise
+        ref = ProcessRef(pid, run_id)
 
         # 启动日志读取任务并保存引用
-        output_task = asyncio.create_task(self._read_output(pid, process, log_file, on_output))
+        output_task = asyncio.create_task(self._read_output(ref, process, log_file, on_output))
 
-        self.active_processes[pid] = ProcessInfo(
+        self.active_processes[ref] = ProcessInfo(
             pid=pid,
             command=command,
             start_time=time.time(),
@@ -1060,9 +1133,9 @@ class ProcessManager:
         self._ensure_watchdog()
 
         # 添加任务完成回调以清理引用
-        output_task.add_done_callback(lambda t, p=pid: self._on_output_task_done(p, t))  # type: ignore[misc]
+        output_task.add_done_callback(lambda t, r=ref: self._on_output_task_done(r, t))  # type: ignore[misc]
 
-        return pid, log_file
+        return ref, log_file
 
     @staticmethod
     async def _read_container_pid(
@@ -1091,15 +1164,27 @@ class ProcessManager:
         except ValueError:
             return None
 
-    def _mark_output(self, pid: int) -> None:
+    def _mark_output(self, ref: ProcessRef) -> None:
         """输出推进即刷新 last_output_time（孤儿判据「无输出时长」的基准）。"""
-        info = self.active_processes.get(pid)
+        info = self.active_processes.get(ref)
         if info is not None:
             info.last_output_time = time.time()
 
+    def _retire(self, ref: ProcessRef) -> None:
+        """进程条目退表，日志路径转入已收尾登记（磁盘降级读取的精确来源）。
+
+        登记先进先出有界：超出容量的最旧条目被淘汰，其后凭引用的磁盘降级
+        读取只能走 owner 规则路径（read_log）。
+        """
+        info = self.active_processes.pop(ref)
+        self._finished_logs[ref] = info.log_file
+        self._finished_logs.move_to_end(ref)
+        while len(self._finished_logs) > self._FINISHED_LOGS_MAX:
+            self._finished_logs.popitem(last=False)
+
     async def _read_output(
         self,
-        pid: int,
+        ref: ProcessRef,
         process: asyncio.subprocess.Process,
         log_file: Path,
         on_output: Callable[[str], None] | None = None,
@@ -1153,7 +1238,7 @@ class ProcessManager:
                         line = prefix + text + "\n"
                         self._append_to_log(log_file, line)
                         _notify(line)
-                        self._mark_output(pid)
+                        self._mark_output(ref)
                     break
                 # 字节级拼接再切，保证切分点在 \n（ASCII 安全边界）
                 full = pending + chunk
@@ -1165,7 +1250,7 @@ class ProcessManager:
                     self._append_to_log(log_file, "".join(lines))
                     for line in lines:
                         _notify(line)
-                    self._mark_output(pid)
+                    self._mark_output(ref)
 
         # 同时读取 stdout 和 stderr
         await asyncio.gather(
@@ -1175,8 +1260,10 @@ class ProcessManager:
 
         exit_code = await process.wait()
 
-        if pid in self.active_processes:
-            info = self.active_processes[pid]
+        # 只回查本命令自己的条目（键含 run_id）：宿主 pid 被别的命令复用时，
+        # 这里不会摸到别人的条目。
+        if ref in self.active_processes:
+            info = self.active_processes[ref]
             # 击杀路径（terminate/watchdog）已把状态定为 terminated——reader 收尾
             # 只补退出码，不把终态覆盖回 completed/error（kill 退出码非零会被
             # 误写成 error，终止原因随之失真）。
@@ -1186,7 +1273,7 @@ class ProcessManager:
 
         self._append_to_log(log_file, f"\n# Process ended with exit code: {exit_code}\n")
 
-    def _on_output_task_done(self, pid: int, task: asyncio.Task[None]) -> None:
+    def _on_output_task_done(self, ref: ProcessRef, task: asyncio.Task[None]) -> None:
         """输出读取任务完成时的回调。
 
         _read_output 任务结束 = 进程的 stdout/stderr 流已关闭 = 进程已退出
@@ -1198,20 +1285,21 @@ class ProcessManager:
         （error/terminated）一律保留——退出不删，宽限删除机制已退役；跨会话
         残留由启动清扫兜底（_sweep_stale_logs，只扫 >7 天孤儿）。
         """
-        if pid in self.active_processes:
-            self.active_processes[pid].output_task = None
+        info = self.active_processes.get(ref)
+        if info is not None:
+            info.output_task = None
 
         try:
             task.result()
         except asyncio.CancelledError:
-            logger.debug(f"输出读取任务被取消 | pid={pid}")
+            logger.debug("输出读取任务被取消 | ref=%s", ref)
         except Exception as e:
-            logger.exception(f"输出读取任务异常 | pid={pid} | error={e}")
+            logger.exception("输出读取任务异常 | ref=%s | error=%s", ref, e)
 
         # 进程已结束（output task done 且 status 非 running），立即清内存。
         # running 状态的进程不清（防御性：理论上 output task done 时进程必已退出，
         # 但极端情况下流可能提前关闭而进程仍在跑，保守不清，靠看门狗兜底）。
-        info = self.active_processes.get(pid)
+        info = self.active_processes.get(ref)
         if info and info.status in ("completed", "error", "terminated"):
             # mxc_native 一次性请求档随进程收尾清理（执行器启动时已读取）。
             request_path = info.metadata.get("mxc_request")
@@ -1220,16 +1308,18 @@ class ProcessManager:
                     Path(str(request_path)).unlink()
                 except OSError:
                     pass
-            self.active_processes.pop(pid, None)
-            logger.debug(f"进程 {pid} 已结束（status={info.status}），清理内存记录（日志保留：{info.log_file.name}）")
+            self._retire(ref)
+            logger.debug(
+                f"进程 {info.pid} 已结束（status={info.status}），清理内存记录（日志保留：{info.log_file.name}）"
+            )
 
-    async def send_input(self, pid: int, input_text: str) -> tuple[bool, str | None]:  # noqa: PLR0911
-        """向进程发送输入。"""
-        if pid not in self.active_processes:
-            return False, f"进程 {pid} 不存在或已结束"
+    async def send_input(self, ref: ProcessRef, input_text: str) -> tuple[bool, str | None]:  # noqa: PLR0911
+        """向本命令引用对应的进程发送输入（引用不在进程表 = 该命令不存在或已结束）。"""
+        if ref not in self.active_processes:
+            return False, f"进程不存在或已结束（命令引用 {ref!r}）"
 
-        proc_info = self.active_processes[pid]
-        self._touch_access(pid)
+        proc_info = self.active_processes[ref]
+        self._touch_access(ref)
 
         if proc_info.status != "running":
             return False, f"进程状态为 {proc_info.status}，无法接受输入"
@@ -1272,26 +1362,27 @@ class ProcessManager:
 
     async def terminate_process(
         self,
-        pid: int,
+        ref: ProcessRef,
         force: bool = False,
         reason: str | None = None,
     ) -> tuple[bool, str | None]:
-        """终止进程及其整棵进程树。
+        """终止本命令引用对应的进程及其整棵进程树。
 
         优先用进程所属 backend 的 kill（整树杀）；本地无 backend 的旧进程
-        回退到 LocalProcessBackend 的 psutil 整树杀。
+        回退到 LocalProcessBackend 的 psutil 整树杀。引用不在进程表 = 该命令
+        不存在或已结束——绝不落到复用同一宿主 pid 的别的命令上。
 
         Args:
-            pid: 进程句柄。
+            ref: 命令引用（start_process 返回）。
             force: True=强杀（SIGKILL/taskkill /F），False=先优雅终止。
             reason: 真实终止原因（调用方身份穿透到日志终止行，ADR 2026-11-07
                 决策 3——self-heal/watchdog 不再统一伪装 user）。None 缺省
                 写 "user"，保持既有行为向后兼容。
         """
-        if pid not in self.active_processes:
-            return False, f"进程 {pid} 不存在"
+        if ref not in self.active_processes:
+            return False, f"进程不存在（命令引用 {ref!r}）"
 
-        proc_info = self.active_processes[pid]
+        proc_info = self.active_processes[ref]
 
         if proc_info.status != "running" or not proc_info.process:
             return False, "进程未在运行"
@@ -1365,29 +1456,34 @@ class ProcessManager:
                 info.pid,
             )
 
-    def get_process_info(self, pid: int) -> ProcessInfo | None:
-        """获取进程信息，顺便清理已完成进程"""
+    def get_process_info(self, ref: ProcessRef) -> ProcessInfo | None:
+        """获取本命令引用对应的进程信息，顺便清理已完成进程。
+
+        引用不在进程表（已清理，或宿主 pid 已被别的命令复用）返回 None——
+        不按 pid 近似命中别的命令。
+        """
         self._cleanup_if_needed()
-        info = self.active_processes.get(pid)
+        info = self.active_processes.get(ref)
         if info is not None and info.status == "running":
-            self._touch_access(pid)
+            self._touch_access(ref)
             self._sync_poll_process(info)
         return info
 
-    def get_output(self, pid: int) -> str:
+    def get_output(self, ref: ProcessRef) -> str:
         """获取进程原始输出。
 
         进程活跃时从 active_processes 读；进程已清（即时清理）时降级走磁盘
-        （read_log_by_pid）——日志文件是真理来源，active_processes 只是缓存。
+        （read_log，凭已收尾登记精确定位本命令日志）——日志文件是真理来源，
+        active_processes 只是缓存。
         """
         self._cleanup_if_needed()
-        proc_info = self.active_processes.get(pid)
+        proc_info = self.active_processes.get(ref)
         if not proc_info:
             # 进程已被即时清理，从磁盘日志读
-            file_data = self.read_log_by_pid(pid)
+            file_data = self.read_log(ref)
             return file_data["output"] if file_data else ""
         if proc_info.status == "running":
-            self._touch_access(pid)
+            self._touch_access(ref)
             self._sync_poll_process(proc_info)
         lines = self._read_log_lines(proc_info.log_file)
         if lines is None:
@@ -1396,7 +1492,7 @@ class ProcessManager:
         raw_output = raw_output.replace("\x00", "")
         return raw_output
 
-    async def wait_output_settled(self, pid: int, timeout: float = 5.0) -> None:
+    async def wait_output_settled(self, ref: ProcessRef, timeout: float = 5.0) -> None:
         """等待输出读取任务收尾，再放行 summary/output 读取。
 
         轮询路径的 _sync_poll_process 同步探测退出（returncode/waitpid），在快
@@ -1405,32 +1501,32 @@ class ProcessManager:
         读取前显式等输出任务收尾；任务已清（即时清理竞态先到）或超时则直接
         放行，磁盘日志是兜底真理源。
         """
-        proc_info = self.active_processes.get(pid)
+        proc_info = self.active_processes.get(ref)
         task = proc_info.output_task if proc_info else None
         if task is None or task.done():
             return
         try:
             await asyncio.wait({task}, timeout=timeout)
         except Exception:
-            logger.debug("drain output task wait failed (pid=%s)", pid, exc_info=True)
+            logger.debug("drain output task wait failed (ref=%s)", ref, exc_info=True)
 
-    def get_summary(self, pid: int) -> dict[str, Any] | None:
+    def get_summary(self, ref: ProcessRef) -> dict[str, Any] | None:
         """获取进程摘要。
 
         进程活跃时从 active_processes 读；进程已被即时清理（_on_output_task_done
-        在进程结束时触发）时降级走磁盘（read_log_by_pid）。
+        在进程结束时触发）时降级走磁盘（read_log，凭已收尾登记精确定位）。
 
         关键：execute/continue 的轮询循环与 _on_output_task_done 回调存在竞态——
         快命令（如 echo）可能在轮询循环调 get_summary 前就被清理掉。此处降级
         保证竞态下也能拿到 summary，不再返回 None 触发 SUMMARY_ERROR。
         """
         self._cleanup_if_needed()
-        proc_info = self.active_processes.get(pid)
+        proc_info = self.active_processes.get(ref)
         if not proc_info:
             # 进程已被即时清理，从磁盘日志降级读（与 get_output 对齐）
-            return self._summary_from_disk(pid)
+            return self._summary_from_disk(ref)
         if proc_info.status == "running":
-            self._touch_access(pid)
+            self._touch_access(ref)
             self._sync_poll_process(proc_info)
         # 摘要只取尾部窗口（大日志全量读会拖慢 0.5s 轮询循环）
         lines = self._read_tail_lines(proc_info.log_file)
@@ -1447,7 +1543,7 @@ class ProcessManager:
                 f"⚠️ 已运行 {int(elapsed)}s 无输出（子进程 stdout 块缓冲或日志未落盘，不代表卡死）",
             )
         return {
-            "pid": pid,
+            "pid": proc_info.pid,
             "status": proc_info.status,
             "elapsed_seconds": round(elapsed, 1),
             "summary": summary.lines,
@@ -1462,18 +1558,18 @@ class ProcessManager:
             "exit_code": proc_info.exit_code,
         }
 
-    def _summary_from_disk(self, pid: int) -> dict[str, Any] | None:
+    def _summary_from_disk(self, ref: ProcessRef) -> dict[str, Any] | None:
         """从磁盘日志合成 summary（get_summary 的降级路径）。
 
         进程已被即时清理后，active_processes 查不到，但磁盘日志仍在。
-        用 read_log_by_pid 读内容 + 从尾部解析 exit_code，合成 get_summary
+        用 read_log 读内容 + 从尾部解析 exit_code，合成 get_summary
         的返回结构。磁盘日志无 start_time，elapsed 无法精确计算，保守填 0。
         """
-        file_data = self.read_log_by_pid(pid)
+        file_data = self.read_log(ref)
         if file_data is None:
             return None
         return {
-            "pid": pid,
+            "pid": ref.pid,
             "status": "completed",  # 能从磁盘读到的都是已结束的
             "elapsed_seconds": 0,  # 磁盘日志无 start_time，无法精确
             "summary": file_data["summary"],
@@ -1488,40 +1584,28 @@ class ProcessManager:
             "exit_code": file_data.get("exit_code"),
         }
 
-    def _find_log_file(self, pid: int) -> Path | None:
-        """按 pid 定位磁盘日志：先根目录（键缺失退化布局/历史数据），再各会话子目录。
+    def read_log(self, ref: ProcessRef, owner: str | None = None) -> dict[str, Any] | None:
+        """凭命令引用读磁盘日志（任何时候可读：进程活跃、已收尾、sidecar 重启后）。
 
-        pid 在 OS 层会复用，理论存在跨会话同号：sorted 取字典序首个（假设：
-        同 pid 双日志极罕见，且任一命中都比「找不到」更接近真相——头部 Owner
-        仍供调用方校验身份）。
-        """
-        flat = self.log_dir / f"bash_{pid}.log"
-        if flat.exists():
-            return flat
-        try:
-            matches = sorted(self.log_dir.glob(f"*/bash_{pid}.log"))
-        except OSError as e:
-            logger.warning(f"日志定位失败（会话子目录扫描） | dir={self.log_dir} | error={e}")
-            return None
-        return matches[0] if matches else None
-
-    def read_log_by_pid(self, pid: int) -> dict[str, Any] | None:
-        """按 pid 从磁盘读日志文件（read_log 的降级路径）。
-
-        进程结束被清理后，active_processes 查不到 pid，但磁盘日志文件
-        bash_<pid>.log 仍在（按会话键子目录组织，_find_log_file 负责定位）。
-        read_log action 用此方法按 pid 定位读磁盘，完全不依赖
-        active_processes，所以任何时候都能用。
+        定位是精确的，不扫目录、不按 pid 匹配，三路依次：进程表里的活跃条目
+        → 本进程生命周期内已收尾命令的日志登记 → 按「日志根 / owner 落点
+        目录 / 文件名」规则推导（sidecar 重启后）。规则路径与写入侧同一落点
+        规则（owner 缺失落 _no_owner 专用目录），所以无身份命令同样能凭句柄
+        定位——不依赖会话键存在。都定位不到或文件已不存在返回 None。
 
         Args:
-            pid: execute/continue 返回的 pid
+            ref: start_process 返回的命令引用（pid + run_id）。
+            owner: 该命令的会话身份（规则推导路径用；缺省 = 无身份命令的落点）。
 
         Returns:
             dict（含 output/summary/warnings/errors/command/terminated_by），
             文件不存在返回 None。
         """
-        log_file = self._find_log_file(pid)
+        info = self.active_processes.get(ref)
+        log_file = info.log_file if info is not None else self._finished_logs.get(ref)
         if log_file is None:
+            log_file = self._session_log_dir(self.log_dir, owner) / self._log_filename(ref.pid, ref.run_id)
+        if not log_file.exists():
             return None
 
         try:
@@ -1532,16 +1616,17 @@ class ProcessManager:
             raise ProcessLogReadError(f"{log_file}: {e}") from e
 
         # 从头部解析 command / owner（# Command: xxx / # Owner: xxx），
-        # 供 LogCompressor 推断输出类型 + 磁盘降级路径的越权校验。
+        # 供 LogCompressor 推断输出类型 + 磁盘降级路径的越权校验（返回值
+        # "owner" 恒为日志头记录的写入时身份，不取调用方入参）。
         # 头部只在文件开头几行，遍历前 32 行即可，无需全量扫描。
         command = ""
-        owner: str | None = None
+        log_owner: str | None = None
         header_window = all_lines[:32]
         for line in header_window:
             if line.startswith("# Command:"):
                 command = line[len("# Command:") :].strip()
             elif line.startswith("# Owner:"):
-                owner = line[len("# Owner:") :].strip() or None
+                log_owner = line[len("# Owner:") :].strip() or None
 
         content_lines = [line for line in all_lines if not line.startswith("#")]
 
@@ -1575,7 +1660,7 @@ class ProcessManager:
             "command": command,
             "log_file": str(log_file),
             "exit_code": exit_code,
-            "owner": owner,
+            "owner": log_owner,
             "terminated_by": terminated_by,
         }
 
@@ -1589,22 +1674,24 @@ class ProcessManager:
             logger.info(f"清理后进程数: {len(self.active_processes)}")
 
     def cleanup_finished(self) -> None:
-        """清理已完成的进程记录"""
-        finished_pids = [
-            pid for pid, info in self.active_processes.items() if info.status in ("completed", "error", "terminated")
+        """清理已完成的进程记录（日志路径转入已收尾登记）"""
+        finished = [
+            (ref, info)
+            for ref, info in self.active_processes.items()
+            if info.status in ("completed", "error", "terminated")
         ]
 
-        if finished_pids:
-            logger.info(f"清理 {len(finished_pids)} 个已完成进程: {finished_pids}")
+        if finished:
+            logger.info(f"清理 {len(finished)} 个已完成进程: {[info.pid for _ref, info in finished]}")
 
-        for pid in finished_pids:
-            del self.active_processes[pid]
+        for ref, _info in finished:
+            self._retire(ref)
 
     # ── 访问追踪 ──────────────────────────────────────────────────
 
-    def _touch_access(self, pid: int) -> None:
+    def _touch_access(self, ref: ProcessRef) -> None:
         """记录进程被外部访问（看门狗据此判定是否孤儿）。"""
-        info = self.active_processes.get(pid)
+        info = self.active_processes.get(ref)
         if info is not None:
             info.last_access_time = time.time()
 
@@ -1642,15 +1729,15 @@ class ProcessManager:
         """单次巡检：内存高水位时按 idle 排序杀最闲进程；无输出超时兜底杀。"""
         now = time.time()
         # 快照当前 running 进程（迭代中 kill 会修改字典）
-        running = [(pid, info) for pid, info in list(self.active_processes.items()) if info.status == "running"]
+        running = [(ref, info) for ref, info in list(self.active_processes.items()) if info.status == "running"]
         if not running:
             return
 
         # 先同步清理已退出的，避免对死进程做无谓采样/杀
-        for _pid, info in running:
+        for _ref, info in running:
             self._sync_poll_process(info)
 
-        live = [(pid, info) for pid, info in running if info.status == "running"]
+        live = [(ref, info) for ref, info in running if info.status == "running"]
         if not live:
             return
 
@@ -1660,7 +1747,7 @@ class ProcessManager:
         # 只杀超阈值且最久没访问的（活跃的超内存进程先观察，优先杀被遗忘的）。
         await self._cleanup_by_unit_memory(live, now)
         # 杀完后重新快照
-        live = [(pid, info) for pid, info in list(self.active_processes.items()) if info.status == "running"]
+        live = [(ref, info) for ref, info in list(self.active_processes.items()) if info.status == "running"]
 
         # ── 判据1：内存高水位 → 按 idle 排序杀最闲的，回落即停 ──
         if self._memory_backend is not None:
@@ -1673,23 +1760,23 @@ class ProcessManager:
             if mem_ratio is not None and mem_ratio >= self._cleanup_high_watermark:
                 await self._cleanup_by_idle(live, now)
                 # 杀完后重新快照（dict 可能已变），下面的孤儿兜底用新快照
-                live = [(pid, info) for pid, info in list(self.active_processes.items()) if info.status == "running"]
+                live = [(ref, info) for ref, info in list(self.active_processes.items()) if info.status == "running"]
 
         # ── 判据2：孤儿兜底（无输出超 30 分钟无条件杀）──
         # 判据看「无输出时长」（ADR 2026-11-07：只杀真失控）不是「无访问时长」：
         # 有持续输出的长任务（cargo build）不被孤儿杀；无输出挂死（即使 agent
         # 还在轮询访问）仍按原超时杀。内存压力击杀（判据0/1）保留 idle 排序不变。
-        for pid, info in live:
+        for ref, info in live:
             quiet_secs = now - self._last_output_ts(info)
             if quiet_secs >= self._orphan_timeout:
                 logger.error(
                     "[Watchdog] 孤儿进程终止 | pid=%s cmd=%.60s | 无输出 %.0fs（阈值 %.0fs）",
-                    pid,
+                    info.pid,
                     self._mask_secrets(info.command),
                     quiet_secs,
                     self._orphan_timeout,
                 )
-                await self._watchdog_kill(pid, info, "orphan")
+                await self._watchdog_kill(ref, info, "orphan")
 
     @staticmethod
     def _last_output_ts(info: ProcessInfo) -> float:
@@ -1699,7 +1786,7 @@ class ProcessManager:
         """
         return info.last_output_time if info.last_output_time > 0 else info.start_time
 
-    async def _cleanup_by_unit_memory(self, live: list[tuple[int, ProcessInfo]], now: float) -> None:
+    async def _cleanup_by_unit_memory(self, live: list[tuple[ProcessRef, ProcessInfo]], now: float) -> None:
         """单进程内存失控清理:某工作单元自身 RSS 超阈值即判为失控候选。
 
         比系统水位更灵敏——单进程吃 2GB 在大宿主上触发不了系统水位,但该进程
@@ -1711,36 +1798,36 @@ class ProcessManager:
             return
 
         # 收集超内存阈值的工作单元(idle 降序)
-        over_limit: list[tuple[int, ProcessInfo, int]] = []
-        for pid, info in live:
+        over_limit: list[tuple[ProcessRef, ProcessInfo, int]] = []
+        for ref, info in live:
             backend = info.backend
             if backend is None:
                 continue
             try:
-                unit = WorkUnit(pid=pid, command=info.command)
+                unit = WorkUnit(pid=info.pid, command=info.command)
                 rss = await backend.sample_unit_memory(unit)
             except Exception:
                 rss = None
             if rss is not None and rss >= self._unit_memory_limit:
-                over_limit.append((pid, info, rss))
+                over_limit.append((ref, info, rss))
 
         if not over_limit:
             return
 
         # 按 idle 降序（最久没访问的超内存进程先杀）
         over_limit.sort(key=lambda x: now - x[1].last_access_time, reverse=True)
-        for pid, info, rss in over_limit:
+        for ref, info, rss in over_limit:
             logger.warning(
                 "[Watchdog] 单进程内存失控清理 | pid=%s cmd=%.60s | RSS=%.0fMB（阈值 %.0fMB）| idle=%.0fs",
-                pid,
+                info.pid,
                 self._mask_secrets(info.command),
                 rss / 1024 / 1024,
                 self._unit_memory_limit / 1024 / 1024,
                 now - info.last_access_time,
             )
-            await self._watchdog_kill(pid, info, "unit_memory")
+            await self._watchdog_kill(ref, info, "unit_memory")
 
-    async def _cleanup_by_idle(self, live: list[tuple[int, ProcessInfo]], now: float) -> None:
+    async def _cleanup_by_idle(self, live: list[tuple[ProcessRef, ProcessInfo]], now: float) -> None:
         """内存高水位时：按 idle(最久没访问)排序，从最闲开始杀，回落低水位即停。
 
         进入此方法时内存已确认 ≥ high_watermark（调用方已采样判断）。
@@ -1753,7 +1840,7 @@ class ProcessManager:
         # 按 idle 降序（最久没访问的排前）
         by_idle = sorted(live, key=lambda kv: now - kv[1].last_access_time, reverse=True)
 
-        for idx, (pid, info) in enumerate(by_idle):
+        for idx, (ref, info) in enumerate(by_idle):
             # 第一次不采样（调用方已确认高水位）；后续每杀一个重采样判断回落
             if idx > 0:
                 try:
@@ -1765,16 +1852,17 @@ class ProcessManager:
 
             logger.warning(
                 "[Watchdog] 内存高水位清理 | 杀最闲进程 pid=%s cmd=%.60s | idle=%.0fs",
-                pid,
+                info.pid,
                 self._mask_secrets(info.command),
                 now - info.last_access_time,
             )
-            await self._watchdog_kill(pid, info, "memory_pressure")
+            await self._watchdog_kill(ref, info, "memory_pressure")
 
-    async def _watchdog_kill(self, pid: int, info: ProcessInfo, reason: str) -> None:
+    async def _watchdog_kill(self, ref: ProcessRef, info: ProcessInfo, reason: str) -> None:
         """看门狗强制终止进程（best-effort，失败仅记日志）。
 
-        优先调进程所属 backend 的 kill（整树杀）；无 backend 则回退 terminate_process。
+        优先调进程所属 backend 的 kill（整树杀）；无 backend 则回退
+        terminate_process（凭命令引用，不凭 pid）。真实宿主 pid 恒取 info.pid。
         """
         try:
             if info.backend is not None:
@@ -1783,9 +1871,9 @@ class ProcessManager:
                 if container_pid is None and info.metadata.get("container_id"):
                     # 缺容器内 pid（协议异常/历史残留）：宿主级杀树，绝不用宿主
                     # pid 冒充容器 pid（会在执行环境里误杀同号无关进程）。
-                    await info.backend.kill_host_tree(pid)
+                    await info.backend.kill_host_tree(info.pid)
                 else:
-                    target_pid = container_pid if container_pid is not None else pid
+                    target_pid = container_pid if container_pid is not None else info.pid
                     unit = WorkUnit(
                         pid=target_pid,
                         command=info.command,
@@ -1794,19 +1882,20 @@ class ProcessManager:
                     )
                     await info.backend.kill(unit, force=True)
                 # 本地后端杀完后仍需 reap asyncio Process 并标记状态
-                await self._reap_after_kill(pid, info, reason)
+                await self._reap_after_kill(info, reason)
             else:
                 # 回退路径经 terminate_process 收尾：真实原因穿透（watchdog+具体原因），
                 # 终止行不再伪装 user（ADR 2026-11-07 决策 3）。
-                await self.terminate_process(pid, force=True, reason=f"watchdog ({reason})")
-            logger.info("[Watchdog] 已终止 pid=%s reason=%s", pid, reason)
+                await self.terminate_process(ref, force=True, reason=f"watchdog ({reason})")
+            logger.info("[Watchdog] 已终止 pid=%s reason=%s", info.pid, reason)
         except Exception as e:
-            logger.error("[Watchdog] 终止 pid=%s 失败: %s", pid, e)
+            logger.error("[Watchdog] 终止 pid=%s 失败: %s", info.pid, e)
 
-    async def _reap_after_kill(self, pid: int, info: ProcessInfo, reason: str) -> None:
+    async def _reap_after_kill(self, info: ProcessInfo, reason: str) -> None:
         """backend 整树杀后，reap 本地 asyncio Process 并更新状态。
 
         Args:
+            info: 被杀命令的进程条目（宿主 pid 取 info.pid）。
             reason: 看门狗击杀具体原因（orphan / unit_memory / memory_pressure），
                 穿透到日志终止行（终止行 = ``# Process terminated by watchdog
                 (<reason>)``，如实标注不再伪装 user）。
@@ -1821,14 +1910,14 @@ class ProcessManager:
             try:
                 exit_code = await asyncio.wait_for(info.process.wait(), timeout=3.0)
             except TimeoutError:
-                logger.warning("[Reap] 进程收尸优雅等待超时（3s），升级强杀 | pid=%s", pid)
+                logger.warning("[Reap] 进程收尸优雅等待超时（3s），升级强杀 | pid=%s", info.pid)
                 try:
                     info.process.kill()
                     exit_code = await info.process.wait()
                 except (ProcessLookupError, OSError) as e:
                     logger.error(
                         "[Reap] 进程强杀收尸失败，状态保持未定（不误报 terminated） | pid=%s | error=%s",
-                        pid,
+                        info.pid,
                         e,
                     )
                     raise

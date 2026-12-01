@@ -62,7 +62,7 @@ def _mock_approval(selected: str = "approved_once") -> Any:
     requests: list[dict[str, Any]] = []
 
     async def _call(name: str, params: dict, **kwargs: Any):
-        if name == "create_choice":
+        if name == "create":
             requests.append(dict(params))
             return {"request_id": f"req-{len(requests)}"}
         if name == "wait_for_choice":

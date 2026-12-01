@@ -1,0 +1,46 @@
+# ============================================================
+# Nightly 全量（提交增量检查的全量兜底）
+# ============================================================
+#
+# 为什么存在（ADR docs/decisions/2026-11-25-precommit-incremental-neighborhood）：
+# pre-commit 只验「本次提交涉及的文件 + 邻域」，索引新鲜度 / 全景图聚合 / 基线棘轮族 /
+# kernel-clippy / frontend-lint 等必须全量件不占提交时间——「提交快、合并严」要求全量
+# 车道一条不删，且每天至少完整跑一次，把增量检查放过的漏检兜住。
+#
+# 怎么跑：不另写一套 job 引导。ci.yml 已开放 workflow_dispatch，且该事件下
+# scripts/ci_changed_areas.py 把全部车道点亮（「手动触发语义 = 全量验证」）——本工作流
+# 只负责按日程 / 手动触发它，复用 ci.yml 的全部 job。
+#
+# 已知限制（如实）：
+# - GitHub 的 schedule 只从默认分支触发；默认分支不是 dev/0.2 时，本文件须存在于默认
+#   分支才会按日程运行（需用户操作）。
+# - 本机远端 Actions 不可达（2026-10-30 裁定）时，本地实际的全量执行者是
+#   `python scripts/check_pre_commit.py --full` 与打包链链首的本地全量。
+# - 「nightly 红 → 阻断合并」的合流闸未启用：ci.yml 的结论已由分支保护入口
+#   All checks passed 承载；把 nightly 接进 check_ci_gate 必经面见 ADR 被否方案 9。
+#
+# 触发：每日 19:17 UTC（= 次日 03:17 北京时间，避开整点 cron 洪峰，同 e2e.yml 口径）
+#       + workflow_dispatch（手动）。
+# 权限：actions: write 仅用于 `gh workflow run`；不持有 contents: write。
+
+name: Nightly full (CI 全量档 · dev/0.2)
+
+on:
+  schedule:
+    # 19:17 UTC nightly = 03:17 Asia/Shanghai
+    - cron: "17 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  dispatch-ci:
+    name: Trigger full CI on dev/0.2
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger ci.yml (workflow_dispatch = 全车道点亮)
+        run: gh workflow run ci.yml --ref dev/0.2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

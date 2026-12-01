@@ -281,26 +281,31 @@ models:
     default_params:
       temperature: 0.7
       max_tokens: 16000
-  glm-5.3:
+  glm-5.4:
     provider: cpa_gateway
-    model_name: glm-5.3
-    display_name: GLM-5.3 (礼包优先统一车道)
+    model_name: glm-5.4
+    display_name: GLM-5.4 (Coding Plan 车道)
     api_base: http://127.0.0.1:8317/v1
-    context_window: 200000
+    # 上下文 1M；20 万是 Claude Code 客户端窗口，非模型上限（[未验证] 本链路未做
+    # 大上下文实测；[来源:] 用户裁定 2026-11-23，与 GLM-5.3 官方页「1M 上下文」同口径）
+    context_window: 1000000
     reasoning_model: true
     default_params:
       temperature: 0.7
-      max_tokens: 16000
-  glm-5.3-gift:
-    provider: cpa_gateway
-    model_name: glm-5.3-gift
-    display_name: GLM-5.3 (ZCode 礼包)
-    api_base: http://127.0.0.1:8317/v1
-    context_window: 200000
-    reasoning_model: true
-    default_params:
-      temperature: 0.7
-      max_tokens: 16000
+      # 推理 token 计入 completion_tokens，本值同时约束推理与答案；取官方口径
+      # 最大输出 6.4 万（上游校验上限 131072）
+      max_tokens: 64000
+    multimodal:
+      max_image_size: 20971520
+      supported_image_types:
+      - image/jpeg
+      - image/png
+      - image/gif
+      - image/webp
+      supports_image: true
+      # 视觉输入不缩放总像素上限（R21 总像素口径）：GLM-5.4 的编码器缩放阈值
+      # 未披露，取保守缺省 1024²=1048576（与 glm-5.2 同族口径）。
+      max_pixels: 1048576
 providers:
   anthropic:
     api_base: https://api.anthropic.com
@@ -634,7 +639,8 @@ providers:
     # 同一 8317 出口。
     # keys 保留 = 托管形态（slot 注入 api_key/api_base 逐 slot 冷却重试，复用
     # 既有语义）；client key 经 CPA_CLIENT_API_KEY 注入（真值在网关侧 KEYS.txt，
-    # 禁入仓）。glm-5.3 车道需网关在位且用户已接入车道（OAuth 登录或自带 key）。
+    # 禁入仓）。glm-5.4 / glm-5.3-flash 车道需网关在位且用户已接入车道（OAuth
+    # 登录或自带 key）。
     via: plugin
     provider_type: gateway
     type: openai

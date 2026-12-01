@@ -567,7 +567,7 @@ impl PluginInvokerImpl {
     /// 返回 `false` 表示可直接复用缓存进程。
     ///
     /// 策略（双层短路，热路径零开销）：
-    /// 1. **TTL 门**：距上次检测不足 `PLUGIN_FINGERPRINT_TTL`（1s）→ 直接返回 false。
+    /// 1. **TTL 门**：距上次检测不足 `PLUGIN_FINGERPRINT_TTL`→ 直接返回 false。
     ///    高频调用同一插件时避免反复 stat 文件系统。
     /// 2. **指纹比对**：TTL 过期后 stat 插件目录 + config_files 的 mtime，与缓存指纹比对。
     ///    相同 → 刷新时刻戳返回 false（没更新）；不同 → 更新缓存返回 true（已更新）。

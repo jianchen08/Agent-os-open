@@ -100,14 +100,17 @@ from _libs.pipeline_base.types import StateKeys  # noqa: E402
 from _root_api import zone_policy  # noqa: E402
 from approval_scope import (  # noqa: E402 — 同目录模块，sys.path 装配后导入
     APPROVED_SIGNATURES_KEY,  # noqa: F401 — 再出口（server/tests 消费）
+    GRANTS_ACTION_PARAM_NAMES,
     PERMANENT_WHITELIST as _PERMANENT_WHITELIST,
     PIPELINE_PERMISSION_MODES as _PIPELINE_PERMISSION_MODES,  # noqa: F401 — 再出口（server 消费）
     ApprovalScopeMixin,
     coerce_tool_args as _coerce_tool_args,
     format_parsed_command_list,
     get_grants_caps,
+    get_grants_schema_action_default,
     load_permanent_whitelist,
     load_pipeline_permission_modes,
+    peek_grants_schema_action_default,
     save_permanent_whitelist,
     save_pipeline_permission_modes,
     set_grants_caps,  # noqa: F401 — 再出口（tests 经 _mod 注入 grants 两面）
@@ -355,7 +358,7 @@ def _save_permission_modes() -> None:
 #   host_direct          → 内部 API 工具，免审批
 _policy_loader = IsolationPolicyLoader()
 
-# 审批选项单一事实源：发起处（create_choice_request）与消费处（wait_for_choice 返回值
+# 审批选项单一事实源：发起处（interaction.create / create_interaction_request）与消费处（wait_for_choice 返回值
 # 解析）共用这一份常量。选项携带 semantics 封闭语义声明（ADR 2026-10-01 决策 2），
 # 词形归一由 human 服务在 respond 入口完成——本插件消费端只读 selected_semantics，
 # 不再自持 label/别名反查表（别名表随语义契约退役，防开集追加复发）。
@@ -477,6 +480,10 @@ class SecurityCheckPlugin(ApprovalScopeMixin, IInputPlugin):
         # 危险工具轨道 2 数据源：config_files 注入的 builtin_tools_config
         # （见 _get_dangerous_operations / _parse_dangerous_ops_config）
         self._dangerous_ops_by_tool = self._parse_dangerous_ops_config()
+
+        # 旁路档高风险 effect 类清单（策略面配置化，settings.yaml 覆盖，
+        # 见 _parse_high_risk_effects_config）
+        self._grants_high_risk_effects = self._parse_high_risk_effects_config()
 
     # 注入链失效兜底：内联默认规则（黑名单模式 + 危险命令关键词），避免
     # "规则空 = 安全闸门失效 = 所有工具都弹审批"、任务链路被审批阻塞。
@@ -1114,7 +1121,7 @@ class SecurityCheckPlugin(ApprovalScopeMixin, IInputPlugin):
         session_id = ctx.state.get(StateKeys.SESSION_ID, "")
         try:
             create_res = await hi_cap.call(
-                "create_choice",
+                "create",
                 {
                     "session_id": session_id,
                     "thread_id": session_id,
@@ -1136,7 +1143,7 @@ class SecurityCheckPlugin(ApprovalScopeMixin, IInputPlugin):
                 },
             )
             if not isinstance(create_res, dict) or create_res.get("error"):
-                raise RuntimeError(f"create_choice failed: {create_res}")
+                raise RuntimeError(f"interaction.create failed: {create_res}")
             request_id = create_res.get("request_id", "-")
             wait_res = await hi_cap.call(
                 "wait_for_choice",
@@ -1287,6 +1294,12 @@ class SecurityCheckPlugin(ApprovalScopeMixin, IInputPlugin):
         Returns:
             需要处置（软拦截/弹审批）时的决策字典；全部放行返回 None。
         """
+        # 分级查表前预热动作键 schema default 缓存（派生面同步读；grants 面
+        # 缺席时不预热——本批派生键不会进任何分级裁决，零新增能力调用）。
+        policy_cap, _ledger_cap = get_grants_caps()
+        if policy_cap is not None:
+            await self._warm_grants_schema_defaults(tool_calls)
+
         # 本批卡面覆盖的全部命令指纹：授予"同命令免批/永久白名单"时一次
         # 覆盖卡上展示的所有命令（含复合命令解析出的每条子命令）。
         batch_signatures = self._approval_batch_signatures(ctx, tool_calls, isolated=isolated)
@@ -1379,21 +1392,38 @@ class SecurityCheckPlugin(ApprovalScopeMixin, IInputPlugin):
     # （grants_degraded，键=pipeline_id 每管道一次）；auto 类零账本依赖照常。
 
     #: 多动作工具的动作参数名（与 _OP_ARGS 同源口径；file_write/memory 等均用 action）。
-    _GRANTS_ACTION_PARAM_NAMES: tuple[str, ...] = ("action", "operation", "op")
-    #: 旁路档仍逐次人审的高风险 effect 类（D3：免审批摩擦不免高风险类）。
+    _GRANTS_ACTION_PARAM_NAMES: tuple[str, ...] = GRANTS_ACTION_PARAM_NAMES
+    #: 旁路档仍逐次人审的高风险 effect 类**内置默认**（D3：免审批摩擦不免
+    #: 高风险类）。策略真相在 settings.yaml ``bypass_high_risk_effects``
+    #: （缺失/形状不符回落本默认），见 _parse_high_risk_effects_config。
     _GRANTS_HIGH_RISK_EFFECTS: frozenset[str] = frozenset({"device_control", "financial"})
+
+    async def _warm_grants_schema_defaults(self, tool_calls: list[dict[str, Any]]) -> None:
+        """派生前预热动作键 schema default 缓存（``_grants_action_key`` 同步读）。
+
+        进程级缓存（approval_scope._TOOL_SURFACE_ACTION_DEFAULTS）：每工具每进程
+        至多一次 tool-surface 拉取，命中不重复发起能力调用。
+        """
+        for tool_name in dict.fromkeys(_effective_tool_call(tc)[0] for tc in tool_calls):
+            await get_grants_schema_action_default(tool_name)
 
     def _grants_action_key(self, tool_name: str, args: dict[str, Any]) -> str:
         """动作键派生（分级表 ``tool.action`` 查表键的动作位）。
 
         显式动作参数（action/operation/op，多动作工具 memory/file_write/task_manage
-        等）> 命令执行类固定 execute（isolation policy command_in_container，bash）>
-        空串（单动作工具按整工具键查表，PolicyEngine 整工具回落同键）。
+        等）> 声明 schema default（tool-surface 拉取，入口预热缓存后同步读；多动作
+        工具 schema 把 action 声明为非必需 + default，省略是合法调用形态，只看
+        原始 args 会派生空键 → 动作级键全 miss → fail-closed deny）> 命令执行类
+        固定 execute（isolation policy command_in_container，bash）> 空串（单动作
+        工具按整工具键查表，PolicyEngine 整工具回落同键）。
         """
         for name in self._GRANTS_ACTION_PARAM_NAMES:
             value = args.get(name)
             if isinstance(value, str) and value.strip():
                 return value.strip()
+        schema_default = peek_grants_schema_action_default(tool_name)
+        if schema_default:
+            return schema_default
         try:
             if _policy_loader.resolve(tool_name).execution == "command_in_container":
                 return "execute"
@@ -1637,6 +1667,9 @@ class SecurityCheckPlugin(ApprovalScopeMixin, IInputPlugin):
         policy_cap, _ledger_cap = get_grants_caps()
         if policy_cap is None:
             return None
+        # 分级查表前预热动作键 schema default 缓存（派生面同步读；旁路档是
+        # 隔离任务的默认生效档，省略 action 的多动作工具调用经此进分级）。
+        await self._warm_grants_schema_defaults(tool_calls)
         updates: dict[str, Any] = {}
         for tc in tool_calls:
             tool_name, args = _effective_tool_call(tc)
@@ -1661,7 +1694,7 @@ class SecurityCheckPlugin(ApprovalScopeMixin, IInputPlugin):
                 decision = self._soft_block(
                     ctx, tool_name, f"分级策略拒绝执行（deny）: {policy_key or tool_name}"
                 )
-            elif verdict_name == "per_call_approval" and effect in self._GRANTS_HIGH_RISK_EFFECTS:
+            elif verdict_name == "per_call_approval" and effect in self._grants_high_risk_effects:
                 decision = await self._await_approval(
                     ctx,
                     tool_name,
@@ -1859,13 +1892,13 @@ class SecurityCheckPlugin(ApprovalScopeMixin, IInputPlugin):
         # 同命令拒绝压制重试，换命令不牵连；指纹不可算时退化为工具键（与旧
         # 标题键同粒度）。复合命令用整批指纹拼接键，避免首段相同即误压制。
         memory_key = "|".join(grant_signatures) if grant_signatures else tool_name
-        # request_id 预初始化：create_choice_request 抛异常时尚未赋值，
+        # request_id 预初始化：interaction.create（统一交互入口）抛异常时尚未赋值，
         # 但 except 链日志需引用它，占位为 "-" 表示请求未创建成功。
         request_id = "-"
         # try 覆盖创建请求+等待响应，避免服务异常上抛中断管道。
         try:
             create_res = await hi_cap.call(
-                "create_choice",
+                "create",
                 {
                     "session_id": session_id,
                     "thread_id": session_id,
@@ -1890,7 +1923,7 @@ class SecurityCheckPlugin(ApprovalScopeMixin, IInputPlugin):
                 },
             )
             if not isinstance(create_res, dict) or create_res.get("error"):
-                raise RuntimeError(f"create_choice failed: {create_res}")
+                raise RuntimeError(f"interaction.create failed: {create_res}")
             request_id = create_res.get("request_id", "-")
 
             logger.info(
@@ -2820,15 +2853,14 @@ class SecurityCheckPlugin(ApprovalScopeMixin, IInputPlugin):
         """判断当前批次是否按隔离任务处置（免审批默认准入，单点判定）。
 
         两条件同时成立（ADR 2026-09-29-isolated-subtask-approval-card-batch-credit，
-        修订 2026-09-24-security-check-hardening-s1-s4 的批次 all() 语义）：
+        写面 2026-11-22 收窄）：
         1. 任务级隔离：批次中任一 context 携带 task_isolated=True（writer 语义 =
-           任务隔离 AND provider≠host——非隔离任务全 False；隔离任务纯宿主批次
-           判非，回落所选档，fail-closed 方向）；
-        2. 批次级执行平面：不存在「宿主裸跑的命令执行类调用」。只读/文件类等
-           宿主路由辅助工具（policy host_direct）不拖垮整批——2026-09-15「隔离
-           容器即安全边界」裁定的免审批默认归队；其读写风险由基础检查、位置闸
-           （全档执法）与非旁路档规则轨道独立覆盖。宿主裸跑 bash（主 agent L1
-           路由/宿主路径/force_host/降级）仍回落所选档审批（S1 保持）。
+           任务隔离 AND NOT(宿主 ∧ 命令执行类)——非隔离任务全 False；宿主 fs 族
+           辅助 context 保持 True，纯宿主辅助批判隔离，回归免审批默认）；
+        2. 批次级执行平面：不存在「宿主裸跑的命令执行类调用」。宿主裸跑 bash
+           （主 agent L1 路由/宿主路径/force_host/降级）整批回落所选档审批
+           （S1 保持）；fs 族宿主辅助调用的读写风险由基础检查、位置闸（全档
+           执法）与非旁路档规则轨道独立覆盖。
 
         isolation_level 是隔离的唯一真相源：隔离任务（isolated/None/空）豁免
         「环境类」检查（危险工具分类门槛，未命中规则的参数不弹审批）——但
@@ -2925,3 +2957,19 @@ class SecurityCheckPlugin(ApprovalScopeMixin, IInputPlugin):
             ops = entry.get("dangerous_operations")
             result[str(name)] = [str(op) for op in ops] if isinstance(ops, list) else []
         return result
+
+    def _parse_high_risk_effects_config(self) -> frozenset[str]:
+        """解析 settings 注入的旁路档高风险 effect 类清单（策略面配置化）。
+
+        数据形状：settings.yaml（config_files id=settings，``{"settings": {...}}``
+        嵌套注入）的 ``bypass_high_risk_effects``——effect 字符串列表，语义 =
+        旁路档（隔离默认/显式旁路/管道级覆盖）仍逐次人审的分级 effect 类。
+        缺失或形状不符回落内置默认（降级方向取严）；显式空列表 = 用户裁定
+        旁路档零逐次人审类，如实生效。
+        """
+        cfg = self._config.get("settings")
+        if isinstance(cfg, dict):
+            effects = cfg.get("bypass_high_risk_effects")
+            if isinstance(effects, list):
+                return frozenset(str(e).strip() for e in effects if str(e).strip())
+        return self._GRANTS_HIGH_RISK_EFFECTS

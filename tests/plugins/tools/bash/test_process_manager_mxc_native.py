@@ -110,7 +110,7 @@ class TestStartMxcNative:
     ) -> None:
         argvs = _patch_exec(monkeypatch)
         pm = ProcessManager()
-        pid, log_file = _run(
+        ref, log_file = _run(
             pm.start_process(
                 "cargo build",
                 working_dir="/workspace",
@@ -119,7 +119,8 @@ class TestStartMxcNative:
                 exec_backend=dict(_BACKEND_BASE),
             )
         )
-        assert pid == 4242
+        assert ref.pid == 4242
+        assert ref.run_id, "返回值必须携带命令身份（命令引用 = 宿主 pid + run_id）"
         assert log_file.exists()
         assert argvs, "MXC 执行器未被启动"
         argv = argvs[0]
@@ -141,8 +142,46 @@ class TestStartMxcNative:
         assert all("AGENTOS_BRIDGE_TOKEN" not in pair for pair in env_pairs)
         assert any("npm_config_cache" in pair for pair in env_pairs)
         # 注册元数据带请求档路径（收尾清理锚）
-        info = pm.active_processes[pid]
+        info = pm.active_processes[ref]
+        assert info.pid == 4242, "条目的宿主 pid 与命令引用一致"
         assert info.metadata["mxc_request"] == str(request_path)
+
+    def test_wslc_request_carries_image_tar_when_supplied(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """exec_backend 带 image_tar → 请求含 wslc.imageTarPath（MXC 契约：
+        宿主直连 registry 不通时的本地 tar 供给，dev 实测 2026-11-24）；
+        不带则与既有形态逐字段一致（只有 image）。"""
+        argvs = _patch_exec(monkeypatch)
+        backend = dict(_BACKEND_BASE)
+        backend["image_tar"] = "E:\\mxc-images\\alpine.tar"
+        pm = ProcessManager()
+        _run(
+            pm.start_process(
+                "cargo build",
+                working_dir="C:\\ws",
+                log_dir=tmp_path,
+                container_id="cua-ws--tar",
+                exec_backend=backend,
+            )
+        )
+        request = json.loads(Path(argvs[0][1]).read_text(encoding="utf-8"))
+        assert request["wslc"]["image"] == "agentos-linux:latest"
+        assert request["wslc"]["imageTarPath"] == "E:\\mxc-images\\alpine.tar"
+
+        argvs2 = _patch_exec(monkeypatch)
+        pm2 = ProcessManager()
+        _run(
+            pm2.start_process(
+                "cargo build",
+                working_dir="C:\\ws",
+                log_dir=tmp_path / "b",
+                container_id="cua-ws--notar",
+                exec_backend=dict(_BACKEND_BASE),
+            )
+        )
+        request2 = json.loads(Path(argvs2[0][1]).read_text(encoding="utf-8"))
+        assert request2["wslc"] == {"image": "agentos-linux:latest"}
 
     def test_native_win_request_omits_wslc(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

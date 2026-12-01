@@ -89,7 +89,10 @@ sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service"]
     };
     invoker.fingerprints.write().insert(
         host_key.clone(),
-        (union_a, Instant::now() - Duration::from_secs(2)),
+        (
+            union_a,
+            Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
+        ),
     );
 
     // b 惰性装箱（调用入口 resolve_host_key 的真时序）+ 按权威补齐
@@ -1342,7 +1345,7 @@ async fn test_member_set_change_triggers_full_host_respawn() {
         host_key.clone(),
         (
             invoker.host_union_fingerprint(&host_key),
-            Instant::now() - Duration::from_secs(2),
+            Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
         ),
     );
 
@@ -1371,8 +1374,8 @@ async fn test_lazy_member_boxed_into_live_host_triggers_respawn() {
     // 报 MCP [-32602] tool not found。
     //
     // 与 test_member_set_change_triggers_full_host_respawn 的差异：该测试把
-    // 指纹回写 2s 前绕过 TTL 门；本测试指纹保持**新鲜**（spawn 后立即装箱的
-    // 真实时序）——缺陷正是 TTL 门（1s）短路了成员集漂移检测，装箱调用本身
+    // 指纹回写至 TTL 窗外绕过 TTL 门；本测试指纹保持**新鲜**（spawn 后立即装箱的
+    // 真实时序）——缺陷正是 TTL 门（PLUGIN_FINGERPRINT_TTL）短路了成员集漂移检测，装箱调用本身
     // 落在 TTL 窗口内，fast path 直接复用旧进程。
     let loader = Arc::new(MockLoader::new());
     let manifest_a = make_light_manifest("guard_a", "python server.py");
@@ -1712,11 +1715,14 @@ sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service,b
         .write()
         .insert(host_key.clone(), invoker.host_members(&host_key));
     invoker.snapshot_member_fingerprints(&host_key);
-    // 预置「变更前」并集指纹（回写 2s 前绕过 TTL 门）——a_service 改码后必判 stale
+    // 预置「变更前」并集指纹（回写至 TTL 窗外绕过 TTL 门）——a_service 改码后必判 stale
     let union_before = invoker.host_union_fingerprint(&host_key);
     invoker.fingerprints.write().insert(
         host_key.clone(),
-        (union_before, Instant::now() - Duration::from_secs(2)),
+        (
+            union_before,
+            Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
+        ),
     );
     let table_before = invoker
         .host_member_fingerprints
@@ -1847,7 +1853,10 @@ asyncio.run(server.run())
     let union_before = invoker.host_union_fingerprint(&host_key);
     invoker.fingerprints.write().insert(
         host_key.clone(),
-        (union_before, Instant::now() - Duration::from_secs(2)),
+        (
+            union_before,
+            Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
+        ),
     );
 
     // 成员代码变更 → stale → 热换请求被宿主以协议错误拒绝 → 回退整组重建
@@ -1899,7 +1908,7 @@ async fn pull_path_member_set_change_with_table_present_still_rebuilds() {
         host_key.clone(),
         (
             invoker.host_union_fingerprint(&host_key),
-            Instant::now() - Duration::from_secs(2),
+            Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
         ),
     );
 
@@ -1948,7 +1957,7 @@ async fn pull_path_no_change_diff_falls_back_to_rebuild_on_driven_stale() {
         host_key.clone(),
         (
             invoker.host_union_fingerprint(&host_key),
-            Instant::now() - Duration::from_secs(2),
+            Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
         ),
     );
 
@@ -2002,7 +2011,7 @@ async fn solo_host_stale_still_directly_evicts_without_member_swap() {
         host_key.clone(),
         (
             invoker.resolve_fingerprint(&manifest),
-            Instant::now() - Duration::from_secs(2),
+            Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
         ),
     );
 
@@ -2049,7 +2058,10 @@ async fn test_blocked_eviction_cannot_delete_concurrently_respawned_snapshot() {
     // 预置过期且错误的指纹（TTL 已过 + 值必不匹配）——确保走 stale 驱逐分支
     invoker.fingerprints.write().insert(
         host_key.clone(),
-        (42u64, Instant::now() - Duration::from_secs(2)),
+        (
+            42u64,
+            Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
+        ),
     );
 
     // 在飞调用持读锁（kill 阻塞前提），并发触发驱逐（指纹已回写 2s 前必判 stale）

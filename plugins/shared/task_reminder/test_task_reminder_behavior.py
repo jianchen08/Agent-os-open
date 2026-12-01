@@ -140,7 +140,10 @@ class TestSkipBranches:
                 _ctx(_base_task_state(raw_tool_calls=[{"function": {"name": "bash"}}]))
             )
         )
-        assert set(result.state_updates) - {_FP_KEY} == set()
+        assert set(result.state_updates) - {_FP_KEY} == {
+            _mod._STALL_COUNT_KEY,
+            _mod._STALL_SIG_KEY,
+        }  # 卡死窗口记账（任务活性判据 91c0e6883e46）；产出基线记账除外
 
     def test_no_text_no_tools_skipped(self) -> None:
         import asyncio

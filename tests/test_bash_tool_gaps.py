@@ -64,10 +64,20 @@ from agentos_plugin_sdk.process_runtime import (  # noqa: E402
     BackendUnhealthyError,
     ProcessInfo,
     ProcessManager,
+    ProcessRef,
     SpawnFirstLineTimeoutError,
 )
 
 pytestmark = pytest.mark.unit
+
+# 合成命令的命令身份：句柄、进程表键、日志文件名三处同源（ADR 2026-11-25）
+_RUN = "run-x"
+# 无对应进程/日志的句柄所带的命令身份（合法即可，定位时自然查无此命令）
+_RUN_NONE = "run-none"
+
+
+def _ref(pid: int) -> ProcessRef:
+    return ProcessRef(pid, _RUN)
 
 
 def _py_cmd(code: str) -> str:
@@ -80,8 +90,12 @@ def _sleep_exit(seconds: float, code: int) -> str:
 
 
 def _write_log(log_dir: Path, pid: int, command: str, owner: str | None, body: str) -> Path:
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_file = log_dir / f"bash_{pid}.log"
+    """按 ProcessManager 落盘约定写日志：owner 有值落 <根>/<会话键>/，缺失落
+    <根>/_no_owner/；文件名带命令身份 _RUN（句柄与进程表键同源）。
+    """
+    session_dir = log_dir / (ProcessManager._session_key(owner) or ProcessManager._NO_OWNER_DIR)
+    session_dir.mkdir(parents=True, exist_ok=True)
+    log_file = session_dir / f"bash_{pid}_{_RUN}.log"
     lines = [
         "# Bash Command Log",
         f"# Command: {command}",
@@ -269,7 +283,7 @@ class TestExecuteFailurePaths:
                 max_attempts=2,
                 timeout=15.0,
                 host_pid=4242,
-                log_file=tmp_path / "logs" / "bash_4242.log",
+                log_file=tmp_path / "logs" / f"bash_4242_{_RUN}.log",
             )
 
         monkeypatch.setattr(tool.process_manager, "start_process", fake_start)
@@ -306,9 +320,9 @@ class TestExecuteFailurePaths:
 class TestLogBlockTruePaths:
     async def test_log_io_error_surfaced(self, tool):
         """磁盘日志存在但读不出（目录占位）→ LOG_FILE_IO_ERROR。"""
-        (tool.process_manager.log_dir / "bash_400.log").mkdir()
+        (tool.process_manager.log_dir / "_no_owner" / f"bash_400_{_RUN}.log").mkdir(parents=True)
 
-        result = await tool.read_log({"handle": encode_handle(400, None), "block": True})
+        result = await tool.read_log({"handle": encode_handle(400, None, _RUN), "block": True})
 
         assert result.success is False
         assert result.error_code == "LOG_FILE_IO_ERROR"
@@ -318,7 +332,7 @@ class TestLogBlockTruePaths:
         _write_log(tool.process_manager.log_dir, 401, "echo hi", "sess-a", "hi\n")
 
         result = await tool.read_log(
-            {"handle": encode_handle(401, "sess-a"), "block": True, "session_id": "sess-b"}
+            {"handle": encode_handle(401, "sess-a", _RUN), "block": True, "session_id": "sess-b"}
         )
 
         assert result.success is False
@@ -329,17 +343,23 @@ class TestLogBlockTruePaths:
         _write_log(tool.process_manager.log_dir, 402, "echo hi", "sess-a", "hi\n")
 
         result = await tool.read_log(
-            {"handle": encode_handle(402, "sess-a"), "block": True, "session_id": "sess-a"}
+            {"handle": encode_handle(402, "sess-a", _RUN), "block": True, "session_id": "sess-a"}
         )
 
         assert result.success is True
         assert result.metadata["source"] == "file"
         assert result.output["output"] == "hi"
+        # 更强：同 pid、仅命令身份不同的句柄读不到这份日志（定位不凭 pid）
+        stranger = await tool.read_log(
+            {"handle": encode_handle(402, "sess-a", "run-other"), "block": True, "session_id": "sess-a"}
+        )
+        assert stranger.success is False
+        assert stranger.error_code == "PROCESS_NOT_FOUND"
 
     async def test_memory_completed_nonzero_exit_fails(self, tool):
         """内存完成态 + 非零退出：COMMAND_FAILED 带失败摘要。"""
         log_file = _write_log(tool.process_manager.log_dir, 310, "failing", None, "boom\n")
-        tool.process_manager.active_processes[310] = ProcessInfo(
+        tool.process_manager.active_processes[_ref(310)] = ProcessInfo(
             pid=310,
             command="failing",
             start_time=time.time(),
@@ -348,7 +368,7 @@ class TestLogBlockTruePaths:
             exit_code=3,
         )
 
-        result = await tool.read_log({"handle": encode_handle(310, None), "block": True})
+        result = await tool.read_log({"handle": encode_handle(310, None, _RUN), "block": True})
 
         assert result.success is False
         assert result.error_code == "COMMAND_FAILED"
@@ -358,7 +378,7 @@ class TestLogBlockTruePaths:
     async def test_memory_completed_signal_exit_reports_signal(self, tool):
         """内存完成态 + 信号退出：失败消息与 metadata 带信号描述（对照组）。"""
         log_file = _write_log(tool.process_manager.log_dir, 311, "killed", None, "part\n")
-        tool.process_manager.active_processes[311] = ProcessInfo(
+        tool.process_manager.active_processes[_ref(311)] = ProcessInfo(
             pid=311,
             command="killed",
             start_time=time.time(),
@@ -367,7 +387,7 @@ class TestLogBlockTruePaths:
             exit_code=137,
         )
 
-        result = await tool.read_log({"handle": encode_handle(311, None), "block": True})
+        result = await tool.read_log({"handle": encode_handle(311, None, _RUN), "block": True})
 
         assert result.success is False
         assert "信号 9 (SIGKILL) 终止" in result.error
@@ -389,7 +409,7 @@ class TestLogBlockTruePaths:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        tool.process_manager.active_processes[proc.pid] = ProcessInfo(
+        tool.process_manager.active_processes[ProcessRef(proc.pid, _RUN)] = ProcessInfo(
             pid=proc.pid,
             command="delayed-fail",
             start_time=time.time(),
@@ -400,7 +420,7 @@ class TestLogBlockTruePaths:
         )
         try:
             result = await tool.read_log(
-                {"handle": encode_handle(proc.pid, "sess-a"), "block": True, "session_id": "sess-a"}
+                {"handle": encode_handle(proc.pid, "sess-a", _RUN), "block": True, "session_id": "sess-a"}
             )
 
             assert result.success is False
@@ -445,12 +465,12 @@ class TestTerminateAndInputGuards:
         assert result.error_code == "MISSING_HANDLE"
 
     async def test_input_without_text_rejected(self, tool):
-        result = await tool.send_input({"handle": encode_handle(424242, None)})
+        result = await tool.send_input({"handle": encode_handle(424242, None, _RUN_NONE)})
         assert result.success is False
         assert result.error_code == "MISSING_TEXT"
 
     async def test_input_unknown_process_rejected(self, tool):
-        result = await tool.send_input({"handle": encode_handle(424242, None), "text": "hi"})
+        result = await tool.send_input({"handle": encode_handle(424242, None, _RUN_NONE), "text": "hi"})
         assert result.success is False
         assert result.error_code == "PROCESS_NOT_FOUND"
 
@@ -505,9 +525,9 @@ class TestTerminateAndInputGuards:
 class TestReadLogPaths:
     async def test_read_log_io_error_surfaced(self, tool):
         """磁盘日志存在但读不出（目录占位）→ LOG_FILE_IO_ERROR。"""
-        (tool.process_manager.log_dir / "bash_500.log").mkdir()
+        (tool.process_manager.log_dir / "_no_owner" / f"bash_500_{_RUN}.log").mkdir(parents=True)
 
-        result = await tool.read_log({"handle": encode_handle(500, None), "block": False})
+        result = await tool.read_log({"handle": encode_handle(500, None, _RUN), "block": False})
 
         assert result.success is False
         assert result.error_code == "LOG_FILE_IO_ERROR"
@@ -517,7 +537,7 @@ class TestReadLogPaths:
         _write_log(tool.process_manager.log_dir, 501, "echo hi", "sess-a", "hi\n")
 
         result = await tool.read_log(
-            {"handle": encode_handle(501, "sess-a"), "session_id": "sess-b"}
+            {"handle": encode_handle(501, "sess-a", _RUN), "session_id": "sess-b"}
         )
 
         assert result.success is False

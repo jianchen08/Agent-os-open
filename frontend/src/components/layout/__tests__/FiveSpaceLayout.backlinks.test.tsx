@@ -1,14 +1,15 @@
 /** @feature FP-0.2.四 前端Schema（双链反链侧栏装配） @vision V6 可即用 @ci frontend-test */
 /**
- * FiveSpaceLayout markdown 预览分支的反链侧栏装配测试（双链 P1）。
+ * FiveSpaceLayout markdown 预览分支的反链装配测试（双链 P1 + 用户实测裁定）。
  *
- * 判据（用户裁定 2026-11-21 授权 FiveSpaceLayout 最小挂载）：
- * - __file_editor__ 页签文件命中 markdown_preview（.md）→ FilePreview 与
- *   BacklinksPanel 并排装配，BacklinksPanel 收到仓库相对路径 filePath
- * - 非 markdown 预览（.png → image_preview）不挂反链侧栏（装配面不扩张）
+ * 判据（用户实测裁定 2026-11-24：md 页必须单块渲染）：
+ * - __file_editor__ 页签命中 markdown_preview（.md）→ FilePreview 为唯一文档流
+ *   主内容（不分栏挤压），BacklinksPanel 以浮层定位装配（className 含 absolute，
+ *   默认收起不占版面）
+ * - 非 markdown 预览（.png → image_preview）不装配反链入口
  *
  * 打桩边界：FilePreview / BacklinksPanel 本体各有专项测试族，此处只断装配层
- * 传参，不进组件内部。
+ * 传参（形态契约），不进组件内部。
  */
 import { render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
@@ -20,13 +21,17 @@ import { chatContent, ResizeObserverStub, setViewportWidth, sidebarContent } fro
 import type { WorkspaceTab } from '@/types/layout'
 
 vi.mock('@/components/workspace/FilePreview', () => ({
-  FilePreview: (props: { filePath?: string }) => (
-    <div data-testid="mock-file-preview" data-file={props.filePath ?? ''} />
+  FilePreview: (props: { filePath?: string; className?: string }) => (
+    <div data-testid="mock-file-preview" data-file={props.filePath ?? ''} data-class={props.className ?? ''} />
   ),
 }))
 vi.mock('@/components/shared/markdown/BacklinksPanel', () => ({
-  BacklinksPanel: (props: { filePath?: string }) => (
-    <div data-testid="mock-backlinks-panel" data-file-path={props.filePath ?? ''} />
+  BacklinksPanel: (props: { filePath?: string; className?: string }) => (
+    <div
+      data-testid="mock-backlinks-panel"
+      data-file-path={props.filePath ?? ''}
+      data-class={props.className ?? ''}
+    />
   ),
 }))
 vi.mock('@/services/api/costControl', () => ({
@@ -88,18 +93,22 @@ afterEach(() => {
   seededTabs.length = 0
 })
 
-describe('FiveSpaceLayout — markdown 预览反链侧栏装配', () => {
-  it('md 文件页签：FilePreview 与 BacklinksPanel 并排装配，侧栏收仓库相对路径', async () => {
+describe('FiveSpaceLayout — markdown 预览反链装配（浮层形态）', () => {
+  it('md 页签：FilePreview 单块全宽 + BacklinksPanel 浮层定位（不并排分栏）', async () => {
     seedEditorTab('file-md-1', 'docs/decisions/x.md')
     renderLayout()
     // FilePreview 是 lazy 动态组件：findByTestId 等 Suspense 解析（同步查必 null）
     const preview = await screen.findByTestId('mock-file-preview')
     const panel = await screen.findByTestId('mock-backlinks-panel')
     expect(preview.getAttribute('data-file')).toBe('docs/decisions/x.md')
+    // 正文不再被分栏挤压（旧实现 flex-1 并排侧栏——对旧实现必红）
+    expect(preview.getAttribute('data-class')).not.toContain('flex-1')
+    // 反链入口为浮层定位（absolute），不占文档流
+    expect(panel.getAttribute('data-class')).toContain('absolute')
     expect(panel.getAttribute('data-file-path')).toBe('docs/decisions/x.md')
   })
 
-  it('非 md 预览（image_preview）不挂反链侧栏', async () => {
+  it('非 md 预览（image_preview）不装配反链入口', async () => {
     seedEditorTab('file-img-1', 'assets/logo.png')
     renderLayout()
     await screen.findByTestId('mock-file-preview')

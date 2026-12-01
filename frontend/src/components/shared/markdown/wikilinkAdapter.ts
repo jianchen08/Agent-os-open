@@ -6,28 +6,33 @@
  * docs/working/971600b7ff1e_查看器选型与双链方案.md §五/§六（用户裁定 2026-11-21：
  * 接现成包，新增依赖仅此 1 个）。
  *
- * 跳转契约：wikilink 桥接为 `a[href="/wiki/<encodeURIComponent(目标原文)>"]`，
- * 渲染层 components.a 拦截该前缀 → 解码 →（doc_id 形态先经反链投影 id_to_path
- * 反查真实路径）→ fileOpener.openFile（任务工作区优先、`_local` 项目根回退）
- * 打开工作区页签；其余 a 元素行为不变。
+ * 跳转契约：wikilink 桥接为 `a[href="/wiki/<encodeURIComponent(目标原文)>"]`——路径
+ * 形态目标 = 仓库相对路径本身；doc_id 形态目标 = doc_id 原文（**不在渲染层发明路径**，
+ * 真实路径解析由反链投影 `id_to_path` 反查承担，见 BacklinksPanel.resolveWikiTarget——
+ * 方案 §六"路由层走索引带 path"口径，审查 MF-1 修复面）。渲染层 components.a 拦截
+ * /wiki/ 前缀 → resolveWikiTarget 解析 → fileOpener.openFile（任务工作区优先、
+ * `_local` 项目根回退）打开工作区页签；其余 a 元素行为不变。
  */
 
 import remarkObsidian from '@quartz-community/remark-obsidian'
 import { visit } from 'unist-util-visit'
 import type { PluggableList } from 'unified'
 
-/** doc_id 形态：YYYYMMDD-小写连字符串（同 scripts/graph_model.py DOC_ID_RE） */
-const DOC_ID_RE = /^\d{8}-[a-z0-9]+(?:-[a-z0-9]+)*$/
+/** doc_id 形态判定（同 scripts/graph_model.py DOC_ID_RE）。导出给反链投影数据面
+ *  复用（resolveWikiTarget 判定 /wiki/ 载荷是否 doc_id 形态——单一真值不双写）。 */
+export const DOC_ID_HINT = /^\d{8}-[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+/** 形似文件后缀（口径对齐 graph_model.looks_like_reference 第四类——SF-1 修复面） */
+const REF_SUFFIX_RE = /\.(?:py|rs|ts|tsx|yaml|yml|json|toml|md|html|js|mjs|txt)$/
 
 /** /wiki/ URL 前缀（双链 href 契约面，渲染层按此前缀识别拦截） */
 export const WIKI_URL_PREFIX = '/wiki/'
 
-/** 预配置解析插件：strict preset 与 remark-parse/gfm 规范对拍一致，不替换解析器。
- *  嵌套元组形态：unified `use(数组)` 走 addList 逐项展开，[plugin, options] 必须包一层
- *  才被解构为单插件的参数元组（平铺会把 {preset} 误判为空 preset 抛错）；
- *  该形态同时匹配 streamdown remarkPlugins 的展开合并语义。 */
+/** 预配置解析插件：strict preset 与 remark-parse/gfm 规范对拍一致，不替换解析器。 */
 // 最小语法增量：只开 wikilinks——math/tags/comments/callouts/highlights/frontmatter
-// 等全部关闭（共享渲染器面对消息流与文档预览，除双链外不允许任何既有渲染行为变化）
+// 等全部关闭（共享渲染器面对消息流与文档预览，除双链外不允许任何既有渲染行为变化）。
+// positionedBreaks/escapedLineBreaks 显式关闭：上游 strict 默认 on，显式关闭即冻结
+// "只开 wikilinks"承诺，上游默认漂移不带入（审查 N-4 修复面）。
 export const remarkObsidianStrict: PluggableList = [
   [
     remarkObsidian,
@@ -44,33 +49,35 @@ export const remarkObsidianStrict: PluggableList = [
       customTaskChars: false,
       frontmatter: false,
       bareFootnoteRefs: false,
+      positionedBreaks: false,
+      escapedLineBreaks: false,
     },
   ],
 ]
 
-/** 双链跳转目标（wikiPath 为 /wiki/ 语义下的目标原文：路径形态=仓库相对路径；
- *  doc_id 形态=doc_id 本身，真实路径由反链投影 id_to_path 反查——渲染层不发明
- *  目录约定，审查 MF-1 修复面） */
+// unified `use(数组)` 走 addList 逐项展开：[plugin, options] 必须包一层才被解构为
+// 单插件的参数元组（平铺会把 {preset} 误判为空 preset 抛错）——这是 unified 的列表
+// 语义，与 remark-obsidian 的选项语义无关（审查 N-6 拆分注释面）。
+
+/** 双链跳转目标 */
 export interface WikilinkTarget {
+  /** /wiki/ 语义下的跳转载荷：路径形态 = 仓库相对路径；doc_id 形态 = doc_id 原文 */
   wikiPath: string
+  /** 目标原文（归一反斜杠后） */
   raw: string
-  /** doc_id 形态标记（true = 点击跳转需先经反链索引反查真实路径） */
+  /** doc_id 形态标记：true = 点击时须经投影 id_to_path 反查真实路径 */
   isDocId: boolean
 }
 
-/** 引用形态文件后缀（无斜杠但带后缀 = 真实引用；口径对齐 graph_model.looks_like_reference） */
-const REF_SUFFIX_RE = /\.(?:py|rs|ts|tsx|yaml|yml|json|toml|md|html|js|mjs|txt)$/
-
 /**
- * 双链目标解析：路径形态（含分隔符）、doc_id 形态、无斜杠带文件后缀形态 → 跳转目标；
- * 占位写法示例（纯中文/裸词，如 `[[目标]]`/`[[doc_id]]`）→ null（不是引用）。
- * 判定口径对齐 graph_model.looks_like_reference（悬空判定的同一真值）：
- * doc_id 或带路径分隔符或带代码文件后缀才算引用。
+ * 双链目标解析：判定口径对齐 graph_model.looks_like_reference（悬空判定的同一真值，
+ * SF-1 修复面）——doc_id 形态 / 含路径分隔符 / 形似文件后缀为引用；纯中文占位写法
+ * 示例（`[[目标]]`/`[[doc_id]]`）不是引用。
  */
 export function parseWikilinkTarget(rawTarget: string): WikilinkTarget | null {
   const raw = rawTarget.trim().replace(/\\/g, '/')
   if (!raw) return null
-  if (DOC_ID_RE.test(raw)) {
+  if (DOC_ID_HINT.test(raw)) {
     return { wikiPath: raw, raw, isDocId: true }
   }
   if (raw.includes('/') || REF_SUFFIX_RE.test(raw)) {
@@ -90,8 +97,10 @@ export function wikilinkDisplay(path: string, alias?: string): string {
 }
 
 /**
- * href 语义：可跳转目标 → `/wiki/<encoded wikiPath>`；嵌入 ![[x]]（transclusion
+ * href 语义：可跳转目标 → `/wiki/<encoded 目标>`；嵌入 ![[x]]（transclusion
  * 明确不做）、标题链接 `[[x#h]]`（P1 不做）、占位目标 → null（降级非链接）。
+ * href 仅作容器拦截的载荷载体与语义占位（仓内无 /wiki 路由，中键/新标签不承诺
+ * 打开目标——审查 SF-2 口径），真实跳转在点击处理器内完成。
  */
 export function wikiHref(
   path: string,
@@ -116,6 +125,15 @@ function wikilinkLiteral(node: {
   return `${node.embedded ? '!' : ''}[[${inner}]]`
 }
 
+/** wikilink 节点最小结构（remark-obsidian 产出契约） */
+interface WikilinkNode {
+  path: string
+  heading?: string
+  alias?: string
+  embedded?: boolean
+  data?: Record<string, unknown>
+}
+
 /**
  * remark transformer：把 remark-obsidian 的 wikilink 节点桥接成渲染元素——
  * 可跳转目标 → a[data]（hChildren = 显示裁定文本）；嵌入/占位/标题链接 →
@@ -123,14 +141,11 @@ function wikilinkLiteral(node: {
  */
 export function bridgeWikilinks() {
   return (tree: unknown): void => {
+    // visit 的树形泛型对 unknown 收窄受限，且 wikilink 节点类型未随 remark-obsidian
+    // 导出（运行时注入）——逃生收窄只限 visit 调用点这一个接触面，回调内经
+    // WikilinkNode 显式窄化字段访问（审查 N-2：注明原因的类型收窄，非掩盖真实问题）
     visit(tree as never, 'wikilink', (node: never) => {
-      const n = node as {
-        path: string
-        heading?: string
-        alias?: string
-        embedded?: boolean
-        data?: Record<string, unknown>
-      }
+      const n = node as WikilinkNode
       const href = wikiHref(n.path, n.heading, n.embedded === true)
       if (href) {
         n.data = {

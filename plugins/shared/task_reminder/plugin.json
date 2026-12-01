@@ -4,7 +4,7 @@
     "packaging"
   ],
   "name": "Task Reminder",
-  "version": "1.1.5",
+  "version": "1.2.0",
   "plugin_type": "pipeline",
   "language": "python",
   "host_type": "sidecar",
@@ -25,7 +25,10 @@
     "evaluate_reminder_total",
     "eval_tool_only_count",
     "reminder_seen_result_fp",
-    "evaluation.detected_result"
+    "evaluation.detected_result",
+    "stall_window_count",
+    "stall_last_signatures",
+    "task.stall_evidence"
   ],
   "permissions": {},
   "priority": 50,
@@ -40,6 +43,7 @@
       "_plugin_error_stats",
       "acceptance_criteria",
       "agent_level",
+      "context.todo_text",
       "conversation_mode",
       "core_type",
       "eval_tool_only_count",
@@ -63,6 +67,8 @@
       "reminder_seen_result_fp",
       "run_id",
       "run_started_at",
+      "stall_last_signatures",
+      "stall_window_count",
       "submitted_task_ids",
       "task.id",
       "task.status",

@@ -60,12 +60,3 @@ export async function finishWsServiceSetup() {
     getLatestWs: () => instances[instances.length - 1],
   }
 }
-
-/** logger.websocket 四件套 mock（与各文件内联 vi.mock 同形） */
-export function loggerWebsocketMock() {
-  return {
-    loggers: {
-      websocket: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-    },
-  }
-}

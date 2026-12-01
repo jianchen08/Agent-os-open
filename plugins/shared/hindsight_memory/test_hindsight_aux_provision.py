@@ -6,12 +6,17 @@
 修复不落结构，重装即复发）。本套件覆盖插件侧自愈：
 
 1. ``_needs_aux_provision``：venv 在位 / venv 缺 + requirements 在 / 双缺 三态；
-2. ``_aux_provision_cmds``：两步命令形状（uv venv --python 3.12 + uv pip
-   install --python <venv内解释器> -r requirements.txt）；
-3. ``_aux_venv_python``：win 布局优先、unix 布局回退；
-4. ``_provision_aux_venv``：真实 uv 走通 venv 创建；命令非零退出错误上抛；
-5. ``_on_load_init``：缺 venv 时快速返回进降级（后台任务被调度、不 spawn api）；
-6. ``_provision_then_connect``：供给失败保持降级留痕 / 成功后自连后端。
+2. ``_venv_has_api_package``：判活真值=文件在位双要件（``__init__.py`` +
+   ``main.py`` 双 isfile）——供给中断残骸（目录在、入口文件缺）与 namespace
+   残壳判 False，完整安装布局判 True（装机 2026-11-28 三连粘滞回归锚）；
+3. ``_aux_provision_cmds``：三步命令形状（uv venv --python 3.12 + uv pip
+   install --python <venv内解释器> -r requirements.txt + claude-agent-sdk
+   剪除），标准库降级路径同构三步；
+4. ``_aux_venv_python``：win 布局优先、unix 布局回退；
+5. ``_provision_aux_venv``：真实 uv 走通 venv 创建；功能要件（前两步）非零
+   退出/超时错误上抛；剪除步（第三步）失败/超时仅 warn 不判供给失败；
+6. ``_on_load_init``：缺 venv 时快速返回进降级（后台任务被调度、不 spawn api）；
+7. ``_provision_then_connect``：供给失败保持降级留痕 / 成功后自连后端。
 
 mock 仅限外部依赖（subprocess / 文件系统 / hindsight client）。
 """
@@ -78,13 +83,18 @@ def _isolate_user_space(srv: Any, monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _make_healthy_venv(root: Path) -> Path:
-    """造「解释器+hindsight_api 包双在位」的健康 venv 根，返回解释器路径。"""
+    """造「解释器+hindsight_api 入口文件双在位」的健康 venv 根，返回解释器路径。
+
+    健康判据按判活真值收紧后的契约：``__init__.py`` 与 ``main.py`` 双 isfile
+    （spawn 命令是 ``python -m hindsight_api.main``）。
+    """
     scripts = root / "Scripts"
     scripts.mkdir(parents=True)
     (scripts / "python.exe").write_text("", encoding="utf-8")
     pkg = root / "Lib" / "site-packages" / "hindsight_api"
     pkg.mkdir(parents=True)
     (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "main.py").write_text("", encoding="utf-8")
     return scripts / "python.exe"
 
 
@@ -92,7 +102,7 @@ def _make_healthy_venv(root: Path) -> Path:
 
 
 def _make_venv(tmp_path: Path, *, skeleton: bool = False) -> None:
-    """搭 win 布局 fake venv：healthy=解释器+hindsight_api 包；skeleton=仅解释器。"""
+    """搭 win 布局 fake venv：healthy=解释器+入口文件双在位；skeleton=仅解释器。"""
     venv_py = tmp_path / ".venv-hindsight" / "Scripts" / "python.exe"
     venv_py.parent.mkdir(parents=True)
     venv_py.write_text("", encoding="utf-8")
@@ -100,6 +110,7 @@ def _make_venv(tmp_path: Path, *, skeleton: bool = False) -> None:
         pkg = tmp_path / ".venv-hindsight" / "Lib" / "site-packages" / "hindsight_api"
         pkg.mkdir(parents=True)
         (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "main.py").write_text("", encoding="utf-8")
 
 
 def test_needs_provision_false_when_venv_healthy(srv: Any, tmp_path: Path) -> None:
@@ -133,22 +144,92 @@ def test_needs_provision_false_when_requirements_missing(srv: Any, tmp_path: Pat
     assert not srv._needs_aux_provision(str(tmp_path))
 
 
+# ---------- 判活真值=文件在位双要件（残骸回归，装机 2026-11-28 实证） ----------
+#
+# 供给中途插件被 respawn → sidecar 进程死 → 后台供给任务静默夭折 → 登记
+# venv 成残骸：hindsight_api/ 目录在（含子目录）但 __init__.py/main.py 双缺
+# （import 探针=_NamespacePath + No module named 'hindsight_api.main'）。
+# 旧 isdir 判活对残骸假阳 → _needs_aux_provision 恒 False → 自愈永不重触 →
+# 每次 on_load spawn 秒死同型（kernel.log 04:50:18/04:55:18/04:55:45 三连）。
+# 修复（2026-11-29）：判活真值改「文件在位」——spawn 命令是
+# python -m hindsight_api.main，main.py 即判活锚，namespace 残壳两件皆缺。
+
+
+def _make_residue_venv(root: Path) -> Path:
+    """造装机 2026-11-28 实证的供给中断残骸（namespace 残壳），返回解释器路径。"""
+    scripts = root / "Scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "python.exe").write_text("", encoding="utf-8")
+    pkg = root / "Lib" / "site-packages" / "hindsight_api"
+    for sub in ("admin", "api"):
+        (pkg / sub).mkdir(parents=True)
+    return scripts / "python.exe"
+
+
+def _make_venv_with_entry_files(root: Path, *, init: bool, main: bool) -> Path:
+    """按入口文件在位组合造 venv（半装/全装区分度输入），返回解释器路径。"""
+    scripts = root / "Scripts"
+    scripts.mkdir(parents=True)
+    (scripts / "python.exe").write_text("", encoding="utf-8")
+    pkg = root / "Lib" / "site-packages" / "hindsight_api"
+    pkg.mkdir(parents=True)
+    if init:
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+    if main:
+        (pkg / "main.py").write_text("", encoding="utf-8")
+    return scripts / "python.exe"
+
+
+def test_venv_has_api_package_rejects_interrupted_provision_residue(srv: Any, tmp_path: Path) -> None:
+    """本 bug 复现用例：供给中断残骸（目录在、入口文件双缺）判活必须 False，
+    且 _needs_aux_provision 恢复 True（粘滞闭环的破断点——残骸态必须重新
+    触发自愈，否则每次 on_load spawn 秒死同型三连）。"""
+    interp = _make_residue_venv(tmp_path / ".venv-hindsight")
+    assert not srv._venv_has_api_package(str(interp))
+    assert not srv._aux_venv_usable(str(tmp_path))
+    (tmp_path / "requirements.txt").write_text("# pinned stack\n", encoding="utf-8")
+    assert srv._needs_aux_provision(str(tmp_path)), "残骸态必须重新触发自愈"
+
+
+def test_venv_has_api_package_rejects_partial_install(srv: Any, tmp_path: Path) -> None:
+    """半装形态（__init__.py 在、main.py 缺）判 False——spawn 入口是
+    hindsight_api.main，单文件存在性不足为凭，双要件缺一不可。"""
+    interp = _make_venv_with_entry_files(tmp_path / ".venv-hindsight", init=True, main=False)
+    assert not srv._venv_has_api_package(str(interp))
+
+
+def test_venv_has_api_package_rejects_main_only(srv: Any, tmp_path: Path) -> None:
+    """反向半装（main.py 在、__init__.py 缺 = namespace 残壳形态）判 False。"""
+    interp = _make_venv_with_entry_files(tmp_path / ".venv-hindsight", init=False, main=True)
+    assert not srv._venv_has_api_package(str(interp))
+
+
+def test_venv_has_api_package_true_when_both_entry_files_present(srv: Any, tmp_path: Path) -> None:
+    """完整安装布局（入口文件双在位）判 True——判活收紧不得误伤健康 venv。"""
+    interp = _make_venv_with_entry_files(tmp_path / ".venv-hindsight", init=True, main=True)
+    assert srv._venv_has_api_package(str(interp))
+    assert srv._aux_venv_usable(str(tmp_path))
+
+
 # ---------- 命令形状 ----------
 
 
 def test_provision_cmds_shape_and_venv_identity(
     srv: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """两步命令：uv venv --clear + uv pip install；--python 解释器必须落在被建 venv 内。
+    """三步命令：uv venv --clear + uv pip install + claude-agent-sdk 剪除；
+    --python 解释器必须落在被建 venv 内。
 
     --clear 契约：uv venv 对已存在目录默认拒绝——残骸骨架重建（与判活修复
-    配套）必需；对缺失目录 clear 为无害 no-op。
+    配套）必需；对缺失目录 clear 为无害 no-op。第三步剪除 =
+    requirements.txt 头注既定卫生步（上游解析会装回 240MB claude.exe，
+    重建后必须重跑剪除）。
     """
     monkeypatch.setattr(srv, "_uv_executable", lambda: "uv")
     (tmp_path / "requirements.txt").write_text("", encoding="utf-8")
     cmds = srv._aux_provision_cmds(str(tmp_path))
-    assert len(cmds) == 2
-    venv_cmd, install_cmd = cmds
+    assert len(cmds) == 3
+    venv_cmd, install_cmd, prune_cmd = cmds
     assert venv_cmd[:3] == ["uv", "venv", str(tmp_path / ".venv-hindsight")]
     assert "--python" in venv_cmd and "3.12" in venv_cmd
     assert "--clear" in venv_cmd, "uv venv 对已存在骨架默认拒绝，重建必须带 --clear"
@@ -157,6 +238,10 @@ def test_provision_cmds_shape_and_venv_identity(
     interp = install_cmd[py_flag + 1]
     assert Path(interp).parent.parent == tmp_path / ".venv-hindsight", "安装目标解释器必须落在被建 venv 内"
     assert "-r" in install_cmd
+    assert prune_cmd[:4] == ["uv", "pip", "uninstall", "claude-agent-sdk"], "第三步必须是 claude-agent-sdk 剪除"
+    assert Path(prune_cmd[prune_cmd.index("--python") + 1]).parent.parent == tmp_path / ".venv-hindsight", (
+        "剪除目标解释器必须落在被建 venv 内"
+    )
 
 
 # ---------- 登记处落位（根治：装机同步打不到 aux venv）----------
@@ -218,16 +303,20 @@ def test_aux_venv_python_prefers_usable_registry_over_skeleton(
 def test_aux_provision_fallback_cmds_use_stdlib_venv_and_pip(
     srv: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """uv 缺席降级命令形状：标准库 venv + pip，落点与 uv 路径一致。"""
+    """uv 缺席降级命令形状：标准库 venv + pip + 同款剪除，落点与 uv 路径一致。"""
     user_root = tmp_path / "usroot"
     monkeypatch.setattr(srv, "_user_space_path", lambda *parts: str(user_root.joinpath(*parts)))
     (tmp_path / "requirements.txt").write_text("", encoding="utf-8")
     cmds = srv._aux_fallback_provision_cmds(str(tmp_path))
-    assert len(cmds) == 2
+    assert len(cmds) == 3
     assert cmds[0][1:3] == ["-m", "venv"], "降级建环境走标准库 venv"
     assert "--clear" in cmds[0], "残骸骨架重建语义与 uv 路径一致"
     assert cmds[1][1:3] == ["-m", "pip"], "降级装依赖走 pip"
     assert "-r" in cmds[1]
+    assert cmds[2][1:4] == ["-m", "pip", "uninstall"], "降级剪除走 pip uninstall"
+    assert "-y" in cmds[2], "降级第三步同为 claude-agent-sdk 剪除"
+    assert "claude-agent-sdk" in cmds[2]
+    assert Path(cmds[2][0]) == Path(cmds[1][0]), "剪除与安装须用同一 venv 解释器"
     target = user_root / "plugin-venvs" / "hindsight_memory_service--venv-hindsight"
     assert cmds[0][-1] == str(target), "降级路径落点与 uv 路径一致"
 
@@ -290,7 +379,7 @@ def test_provision_aux_venv_real_uv_creates_venv(srv: Any, tmp_path: Path, monke
         pytest.skip("uv 不在 PATH")
     (tmp_path / "requirements.txt").write_text("", encoding="utf-8")
     venv_dir = tmp_path / ".venv-hindsight"
-    monkeypatch.setattr(srv, "_aux_provision_plan", lambda d: [["uv", "venv", str(venv_dir)]])
+    monkeypatch.setattr(srv, "_aux_provision_plan", lambda _d: [["uv", "venv", str(venv_dir)]])
     _run(srv._provision_aux_venv(str(tmp_path)))
     py = srv._aux_venv_python(str(tmp_path))
     assert Path(py).is_file(), f"真实 uv venv 后解释器应就位: {py}"
@@ -301,9 +390,71 @@ def test_provision_aux_venv_nonzero_exit_raises_with_stderr(
 ) -> None:
     """命令非零退出 → RuntimeError 带退出码（stderr tail 附带）。"""
     marker_cmd = [sys.executable, "-c", "import sys; sys.exit(3)"]
-    monkeypatch.setattr(srv, "_aux_provision_plan", lambda d: [marker_cmd])
+    monkeypatch.setattr(srv, "_aux_provision_plan", lambda _d: [marker_cmd])
     with pytest.raises(RuntimeError, match="exit 3"):
         _run(srv._provision_aux_venv(str(tmp_path)))
+
+
+# ---------- 剪除步执行语义（第三步=卫生步，失败不判供给失败） ----------
+#
+# requirements.txt 头注既定契约：claude-agent-sdk 全惰性导入，卸载失败只损
+# 240MB 磁盘不损功能——剪除是卫生步非功能要件；前两步（venv 重建 + 装依赖）
+# 仍是功能要件，strict 语义不变。
+
+
+def test_provision_succeeds_when_prune_step_fails(
+    srv: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """剪除步（第三步）非零退出：warn 留痕、供给整体成功（不上抛）。"""
+    ok_cmd = [sys.executable, "-c", "import sys; sys.exit(0)"]
+    prune_fail = [sys.executable, "-c", "import sys; sys.exit(5)"]
+    monkeypatch.setattr(srv, "_aux_provision_plan", lambda _d: [ok_cmd, ok_cmd, prune_fail])
+    with caplog.at_level(logging.WARNING):
+        _run(srv._provision_aux_venv(str(tmp_path)))  # 不得 raise
+    assert any("剪除" in r.getMessage() for r in caplog.records), "剪除失败必须 warn 留痕"
+
+
+def test_provision_succeeds_when_prune_step_times_out(
+    srv: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """剪除步挂死：kill + warn 留痕 + 供给整体成功（超时同属卫生步失败面）。"""
+    ok_cmd = [sys.executable, "-c", "import sys; sys.exit(0)"]
+    hang_cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
+    monkeypatch.setattr(srv, "_aux_provision_plan", lambda _d: [ok_cmd, ok_cmd, hang_cmd])
+    monkeypatch.setattr(srv, "_AUX_PROVISION_TIMEOUT_S", 0.2)
+    _run(srv._provision_aux_venv(str(tmp_path)))  # 不得 raise
+
+
+def test_provision_core_steps_still_strict_on_failure(
+    srv: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """对比组：功能要件（前两步）失败仍上抛——宽容只属剪除步，不得扩散。"""
+    ok_cmd = [sys.executable, "-c", "import sys; sys.exit(0)"]
+    install_fail = [sys.executable, "-c", "import sys; sys.exit(7)"]
+    monkeypatch.setattr(srv, "_aux_provision_plan", lambda _d: [ok_cmd, install_fail, ok_cmd])
+    with pytest.raises(RuntimeError, match="exit 7"):
+        _run(srv._provision_aux_venv(str(tmp_path)))
+
+
+def test_provision_plan_third_step_is_prune_both_paths(
+    srv: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """供给计划（_aux_provision_plan 二选一）第三步恒为剪除：uv 路径与标准库
+    降级路径各断言一条——降级路径不得在剪除步上与 uv 路径分叉。"""
+    (tmp_path / "requirements.txt").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(srv, "_uv_executable", lambda: "uv")
+    uv_plan = srv._aux_provision_plan(str(tmp_path))
+    assert len(uv_plan) == 3
+    assert uv_plan[2][:4] == ["uv", "pip", "uninstall", "claude-agent-sdk"]
+    assert Path(uv_plan[2][uv_plan[2].index("--python") + 1]).parent.parent == tmp_path / ".venv-hindsight"
+
+    monkeypatch.setattr(srv, "_uv_executable", lambda: None)
+    fallback_plan = srv._aux_provision_plan(str(tmp_path))
+    assert len(fallback_plan) == 3
+    assert fallback_plan[2][1:4] == ["-m", "pip", "uninstall"]
+    assert "-y" in fallback_plan[2]
+    assert "claude-agent-sdk" in fallback_plan[2]
 
 
 # ---------- on_load 分派 ----------
@@ -384,7 +535,7 @@ def test_provision_aux_venv_uv_missing_falls_back(
     monkeypatch.setattr(srv, "_uv_executable", lambda: None)
     monkeypatch.setattr(srv, "_aux_provision_cmds", _boom)
     marker_cmd = [sys.executable, "-c", "import sys; sys.exit(3)"]
-    monkeypatch.setattr(srv, "_aux_fallback_provision_cmds", lambda d: [marker_cmd])
+    monkeypatch.setattr(srv, "_aux_fallback_provision_cmds", lambda _d: [marker_cmd])
     with pytest.raises(RuntimeError, match="exit 3"):
         _run(srv._provision_aux_venv(str(tmp_path)))
 
@@ -395,7 +546,7 @@ def test_provision_aux_venv_timeout_kills_and_raises(srv: Any, tmp_path: Path, m
 
     monkeypatch.setattr(_shutil, "which", lambda name: "C:/fake/uv.exe")
     hang_cmd = [sys.executable, "-c", "import time; time.sleep(30)"]
-    monkeypatch.setattr(srv, "_aux_provision_plan", lambda d: [hang_cmd])
+    monkeypatch.setattr(srv, "_aux_provision_plan", lambda _d: [hang_cmd])
     monkeypatch.setattr(srv, "_AUX_PROVISION_TIMEOUT_S", 0.2)
     with pytest.raises(RuntimeError, match="供给超时"):
         _run(srv._provision_aux_venv(str(tmp_path)))

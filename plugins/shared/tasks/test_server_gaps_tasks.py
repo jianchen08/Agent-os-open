@@ -203,8 +203,16 @@ class TestOnDomainEvent:
         asyncio.run(mod._on_domain_event({"event": "run.started", "pipeline_id": "p-run-1"}))
         assert (
             "update",
-            {"pipeline_id": "p-run-1", "fields": {"task.status": "running"}},
-        ) in state.calls, "run.started 必须经 pipeline-state.update 复位历史终态"
+            {
+                "pipeline_id": "p-run-1",
+                "fields": {
+                    "task.status": "running",
+                    "task.ended_at": None,
+                    "task.failure_class": None,
+                    "task.failure_reason": None,
+                },
+            },
+        ) in state.calls, "run.started 必须经 pipeline-state.update 复位历史终态（同批清失败注记）"
         assert bus.calls == [], "run.started 不是终态事件，不派生任务域事件"
 
     def test_run_completed_payload_derives_task_completed(self, monkeypatch) -> None:
@@ -261,8 +269,15 @@ class TestOnDomainEvent:
         assert [p["event"] for _, p in bus.calls] == ["task_failed"]
         assert (
             "update",
-            {"pipeline_id": "p-run-2", "fields": {"task.status": "failed"}},
-        ) in state.calls, "终态随写：自身投影必须落终态"
+            {
+                "pipeline_id": "p-run-2",
+                "fields": {
+                    "task.status": "failed",
+                    "task.failure_class": "run_aborted",
+                    "task.failure_reason": "运行终止但未记录原因（run 簿记 failed 且无 stop_reason 署名）",
+                },
+            },
+        ) in state.calls, "终态随写：自身投影必须落终态（带死因引用）"
 
 
 # ═══════════════════════════════════════════════════════════

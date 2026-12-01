@@ -434,6 +434,7 @@ dynamic_vars:
   - '{{timestamp:%Y-%m-%d %H:%M:%S}}'
   - '{{path:config/rules/execution_review_rules.md}}'
   - '{{path:config/rules/dispatcher_rules_exec.md}}'
+  - '任务ID: {{state:context.task_id}}'
 tool_ids:
 - task_submit
 - task_manage

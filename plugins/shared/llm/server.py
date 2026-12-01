@@ -597,19 +597,21 @@ class _StreamOutbound:
         事后无法判定真退化/误判（2026-11-10 实测 8 次命中零现场）。留证窗口
         与判定同源同缓冲（旧自研守卫分析窗 3000 > 留证窗 2000 的自证缺口已
         随 simurg 引擎换代消除）；reasons 为引擎自带可读判定原因，onset 为
-        环起点绝对字符位，豁免与否决信息（重复单元结构占比/周期）一并落证。
+        环起点绝对字符位，豁免与否决信息（尾部压缩比/重复单元结构占比/周期）
+        一并落证。
         """
         evidence = self._translator.repetition_evidence()
         tail = evidence["tail"]
         logger.warning(
             "[llm] 退化循环截断留证 channel=%s chars=%d tail_chars=%d state=%s "
-            "onset_char=%s exempted=%s unit_ratio=%s unit_period=%s reasons=%s\n%s",
+            "onset_char=%s exempted=%s tail_zlib=%s unit_ratio=%s unit_period=%s reasons=%s\n%s",
             evidence["channel"],
             evidence["chars"],
             len(tail),
             evidence["state"],
             evidence["onset_char"],
             evidence["exempted"],
+            evidence["tail_zlib"],
             evidence["unit_structural_ratio"],
             evidence["unit_period"],
             ";".join(evidence["reasons"]) or "-",

@@ -13,10 +13,15 @@ use serde_json::json;
 
 use super::*;
 
-/// Pull 热加载的检测 TTL：缓存进程在 1 秒内不重复 stat 指纹，热路径零额外开销。
-/// TTL 过期后才 stat 插件目录关键文件 mtime，发现变化才 kill 旧进程 respawn。
-/// （未用到也不检测——纯按需 pull。）
-pub(super) const PLUGIN_FINGERPRINT_TTL: Duration = Duration::from_secs(1);
+/// Pull 热加载的检测 TTL：TTL 窗口内不重复 stat 指纹，热路径零额外开销。
+/// 窗口过期后才 stat 插件目录关键文件 mtime，发现变化才 kill 旧进程 respawn。
+/// watcher push 是热加载主通道，本 TTL 只是 push 失明时的 pull 兜底上限。
+///
+/// 下限 30s 由 Red 闸 plugin_fingerprint_ttl_must_exceed_steady_state_request_floor
+/// 锁定：固定窗 TTL 小于稳态单请求耗时（fast path + MCP stdio 往返实测 ≈1.4s，
+/// 2026-11-30 任务 c0718c8a00b1）时，串行访问每次都落在窗外 → 每请求重算全组
+/// 并集指纹（合宿 46 成员组 ≈1s）→ 自我延续成恒定慢地板（实测热态 1.5s/请求）。
+pub(super) const PLUGIN_FINGERPRINT_TTL: Duration = Duration::from_secs(30);
 
 /// 轻量合宿：manifest.host_group 声明即准入（合宿进程模型 §4.1 的多组扩展）。
 /// 组名任意（`light` = 易变/通用组，`light_stable` 等独立组名承载稳定观察面），
@@ -29,7 +34,7 @@ pub(super) const DEFAULT_HOST_GROUP: &str = "light";
 ///
 /// pub：该名同时是共享宿主 venv 在用户空间登记处的键（`<USER_ROOT>/
 /// plugin-venvs/_host`，ADR 2026-09-28-venv-user-space-provisioning）——
-/// api::venv_provision 重定向共享宿主重建目标时复用同一常量，键形单源。
+/// spawn 期解析与 uv_provision 插件的 shared-host 契约消费同一键形，单源。
 pub const GROUP_HOST_DIR: &str = "_host";
 /// 宿主启动窗（spawn 握手窗）超时：`connect()` + `initialize()` 全程的独立
 /// 时间界（ADR 2026-09-28），与 `request_timeout`（默认 86400s，审批长等待族）
@@ -199,7 +204,7 @@ pub(super) fn namespaced_tool_name(manifest: &PluginManifest, tool_name: &str) -
 ///
 /// 插件目录层级不固定（plugins/shared/<type>/<phase>/<name>），不能按固定
 /// 深度回溯；逐级向上探测 `_host` 子目录，到文件系统根仍无则 None。
-/// pub 供 venv 自愈（venv_provision）复用同一探测序，避免两处定位漂移。
+/// pub 供合宿宿主定位与 spawn 期解析共用同一探测序，避免两处定位漂移。
 pub fn find_group_host_dir(member_dir: &Path) -> Option<std::path::PathBuf> {
     let mut cur = Some(member_dir);
     while let Some(dir) = cur {
@@ -216,7 +221,7 @@ pub fn find_group_host_dir(member_dir: &Path) -> Option<std::path::PathBuf> {
 /// 同源）下的合宿宿主目录：`<内置根>/_host/`（host.py 与共享 venv 的仓库原件）。
 ///
 /// 仅作 find_group_host_dir 探测全空时的回退定位（见 resolve_group_host_command），
-/// 不参与常规探测序。pub 供 venv 自愈（venv_provision）复用同一定位序。
+/// 不参与常规探测序。pub 供宿主定位与 spawn 期解析共用同一定位序。
 pub fn builtin_group_host_dir() -> Option<std::path::PathBuf> {
     let root = std::env::var("AGENTOS_PLUGINS_DIR")
         .ok()
@@ -269,16 +274,26 @@ pub fn compute_plugin_fingerprint(plugin_dir: &Path, manifest: &PluginManifest) 
         let mut paths: Vec<_> = entries
             .filter_map(|e| e.ok())
             .filter_map(|e| {
-                let p = e.path();
-                if !p.is_file() {
-                    return None;
-                }
-                let name = p.file_name()?.to_string_lossy().to_string();
+                // 单次 metadata：非链接条目复用目录枚举缓存（Windows 上零额外
+                // syscall）；symlink 条目与旧 p.is_file()/fs::metadata 同走跟随语义
+                let meta = (match e.file_type() {
+                    Ok(ft) if ft.is_symlink() => std::fs::metadata(e.path()).ok(),
+                    Ok(_) => e.metadata().ok(),
+                    Err(_) => None,
+                })
+                .filter(|m| m.is_file())?;
+                let name = e.path().file_name()?.to_string_lossy().to_string();
                 // 跳过隐藏文件（.开头，如运行时产生的临时日志）和非源码扩展名
                 if name.starts_with('.') || !is_source(&name) {
                     return None;
                 }
-                Some((name, mtime_str(&p)))
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+                    .map(|d| format!("{}:{}", d.as_secs(), d.subsec_nanos()))
+                    .unwrap_or_else(|| "0:0".to_string());
+                Some((name, mtime))
             })
             .collect();
         paths.sort_by(|a, b| a.0.cmp(&b.0));

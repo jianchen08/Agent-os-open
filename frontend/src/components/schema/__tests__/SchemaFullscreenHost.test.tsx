@@ -9,15 +9,17 @@
  * 4. 去重 / 关闭 / 队列导航
  */
 
+import { QueryClientProvider } from '@tanstack/react-query'
 import { act, render, screen } from '@testing-library/react'
 import React from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { SchemaFullscreenHost } from '@/components/schema/SchemaFullscreenHost'
 import {
-  SchemaFullscreenHost,
-  parseEventTrigger,
   collectFullscreenEventDeclarations,
+  parseEventTrigger,
   toSchemaEventItem,
-} from '@/components/schema/SchemaFullscreenHost'
+} from '@/components/schema/useApprovalQueue'
+import { queryClient } from '@/services/query/queryClient'
 import { initializeWidgets } from '@/services/schema/registerWidgets'
 import type { WidgetDeclaration } from '@/services/schema/ContributionRegistry'
 
@@ -48,6 +50,13 @@ vi.mock('@/stores/sessionStore', () => ({
   useSessionStore: Object.assign(() => sessionState, { getState: () => sessionState }),
 }))
 
+// apiClient：inbox 对账拉取 mock（默认空 inbox；用例内 mockResolvedValueOnce 注入存量）
+const { apiClientGet } = vi.hoisted(() => ({ apiClientGet: vi.fn(() => Promise.resolve({ data: { pipelines: [] } })) }))
+vi.mock('@/services/api/client', () => ({
+  default: { get: apiClientGet },
+  apiClient: { get: apiClientGet },
+}))
+
 /** 与 approval/plugin.json ui_schema 对齐的声明 */
 const approvalDecl: WidgetDeclaration = {
   id: 'approval_panel',
@@ -61,6 +70,13 @@ function fireApprovalCreated(payload: Record<string, unknown>) {
   const handler = handlers.get('approval.created')
   if (!handler) throw new Error('approval.created handler 未注册')
   act(() => handler(payload))
+}
+
+/** 包 QueryClientProvider：宿主挂 usePipelineStatesQuery（P4）需 query client 上下文。
+ *  用应用单例 client——与 readPipelineStates() 同一张缓存（生产同源，hook 写入的
+ *  正是 resolver 读的）；用例间 queryClient.clear() 防缓存串扰。 */
+function renderHost(ui: React.ReactElement) {
+  return render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>)
 }
 
 describe('trigger 求值与声明收集', () => {
@@ -132,7 +148,7 @@ describe('SchemaFullscreenHost 组件', () => {
   })
 
   it('事件到达 → 打开全屏浮层并渲染声明 widget（payload 并入 props）', async () => {
-    render(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fireApprovalCreated({
       request_id: 'req-1',
@@ -145,8 +161,8 @@ describe('SchemaFullscreenHost 组件', () => {
       annotations: [],
     })
 
-    // 全屏浮层出现（FullscreenOverlay 顶栏 + 标题）
-    expect(await screen.findByText('请审阅版本差异')).toBeTruthy()
+    // 全屏浮层出现（顶栏标题 + 列表条目行同名，断言至少一处）
+    expect((await screen.findAllByText('请审阅版本差异')).length).toBeGreaterThan(0)
     expect(screen.getByTestId('fullscreen-toolbar')).toBeTruthy()
 
     // 声明 widget 被渲染（DeclaredWidgetLayer 的 ResolvedItem testid）
@@ -156,7 +172,7 @@ describe('SchemaFullscreenHost 组件', () => {
   })
 
   it('choice 模式：点击选项 → sendInteractionResponse（真实 human 通道），提交后浮层关闭', async () => {
-    render(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fireApprovalCreated({
       request_id: 'req-1',
@@ -180,7 +196,7 @@ describe('SchemaFullscreenHost 组件', () => {
   })
 
   it('choice 模式（结构化 choice_options）：提交声明 id 而非 label', async () => {
-    render(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fireApprovalCreated({
       request_id: 'req-3',
@@ -204,7 +220,7 @@ describe('SchemaFullscreenHost 组件', () => {
   })
 
   it('review 模式：批准/拒绝提交声明 semantics 的标准选项 id（内核不收 type:approval）', async () => {
-    render(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fireApprovalCreated({
       request_id: 'req-2',
@@ -231,7 +247,7 @@ describe('SchemaFullscreenHost 组件', () => {
   })
 
   it('review 模式：卡面未声明语义选项 → 批准/拒绝禁用（fail-closed，不自造词形）', async () => {
-    render(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fireApprovalCreated({
       request_id: 'req-4',
@@ -249,18 +265,19 @@ describe('SchemaFullscreenHost 组件', () => {
   })
 
   it('同一 requestId 去重：重复事件只入队一次', async () => {
-    render(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fireApprovalCreated({ request_id: 'req-1', title: '第一次', options: ['a'], mode: 'choice' })
     fireApprovalCreated({ request_id: 'req-1', title: '重复', options: ['a'], mode: 'choice' })
 
-    // 队列仅 1 条：导航计数显示 "1 / 1"
-    expect(await screen.findByText('1 / 1')).toBeTruthy()
-    expect(screen.getByText('第一次')).toBeTruthy()
+    // 队列仅 1 条：列表渲染单条条目行（首入队版本胜出），旧翻页计数已退役
+    expect(await screen.findByTestId('approval-item-req-1')).toBeTruthy()
+    expect(screen.queryByText('重复')).toBeNull()
+    expect(screen.queryByText('1 / 1')).toBeNull()
   })
 
   it('无 fullscreen + on_event 声明时，不订阅事件、不弹浮层', () => {
-    render(
+    renderHost(
       <SchemaFullscreenHost
         declarations={[{ id: 'p', type: 'table', space: 'workspace', trigger: 'on_event:approval.created' }]}
       />,
@@ -268,5 +285,185 @@ describe('SchemaFullscreenHost 组件', () => {
     // 该声明 space=workspace，不满足 fullscreen 收集条件 → 不订阅 approval.created
     expect(handlers.has('approval.created')).toBe(false)
     expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
+  })
+})
+
+describe('inbox 存量对账（两源合并，§5.7）', () => {
+  beforeEach(() => {
+    apiClientGet.mockResolvedValue({ data: { pipelines: [] } })
+  })
+
+  it('inbox ticket 与 WS 实时条目按 requestId 去重合并，仅存量条目补入', async () => {
+    apiClientGet.mockResolvedValueOnce({
+      data: {
+        pipelines: [
+          {
+            pipeline_id: 'p-9',
+            tickets: [
+              { ticket_id: 'req-1', title: '存量重复', status: 'pending', options: [{ id: '0', label: 'a' }] },
+              { ticket_id: 't-inbox', title: '仅存量', status: 'pending', options: [{ id: '0', label: 'b' }] },
+            ],
+          },
+        ],
+      },
+    })
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    fireApprovalCreated({ request_id: 'req-1', title: '第一次', options: ['a'], mode: 'choice' })
+    expect(await screen.findByTestId('approval-item-t-inbox')).toBeTruthy()
+    expect(screen.getByTestId('approval-item-req-1')).toBeTruthy()
+    expect(screen.queryByText('存量重复')).toBeNull()
+  })
+
+  it('inbox 拉取失败降级：WS 实时通道不受影响', async () => {
+    apiClientGet.mockRejectedValueOnce(new Error('network down'))
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    fireApprovalCreated({ request_id: 'req-deg', title: '降级可用', options: ['a'], mode: 'choice' })
+    expect(await screen.findByTestId('approval-item-req-deg')).toBeTruthy()
+  })
+})
+
+describe('审查修复回归（MF-1 前端半：两源字段补齐；P4：组头标题热更新）', () => {
+  beforeEach(() => {
+    handlers.clear()
+    apiClientGet.mockReset()
+    apiClientGet.mockResolvedValue({ data: { pipelines: [] } })
+    queryClient.clear()
+  })
+
+  it('MF-1：WS 先入队（payload 无 category）→ inbox 对账补齐 → 徽标「决策」而非「交互」', async () => {
+    apiClientGet.mockImplementation((url: unknown) => {
+      if (String(url).includes('/pipelines/state')) {
+        return Promise.resolve({ data: { items: [] } })
+      }
+      return Promise.resolve({
+        data: {
+          pipelines: [
+            {
+              pipeline_id: 'p-9',
+              tickets: [
+                {
+                  ticket_id: 'req-mix',
+                  title: 'WS先到',
+                  status: 'pending',
+                  category: 'decision',
+                  options: [{ id: '0', label: 'a' }],
+                },
+              ],
+            },
+          ],
+        },
+      })
+    })
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    fireApprovalCreated({ request_id: 'req-mix', title: 'WS先到', options: ['a'], mode: 'choice' })
+    expect(await screen.findByTestId('approval-item-req-mix')).toBeTruthy()
+    // 旧实现：WS 版伪造 category='generic' 锁死徽标 →「交互」；修复后留 undefined
+    // 由 inbox 字段级补齐 →「决策」（汇总条决策栏同步恢复计数）
+    expect(await screen.findByText('决策')).toBeTruthy()
+    expect(screen.queryByText('交互')).toBeNull()
+  })
+
+  it('P4：pipelineStates 缓存晚于分组到达 → L2 组头重算为管道标题（不再冻结在 agent 名）', async () => {
+    apiClientGet.mockImplementation((url: unknown) => {
+      if (String(url).includes('/pipelines/state')) {
+        return Promise.resolve({
+          data: { items: [{ pipeline_id: 'pipe-x1ab2c', state: { title: '缓存标题任务' } }] },
+        })
+      }
+      return Promise.resolve({ data: { pipelines: [] } })
+    })
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    fireApprovalCreated({
+      request_id: 'req-p4',
+      title: 'P4 用例',
+      options: ['a'],
+      mode: 'choice',
+      pipeline_id: 'pipe-x1ab2c',
+      agent_name: '某代理',
+    })
+    // 旧实现：resolver identity 恒定 → groups memo 冻结 → 组头恒「某代理」→ 本断言超时红
+    expect(await screen.findByText('缓存标题任务')).toBeTruthy()
+  })
+})
+
+describe('MF-3 前端：approval_inbox_changed 触发重拉对账', () => {
+  beforeEach(() => {
+    handlers.clear()
+    apiClientGet.mockReset()
+    queryClient.clear()
+  })
+
+  it('收到 approval_inbox_changed → 重新拉取 inbox → 新建条目入列（挂载后新建可见）', async () => {
+    let inboxPayload: unknown = { data: { pipelines: [] } }
+    apiClientGet.mockImplementation((url: unknown) => {
+      if (String(url).includes('/pipelines/state')) return Promise.resolve({ data: { items: [] } })
+      return Promise.resolve(inboxPayload)
+    })
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    // 首拉（挂载对账）发生
+    await act(async () => {
+      await Promise.resolve()
+    })
+    const inboxCalls = () =>
+      apiClientGet.mock.calls.filter(([u]) => !String(u).includes('/pipelines/state')).length
+    expect(inboxCalls()).toBeGreaterThanOrEqual(1)
+    // 变更事件到达：下一次拉取返回新建 ticket（面板打开期间新建的审批）
+    inboxPayload = {
+      data: {
+        pipelines: [
+          {
+            pipeline_id: 'p-9',
+            tickets: [
+              {
+                ticket_id: 't-new',
+                title: '挂载后新建',
+                status: 'pending',
+                options: [{ id: '0', label: 'a' }],
+              },
+            ],
+          },
+        ],
+      },
+    }
+    const h = handlers.get('approval_inbox_changed')
+    expect(h, 'MF-3：前端必须订阅 approval_inbox_changed').toBeTruthy()
+    act(() => h!({ ticket_id: 't-new', status: 'pending', inbox_rev: 2, pipeline_id: 'p-9' }))
+    expect(await screen.findByTestId('approval-item-t-new')).toBeTruthy()
+    expect(inboxCalls()).toBeGreaterThanOrEqual(2)
+  })
+
+  it('M2a修复（NF-1）：已决广播 → 条目定点移除（不整表重拉、不灰化留位）', async () => {
+    const inboxPayload: unknown = { data: { pipelines: [] } }
+    apiClientGet.mockImplementation((url: unknown) => {
+      if (String(url).includes('/pipelines/state')) return Promise.resolve({ data: { items: [] } })
+      return Promise.resolve(inboxPayload)
+    })
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    // WS 决策审批先入队（挂载后经 approval.created 到达的待决条目）
+    fireApprovalCreated({
+      request_id: 't-gone',
+      title: '远端已决的决策审批',
+      options: ['批准', '拒绝'],
+      mode: 'choice',
+      category: 'decision',
+      blocking: false,
+    })
+    expect(await screen.findByTestId('approval-item-t-gone')).toBeTruthy()
+    const inboxCallsBefore = () =>
+      apiClientGet.mock.calls.filter(([u]) => !String(u).includes('/pipelines/state')).length
+    const callsAfterCreate = inboxCallsBefore()
+    // 后端裁决回写广播（payload 携带 ticket_id + 新状态）：应定点移除而非重拉
+    const h = handlers.get('approval_inbox_changed')
+    expect(h).toBeTruthy()
+    act(() => h!({ ticket_id: 't-gone', status: 'approved', inbox_rev: 3, pipeline_id: 'p-9' }))
+    // 症状1/2/3 判别：条目消失（不灰化留位）、不复活、不计数——队列清空后
+    // 浮层随宿主关闭（既有语义：提交后条目移除 → 浮层关闭），summary 一并卸载
+    expect(screen.queryByTestId('approval-item-t-gone')).toBeNull()
+    expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
+    // 定点移除不整表重拉（设计 §5.8.4）：inbox 拉取次数不增
+    expect(inboxCallsBefore()).toBe(callsAfterCreate)
   })
 })

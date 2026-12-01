@@ -119,15 +119,15 @@ describe('工作区文件树（workspace:// tab 真实链路）', () => {
     expect(screen.queryByTestId('file-tree-loading')).not.toBeInTheDocument()
   })
 
-  it('空结果会话回退（两串行请求均空）→ 空态而非「未找到匹配的节点」', async () => {
+  it('空结果（懒加载源豁免宽域回退，仅 1 次请求）→ 空态而非「未找到匹配的节点」', async () => {
     mockGet.mockResolvedValue({ data: { entries: [], truncated: false } })
 
     render(<FileTreeWidget {...WORKSPACE_TAB_PROPS} />)
 
-    // sessionId 非空：首次请求空 → 宽域回退第二请求 → 仍空 → 暂无树形数据
+    // workspace:// 为懒加载单层源，空根层直接进空态，不补发宽域回退请求（e48f0a464 单层契约）
     expect(await screen.findByText('暂无树形数据')).toBeInTheDocument()
     expect(screen.queryByText('未找到匹配的节点')).not.toBeInTheDocument()
-    expect(mockGet).toHaveBeenCalledTimes(2)
+    expect(mockGet).toHaveBeenCalledTimes(1)
   })
 
   it('HTTP 404 + 业务信封 → 显示后端 error 文本而非 axios 概况消息（BUG-24）', async () => {

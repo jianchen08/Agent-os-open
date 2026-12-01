@@ -82,8 +82,8 @@ pub fn user_modes_dir(user_plugins: &Path) -> PathBuf {
 /// 装机态插件目录只读（TrustedInstaller ACL），sidecar venv 作为可变派生数据
 /// 落用户空间（用户裁定 2026-09-27：包内只留种子）：独占插件键 = 插件 id，
 /// 共享合宿宿主键 = `_host`（登记项本身即 venv 根，不是含 `.venv` 的插件目录）。
-/// 解析（spawn 期回退）与重定向（autoprovision 目标）的消费者在
-/// invoker / api::venv_provision。
+/// 解析（spawn 期回退）的消费者在 invoker；构建落盘的消费者为 uv_provision
+/// 插件（内核装配面已退役，ADR 2026-11-28-plugin-uv-provision-decouple-kernel）。
 ///
 /// env 覆盖供移动端使用（2026-11-01）：venv 在打包期以装配后布局预烤进种子
 /// `/opt/agentos/plugin-venvs`，`<USER_ROOT>/plugin-venvs` 在 proot 下被用户
@@ -1030,7 +1030,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (user, _f) = isolate(tmp.path());
 
-        // env 未设：登记处随用户根推导（dev/装机现行为，autoprovision 零变化）
+        // env 未设：登记处随用户根推导（dev/装机现行为零变化）
         assert_eq!(user_plugin_venvs_dir().unwrap(), user.join("plugin-venvs"));
 
         // env 设定：覆盖用户根推导（登记处随种子落 /opt/agentos/plugin-venvs）

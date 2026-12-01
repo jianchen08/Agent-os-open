@@ -24,12 +24,7 @@ export type ActivityType =
  * 活动状态枚举
  */
 export type ActivityStatus =
-  | 'pending'
-  | 'running'
-  | 'completed'
-  | 'failed'
-  | 'cancelled'
-  | 'interrupted'
+  'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'interrupted'
 
 /**
  * 详情区块内容类型
@@ -65,12 +60,7 @@ export type DetailContentType =
 /**
  * 活动操作类型
  */
-export type ActivityActionType =
-  | 'retry'
-  | 'delete'
-  | 'cancel'
-  | 'copy'
-  | 'custom'
+export type ActivityActionType = 'retry' | 'delete' | 'cancel' | 'copy' | 'custom'
 
 /**
  * 详情区块接口
@@ -102,6 +92,10 @@ export interface ActivityDetailBlock {
   table?: { columns: string[]; rows: string[][] }
   /** 关联路径（仅 contentType='file'/'image' 时有效） */
   path?: string
+  /** 所属任务容器 ID（仅 contentType='file'/'image' 时有效）：打开文件透传
+   *  给全局回调定位任务工作空间；缺省落 _local 项目根（「打开的不是对应
+   *  文件」根因之一，2026-11-24 任务 7c32285ce6a3） */
+  containerTaskId?: string
   /** 链接地址（仅 contentType='link' 时有效） */
   url?: string
   /** 文件内容（仅 contentType='read' 时有效；lines 已带行号） */
@@ -111,11 +105,21 @@ export interface ActivityDetailBlock {
   /** 搜索结果（仅 contentType='search' 时有效，kind 判别两形态） */
   search?:
     | { kind: 'paths'; paths: string[]; truncated: boolean; total: number }
-    | { kind: 'matches'; files: { path: string; matches: { lineNumber: number; line: string }[] }[]; truncated: boolean; total: number }
+    | {
+        kind: 'matches'
+        files: { path: string; matches: { lineNumber: number; line: string }[] }[]
+        truncated: boolean
+        total: number
+      }
   /** 联网结果（仅 contentType='web' 时有效，kind 判别两形态） */
   web?:
     | { kind: 'fetch'; url: string; statusCode: number; truncated: boolean }
-    | { kind: 'search'; answer?: string; sources: { url: string; title?: string; snippet?: string; publishedAt?: string }[]; truncated: boolean }
+    | {
+        kind: 'search'
+        answer?: string
+        sources: { url: string; title?: string; snippet?: string; publishedAt?: string }[]
+        truncated: boolean
+      }
   /**
    * 首次展开回调（工具结果截断回填接线）：true=回取成功、false=失败
    * （DetailBlock 据此显示加载中/失败态；成功后 store 更新，本块被全量
@@ -268,16 +272,15 @@ export function formatDuration(ms: number | null | undefined): string {
 }
 
 /** 条目耗时（ms）：startedAt 无真值（空串/非法日期）时返回 null，展示层显示
- *  '--'——不得把非法起点折算成天文数字假耗时。endedAt 缺席 = 进行中（now 起算）。 */
+ *  '--'——不得把非法起点折算成天文数字假耗时。endedAt 缺席 = 进行中（now 起算）；
+ *  endedAtUnknown（已结束但无结束时刻真值）= 耗时不可知，同样返回 null。 */
 export function entryDurationMs(
-  entry: { endedAt?: string | null; startedAt: string },
+  entry: { endedAt?: string | null; startedAt: string; endedAtUnknown?: boolean },
   nowMs: number,
 ): number | null {
   const start = new Date(entry.startedAt).getTime()
-  if (!Number.isFinite(start)) return null
-  return entry.endedAt
-    ? new Date(entry.endedAt).getTime() - start
-    : nowMs - start
+  if (!Number.isFinite(start) || entry.endedAtUnknown) return null
+  return entry.endedAt ? new Date(entry.endedAt).getTime() - start : nowMs - start
 }
 
 /**

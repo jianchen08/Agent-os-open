@@ -29,20 +29,18 @@ import { useAllTasksQuery } from '@/hooks/queries/useAllTasksQuery'
 import { invalidateLongTermTasks } from '@/hooks/queries/useLongTermTasksQuery'
 import { usePipelineRunsQuery, usePipelineStatesQuery } from '@/hooks/queries/usePipelineRunsQuery'
 import { useProjectsQuery } from '@/hooks/queries/useProjectsQuery'
-import { useSessionsQuery, readSessions, ensureSessionsLoaded } from '@/hooks/queries/useSessionsQuery'
+import { useSessionsQuery } from '@/hooks/queries/useSessionsQuery'
 import { useAsyncResource } from '@/hooks/useAsyncResource'
 import { useElementVisible } from '@/hooks/useElementVisible'
 import { useVisibleRefetch } from '@/hooks/useVisibleRefetch'
-import { mapStateInfoToViewModel, type PipelineStateEntryViewModel } from '@/services/api/pipelines'
+import { deletePipeline, mapStateInfoToViewModel, type PipelineStateEntryViewModel } from '@/services/api/pipelines'
 import { deleteProject, deleteTask } from '@/services/api/tasks'
-import { navigateToPipeline } from '@/services/pipelineNavigator'
 import { queryKeys } from '@/services/query/queryKeys'
-import { runTaskRowAction } from '@/services/taskRowActions'
+import { runPipelineRowAction, runTaskRowAction } from '@/services/taskRowActions'
+import { pipelineRowActions } from './pipelineRowLifecycle'
 import { openFolderWithFeedback } from '@/services/workspaceFolderOpener'
-import { useAgentTabStore } from '@/stores/agentTabStore'
 import { useContextUsageStore } from '@/stores/contextUsageStore'
 import { useNotificationStore } from '@/stores/notificationStore'
-import { useSessionListStore } from '@/stores/sessionListStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import {
   taskAncestorsWithRunningDescendant,
@@ -51,6 +49,7 @@ import {
 } from '@/types/taskStatus'
 import { sanitizeSessionTitle } from '@/utils/sessionTitle'
 import { resolveAgentIconValue } from './agentIcon'
+import { openEntryConversation } from './PipelineManagerEntryOpen'
 import {
   matchesEntryFilters,
   PipelineManagerFilterBar,
@@ -58,17 +57,18 @@ import {
   sessionFilterLabelOf,
 } from './PipelineManagerFilterBar'
 import {
+  collectSubtreeRunningKeys,
   ensureAnchorNode,
   PipelineTree,
   resolveThreadTop,
   type PipelineTreeNode,
 } from './PipelineManagerTreeParts'
-import { pipelineRowLifecycleFields } from './pipelineRowLifecycle'
+import { pipelineRowLifecycleFields, pipelineRowTimeFields, taskRowTimeFields } from './pipelineRowLifecycle'
 import { resolveAgentLabel } from './pipelineShortLabel'
 import {
   entryShowsRunning,
-  pipelineStatusToTabStatus,
   TERMINAL_PIPELINE_STATUSES,
+  UNNAMED_ENTRY_NAME,
 } from './pipelineStatusVisuals'
 import { openWorkspaceTreeTab } from './workspaceTreeTab'
 import type { PipelineViewEntry } from '@/types/pipeline'
@@ -222,9 +222,18 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
       // 内核 state 摘要视图（phase/迭代真值；runs 覆盖的管道也可能有 state 补充）
       const st = run.pipeline_id ? stateViews[run.pipeline_id] : undefined
       const kind = task ? 'task' : 'session'
-      // 统一管道标题（ADR 2026-10-27-pipeline-title-field）：单字段消费，无
-      // 域回退腿；无键不再回退短 ID（用户裁定 2026-11-06）
-      const name = (typeof run.title === 'string' && run.title) || '未命名' // 无 title 不落短 ID（用户裁定 2026-11-06）
+      const sessionTitle = session ? sanitizeSessionTitle(session.title) : undefined
+      // 会话主管道（session.pipelineIds[0]）行名优先会话标题：标题属会话域
+      // （ADR 2026-10-27 出生写入/改名传播），但默认名出生（「灵汐」）/传播前
+      // 旧数据会陈旧——用户实报 2026-11-22「会话管道不显示会话标题」，行名以
+      // 会话列表真值纠正；非主管道条目仍用统一管道标题单字段（无键不落短 ID，
+      // 用户裁定 2026-11-06）。严格按 pipelineIds[0] 判定（缺失不回退——回退
+      // 会让同会话全部子管道都被改名成会话标题）
+      const isSessionMain = run.pipeline_id != null && session?.pipelineIds?.[0] === run.pipeline_id
+      const name =
+        (kind === 'session' && isSessionMain && sessionTitle) ||
+        (typeof run.title === 'string' && run.title) ||
+        UNNAMED_ENTRY_NAME
       const agentId = entryAgentId(
         st?.agentId,
         task,
@@ -239,8 +248,8 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
         // 真实归属用户会话由血缘键承载）
         originSessionId: st?.originSessionId,
         status: run.status,
-        startedAt: run.started_at,
-        endedAt: run.ended_at,
+        // 时间界单源：任务行 = 任务创建/结束时刻，会话行 = run 起止（陈旧终点归一）
+        ...(task ? taskRowTimeFields(task) : pipelineRowTimeFields(run.started_at, run.ended_at)),
         kind,
         name,
         agentName: agentId,
@@ -249,7 +258,7 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
         agentIcon: resolveAgentIconValue(agentId, agents),
         taskId: task ? String(task.id) : undefined,
         // 归属会话标题（threadId 未命中会话列表 = 无归属孤儿管道）
-        sessionTitle: session ? sanitizeSessionTitle(session.title) : undefined,
+        sessionTitle,
         // 任务工作空间路径（R3：state 真值优先 ws_meta.path/workspace，任务
         // metadata 镜像回退；非任务条目也走 state 通道）
         workspacePath:
@@ -311,18 +320,8 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
           : (st == null || st.status === 'unknown') && mapped === 'running'
             ? 'unknown'
             : mapped
-      // 时间真值链：任务端点顶层只有 created_at/updated_at（state 聚合行
-      // 当前恒为空串）；无真值落空串 = 耗时列按缺失态 '--' 展示。禁止以
-      // 渲染时刻兜底起点——BUG-21 全面板假 0ms 即该兜底所致（now 起点
-      // 减 now ≈ 0）。结束时刻仅终态任务取（updated_at ≈ 终态写入时刻）。
-      const startedAt =
-        (typeof task.created_at === 'string' && task.created_at) ||
-        (typeof task.createdAt === 'string' && task.createdAt) ||
-        ''
-      const updatedAt =
-        (typeof task.updated_at === 'string' && task.updated_at) ||
-        (typeof task.updatedAt === 'string' && task.updatedAt) ||
-        ''
+      // 时间界单源（与 runs 槽位行同口径）：起点 = 任务创建时间，终点 = 任务
+      // 结束时刻（无真值不编造，不以渲染时刻兜底——BUG-21 假 0ms 防御）
       const threadId = String(task.threadId ?? task.thread_id ?? '') || undefined
       const threadSession = threadId ? sessionById.get(threadId) : undefined
       const agentId = entryAgentId(
@@ -337,11 +336,9 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
         threadId,
         originSessionId: st?.originSessionId,
         status,
-        startedAt,
-        endedAt:
-          updatedAt && TERMINAL_PIPELINE_STATUSES.has(status) ? updatedAt : undefined,
+        ...taskRowTimeFields(task),
         kind: 'task',
-        name: String(task.title ?? '') || '未命名', // 无 title 不落短 ID（用户裁定 2026-11-06）
+        name: String(task.title ?? '') || UNNAMED_ENTRY_NAME, // 无 title 不落短 ID（用户裁定 2026-11-06）
         agentName: agentId,
         agentLabel: resolveAgentLabel(agentId, agents),
         // 图标与名字同源解析（同一注册表行）：名字转 tooltip，行内显图标
@@ -381,6 +378,11 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
       const session = st.threadId ? sessionById.get(st.threadId) : undefined
       // state 独有条目无任务侧：执行身份 = state 真值 → 会话登记归属
       const agentId = st.agentId ?? (session?.agentId ? String(session.agentId) : undefined)
+      const sessionTitle = session ? sanitizeSessionTitle(session.title) : undefined
+      // 会话主管道行名优先会话标题（同 runs 面，标题属会话域、state.title 可能
+      // 陈旧；严格按 pipelineIds[0]，缺失不回退）；其余条目行名 = state.title，
+      // 无键不落短 ID（用户裁定 2026-11-06）
+      const isSessionMain = session?.pipelineIds?.[0] === st.pipelineId
       entries.push({
         key: st.pipelineId,
         pipelineId: st.pipelineId,
@@ -393,13 +395,13 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
         // （GUI 黑盒测试 2026-09-11：stress2-10 已完成却显示 496969h 9m）。
         startedAt: '',
         kind: 'session',
-        // 行名 = state.title；无键不落短 ID（用户裁定 2026-11-06）
-        name: st.title || '未命名',
+        name:
+          (isSessionMain && sessionTitle) || st.title || UNNAMED_ENTRY_NAME,
         agentName: agentId,
         agentLabel: resolveAgentLabel(agentId, agents),
         // 图标与名字同源解析（同一注册表行）：名字转 tooltip，行内显图标
         agentIcon: resolveAgentIconValue(agentId, agents),
-        sessionTitle: session ? sanitizeSessionTitle(session.title) : undefined,
+        sessionTitle,
         currentPhase: st.currentPhase,
         messageCount: st.messageCount,
         stateStatus: st.taskStatus,
@@ -471,7 +473,7 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
   /** 管道删除确认弹窗（待删任务管道；null = 关闭。「打叉」位改删除，2026-11-11
    *  用户指令：0.2 任务=管道，DELETE 任务端点级联删除管道全部执行数据） */
   const [pipelineDeleteTarget, setPipelineDeleteTarget] = useState<{
-    taskId: string
+    taskId?: string
     pipelineId: string
     name: string
   } | null>(null)
@@ -523,7 +525,11 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
     if (!pipelineDeleteTarget) return
     setDeletingPipeline(true)
     try {
-      const ok = await deleteTask(pipelineDeleteTarget.taskId)
+      // 分流：任务行沿用任务域端点（任务语义级联）；会话管道行（无任务面）
+      // 走 pipelines 域端点——两者同一内核 delete_pipeline 能力背书，级联语义一致
+      const ok = pipelineDeleteTarget.taskId
+        ? await deleteTask(pipelineDeleteTarget.taskId)
+        : await deletePipeline(pipelineDeleteTarget.pipelineId)
       if (!ok) throw new Error('删除请求失败')
       queryClient.invalidateQueries({ queryKey: queryKeys.pipelineRuns })
       queryClient.invalidateQueries({ queryKey: queryKeys.pipelineStates })
@@ -758,6 +764,32 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
     return build(visibleRoots, 0)
   }, [filteredPipelineEntries, pipelineEntries, allTasks, sessions, projects, statusFilters])
 
+  /** 运行子树默认展开（实报 2026-11-22：会话旗下大量运行管道折叠在主管道
+   *  行下，面板只见一行）：子树含运行中成员的 key 首次出现即自动展开，
+   *  每个 key 每挂载周期只自动展开一次——用户随后手动收起的行不再被自动
+   *  翻开（autoExpandedRef 记账），后续 WS 新增运行行仍会照常自动展开 */
+  const autoExpandedRef = useRef<Set<string>>(new Set())
+  useEffect(() => {
+    const missing = collectSubtreeRunningKeys(pipelineTree).filter(
+      (k) => !autoExpandedRef.current.has(k),
+    )
+    if (missing.length === 0) return
+    for (const k of missing) autoExpandedRef.current.add(k)
+    // 无新增时返回原 Set（同引用 bail-out）：效应随 pipelineTree 引用变化
+    // 重跑，恒产新 Set 会构成每渲染一写的渲染循环（同 locatedKey 效应口径）
+    setTreeOpenKeys((prev) => {
+      const next = new Set(prev)
+      let changed = false
+      for (const k of missing) {
+        if (!next.has(k)) {
+          next.add(k)
+          changed = true
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [pipelineTree])
+
   /** 生效的树展开态：关键词非空时整体展开（命中的行可能在折叠的子级里，
    *  不展开用户只见父级行）；无关键词时用用户手动维护的展开集 */
   const effectiveTreeOpenKeys = useMemo(
@@ -837,148 +869,12 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
     }
   }, [locatedKey, pipelineTree])
 
-  /** 打开对话（统一跳转逻辑）：先确认管道归属会话（会话列表未加载时先拉取，
-   *  避免误判无归属而在当前会话新建标签），有归属 → 定位/跳转到对应会话标签
-   *  （主管道=主标签、子管道=已有子标签跳转/无则新建），无归属 → 创建独立标签。 */
-  const handleEntryClick = useCallback(async (entry: PipelineViewEntry) => {
-    // 项目 = 文件夹 + 登记行，无管道无会话（ADR 2026-08-27）——没有可打开的对话
-    if (entry.kind === 'project') return
-    const pipelineId = entry.pipelineId || entry.key
-    // 会话列表未加载时先拉取；拉取失败即阻断跳转——继续执行会把有归属管道
-    // 误判为孤儿而在当前会话新建重复标签（L540 注释要避免的正是这个后果）。
-    if (readSessions().length === 0) {
-      try {
-        await ensureSessionsLoaded()
-      } catch (e) {
-        console.error('[PipelineManager] 会话列表拉取失败，中止定位', e)
-        useNotificationStore.getState().addNotification({
-          title: '无法定位对话',
-          message: `会话列表加载失败，请稍后重试（管道 ${pipelineId.slice(0, 12)}）`,
-          priority: 'normal',
-          category: 'alert',
-          isBlocking: false,
-          autoDismissMs: 5000,
-          sourceLabel: '系统',
-        })
-        return
-      }
-    }
-    // 归属会话解析：threadId 命中会话列表为第一真值。自环子任务管道
-    // （thread_id=自身 id）不在任何会话成员列表里——runs 读面联结出的
-    // thread_id 不会命中会话列表，真实归属会话经血缘 origin_session_id
-    // 兜底（出生写面真值，指向根用户会话）。
-    // 待办（解耦方案 P2-6）：内核 runs/state 响应直接携带归属会话字段后，
-    // 删除本兜底分支。
-    const sessionsNow = readSessions()
-    let owningSessionId: string | undefined
-    let ownsViaLineage = false
-    if (entry.threadId && sessionsNow.some((s) => s.id === entry.threadId)) {
-      owningSessionId = entry.threadId
-    } else if (
-      entry.originSessionId
-      && sessionsNow.some((s) => s.id === entry.originSessionId)
-    ) {
-      owningSessionId = entry.originSessionId
-      ownsViaLineage = true
-    }
-    if (owningSessionId) {
-      const ok = await navigateToPipeline(pipelineId, {
-        agentName: entry.name,
-        agentLevel: 2,
-        taskId: entry.taskId,
-        status: entry.status,
-        // 自环子任务管道在任何会话 pipelineIds 里都查不到——血缘会话作定位
-        // 提示传入，导航器切到归属会话开子标签（不在当前会话落孤儿标签）
-        fallbackSessionId: ownsViaLineage ? owningSessionId : undefined,
-      }).catch((e) => {
-        // 记日志并返回 false：导航失败走下方 setActiveSession 归属会话兜底链
-        // （OBS-R258-1 吞错误规则登记）
-        console.error('[PipelineManager] 管道导航失败', e)
-        return false
-      })
-      if (!ok) {
-        // navigateToPipeline 在无活跃会话等场景会拒绝——直接切换到管道所属会话
-        // （setActiveSession 会激活主管道标签并加载消息，等价于"打开对应会话标签"）
-        await useSessionListStore
-          .getState()
-          .setActiveSession(owningSessionId)
-          .catch((e) => {
-            console.error('[PipelineManager] 切换会话失败', e)
-            useNotificationStore.getState().addNotification({
-              title: '无法打开对话',
-              message: `管道 ${pipelineId.slice(0, 12)} 无归属会话或会话不存在`,
-              priority: 'normal',
-              category: 'alert',
-              isBlocking: false,
-              autoDismissMs: 5000,
-              sourceLabel: '系统',
-            })
-          })
-      }
-      return
-    }
-    // 无会话归属：Tab 条随 ChatContainer 挂载（router 按 activeSessionId 渲染
-    // 聊天区），无活跃会话时子标签无处渲染、loadTabMessages 也无从发起——
-    // 点击自此静默无反应（2026-10-13 装机版实证），禁止静默：
-    // - 带 thread 线索（threadId / 血缘 originSessionId）→ 会话记录缺失（如
-    //   清空过会话数据）但消息内核侧仍按 thread_id 可读：从 thread 重建会话
-    //   条目并切换打开（主管道绑本条目管道，消息即任务对话）；
-    // - 真孤儿（无任何会话线索）→ 显式反馈，不伪装成功。
-    if (!useSessionStore.getState().activeSessionId) {
-      const rebuildId = entry.threadId ?? entry.originSessionId
-      if (rebuildId) {
-        useSessionListStore.getState().rebuildSessionFromThread(rebuildId, {
-          title: entry.name,
-          pipelineId,
-        })
-        await useSessionListStore
-          .getState()
-          .setActiveSession(rebuildId)
-          .catch((e) => {
-            console.error('[PipelineManager] 重建会话打开失败', e)
-            useNotificationStore.getState().addNotification({
-              title: '无法打开对话',
-              message: `会话 ${rebuildId.slice(0, 12)} 重建打开失败，请稍后重试（管道 ${pipelineId.slice(0, 12)}）`,
-              priority: 'normal',
-              category: 'alert',
-              isBlocking: false,
-              autoDismissMs: 5000,
-              sourceLabel: '系统',
-            })
-          })
-        return
-      }
-      useNotificationStore.getState().addNotification({
-        title: '无法打开对话',
-        message: `管道 ${pipelineId.slice(0, 12)} 无归属会话线索，且当前无活跃会话——请先在侧栏选择或新建会话后再试`,
-        priority: 'normal',
-        category: 'alert',
-        isBlocking: false,
-        autoDismissMs: 6000,
-        sourceLabel: '系统',
-      })
-      return
-    }
-    // 无会话归属（有活跃会话承载子标签）：不定位，直接跳转打开对应标签页
-    const tabStore = useAgentTabStore.getState()
-    const existingTab = tabStore.tabs.find((t) => t.pipelineRunId === pipelineId)
-    if (existingTab) {
-      tabStore.switchToTab(existingTab.id)
-      return
-    }
-    const tabId = `sub-${pipelineId}`
-    tabStore.openSubAgentTab({
-      agentId: entry.taskId || pipelineId,
-      agentName: entry.name,
-      parentRecordId: pipelineId,
-      agentLevel: 2,
-      taskId: entry.taskId,
-      status: pipelineStatusToTabStatus(entry.status ?? 'unknown'),
-      setActive: true,
-      pipelineId,
-    })
-    tabStore.loadTabMessages(tabId, pipelineId)
-  }, [sessions])
+  /** 打开对话：统一跳转逻辑单源 PipelineManagerEntryOpen（会话定位/子标签/
+   *  孤儿兜底 + 点击时刻 runs 缓存预热）；本组件只委托，不持第二份实现。 */
+  const handleEntryClick = useCallback(
+    (entry: PipelineViewEntry) => openEntryConversation(entry),
+    [],
+  )
 
   /** 操作：暂停/恢复/删除管道（任务管道）/复制 ID/打开工作空间/打开项目文件夹/删除项目 */
   const handleAction = useCallback(
@@ -1037,20 +933,30 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
         openWorkspaceTreeTab(wsId, entry.name, resolveEntrySessionId(entry) ?? undefined)
         return
       }
-      if (!entry.taskId) return
       if (action === 'delete-pipeline') {
         // 「打叉」位改删除（2026-11-11 用户指令）：打开确认弹窗，确认后
-        // DELETE 任务端点级联删除管道全部执行数据（不在行上直接删）
+        // DELETE 任务端点级联删除管道全部执行数据（不在行上直接删）。
+        // 路由判定消费 pipelineRowActions 单点：hasTaskFace 决定 target.taskId
+        // （确认回调按其有无分流两域端点，不再二次判定）
+        const { hasTaskFace } = pipelineRowActions(entry)
         setPipelineDeleteTarget({
-          taskId: entry.taskId,
+          taskId: hasTaskFace ? entry.taskId : undefined,
           pipelineId,
           name: entry.name,
         })
         return
       }
       if (action === 'pause' || action === 'resume') {
-        // 行级 pending + 失败 toast 编排收敛在 taskRowActions（#2/#11）
-        await runTaskRowAction(entry.taskId, action)
+        // 行级 pending + 失败 toast 编排收敛在 taskRowActions（#2/#11）：
+        // 路由判定消费 pipelineRowActions 单点（hasTaskFace）——有任务面走
+        // 任务域链路，否则走管道域链路；两者同一内核 suspend/resume_pipeline
+        // 能力背书（GAP-1 同链）
+        const { hasTaskFace } = pipelineRowActions(entry)
+        if (hasTaskFace && entry.taskId) {
+          await runTaskRowAction(entry.taskId, action)
+        } else {
+          await runPipelineRowAction(pipelineId, action)
+        }
       }
     },
     [resolveEntrySessionId],

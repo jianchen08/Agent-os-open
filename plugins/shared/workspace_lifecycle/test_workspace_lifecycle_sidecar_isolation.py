@@ -58,8 +58,7 @@ class TestPipelineStateBinding:
     def test_interleaved_executes_read_own_state(self) -> None:
         """A 在 init 体让出，B 整轮跑完；A 收尾时 task_tree 必须仍读 A 的 state。"""
         mod = _load_module()
-        mod._state_reader = None
-        mod._state_rows_cache = []  # 无聚合行 → 走本 state 的 lineage 兜底
+        mod._parent_row.set(None)  # 无父行缓存 → 走本 state 的 lineage 兜底
         plugin = mod.WorkspaceLifecyclePlugin(config={})
 
         release = asyncio.Event()
@@ -114,8 +113,7 @@ class TestPipelineStateBinding:
     def test_prepare_task_workspace_binds_its_own_state(self) -> None:
         """出生期 prepare 路径同样按 ContextVar 绑定（无实例字段残留）。"""
         mod = _load_module()
-        mod._state_reader = None
-        mod._state_rows_cache = []
+        mod._parent_row.set(None)  # 无父行缓存
         plugin = mod.WorkspaceLifecyclePlugin(config={})
         seen: list[Any] = []
 
@@ -144,8 +142,7 @@ class TestPipelineStateBinding:
     def test_exit_and_main_phases_dispatch_with_binding(self) -> None:
         """exit 走 _finalize、其它循环体零产出；两条路径同样复位绑定。"""
         mod = _load_module()
-        mod._state_reader = None
-        mod._state_rows_cache = []
+        mod._parent_row.set(None)  # 无父行缓存
         plugin = mod.WorkspaceLifecyclePlugin(config={})
         seen: list[str] = []
 

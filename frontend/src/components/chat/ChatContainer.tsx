@@ -10,6 +10,7 @@ import { useLlmConfigQuery, useThinkingLevelsQuery } from '@/hooks/queries/useLl
 import { usePipelineRunsQuery } from '@/hooks/queries/usePipelineRunsQuery'
 import { forceReloadSessions, readSessions } from '@/hooks/queries/useSessionsQuery'
 import { useSessionThemeScope } from '@/hooks/useSessionThemeScope'
+import { deriveIsGenerating } from '@/lib/generationState'
 import { type LLMDefaults } from '@/services/api/config'
 import { syncModeThemeForSession } from '@/services/modeSessionBinder'
 import { syncPluginStylesForSession } from '@/services/pluginStyles'
@@ -272,6 +273,10 @@ export const ChatContainer = ({
   const roundQueueDepth = usePipelineMessageStore((s) =>
     currentTabPipelineId ? (s.roundQueueDepthByPipeline?.[currentTabPipelineId] ?? 0) : 0,
   )
+  // 输出收敛标记（generation_settled，ffdb6d087487）：单点判定输入
+  const generationSettled = usePipelineMessageStore((s) =>
+    currentTabPipelineId ? (s.settledByPipeline?.[currentTabPipelineId] ?? false) : false,
+  )
   // 停止受理中：点停即置位（router.handleStopGenerate），run 级终止事件/下一轮
   // stream_start 清除；护栏 TTL（streaming handlers utils STOP_REQUEST_TTL_MS）
   // 过期仍无终态事件时由其定时翻转解除。
@@ -296,7 +301,7 @@ export const ChatContainer = ({
   // 可辨别、可再点），不静默装作已停。
   const effectiveIsGenerating = stoppingLive
     ? false
-    : runStatus === 'running' || roundQueueDepth > 0
+      : deriveIsGenerating({ runStatus, settled: generationSettled, roundQueueDepth })
 
   /** 发送在途：当前标签管道有已受理未落定的发送（chatInputStore 登记，气泡认领/
    *  队列条出现/5s 落定超时/失败判死四口撤下，2026-11-04 落定语义重定义）→

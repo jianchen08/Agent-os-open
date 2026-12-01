@@ -67,11 +67,19 @@ def test_enrich_appends_targeted_detailed_diagnosis() -> None:
     assert "修复（二选一）" in msg
 
 
-def test_enrich_unknown_symptom_falls_back_to_generic() -> None:
+def test_enrich_unknown_symptom_returns_original_error_unchanged() -> None:
+    """未命中症状表 = 原错误原样返回，不附加任何环境诊断（2026-11-24 裁定）。
+
+    背景：bash 命令正常执行但非零退出（grep 无匹配、ls 目录不存在）走业务
+    失败信封进本函数，旧兜底 `_diag_generic` 输出「核对: 执行面=nt…修复:
+    密钥/provider/二进制」误导排查方向（正常命令失败 ≠ 环境供给缺失）。
+    """
     msg = enrich_error_message("ValueError: xyzzy")
-    assert "原错误: ValueError: xyzzy" in msg
-    assert "未命中已知症状表" in msg
-    assert "熔断上报" in msg
+    assert msg == "ValueError: xyzzy", "未命中症状表必须原文返回"
+    assert "DIAGNOSIS:" not in msg
+    assert "未命中已知症状表" not in msg
+    assert "核对:" not in msg
+    assert "熔断上报" not in msg
 
 
 # ═══════════════ 工具契约增强：分发异常出口单点 ═══════════════

@@ -30,13 +30,49 @@ import { bootStageLabel, kernelStageText, type ShellKernelStatus } from './kerne
  * 本机免填自动登录（移动壳本机内核档）参数：内核冷启动真机可达数分钟（解压+
  * 17 venv 装配+拉起；2026-10-26 用户真机实证 60s 窗停链后错误钉死登录页）——
  * 5s 间隔持续等待至 10 分钟长窗，窗口内不呈现连接错误（连接前先探壳桥
- * KernelHost.status() 真实状态，未 running 不空打登录）；超窗才落「内核未能
- * 启动」终态文案。429 限速锁与手动编辑仍是终态停链。
+ * KernelHost.status() 真实状态，未 running 不空打登录）。超窗放弃改为证据
+ * 驱动（2026-11-22 装机首启事故：装配 ~11 分钟 > 10 分钟窗，内核心跳全程
+ * 新鲜却被落「内核未能启动」误导终态，用户手点登录立即成功）：心跳新鲜则
+ * 延长等待至 20 分钟硬上限（终态措辞区分「未启动」与「运行中未通」），
+ * 无心跳/无桥（dev/浏览器）维持原判。429 限速锁与手动编辑仍是终态停链。
  */
 const AUTO_LOGIN_RETRY_INTERVAL_MS = 5000
 const AUTO_LOGIN_MAX_WAIT_MS = 600_000
-/** 壳桥探活超时：status() 挂死不归时按未 running 处理（放弃机制不可被卡死） */
+/**
+ * 放弃硬上限：600s 窗耗尽且内核心跳新鲜（装配未完）时，链延长等待至此上限
+ * 为止，绝不再多（放弃机制不可被绕过）。2026-11-22 装机首启实证：重装后装配
+ * ~11 分钟大于 10 分钟窗，内核早已起来（心跳全程新鲜）却被落「内核未能启动」
+ * 误导终态——用户看到报错后手点登录立即成功。
+ */
+const AUTO_LOGIN_HARD_CAP_MS = 1_200_000
+/** 探活超时：壳桥 status() 与内核判活快照挂死不归时按无证据处理（放弃机制不可被卡死） */
 const STATUS_PROBE_TIMEOUT_MS = 5000
+
+/** 内核日志判活快照（electron 桥 kernel:liveness:get 返回形态；无桥/旧包壳不可达） */
+interface KernelLivenessProbe {
+  markerFound: boolean
+  lastOkWriteAgeMs: number | null
+  healthy: boolean
+}
+
+/** 心跳是否给出「内核活着」的证据：标记在且新鲜（装配期日志写面持续刷新） */
+function livenessAlive(probe: KernelLivenessProbe | null): boolean {
+  return probe?.markerFound === true && probe.healthy === true
+}
+
+/** 拉内核心跳快照（electron 桥；无桥/挂死/抖动归 null=无证据，放弃机制不可被卡死） */
+async function probeKernelLiveness(): Promise<KernelLivenessProbe | null> {
+  const api = window.electronAPI?.kernelLiveness
+  if (!api) return null
+  try {
+    return (await Promise.race([
+      api.get() as Promise<KernelLivenessProbe>,
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), STATUS_PROBE_TIMEOUT_MS)),
+    ])) as KernelLivenessProbe | null
+  } catch {
+    return null
+  }
+}
 
 interface FormErrors {
   username?: string
@@ -159,6 +195,8 @@ export function LoginModal({ open, onClose, dismissible = true }: LoginModalProp
   const [kernelStatus, setKernelStatus] = useState<ShellKernelStatus | null>(null)
   /** 长窗等待超时的内核措辞终态（替代「无法连接」远程措辞） */
   const [kernelGiveUp, setKernelGiveUp] = useState<string | null>(null)
+  /** 延长等待态（证据驱动）：600s 窗耗尽但内核心跳新鲜——内核活着只是登录未通 */
+  const [livenessExtended, setLivenessExtended] = useState(false)
   /** 用户手动编辑过表单：停止自动登录（不覆盖手动输入） */
   const manualEditRef = useRef(false)
   /** 预填一次性标记（凭据只在首次打开时填入，不回写手动清空的字段） */
@@ -253,9 +291,10 @@ export function LoginModal({ open, onClose, dismissible = true }: LoginModalProp
   // 状态（桌面无壳桥 → host=null 走退化盲试）——未 running 不空打登录（连接错
   // 误不再出现），状态行如实呈现启动阶段；内核 running 才发登录，成功由
   // isAuthenticated 边沿关窗。10 分钟长窗：真机首启解压+装配可远超 60s，窗内
-  // 持续等待；超窗落「内核未能启动」终态。429 限速锁与手动编辑仍是终态停链
-  // （登出旗标 shellAutoLoginDisabled 不进链——logout 全局置位，桌面档同享
-  // 「登出意图优先」语义）。
+  // 持续等待；超窗走证据驱动放弃（windowExpired：内核心跳新鲜→延长等待至
+  // 硬上限，无证据→原「内核未能启动」终态）。429 限速锁与手动编辑仍是终态
+  // 停链（登出旗标 shellAutoLoginDisabled 不进链——logout 全局置位，桌面档
+  // 同享「登出意图优先」语义）。
   useEffect(() => {
     if (!open || !activeCredential || isAuthenticated) return
     if (shellAutoLoginDisabled()) return
@@ -267,21 +306,45 @@ export function LoginModal({ open, onClose, dismissible = true }: LoginModalProp
     setAutoWaiting(true)
     setKernelGiveUp(null)
     setKernelStatus(null)
+    setLivenessExtended(false)
 
-    const giveUp = (): void => {
+    const giveUp = (message: string): void => {
       setAutoWaiting(false)
-      setKernelGiveUp(
-        `本机内核未能启动（已等待 ${Math.round((Date.now() - startTs) / 1000)} 秒）——` +
-          '请重启应用再试一次；多次失败请反馈内核日志',
-      )
+      setKernelGiveUp(message)
+    }
+
+    /**
+     * 600s 窗到期裁决（证据驱动放弃，2026-11-22 装机首启事故修复）：先探内核
+     * 日志心跳——停摆/无标记/无桥（dev/浏览器无证据）维持「本机内核未能启动」
+     * 原判（此时准确）；心跳新鲜=内核活着只是登录未通（装配期实证形态），转
+     * 延长等待态继续盲试至硬上限；到硬上限落「运行中但未通」终态。返回
+     * false=链已停，true=继续轮转。
+     */
+    const windowExpired = async (): Promise<boolean> => {
+      const elapsed = Date.now() - startTs
+      const probe = await probeKernelLiveness()
+      if (cancelled || manualEditRef.current || rateLimited) return false
+      if (!livenessAlive(probe)) {
+        giveUp(
+          `本机内核未能启动（已等待 ${Math.round(elapsed / 1000)} 秒）——` +
+            '请重启应用再试一次；多次失败请反馈内核日志',
+        )
+        return false
+      }
+      if (elapsed >= AUTO_LOGIN_HARD_CAP_MS) {
+        giveUp(
+          `内核运行中但登录持续未通（已等待 ${Math.round(elapsed / 1000)} 秒）——` +
+            '请重启应用再试一次；多次失败请反馈内核日志',
+        )
+        return false
+      }
+      setLivenessExtended(true)
+      return true
     }
 
     const attempt = async (): Promise<void> => {
       if (cancelled || manualEditRef.current || rateLimited) return
-      if (Date.now() - startTs >= AUTO_LOGIN_MAX_WAIT_MS) {
-        giveUp()
-        return
-      }
+      if (Date.now() - startTs >= AUTO_LOGIN_MAX_WAIT_MS && !(await windowExpired())) return
       if (useAuthStore.getState().isLoading) {
         // 上一发还在路上（手动提交或上轮重试）：让路本轮，不叠加并发登录
         timer = setTimeout(() => void pollAndAttempt(), AUTO_LOGIN_RETRY_INTERVAL_MS)
@@ -305,10 +368,7 @@ export function LoginModal({ open, onClose, dismissible = true }: LoginModalProp
 
     const pollAndAttempt = async (): Promise<void> => {
       if (cancelled || manualEditRef.current || rateLimited) return
-      if (Date.now() - startTs >= AUTO_LOGIN_MAX_WAIT_MS) {
-        giveUp()
-        return
-      }
+      if (Date.now() - startTs >= AUTO_LOGIN_MAX_WAIT_MS && !(await windowExpired())) return
       if (host) {
         try {
           // 探活挂死防护（用户真机 716s 实证链可被挂起）：桥调用 5s 不归即按
@@ -374,12 +434,13 @@ export function LoginModal({ open, onClose, dismissible = true }: LoginModalProp
   }, [isLoading])
 
   // 等待态硬上限（渲染层兜底，用户真机 716s 实证链可能被挂起）：链自身超时
-  // 失效时，秒数越过上限+20s 仍强制裁断等待态——放弃机制不允许被绕过
+  // 失效时，秒数越过硬上限+20s 仍强制裁断等待态——放弃机制不允许被绕过。
+  // 兜底路径查不了心跳，文案用中性措辞（内核没起/起了没通两种世界都真）。
   useEffect(() => {
-    if (!autoWaiting || waitingSecs < AUTO_LOGIN_MAX_WAIT_MS / 1000 + 20) return
+    if (!autoWaiting || waitingSecs < AUTO_LOGIN_HARD_CAP_MS / 1000 + 20) return
     setAutoWaiting(false)
     setKernelGiveUp(
-      `本机内核未能启动（已等待 ${Math.floor(AUTO_LOGIN_MAX_WAIT_MS / 1000)} 秒）——` +
+      `内核长时间未能就绪（已等待 ${Math.floor(AUTO_LOGIN_HARD_CAP_MS / 1000)} 秒）——` +
         '请重启应用再试一次；多次失败请反馈内核日志',
     )
   }, [autoWaiting, waitingSecs])
@@ -445,7 +506,9 @@ export function LoginModal({ open, onClose, dismissible = true }: LoginModalProp
                 data-testid="login-kernel-status"
               >
                 <span className="mr-1.5 inline-block h-2 w-2 animate-pulse rounded-full bg-primary align-middle" />
-                {kernelStageText(kernelStatus)}…（已等待 {waitingSecs} 秒）
+                {livenessExtended
+                  ? `内核运行中，登录持续未通——继续等待…（已等待 ${waitingSecs} 秒）`
+                  : `${kernelStageText(kernelStatus)}…（已等待 ${waitingSecs} 秒）`}
               </div>
             ) : kernelGiveUp ? (
               <div

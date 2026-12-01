@@ -112,14 +112,20 @@ def _wire_kernel_caller(bridge: Any, plugin: Any) -> None:
 def _wire_bridge_kernel_caller() -> None:
     """on_load 装配点：把共享桥接上内核能力（垫片四 loop handler 内核接线）。
 
-    桥实例平时惰性到首个工具调用才创建；接线必须赶在 Node 插件 boot 前
-    完成（boot 后插件即可发起 loop 反向调用），故此处主动 get_bridge()
-    创建实例（不 boot）。桥不可建（工作区未配置）/装配失败不阻断插件装载
-    ——handler 侧 fail-visible 兜底，caller 缺席时插件调用得到可定位错误。
+    先注册实例接线工厂（桥重启/单例重建后 get_bridge 自动对新实例重接线，
+    审查 Must Fix #2），再装配当前实例。桥实例平时惰性到首个工具调用才创建；
+    接线必须赶在 Node 插件 boot 前完成（boot 后插件即可发起 loop 反向调用），
+    故此处主动 get_bridge() 创建实例（不 boot）。桥不可建（工作区未配置）/
+    装配失败不阻断插件装载——工厂注册在前保证后续实例自动接线；handler 侧
+    fail-visible 兜底，caller 缺席时插件调用得到可定位错误。
     """
     try:
-        from bridge import get_bridge
+        from bridge import get_bridge, set_kernel_caller_factory
 
+        # 注册在前（装配失败不影响工厂生效）：桥重启/单例重建后 get_bridge
+        # 自动对新实例重接线（审查 Must Fix #2）；随后装配当前实例（不 boot，
+        # 赶在 Node 插件 boot 前完成接线）。
+        set_kernel_caller_factory(lambda instance: _wire_kernel_caller(instance, plugin))
         _wire_kernel_caller(get_bridge(), plugin)
     except Exception as e:  # noqa: BLE001 — 装配失败不阻断插件装载
         logger.warning("dsh_adapter: loop handler 内核接线跳过: %s", e)
@@ -152,10 +158,14 @@ def _sync_manifest_contributions() -> None:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         contributes = manifest.setdefault("contributes", {})
         changed: list[str] = []
-        if contributes.get("themes") != themes:
+        # 同步只增不清：空聚合（测试/门禁环境无 DSH 运行时的常态）不回写——
+        # 回写空值会清掉清单的非空契约（官方页卡型路由 2026-11-19 起非空），
+        # 并让同轮门禁里读清单的测试自证失败（plugins-heavy 先 spawn 清空、
+        # plugins-coverage 后读空）。
+        if themes and contributes.get("themes") != themes:
             contributes["themes"] = themes
             changed.append(f"themes={len(themes)}")
-        if contributes.get("renderers") != renderers:
+        if renderers and contributes.get("renderers") != renderers:
             contributes["renderers"] = renderers
             changed.append(f"renderers={len(renderers)}")
         # 自愈：运行期生成的槽位页不得留在清单里（页面随安装态由前端动态注册）
@@ -204,7 +214,7 @@ _CONTENT_TYPES = {
 
 def _etag_of(payload: bytes) -> str:
     """弱 ETag（W/ 前缀）：内容协商键，命中即 304，无需字节级强校验。"""
-    return '"%s"' % hashlib.sha1(payload).hexdigest()[:24]
+    return f'"{hashlib.sha1(payload).hexdigest()[:24]}"'
 
 
 def _revalidate(headers: dict[str, str] | None, payload: bytes) -> bool:
@@ -523,7 +533,7 @@ def _serve_merged_skin_css(path: str, headers: dict[str, str] | None = None) -> 
         )
     if not parts:
         return {"status": 404, "headers": {}, "body": "", "body_encoding": "utf-8"}
-    body = ("/* dsh_adapter merged skin css: %s */\n" % skin + "\n\n".join(parts) + "\n").encode("utf-8")
+    body = (f"/* dsh_adapter merged skin css: {skin} */\n" + "\n\n".join(parts) + "\n").encode("utf-8")
     if _revalidate(headers, body):
         return {"status": 304, "headers": {"etag": _etag_of(body)}, "body": "", "body_encoding": "utf-8"}
     return {

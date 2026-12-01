@@ -4,9 +4,9 @@
 行为契约（断输入→输出/副作用，不钉实现）：
 - resolve_workspace_from_state：读面返回非列表 → ("", "", False)；行非字典跳过，
   命中行照常解析（坐标 + task.submitted_by 归属 + 行域标记同源返回）
-- resolve_merged_worktree_target：非列表读面 → None；非字典行跳过后命中行
-  照常重定位；worktree 元数据缺 path / 缺 project_root 的行不产出悬空映射；
-  读面异常按无命中处理（None + warning 留痕）
+- resolve_merged_worktree_target（点查单源，全量兜底已删 2026-12-01）：点查行
+  非列表 → 显式失败；脏行跳过后命中行照常重定位；worktree 元数据缺坐标的
+  行不可判定 → 显式失败；点查抛错原样传播（调用方翻译业务信封）
 - _read_state_rows：sync/async 读面均消费；非列表 → None；读面异常 →
   None + warning（经 list_artifacts_by_workspace 公开面观察聚合结果）
 - _list_layer 子路径词法归一：``..`` 段/盘符/根绝对路径拒绝（error 信封）；
@@ -21,7 +21,6 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import logging
-import os
 import sys
 import types
 from pathlib import Path
@@ -52,14 +51,17 @@ def _load_flat_module(name: str) -> Any:
 _MODELS = _load_flat_module("models")
 _WS = _load_flat_module("workspace_service")
 WorkspaceService = _WS.WorkspaceService
+WorktreeRelocateHintMissingError = _WS.WorktreeRelocateHintMissingError
 
 
 @pytest.fixture(autouse=True)
 def _clean_state_reader():
-    """每个测试前后清空模块级 state 读面（防跨测试串扰）。"""
+    """每个测试前后清空模块级 state 读面（聚合 + 点查，防跨测试串扰）。"""
     _WS.set_state_reader(None)
+    _WS.set_state_point_reader(None)
     yield
     _WS.set_state_reader(None)
+    _WS.set_state_point_reader(None)
 
 
 class _FakeArtifactService:
@@ -127,11 +129,22 @@ class TestResolveMergedWorktreeDegenerateRows:
         return str(tmp_path / "proj__wt_deadbeef" / "out.txt")
 
     @pytest.mark.parametrize("bad_rows", ["not-a-list", 42])
-    def test_non_list_rows_no_redirect(self, tmp_path: Path, bad_rows: Any) -> None:
-        _WS.set_state_reader(lambda: bad_rows)
-        assert asyncio.run(WorkspaceService().resolve_merged_worktree_target(self._wt_target(tmp_path))) is None
+    def test_non_list_point_rows_raise(self, tmp_path: Path, bad_rows: Any) -> None:
+        """点查返回非列表（形状异常）→ 显式失败，拒绝猜测。"""
 
-    def test_non_dict_rows_skipped_and_valid_row_redirects(self, tmp_path: Path) -> None:
+        async def _point(pid: str, keys: list[str]) -> Any:
+            return bad_rows
+
+        _WS.set_state_point_reader(_point)
+        with pytest.raises(WorktreeRelocateHintMissingError):
+            asyncio.run(
+                WorkspaceService().resolve_merged_worktree_target(
+                    self._wt_target(tmp_path), hint_pipeline_id="p1"
+                )
+            )
+
+    def test_dirty_rows_skipped_and_valid_row_redirects(self, tmp_path: Path) -> None:
+        """点查行内脏行跳过不阻断：后续命中行照常重定位。"""
         project = tmp_path / "proj"
         rows: list[Any] = [
             "junk",
@@ -145,36 +158,53 @@ class TestResolveMergedWorktreeDegenerateRows:
                 },
             },
         ]
-        _WS.set_state_reader(lambda: rows)
-        result = asyncio.run(WorkspaceService().resolve_merged_worktree_target(self._wt_target(tmp_path)))
+
+        async def _point(pid: str, keys: list[str]) -> list[Any]:
+            return rows
+
+        _WS.set_state_point_reader(_point)
+        result = asyncio.run(
+            WorkspaceService().resolve_merged_worktree_target(
+                self._wt_target(tmp_path), hint_pipeline_id="p1"
+            )
+        )
         assert result == str(project / "out.txt")
 
     @pytest.mark.parametrize(
-        ("meta", "case"),
+        "meta",
         [
-            ({"mode": "worktree", "path": "", "project_root": "D:/proj"}, "缺副本 path"),
-            ({"mode": "worktree", "path": "D:/ws/proj__wt_x"}, "缺 project_root"),
+            {"mode": "worktree", "path": "", "project_root": "D:/proj"},
+            {"mode": "worktree", "path": "D:/ws/proj__wt_x"},
         ],
+        ids=["缺副本 path", "缺 project_root"],
     )
-    def test_incomplete_worktree_meta_not_redirectable(
-        self, tmp_path: Path, meta: dict, case: str
-    ) -> None:
-        """目标含 __wt_ 且为绝对路径（不再短路），缺坐标的 worktree 行跳过。"""
-        _WS.set_state_reader(lambda: [{"pipeline_id": "p1", "task.ws_meta": meta}])
-        result = asyncio.run(WorkspaceService().resolve_merged_worktree_target(self._wt_target(tmp_path)))
-        assert result is None, case
+    def test_incomplete_worktree_meta_raises(self, tmp_path: Path, meta: dict) -> None:
+        """缺坐标的 worktree 行不可判定 → 显式失败（不产出悬空映射，也不猜别行）。"""
 
-    def test_reader_exception_treated_as_no_hit(self, tmp_path: Path, caplog) -> None:
-        def _boom() -> list[dict]:
+        async def _point(pid: str, keys: list[str]) -> list[dict]:
+            return [{"pipeline_id": "p1", "task.ws_meta": meta}]
+
+        _WS.set_state_point_reader(_point)
+        with pytest.raises(WorktreeRelocateHintMissingError, match="p1"):
+            asyncio.run(
+                WorkspaceService().resolve_merged_worktree_target(
+                    self._wt_target(tmp_path), hint_pipeline_id="p1"
+                )
+            )
+
+    def test_point_reader_exception_propagates(self, tmp_path: Path) -> None:
+        """点查抛错 → 原样传播（调用方翻译业务信封，不静默按无命中处理）。"""
+
+        async def _boom(pid: str, keys: list[str]) -> list[dict]:
             raise RuntimeError("bridge down")
 
-        _WS.set_state_reader(_boom)
-        with caplog.at_level(logging.WARNING):
-            result = asyncio.run(
-                WorkspaceService().resolve_merged_worktree_target(self._wt_target(tmp_path))
+        _WS.set_state_point_reader(_boom)
+        with pytest.raises(RuntimeError, match="bridge down"):
+            asyncio.run(
+                WorkspaceService().resolve_merged_worktree_target(
+                    self._wt_target(tmp_path), hint_pipeline_id="p1"
+                )
             )
-        assert result is None
-        assert any("重定位失败" in r.getMessage() for r in caplog.records)
 
 
 # ═══════════════════════════════════════════════════════════

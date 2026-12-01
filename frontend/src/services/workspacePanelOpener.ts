@@ -98,6 +98,22 @@ export function openWorkspacePanel(spec: WorkspacePanelSpec): void {
 }
 
 /**
+ * 文件页签可见性（openFile 成功路径调用；失败路径不得调用——面板展开却无新
+ * 页签反而误导）。桌面展开折叠的工作区面板；移动端收侧栏抽屉 + 点亮工作区
+ * 覆盖层——展开/点亮口径收敛在本模块单点，与 openWorkspacePanelByPath 的
+ * 移动端分支同源，文件打开链路不再自建第二份实现。
+ */
+export function revealWorkspacePanel(): void {
+  const ui = useUIStore.getState()
+  if (isMobileViewportNow()) {
+    if (!ui.sidebarCollapsed) ui.setSidebarCollapsed(true)
+    if (!ui.mobileWorkspaceOpen) ui.setMobileWorkspaceOpen(true)
+    return
+  }
+  if (ui.workspaceCollapsed) ui.setWorkspaceCollapsed(false)
+}
+
+/**
  * 插件页面声明 → 工作区面板 spec
  *（openWorkspacePanelByPath 的 path 解析分支与 openPluginPage 共用同一映射）
  *

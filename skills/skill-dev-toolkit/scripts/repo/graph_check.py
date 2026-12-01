@@ -42,34 +42,41 @@ def check_graph(
 
     for meta in active:
         path = meta.path or meta.doc_id
-        if not gm.DOC_ID_RE.match(meta.doc_id):
-            findings.append(f"{path}: doc_id 形态非法: {meta.doc_id}（应为 YYYYMMDD-小写连字符串）")
-        if meta.type and meta.type not in gm.DOC_TYPES:
-            findings.append(f"{path}: type 非法: {meta.type}（允许 {sorted(gm.DOC_TYPES)}）")
-        if meta.status and meta.status not in gm.DOC_STATUSES:
-            findings.append(f"{path}: status 非法: {meta.status}（允许 {sorted(gm.DOC_STATUSES)}）")
-        if meta.extra_fields:
-            findings.append(
-                f"{path}: frontmatter 未知字段 {list(meta.extra_fields)}"
-                "（白名单 doc_id/type/status，关系数据走正文双链）"
-            )
+        findings.extend(frontmatter_findings(meta, path))
         findings.extend(_check_matrix(meta, path, supersede_sources))
     return findings
 
 
-def _check_matrix(
-    meta: gm.DocMeta,
-    path: str,
-    supersede_sources: set[str | None],
-) -> list[str]:
-    """type-status 合法矩阵（文档类型规范 §六）+ superseded 必有取代指向。"""
+def frontmatter_findings(meta: gm.DocMeta, path: str) -> list[str]:
+    """单文档 frontmatter 结构校验（不依赖图边，不读盘）——全量校验与提交通道共用。
+
+    提交通道的 ``doc-frontmatter`` 闸对本次提交新增与被修改的文档调用它：全景图聚合
+    （graph-check）是必须全量件、不占提交时间，但「自己提交一份 frontmatter 非法的
+    文档」必须在提交那一刻被拦（ADR 2026-11-25-precommit-incremental-neighborhood）。
+    """
+    findings: list[str] = []
+    if not gm.DOC_ID_RE.match(meta.doc_id):
+        findings.append(f"{path}: doc_id 形态非法: {meta.doc_id}（应为 YYYYMMDD-小写连字符串）")
+    if meta.type and meta.type not in gm.DOC_TYPES:
+        findings.append(f"{path}: type 非法: {meta.type}（允许 {sorted(gm.DOC_TYPES)}）")
+    if meta.status and meta.status not in gm.DOC_STATUSES:
+        findings.append(f"{path}: status 非法: {meta.status}（允许 {sorted(gm.DOC_STATUSES)}）")
+    if meta.extra_fields:
+        findings.append(
+            f"{path}: frontmatter 未知字段 {list(meta.extra_fields)}"
+            "（白名单 doc_id/type/status，关系数据走正文双链）"
+        )
+    findings.extend(local_matrix_findings(meta, path))
+    return findings
+
+
+def local_matrix_findings(meta: gm.DocMeta, path: str) -> list[str]:
+    """type-status 合法矩阵里不依赖图边的规则（文档类型规范 §六 / §二类型=链位）。"""
     findings: list[str] = []
     if meta.type == "plan" and meta.status in gm.DOC_STATUSES and meta.status not in {"draft", "archived", "deprecated"}:
         findings.append(f"{path}: plan 的 status 须为 draft/archived/deprecated，现 {meta.status}（§六矩阵）")
     if meta.type == "report" and meta.status == "draft":
         findings.append(f"{path}: report 产出即终态，不得 draft（§六矩阵）")
-    if meta.status == "superseded" and meta.doc_id not in supersede_sources:
-        findings.append(f"{path}: status=superseded 必有 [[目标|取代]] 双链指向（§六）")
     if meta.type == "adr" and meta.status == "deprecated":
         findings.append(
             f"{path}: adr 不得用 status=deprecated（ADR 退出语义 = superseded 被推翻 / archived 停用，§六矩阵）"
@@ -79,3 +86,14 @@ def _check_matrix(
             f"{path}: type=standard 的归宿只有 docs/guides/ 与 docs/schemas/（§二类型=链位），现路径越界"
         )
     return findings
+
+
+def _check_matrix(
+    meta: gm.DocMeta,
+    path: str,
+    supersede_sources: set[str | None],
+) -> list[str]:
+    """依赖图边的矩阵规则：superseded 必有取代指向（局部矩阵已在 frontmatter_findings 判过，V-D-10 去重）。"""
+    if meta.status == "superseded" and meta.doc_id not in supersede_sources:
+        return [f"{path}: status=superseded 必有 [[目标|取代]] 双链指向（§六）"]
+    return []

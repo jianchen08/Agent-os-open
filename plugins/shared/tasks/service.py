@@ -77,8 +77,10 @@ class TaskService(_TaskCrudMixin, _TaskStateMixin, _TaskCleanupMixin):
         """通知所有注册的回调函数任务状态已变更。
 
         前端感知任务状态的现状契约：终态经 events.py 派生的
-        task_completed/task_failed 域事件（event-bus）；中间状态变更
-        （running/stopped 等）无前端通知，消费方以 state 聚合读面为准。
+        task_completed/task_failed 域事件（event-bus）+ frontend.emit WS 帧；
+        中间状态变更（running/stopped/evaluating 等）经 server.py on_load
+        注册的推送腿（make_task_status_pusher）经 frontend.emit 推
+        task_status_update 帧。回调异常不阻断状态转换主流程。
         """
         logger.debug("state change: %s -> %s | task=%s", old_status, new_status, task_id[:12] if task_id else "")
 

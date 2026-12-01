@@ -7,6 +7,11 @@
 隔离任务中被 `_is_isolated` 的 all() 语义整批判非隔离 → 无显式档按 default 档 →
 规则降级态保守审批 → 弹审批卡无人值守停摆。收窄后批次判定只看「宿主裸跑的
 命令执行类调用」；S1 宿主 bash 回落所选档审批语义保持。
+
+2026-11-22 修订（用户裁定，事故 48f2e126fea2）：writer（isolation_guard）写面
+同步收窄——宿主路由的非命令执行类 context（fs 族，写容器锚定的同一工作空间）
+保持 task_isolated=True，纯宿主辅助批回归隔离免审批默认；宿主裸跑命令执行类
+（bash，command_in_container）仍整批回落所选档审批（S1 保持）。
 """
 
 from __future__ import annotations
@@ -111,12 +116,31 @@ def test_unknown_host_shape_fail_closed():
     assert plugin._is_isolated(_ctx([], contexts), contexts) is False
 
 
-def test_isolated_task_pure_host_aux_batch_fails_closed_like_before():
-    """隔离任务纯宿主辅助批（无容器 context）：writer 单键不可辨任务级标志，
-    维持修复前的非隔离判定（fail-closed 方向，ADR 残余风险声明）。"""
+def test_isolated_task_pure_host_aux_batch_is_isolated():
+    """隔离任务纯宿主辅助批（无容器 context）判隔离（bypass 承载）。
+
+    2026-11-22 用户裁定收窄 S1 写面：宿主路由的 fs 族辅助工具写的是容器
+    锚定的同一工作空间，不逃逸隔离边界——writer 对非命令执行类的宿主
+    context 保持 task_isolated=True，纯 fs 批次回归隔离免审批默认
+    （路径合法性由位置闸全档执法独立兜底）。实测事故 48f2e126fea2：纯
+    file_write(delete_lines) 批次被旧写面整批判非隔离 → default 档 → 分级
+    账本弹卡，违背隔离免审批语义。"""
     plugin = _plugin()
     contexts = [
-        {"tool_name": "file_write", "provider": "host", "level": "non_isolated", "task_isolated": False},
+        {"tool_name": "file_write", "provider": "host", "level": "non_isolated", "task_isolated": True},
+    ]
+    assert plugin._is_isolated(_ctx([], contexts), contexts) is True
+
+
+def test_pure_host_aux_batch_with_host_bash_still_fails_closed():
+    """宿主辅助批里混入宿主裸跑命令执行 → 整批仍回落所选档（S1 保持）。
+
+    fs context 扛住条件 1 后，条件 2（宿主命令执行类调用存在即判非）独立
+    兜底：bash execution == command_in_container，宿主形态必判非隔离。"""
+    plugin = _plugin()
+    contexts = [
+        {"tool_name": "file_write", "provider": "host", "level": "non_isolated", "task_isolated": True},
+        {"tool_name": "bash", "provider": "host", "level": "non_isolated", "task_isolated": False},
     ]
     assert plugin._is_isolated(_ctx([], contexts), contexts) is False
 

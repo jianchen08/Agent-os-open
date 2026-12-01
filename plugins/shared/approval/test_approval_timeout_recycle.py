@@ -115,7 +115,7 @@ class _WaitErrorHi:
 
     async def call(self, method: str, params: dict) -> Any:  # noqa: ARG002
         self.calls.append(method)
-        if method == "create_choice":
+        if method == "create":
             return {"request_id": "req-x3f1"}
         if method == "wait_for_choice":
             return self._wait
@@ -126,7 +126,7 @@ class _RaisingHi:
     """伪 human-interaction handle：wait 必抛（capability 传输故障注入）。"""
 
     async def call(self, method: str, params: dict) -> Any:  # noqa: ARG002
-        if method == "create_choice":
+        if method == "create":
             return {"request_id": "req-x3f1"}
         raise RuntimeError("capability transport broken")
 

@@ -120,7 +120,8 @@
       "track.messages_chars",
       "tool_ids",
       "llm_loop_streak",
-      "llm_loop_last_hash"
+      "llm_loop_last_hash",
+      "task.id"
     ]
   },
   "requires_services": [

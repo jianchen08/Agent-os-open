@@ -26,10 +26,11 @@ pub struct StateDeclaration {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub volatile_keys: Vec<String>,
     /// state 读面声明（切片投喂的声明位）：插件执行需要内核投喂的 state 切片。
-    /// 条目三种合法形态（文档约定）：键名（如 `task.status`）/ `messages`（全量）/
+    /// 条目四种合法形态：键名（如 `task.status`）/ `messages`（全量）/
     /// `messages_tail:N`（最近 N 条，N 为正整数；装载期格式校验，非法条目
-    /// 告警忽略）。当前仅 schema 收录与装载校验——投喂消费由后续任务接入。
-    /// 空 = 无读面声明。
+    /// 告警忽略）/ `前缀.*`（工作态顶层全部以 `前缀.` 开头的平键——动态键族，
+    /// 形态同 `writes` 的通配条目，段边界精确到点）。
+    /// 空 = 无读面声明（全量投喂）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reads: Vec<String>,
     /// state 持久写面声明（ADR 2026-10-02）：本插件允许经
@@ -40,6 +41,26 @@ pub struct StateDeclaration {
     /// 空 = 无持久写权限（该插件不得经此通道写 state）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub writes: Vec<String>,
+}
+
+/// `state.reads` 前缀通配条目（`<前缀>.*`）的合法形态判定——invoker 切片展开
+/// 与 loader 装载校验共用的单一真源。
+///
+/// 合法 = 以 `.*` 收尾，且前缀头是字面量命名空间：一个或多个以单点分隔的非空
+/// 段，每段只含 ASCII 字母 / 数字 / `_` / `-`。返回前缀头（不含末尾点）。
+/// 其余一律 `None`：不含通配尾部的条目（精确键 / `messages*` 形态，由调用方按
+/// 精确键解析），以及形态畸形的通配（裸 `*`、`.*` 空前缀、`a..*` 空段、
+/// `.a.*` 首点、`a*b.*` 段内含星、`a.*.b` 通配不在尾部）。
+pub fn state_reads_wildcard_head(entry: &str) -> Option<&str> {
+    let head = entry.strip_suffix(".*")?;
+    let literal_namespace = !head.is_empty()
+        && head.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        });
+    literal_namespace.then_some(head)
 }
 
 /// 插件可见性（manifest `visibility` 字段，private 插件机制）。
@@ -191,13 +212,14 @@ pub struct PluginManifest {
     /// 有自己的兜底，见 P1-7 DEBT）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub config_files: Vec<ConfigFileMapping>,
-    /// 辅助 venv 声明（供给统一面，ADR 2026-09-28-aux-venv-autoprovision）。
+    /// 辅助 venv 声明（历史供给统一面，ADR 2026-09-28-aux-venv-autoprovision）。
     ///
     /// mcp 1.x/2.0 生态互斥等依赖冲突插件（hindsight 双 venv）声明插件目录
-    /// 内的第二个解释器环境；内核 boot autoprovision 与主 `.venv` 同窗口
-    /// 装配（`uv venv` + `uv pip install -r requirements`，含用户空间重定向
-    /// ——插件侧不再自建二道供给，与其他插件装机首启行为统一）。
-    /// 缺省 = 无辅助 venv。
+    /// 内的第二个解释器环境。内核 boot autoprovision 已退役（ADR
+    /// 2026-11-28-plugin-uv-provision-decouple-kernel D2，内核零构建），本字段
+    /// 为解析兼容保留（deny_unknown_fields 契约面）：内核不消费不构建，供给
+    /// 主体 = 各插件侧自愈（hindsight server.py 判活 + 后台重建 + 自连，
+    /// ADR 同文 D7）。缺省 = 无辅助 venv。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aux_venvs: Vec<AuxVenvDecl>,
     /// 前端 UI Schema 声明（ADR 前端 schema 驱动）。
@@ -732,10 +754,11 @@ pub struct StepCapability {
 /// ADR 2026-09-28-aux-venv-autoprovision）。
 ///
 /// 依赖互斥插件（如 hindsight：API 栈 mcp 1.x 与宿主 SDK mcp 2.x 不共容）
-/// 的第二解释器环境；内核 boot autoprovision 按 `uv venv` +
-/// `uv pip install -r requirements` 装配（插件目录只读时重定向用户空间
-/// 登记处 `plugin-venvs/<id>--<dir 净化名>`）。目录与清单名只允许
-/// `[A-Za-z0-9._-]` 且不得含路径分隔（防穿越，provision 侧校验）。
+/// 的第二解释器环境声明条目。原内核 boot autoprovision 装配面（`uv venv` +
+/// `uv pip install -r requirements`）已退役（ADR
+/// 2026-11-28-plugin-uv-provision-decouple-kernel D2，内核零构建），供给
+/// 主体 = 各插件侧自愈（ADR 同文 D7，见 `PluginManifest::aux_venvs` 文档）。
+/// 目录与清单名只允许 `[A-Za-z0-9._-]` 且不得含路径分隔（防穿越，供给侧校验）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AuxVenvDecl {
     /// venv 目录名（插件目录内，如 `.venv-hindsight`）。

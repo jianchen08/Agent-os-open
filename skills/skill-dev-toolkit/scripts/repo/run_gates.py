@@ -481,6 +481,49 @@ GATES: list[Gate] = [
         paths=("config/kernel/plugin_tiers.yaml", "plugins/shared/"),
     ),
     Gate(
+        # 插件交付完整性闸（ADR 2026-11-22-plugin-uv-lock-delivery-gate）：
+        # 含 pyproject.toml 的插件目录必须带 uv.lock——装机首启 venv 自愈
+        # `uv sync --frozen` 无 lock 必败（exit 2 fail-closed），2026-11-22
+        # 装机首启实证（llm_provider_gateway 交付缺口：venv 永久重建失败 +
+        # G2 每 30s 复验空转）。该路径只在真实装机首启暴露，CI 车道此前
+        # 零覆盖——故进 ALWAYS_FILTERS 恒跑面（本地 PACKAGE-FAST + ci.yml
+        # 恒跑 job 双落点，打包链首即拦）。stdlib-only。
+        id="plugin-uv-lock",
+        label="插件交付完整性（pyproject.toml 面 ⇆ uv.lock 同目录对账）",
+        domain="plugins",
+        command=(sys.executable, "scripts/check_plugin_uv_lock.py"),
+        paths=("plugins/", "scripts/check_plugin_uv_lock.py"),
+    ),
+    Gate(
+        # 任务书 task_id 动态变量注入面闸（efea45e40b 产出检查器后补接线）：
+        # agent 配置含 {{task_id}} 模板消费却未声明 {{state:context.task_id}}
+        # → 执行侧落盘按字面量抄任务 ID（2026-11-11 function_verify_report
+        # 三轮覆盖事故根因面）。stdlib+yaml 静态检查；config/agents 面变更
+        # 不点亮 python_full，恒跑 job 是无盲区落点（同 plugin-uv-lock 形态）。
+        id="taskid-dynamic-vars",
+        label="task_id 动态变量注入面（agent yaml {{task_id}} 消费 ⇆ 声明对账）",
+        domain="plugins",
+        command=(sys.executable, "scripts/check_taskid_dynamic_vars.py"),
+        paths=("config/agents/", "plugins/shared/"),
+    ),
+    Gate(
+        # 管道步骤插件存储读取机械闸（ADR 2026-11-25-pipeline-step-io-on-demand-gate，
+        # 用户裁定 2026-11-25）：步骤提供方读本管道 state 只走 manifest state.reads
+        # 声明 + 引擎切片投喂——经 capability 面读存储（无参全量聚合与带 id 的点查
+        # 一律算）即红。stop_check 为读自己一行 task.status 每轮全库聚合、在单连接
+        # 存储上与其它管道排队，是任务管道后处理中位上百秒的主因。AST 值流连通
+        # 直接调用 / SDK 与共享库读取函数 / setter-getter 注入链三种形态；显式豁免
+        # 两类（非每轮路径 / 跨管道按 id 点查，字段可判定）；基线双向棘轮。
+        # 不进 fast 档（fast 预算满额 144/144，同 plugin-uv-lock 先例）；挂恒跑 job：
+        # config/pipelines 把步骤接进每轮路径时插件目录可能零改动，只有恒跑无盲区。
+        # 实测真仓 ~2.5s（Windows；评估面 = HEAD + git 索引）。
+        id="pipeline-step-io",
+        label="管道步骤存储读取守卫（步骤插件绕过投喂读存储，注入链连通 + 豁免可判定 + 基线双向棘轮）",
+        domain="plugins",
+        command=(sys.executable, "scripts/check_pipeline_step_io.py"),
+        paths=("plugins/shared/", "scripts/check_pipeline_step_io.py"),
+    ),
+    Gate(
         # 关键链 venv 健康闸（2026-10-23 用户令「打包 CI 之前必须保证所有插件
         # 关键链路完整、能够运行、至少一轮 LLM」）：「.venv 目录存在」≠「可用」
         # ——llm_core 陈旧 editable 实证（在场 spawn 即 ModuleNotFoundError，
@@ -835,11 +878,11 @@ GATES: list[Gate] = [
     ),
     Gate(
         id="frontend-e2e-smoke",
-        label="playwright 冒烟（vite preview + ci-smoke + design_tokens，零后端依赖）",
+        label="playwright 冒烟（vite preview + ci-smoke + design_tokens + scene_layout，零后端依赖）",
         domain="frontend",
         cwd="frontend",
         shell=(
-            "npm run build && {\n"
+            "npm run build:harness && {\n"
             # preview 后台进程必须重定向脱离 stdout 管道：kill npm 不一定杀透
             # node 层，残留 node 持有管道会让 run_gate 的 subprocess.run 等
             # EOF 永久阻塞（CI 实证挂死 80min+，2026-09-01）。
@@ -856,7 +899,7 @@ GATES: list[Gate] = [
             "  if ! curl -sf http://localhost:5188 >/dev/null; then\n"
             '    echo "preview 服务未就绪"; kill $PREVIEW_PID || true; exit 1\n'
             "  fi\n"
-            "  npx playwright test e2e/specs/ci-smoke.spec.ts e2e/specs/design_tokens.spec.ts\n"
+            "  npx playwright test e2e/specs/ci-smoke.spec.ts e2e/specs/design_tokens.spec.ts e2e/specs/scene_layout.spec.ts\n"
             "  RC=$?\n"
             "  kill $PREVIEW_PID || true\n"
             '  case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*)\n'
@@ -1009,6 +1052,29 @@ GATES: list[Gate] = [
         command=(sys.executable, "scripts/check_agent_tool_ids.py"),
         est_seconds=2,
         fast=True,
+    ),
+    Gate(
+        # grants 工具分级覆盖门禁（P1.5，ADR 2026-11-19-grants-ledger-and-tool-
+        # classification D2「未分类 deny」的 CI 兜底）：LLM 可见工具面（manifests
+        # 声明 ∩ tool_ids 白名单 + mode.yaml inject_tool_ids + call_tool/
+        # dsh.tool.call 动态可达目标 = 全部声明工具）必须被
+        # config/plugins/grants/tool_policy.yaml 全覆盖，缺口即红。键模型镜像
+        # plugins/shared/grants/policy.py 查表序（精确 tool.action → 整工具 →
+        # tool.* 通配）；多动作工具逐 action、整工具键仅限单动作、通配须 notes
+        # 登记理由；verdict/effect 闭集单源 = grants/policy.py。
+        # 非 fast：fast 预算满额（同 plugin-tiers 先例），CI 由独立恒跑 job 执法。
+        # 当前态：P1 并行精化策略表——其补表提交落地前，对已提交版策略表缺口集
+        # 非空（红 = 预期态），P1 落地即绿；缺口报告 = P1 补表输入（--report）。
+        id="tool-policy-coverage",
+        label="tool_policy 覆盖（LLM 工具面 ⇆ grants 分级表，缺口即红）",
+        domain="plugins",
+        command=(sys.executable, "scripts/check_tool_policy_coverage.py"),
+        paths=(
+            "plugins/shared/",
+            "config/agents/",
+            "config/plugins/grants/",
+            "scripts/check_tool_policy_coverage.py",
+        ),
     ),
     Gate(
         # 服务声明静态闸（资源注册收敛 T5.3，方案 §二 闭包第一层）：插件生产码

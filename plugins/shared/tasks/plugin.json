@@ -523,6 +523,36 @@
       "timeout_ms": 60000,
       "max_concurrency": 4,
       "description": "projects 域：删除长期任务（容器任务软删除）"
+    },
+  {
+      "route_id": "pipeline_delete",
+      "method": "DELETE",
+      "path": "/ext/task_service/pipelines/{pipeline_id}",
+      "auth": "user",
+      "handler_capability": "http.handle",
+      "timeout_ms": 60000,
+      "max_concurrency": 4,
+      "description": "pipelines 域：删除管道（任意形态行含会话管道，级联清理执行数据）"
+    },
+  {
+      "route_id": "pipeline_pause",
+      "method": "POST",
+      "path": "/ext/task_service/pipelines/{pipeline_id}/pause",
+      "auth": "user",
+      "handler_capability": "http.handle",
+      "timeout_ms": 60000,
+      "max_concurrency": 4,
+      "description": "pipelines 域：暂停管道（suspend_pipeline，任意形态行）"
+    },
+  {
+      "route_id": "pipeline_resume",
+      "method": "POST",
+      "path": "/ext/task_service/pipelines/{pipeline_id}/resume",
+      "auth": "user",
+      "handler_capability": "http.handle",
+      "timeout_ms": 60000,
+      "max_concurrency": 4,
+      "description": "pipelines 域：恢复管道（resume_pipeline，任意形态行）"
     }
   ],
   "config_files": [
@@ -550,7 +580,8 @@
     "task.failure_class",
     "task.failure_reason",
     "agent.id",
-    "task.subtasks_pending.*"
+    "task.subtasks_pending.*",
+    "run_ended_at"
   ],
   "host_group": "light_stable"
 }

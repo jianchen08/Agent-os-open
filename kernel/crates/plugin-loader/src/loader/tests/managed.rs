@@ -1058,6 +1058,44 @@ fn test_state_reads_invalid_messages_tail_warns_and_ignored() {
     );
 }
 
+/// 第四形态 `前缀.*`：合法通配（字面量命名空间前缀 + `.*`）原样透传，与既有
+/// 三形态并存（不增不删不改写）。
+#[test]
+fn test_state_reads_valid_wildcard_entries_pass_through() {
+    let loader = PluginLoaderImpl::new("/tmp/nonexistent", None);
+    let mut manifest: PluginManifest = serde_json::from_str(&state_reads_manifest_json(
+        r#""task.status", "approval.tickets.*", "messages_tail:50""#,
+    ))
+    .unwrap();
+    let r = loader.validate_manifest_internal(&mut manifest, Path::new("(test)"));
+    assert!(r.is_ok(), "合法通配条目应通过校验：{r:?}");
+    assert_eq!(
+        manifest.state.as_ref().unwrap().reads,
+        vec!["task.status", "approval.tickets.*", "messages_tail:50"],
+        "合法通配条目原样透传"
+    );
+}
+
+/// 畸形通配（裸 `*` / 空前缀 / 空段 / 通配不在尾部 / 段内含星）→ G2 装载
+/// 告警并忽略该条目（warn 不拒载），合法邻居条目（含合法通配）不受影响。
+#[test]
+fn test_state_reads_malformed_wildcards_warn_and_ignored() {
+    let loader = PluginLoaderImpl::new("/tmp/nonexistent", None);
+    let mut manifest: PluginManifest = serde_json::from_str(&state_reads_manifest_json(
+        r#""task.status", "*", ".*", "a..*", ".a.*", "a.*.b", "a*b.*", "task.owned.*""#,
+    ))
+    .unwrap();
+    let r = tracing::subscriber::with_default(AlwaysSubscriber, || {
+        loader.validate_manifest_internal(&mut manifest, Path::new("(test)"))
+    });
+    assert!(r.is_ok(), "畸形通配条目应告警忽略而非拒载：{r:?}");
+    assert_eq!(
+        manifest.state.as_ref().unwrap().reads,
+        vec!["task.status", "task.owned.*"],
+        "畸形通配被忽略，精确键与合法通配保留"
+    );
+}
+
 /// 向后兼容：旧 manifest 的 state 段无 reads（或整段无 state）→ 校验全绿，
 /// reads 缺省为空。
 #[test]

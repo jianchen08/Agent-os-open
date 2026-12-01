@@ -1887,7 +1887,7 @@ class _FakeHiCapability:
 
     async def call(self, method: str, params: dict[str, Any], timeout: float | None = None) -> Any:
         self.calls.append((method, dict(params)))
-        if method == "create_choice":
+        if method == "create":
             return {"request_id": "req-1"}
         if method == "wait_for_choice":
             return dict(self.wait_result)
@@ -1922,7 +1922,7 @@ class TestTriggerCommandApprovalGate:
         assert not r.success, "未批准的 command 触发器被注册"
         assert "审批" in (r.error or ""), r.error
         assert len(gate["manager"]._triggers) == 0, "未批准的 command 触发器落库"
-        assert any(m == "create_choice" for m, _ in hi.calls), "审批请求未发起"
+        assert any(m == "create" for m, _ in hi.calls), "审批请求未发起"
         time.sleep(0.5)
         assert not out.exists(), "未批准的 command 被执行"
 
@@ -1952,7 +1952,7 @@ class TestTriggerCommandApprovalGate:
         assert cfg.action == "command"
         assert cfg.action_params["cmd"] == [sys.executable, "-c", "print('ok')"]
         # 审批描述必须带上命令内容（用户看到的是什么就是什么）
-        create_params = next(p for m, p in hi.calls if m == "create_choice")
+        create_params = next(p for m, p in hi.calls if m == "create")
         assert "print('ok')" in create_params["description"], create_params
 
     def test_approval_wait_timeout_treated_as_denied(self, gate: Any) -> None:
@@ -2042,7 +2042,7 @@ class TestTriggerCommandApprovalGate:
 
         class _BrokenHi:
             async def call(self, method: str, params: dict[str, Any], timeout: float | None = None) -> Any:
-                if method == "create_choice":
+                if method == "create":
                     if fail_phase == "create":
                         raise RuntimeError("capability down")
                     return {"error": "service not initialized"}

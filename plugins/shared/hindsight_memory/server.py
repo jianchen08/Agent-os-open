@@ -37,6 +37,7 @@ from agentos_plugin_sdk.bootstrap import bootstrap_plugin
 
 if TYPE_CHECKING:
     import subprocess
+    from collections.abc import Awaitable, Callable
 
 # 本地模块可达性（插件目录）+ 共享层自举（http_json 经 plugins/shared/ 裸名导入）。
 _paths = bootstrap_plugin(__file__)  # 插件目录 + plugins/shared 根入 sys.path
@@ -51,6 +52,10 @@ from _root_api import (  # noqa: E402
     kill_process_tree,  # noqa: E402  （共享根经 bootstrap 入 path）
     ok as _ok,
     parse_multipart as _parse_multipart,
+)
+from direct_store import (  # noqa: E402 — 同插件平铺模块（直存 strategy 确保/核验）
+    DIRECT_STORE_STRATEGY,
+    ensure_direct_strategy,
 )
 from memory_backend import (  # noqa: E402 — 同插件单源（tag/bank 前缀契约，B11-S5）
     SESSION_TAG_PREFIX as _SESSION_TAG_PREFIX,
@@ -151,15 +156,15 @@ def _is_retryable_error(exc: BaseException) -> bool:
     return isinstance(exc, aiohttp.ClientError)
 
 
-async def _aretain_with_retry(**call_kwargs: Any) -> Any:
-    """aretain 有界重试：5xx/网络类指数退避重试（1s/2s），末次失败原样上抛。
+async def _with_retain_retry(call: Callable[[], Awaitable[Any]]) -> Any:
+    """retain 调用有界重试：5xx/网络类指数退避重试（1s/2s），末次失败原样上抛。
 
     仅 retain 工具路径消费——import_document 的 chunk 并发面错误已逐块降级，
     不走本重试（需求面=装机 §B3 retain 抽取断流）。
     """
     for attempt in range(1, _RETAIN_MAX_ATTEMPTS + 1):
         try:
-            return await _client.aretain(**call_kwargs)
+            return await call()
         except Exception as exc:  # noqa: BLE001 — 分类后不可重试即原样上抛
             if attempt >= _RETAIN_MAX_ATTEMPTS or not _is_retryable_error(exc):
                 raise
@@ -173,6 +178,33 @@ async def _aretain_with_retry(**call_kwargs: Any) -> Any:
             )
             await asyncio.sleep(delay)
     raise RuntimeError("unreachable: retry loop always returns or raises")  # pragma: no cover
+
+
+async def _aretain_with_retry(**call_kwargs: Any) -> Any:
+    """默认 retain（LLM 抽取）的有界重试入口。"""
+    return await _with_retain_retry(lambda: _client.aretain(**call_kwargs))
+
+
+async def _aretain_batch_with_retry(**call_kwargs: Any) -> Any:
+    """批量 retain（直存 strategy 按条携带）的有界重试入口。"""
+    return await _with_retain_retry(lambda: _client.aretain_batch(**call_kwargs))
+
+
+def _direct_store_item(call_kwargs: dict[str, Any]) -> dict[str, Any]:
+    """默认 retain 的单条调用参数 → aretain_batch 的直存 item（按条带 strategy）。
+
+    document_id / retain_async / operation_id 走 aretain_batch 的批级参数，
+    item 只承载内容、tags、metadata、更新语义与 strategy。
+    """
+    item: dict[str, Any] = {
+        "content": call_kwargs["content"],
+        "metadata": call_kwargs["metadata"],
+        "tags": call_kwargs["tags"],
+        "strategy": DIRECT_STORE_STRATEGY,
+    }
+    if call_kwargs.get("update_mode"):
+        item["update_mode"] = call_kwargs["update_mode"]
+    return item
 
 
 async def _wait_backend_ready(operation: str) -> None:
@@ -265,6 +297,11 @@ def _resolve_bank_id(bank_id: str | None) -> str:
                 "enum": ["replace", "append"],
                 "description": "Optional update semantics for same document_id (replace/append)",
             },
+            "extract": {
+                "type": "boolean",
+                "default": True,
+                "description": "Run hindsight's LLM fact extraction on store. Set false to store the content as-is (no LLM call) when the caller already did the extraction itself (e.g. context compression).",
+            },
         },
         "required": ["content"],
     },
@@ -279,6 +316,7 @@ async def hindsight_retain(
     retain_async: bool = False,
     operation_id: str | None = None,
     update_mode: str | None = None,
+    extract: bool = True,
 ) -> dict[str, Any]:
     """Store a memory entry via hindsight client.aretain.
 
@@ -293,6 +331,13 @@ async def hindsight_retain(
     document_id：调用方给定时代入作为文档 id 并原样回传（memory 工具层
     delete/update 的定向通路；真机实证 delete_document 级联删除该文档全部
     记忆单元）。operation_id 仅保留给显式 retain_async 的幂等场景。
+
+    extract=False（直存，2026-11-24 用户裁定：压缩即抽取，压缩后直存）：
+    调用方已完成抽取，内容按 chunk 原样落库、不再过 hindsight 的 LLM 事实
+    抽取——经 bank 级 retain strategy（``retain_extraction_mode=chunks``）
+    承载，bank 默认抽取模式与其余调用方不受影响。通道不确定（strategy
+    核验不过 / 配置面不可用）即判失败（stored=False + error），绝不回落
+    默认抽取路径（上游对未定义 strategy 名会静默回退）。
     """
     import uuid  # noqa: PLC0415
 
@@ -348,7 +393,17 @@ async def hindsight_retain(
             # 异步写入的幂等 id（同步 retain 下 operation_id 被客户端丢弃，
             # 传了只会造成"原样回传假 id"）
             call_kwargs["operation_id"] = operation_id or str(uuid.uuid4())
-        result = await _aretain_with_retry(**call_kwargs)
+        if extract:
+            result = await _aretain_with_retry(**call_kwargs)
+        else:
+            await ensure_direct_strategy(_client, bank)
+            result = await _aretain_batch_with_retry(
+                bank_id=bank,
+                items=[_direct_store_item(call_kwargs)],
+                document_id=document_id or None,
+                retain_async=retain_async,
+                **({"operation_id": call_kwargs["operation_id"]} if retain_async else {}),
+            )
         # 同步 retain：文档 id（调用方给定/服务端生成）即真实落库锚点；
         # 异步 retain：回传 operation_id（调用方幂等 id）。
         mem_id = ""
@@ -1695,7 +1750,16 @@ def _venv_created_interpreter(venv_root: str) -> str:
 
 
 def _venv_has_api_package(interpreter_path: str) -> bool:
-    """解释器所在 venv 是否已装配 hindsight_api 包（判活第二要件）。"""
+    """解释器所在 venv 是否已装配 hindsight_api 包（判活第二要件）。
+
+    判活真值 = **文件在位**双要件：site-packages 下 ``hindsight_api/__init__.py``
+    与 ``hindsight_api/main.py`` 双 isfile——spawn 命令是
+    ``python -m hindsight_api.main``，main.py 即判活锚。isdir 会被两类残骸骗过：
+    ①供给中断残骸（供给中途插件被 respawn，目录在但入口文件缺 → 判活假阳 →
+    自愈永不重触 → spawn 秒死 No module named 'hindsight_api.main' 粘滞，
+    装机 2026-11-28 kernel.log 三连实证，2026-11-29 修）；②namespace 残壳
+    （无 ``__init__.py`` 的目录 import 探针得 ``_NamespacePath``）。
+    """
     root = os.path.dirname(os.path.dirname(interpreter_path))
     site_dirs = [
         os.path.join(root, "Lib", "site-packages"),
@@ -1706,7 +1770,13 @@ def _venv_has_api_package(interpreter_path: str) -> bool:
         for entry in os.listdir(lib):
             if entry.startswith("python"):
                 site_dirs.append(os.path.join(lib, entry, "site-packages"))
-    return any(os.path.isdir(os.path.join(site, "hindsight_api")) for site in site_dirs)
+    return any(
+        all(
+            os.path.isfile(os.path.join(site, "hindsight_api", entry_file))
+            for entry_file in ("__init__.py", "main.py")
+        )
+        for site in site_dirs
+    )
 
 
 def _aux_venv_python(plugin_dir: str) -> str:
@@ -1737,12 +1807,14 @@ def _aux_venv_python(plugin_dir: str) -> str:
 
 
 def _aux_venv_usable(plugin_dir: str) -> bool:
-    """辅助 venv 可用 = 至少一个候选落点「解释器 + hindsight_api 包」双在位。
+    """辅助 venv 可用 = 至少一个候选落点「解释器 + hindsight_api 入口文件」双在位。
 
     只查解释器存在会被「同步残骸骨架」骗过——插件目录被同步重写后 venv 可能
     只剩 Scripts/python.exe 而 site-packages 全失（装机 2026-10-21 14:33 同步
     实证：isfile 判活通过 → spawn 秒死 ModuleNotFoundError → on_load 永久
-    降级，自愈永不触发）。包目录在位才视为可用。
+    降级，自愈永不触发）。包判活按 _venv_has_api_package 的文件在位双要件
+    （__init__.py + main.py；isdir 在供给中断残骸/namespace 残壳下假阳，
+    装机 2026-11-28 三连粘滞实证）。
     """
     for root in _aux_venv_roots(plugin_dir):
         for candidate in _venv_layout_candidates(root):
@@ -1781,7 +1853,7 @@ def _uv_executable() -> str | None:
 
 
 def _aux_provision_cmds(plugin_dir: str) -> list[list[str]]:
-    """供给命令序列（uv 路径）：uv venv --clear + uv pip install -r requirements.txt。
+    """供给命令序列（uv 路径）：uv venv --clear + uv pip install + 剪除步，三步。
 
     落点 = 用户空间登记处（_aux_venv_landing_dir）：装机同步只镜像插件目录，
     登记处不在抹除半径内（R2 事故面）。
@@ -1790,9 +1862,14 @@ def _aux_provision_cmds(plugin_dir: str) -> list[list[str]]:
     骨架场景（解释器在、包缺）必须整体重建；对缺失目录 clear 为无害 no-op。
     安装目标解释器按**新建 venv 的平台布局**直推（供给期 venv 尚不存在，
     用只读解析器会指向别的路径 → uv pip install exit 2，R2 实证）。
+
+    第三步剪除 = requirements.txt 头注既定的卫生步（非功能要件）：上游依赖
+    解析会装回 240MB 的 claude.exe，重建后必须重跑剪除；失败不判供给失败
+    （执行处 _provision_aux_venv 对第三步宽容）。
     """
     uv = _uv_executable() or "uv"
     landing = _aux_venv_landing_dir(plugin_dir)
+    venv_python = _venv_created_interpreter(landing)
     return [
         [uv, "venv", landing, "--python", "3.12", "--clear"],
         [
@@ -1800,36 +1877,43 @@ def _aux_provision_cmds(plugin_dir: str) -> list[list[str]]:
             "pip",
             "install",
             "--python",
-            _venv_created_interpreter(landing),
+            venv_python,
             "-r",
             os.path.join(plugin_dir, "requirements.txt"),
         ],
+        [uv, "pip", "uninstall", "claude-agent-sdk", "--python", venv_python],
     ]
 
 
 def _aux_fallback_provision_cmds(plugin_dir: str) -> list[list[str]]:
-    """降级供给命令（uv 缺席）：标准库 venv + pip 重建（语义与 uv 路径等价）。
+    """降级供给命令（uv 缺席）：标准库 venv + pip 重建 + 同款剪除，三步。
 
     electron 拉起链无 uv 时旧口径直接 raise → 辅助 venv 永不自愈 → on_load
     永久降级（R2 实证）。降级路径同落点、同 requirements.txt，仅解析器换标准库
-    （python -m venv / -m pip），uv 二进制不再是自愈前提。
+    （python -m venv / -m pip），uv 二进制不再是自愈前提；第三步剪除与 uv
+    路径同语义（requirements.txt 头注既定卫生步）。
     """
     landing = _aux_venv_landing_dir(plugin_dir)
+    venv_python = _venv_created_interpreter(landing)
     return [
         [sys.executable, "-m", "venv", "--clear", landing],
         [
-            _venv_created_interpreter(landing),
+            venv_python,
             "-m",
             "pip",
             "install",
             "-r",
             os.path.join(plugin_dir, "requirements.txt"),
         ],
+        [venv_python, "-m", "pip", "uninstall", "-y", "claude-agent-sdk"],
     ]
 
 
 def _aux_provision_plan(plugin_dir: str) -> list[list[str]]:
-    """供给命令计划：uv 可用走 uv 两步；否则走标准库 venv+pip 降级两步。"""
+    """供给命令计划：uv 可用走 uv 三步；否则走标准库 venv+pip 降级三步。
+
+    第三步恒为 claude-agent-sdk 剪除（两路径同语义，见 requirements.txt 头注）。
+    """
     if _uv_executable() is not None:
         return _aux_provision_cmds(plugin_dir)
     return _aux_fallback_provision_cmds(plugin_dir)
@@ -1838,13 +1922,20 @@ def _aux_provision_plan(plugin_dir: str) -> list[list[str]]:
 async def _provision_aux_venv(plugin_dir: str) -> None:
     """顺序执行供给命令；失败/超时以可读错误上抛（调用方 warn 降级）。
 
-    供给计划二选一（_aux_provision_plan）：uv 可用 → uv venv + uv pip install；
-    uv 缺席（electron 拉起链，2026-10-21 装机实证）→ 标准库 venv + pip 重建
-    （同落点、同清单，仅解析器不同）——不再因缺 uv 直接放弃自愈。
+    供给计划二选一（_aux_provision_plan）：uv 可用 → uv venv + uv pip install +
+    剪除；uv 缺席（electron 拉起链，2026-10-21 装机实证）→ 标准库 venv + pip
+    重建 + 同款剪除（同落点、同清单，仅解析器不同）——不再因缺 uv 直接放弃自愈。
+
+    宽容边界（按命令序位）：计划前两步 = 功能要件（venv 重建 + 装依赖），
+    失败/超时上抛；第三步起 = 卫生步（claude-agent-sdk 剪除，requirements.txt
+    头注既定）——该包全惰性导入，卸载失败只损 240MB 磁盘不损功能，失败/超时
+    仅 warn 留痕继续，不判供给失败。
     """
     landing = _aux_venv_landing_dir(plugin_dir)
     os.makedirs(os.path.dirname(landing), exist_ok=True)
-    for cmd in _aux_provision_plan(plugin_dir):
+    plan = _aux_provision_plan(plugin_dir)
+    for idx, cmd in enumerate(plan):
+        hygiene = idx >= 2
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -1854,8 +1945,18 @@ async def _provision_aux_venv(plugin_dir: str) -> None:
             _stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=_AUX_PROVISION_TIMEOUT_S)
         except TimeoutError:
             proc.kill()
+            if hygiene:
+                logger.warning("[hindsight] 辅助 venv 剪除步超时（卫生步不判供给失败）: %s", " ".join(cmd))
+                continue
             raise RuntimeError(f"辅助 venv 供给超时（>{_AUX_PROVISION_TIMEOUT_S}s）: {' '.join(cmd)}")
         if proc.returncode != 0:
+            if hygiene:
+                logger.warning(
+                    "[hindsight] 辅助 venv 剪除步失败（exit %s，卫生步不判供给失败）: %s",
+                    proc.returncode,
+                    " ".join(cmd),
+                )
+                continue
             raise RuntimeError(
                 f"辅助 venv 供给失败（exit {proc.returncode}）: {' '.join(cmd)}\n"
                 f"{stderr.decode('utf-8', errors='replace')[-800:]}"

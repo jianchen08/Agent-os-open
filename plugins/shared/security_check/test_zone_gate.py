@@ -65,7 +65,7 @@ class FakeHICap:
     def _declared_semantics(self) -> str:
         """按卡上声明回显语义（对齐 human 归一点：选中项声明什么语义就回什么）。"""
         for method, params in reversed(self.calls):
-            if method == "create_choice":
+            if method == "create":
                 for opt in params.get("options", []):
                     if isinstance(opt, dict) and opt.get("id") == self.selected:
                         return str(opt.get("semantics", ""))
@@ -74,7 +74,7 @@ class FakeHICap:
 
     async def call(self, method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
         self.calls.append((method, params))
-        if method == "create_choice":
+        if method == "create":
             if self.fail:
                 return {"error": "boom"}
             assert [o["id"] for o in params["options"]] == ["pipeline", "permanent", "denied"]
@@ -405,7 +405,7 @@ async def test_write_outside_zone_feedback_text_returned_in_tool_result(
 
     class _FeedbackCap:
         async def call(self, method: str, params: dict[str, Any], **kwargs: Any) -> Any:  # noqa: ARG002
-            if method == "create_choice":
+            if method == "create":
                 return {"request_id": "req-feedback"}
             if method == "wait_for_choice":
                 return {
@@ -859,7 +859,7 @@ async def test_repo_sessions_tree_write_grantable_not_hard_rejected(
     blocked = await _plugin()._enforce_zone_policy(ctx, ctx.state["raw_tool_calls"], updates)
 
     assert blocked is None
-    assert cap.calls[0][0] == "create_choice"
+    assert cap.calls[0][0] == "create"
 
 
 async def test_repo_task_runtime_dir_write_still_hard_rejected(

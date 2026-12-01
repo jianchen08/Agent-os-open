@@ -299,11 +299,11 @@ class TestSessionWsMetaSurvival:
     """
 
     @pytest.fixture(autouse=True)
-    def _reset_rows_cache(self) -> Any:
-        """聚合行快照是模块级缓存，用后复位防测试间污染。"""
+    def _reset_parent_row(self) -> Any:
+        """父行点查缓存是 ContextVar，用后复位防测试间污染。"""
         yield
         mod = _load_module()
-        mod._state_rows_cache = []
+        mod._parent_row.set(None)
 
     def test_manifest_declares_ws_meta_persistent(self) -> None:
         """manifest 契约：ws_meta 与 workspace 同列 persistent_fields（逐键投影落表）。"""
@@ -391,12 +391,12 @@ class TestSessionWsMetaSurvival:
         """父链聚合查找认主会话域键：父行只有 ws_meta（会话域）→ metadata.ws_meta 命中。"""
         mod = _load_module()
         plugin = mod.WorkspaceLifecyclePlugin(config={})
-        mod._state_rows_cache = [
-            {
-                "pipeline_id": "pipe1",
-                "ws_meta": {"mode": "plain", "path": str(tmp_path / "session_ws")},
-            }
-        ]
+        mod._parent_row.set(
+            (
+                "pipe1",
+                {"pipeline_id": "pipe1", "ws_meta": {"mode": "plain", "path": str(tmp_path / "session_ws")}},
+            )
+        )
         tree = mod._ExecutionContextTaskTree(plugin)
         task = tree.get_task("pipe1")
         assert task is not None
@@ -406,13 +406,16 @@ class TestSessionWsMetaSurvival:
         """两键并存（防御形态）→ 任务域 task.ws_meta 优先，不越域。"""
         mod = _load_module()
         plugin = mod.WorkspaceLifecyclePlugin(config={})
-        mod._state_rows_cache = [
-            {
-                "pipeline_id": "task000000001",
-                "task.ws_meta": {"mode": "worktree", "path": str(tmp_path / "wt")},
-                "ws_meta": {"mode": "plain", "path": str(tmp_path / "session_ws")},
-            }
-        ]
+        mod._parent_row.set(
+            (
+                "task000000001",
+                {
+                    "pipeline_id": "task000000001",
+                    "task.ws_meta": {"mode": "worktree", "path": str(tmp_path / "wt")},
+                    "ws_meta": {"mode": "plain", "path": str(tmp_path / "session_ws")},
+                },
+            )
+        )
         tree = mod._ExecutionContextTaskTree(plugin)
         task = tree.get_task("task000000001")
         assert task is not None
@@ -434,12 +437,12 @@ class TestSessionWsMetaSurvival:
                 "lineage.parent_pipeline_id": "pipe1",
             }
         )
-        mod._state_rows_cache = [
-            {
-                "pipeline_id": "pipe1",
-                "ws_meta": {"mode": "plain", "path": str(session_ws)},
-            }
-        ]
+        mod._parent_row.set(
+            (
+                "pipe1",
+                {"pipeline_id": "pipe1", "ws_meta": {"mode": "plain", "path": str(session_ws)}},
+            )
+        )
         import isolation_path
 
         isolation_path.ensure_isolation_path()  # isolation/ 裸模块解析，与 plugin.py 懒加载同源
@@ -509,8 +512,6 @@ class TestExitNoOpAndGhostRebuild:
 
     async def test_exit_leaves_worktree_intact(self, tmp_path: Path) -> None:
         """回归（598b4ad4 实锤）：exit 阶段零操作——worktree/产物/分支保留。"""
-        import shutil
-
         mod = _load_module()
         proj_dir = tmp_path / "proj"
         _git_init(proj_dir)
@@ -526,7 +527,7 @@ class TestExitNoOpAndGhostRebuild:
         artifact = ws_path / "artifact.txt"
         artifact.write_text("work", encoding="utf-8")
         head_before = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=proj_dir, capture_output=True, text=True
+            ["git", "rev-parse", "HEAD"], cwd=proj_dir, capture_output=True, text=True, check=False
         ).stdout
 
         exit_ctx = mod.PluginContext(
@@ -545,7 +546,7 @@ class TestExitNoOpAndGhostRebuild:
         assert ws_path.is_dir()
         assert artifact.read_text(encoding="utf-8") == "work"
         head_after = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=proj_dir, capture_output=True, text=True
+            ["git", "rev-parse", "HEAD"], cwd=proj_dir, capture_output=True, text=True, check=False
         ).stdout
         assert head_after == head_before
         branches = subprocess.run(
@@ -553,6 +554,7 @@ class TestExitNoOpAndGhostRebuild:
             cwd=proj_dir,
             capture_output=True,
             text=True,
+            check=False,
         )
         assert "task/sub0000000001" in branches.stdout
 

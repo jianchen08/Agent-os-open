@@ -24,13 +24,12 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import apiClient from '@/services/api/client'
-import { openDeclaredPluginPage } from '@/services/workspacePanelOpener'
 vi.mock('@/services/pipelineNavigator', () => ({
   navigateToPipeline: vi.fn().mockResolvedValue(undefined),
 }))
 import { navigateToPipeline } from '@/services/pipelineNavigator'
 import { widgetRegistry } from '@/services/schema/WidgetRegistry'
+import { openDeclaredPluginPage } from '@/services/workspacePanelOpener'
 import {
   getFileEditorData,
   registerFileEditor,
@@ -105,7 +104,9 @@ const apiMock = vi.hoisted(() => ({
   put: vi.fn(),
   post: vi.fn(),
 }))
-vi.mock('@/services/api/client', () => ({ default: apiMock }))
+// fileOpener 以具名 apiClient 消费同一模块（文件点击已收敛走 openFile）——
+// mock 须同时供 default（本文件其余 apiClient 用点）与具名两面
+vi.mock('@/services/api/client', () => ({ default: apiMock, apiClient: apiMock }))
 
 // ────────────────────────── 公共基建 ──────────────────────────
 
@@ -194,8 +195,7 @@ function registerTestWidget(type: string, body: (props: Record<string, unknown>)
   registeredWidgetTypes.push(type)
 }
 
-// file_tree 测试桩捕获 onFileClick / onNodeClick，供用例触发
-let capturedOnFileClick: ((filePath: string, fileName: string) => Promise<void>) | undefined
+// file_tree 测试桩捕获 onNodeClick，供用例触发
 let capturedOnNodeClick: ((node: Record<string, unknown>) => void) | undefined
 
 // fileEditorRegistry 注册过的 tabId（测试后清理，防跨用例泄漏）
@@ -214,7 +214,6 @@ beforeEach(() => {
   apiMock.get.mockReset()
   apiMock.put.mockReset()
   apiMock.post.mockReset()
-  capturedOnFileClick = undefined
   capturedOnNodeClick = undefined
   registerTestWidget('table', (props) => (
     <div data-testid="widget-table" data-panel={String(props.panel ?? '')}>
@@ -222,7 +221,6 @@ beforeEach(() => {
     </div>
   ))
   registerTestWidget('file_tree', (props) => {
-    capturedOnFileClick = props.onFileClick as typeof capturedOnFileClick
     capturedOnNodeClick = props.onNodeClick as typeof capturedOnNodeClick
     return (
       <>
@@ -677,6 +675,13 @@ describe('FiveSpaceLayout 文件树 Tab（file_tree widget 联动）', () => {
 
   it('Tab 已存在 → 仅激活已有 Tab，不重复请求', async () => {
     const existingId = 'file-ct-7-docs_readme.md'
+    // 已有页签需在 fileEditorRegistry 中存在有效数据；缺数据的死页签按 227f82e67 契约会重拉自愈
+    registerEditorData(existingId, {
+      filePath: 'docs/readme.md',
+      fileName: 'readme.md',
+      content: 'cached md',
+      containerTaskId: 'ct-7',
+    })
     useLayoutModeStore.setState({
       workspaceTabs: [
         { id: existingId, title: 'readme.md', moduleId: '__file_editor__', isActive: false, isPinned: false },

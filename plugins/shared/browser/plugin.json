@@ -5,7 +5,7 @@
   ],
   "name": "Browser Tool",
   "description": "浏览器操作工具——经 MCP Bridge 网关操作宿主机 Playwright 浏览器（隔离任务自动在沙箱内发起调用）；工作区「浏览器」页签直连直播投屏",
-  "version": "1.2.4",
+  "version": "1.2.5",
   "plugin_type": "tool",
   "language": "python",
   "host_type": "sidecar",
@@ -359,6 +359,16 @@
       "timeout_ms": 10000,
       "max_concurrency": 4,
       "description": "直播换票：Bridge 一次性短时票 + MJPEG 直连地址（工作区「浏览器」页签投屏，ADR 2026-10-21）"
+    },
+    {
+      "route_id": "browser_live_frame",
+      "method": "GET",
+      "path": "/ext/browser_tool/frame",
+      "auth": "user",
+      "handler_capability": "http.handle",
+      "timeout_ms": 15000,
+      "max_concurrency": 4,
+      "description": "直播帧中继：单帧 JPEG 转 data URL（壳层 CSP 交集拦直连时的降级通道，工作区浏览器页签）"
     },
     {
       "route_id": "browser_live_page",

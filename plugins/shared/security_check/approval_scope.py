@@ -98,6 +98,104 @@ def get_grants_caps() -> tuple[Any, Any]:
     return _GRANTS_POLICY_CAP, _GRANTS_LEDGER_CAP
 
 
+# ── 动作键 schema default 派生面 ────────────────────────────────────────────
+# 多动作工具 schema 把 action 声明为非必需 + default（省略是合法调用形态，default
+# 由工具 server 执行期才应用）——执法派生只看原始 args 会得到空键 → 动作级策略键
+# 全 miss → fail-closed deny。经 tool-surface 拉声明 schema 的动作参数 default
+# 补一级派生（显式参数 > schema default > command_in_container=execute > 空串）。
+#: 动作参数名（与 plugin.SecurityCheckPlugin._GRANTS_ACTION_PARAM_NAMES 同源口径）。
+GRANTS_ACTION_PARAM_NAMES: tuple[str, ...] = ("action", "operation", "op")
+
+# 进程级缓存：tool_name → schema default（「确认 schema 无 default」同样缓存 ""）。
+# 陈旧性边界：进程生命周期内可接受——schema default 运行期变更罕见；security_check
+# 自身代码变更会 respawn 重置本模块。
+_TOOL_SURFACE_ACTION_DEFAULTS: dict[str, str] = {}
+# tool-surface 拉取告警去重：传输类失败每工具至多 warning 一次（防热路径刷屏）。
+_TOOL_SURFACE_SCHEMA_WARNED: set[str] = set()
+
+
+def peek_grants_schema_action_default(tool_name: str) -> str:
+    """同步读已预热的 schema default 缓存（未热返回空串，派生面 inert 跳过）。"""
+    return _TOOL_SURFACE_ACTION_DEFAULTS.get(tool_name, "")
+
+
+def _tool_surface_ref() -> Any | None:
+    """按既有 lazy 解析缝取 plugin ref（缺席/解析失败返回 None）。"""
+    resolver = _GRANTS_REF_RESOLVER
+    if resolver is None:
+        return None
+    try:
+        return resolver()
+    except Exception:  # noqa: BLE001 — ref 缺席按解析失败降级（与 get_grants_caps 同构）
+        return None
+
+
+def _schema_action_default(result: Any, tool_name: str) -> str:
+    """从 tool-surface.schemas 返回提取动作参数 default（畸形形态 → 空串）。
+
+    返回形态（内核 ``capability_router.handle_tool_surface_schemas`` 实证）：
+    OpenAI function-calling 列表——``schemas[].function.name`` = 工具名、
+    ``schemas[].function.parameters`` = 工具 input_schema。动作位取
+    ``properties`` 中 action/operation/op 各属性的 default（首个非空字符串即用）。
+    """
+    if not isinstance(result, dict):
+        return ""
+    schemas = result.get("schemas")
+    if not isinstance(schemas, list):
+        return ""
+    for entry in schemas:
+        if not isinstance(entry, dict):
+            continue
+        function = entry.get("function")
+        if not isinstance(function, dict) or function.get("name") != tool_name:
+            continue
+        parameters = function.get("parameters")
+        properties = parameters.get("properties") if isinstance(parameters, dict) else None
+        if not isinstance(properties, dict):
+            return ""
+        for name in GRANTS_ACTION_PARAM_NAMES:
+            prop = properties.get(name)
+            if not isinstance(prop, dict):
+                continue
+            default = prop.get("default")
+            if isinstance(default, str) and default.strip():
+                return default.strip()
+        return ""
+    return ""
+
+
+async def get_grants_schema_action_default(tool_name: str) -> str:
+    """工具声明 schema 中动作参数（action/operation/op）的 default 值（进程级缓存）。
+
+    查到 default 或「确认 schema 无 default」都缓存，缓存命中不重复发起能力调用
+    （单动作工具热路径）；ref/解析缝缺席与能力调用异常为传输类失败，不缓存
+    （恢复后可自愈），回落空串——与 grants 面缺席同构语义：inert，不阻断安全
+    检查主链。安全检查入口先经本函数预热缓存，``_grants_action_key`` 同步读。
+    """
+    cached = _TOOL_SURFACE_ACTION_DEFAULTS.get(tool_name)
+    if cached is not None:
+        return cached
+    ref = _tool_surface_ref()
+    if ref is None:
+        return ""  # 解析缝缺席：未确认任何 schema 事实，不缓存（幂等轻查）
+    try:
+        handle = ref.get_capability("tool-surface")
+        result = await handle.call("schemas", {"tool_ids": [tool_name]})
+    except Exception as exc:  # noqa: BLE001 — 传输类失败 inert 回落空键（不阻断主链）
+        if tool_name not in _TOOL_SURFACE_SCHEMA_WARNED:
+            _TOOL_SURFACE_SCHEMA_WARNED.add(tool_name)
+            logger.warning(
+                "[security_check] tool-surface schema 拉取失败，动作键 schema default "
+                "派生降级空键 | tool=%s | error=%s",
+                tool_name,
+                exc,
+            )
+        return ""
+    default = _schema_action_default(result, tool_name)
+    _TOOL_SURFACE_ACTION_DEFAULTS[tool_name] = default
+    return default
+
+
 async def zone_entries_via_project_service(ref: Any) -> list[dict[str, Any]]:
     """写区授权真源读取（security_check 既有读取路径，P1 接线）：project.load_zones。
 
@@ -597,7 +695,7 @@ class ApprovalScopeMixin:
         session_id = str(ctx.state.get(StateKeys.SESSION_ID, "") or "")
         try:
             create_res = await hi_cap.call(
-                "create_choice",
+                "create",
                 {
                     "session_id": session_id,
                     "thread_id": session_id,
@@ -619,7 +717,7 @@ class ApprovalScopeMixin:
                 },
             )
             if not isinstance(create_res, dict) or create_res.get("error"):
-                raise RuntimeError(f"create_choice failed: {create_res}")
+                raise RuntimeError(f"interaction.create failed: {create_res}")
             request_id = create_res.get("request_id", "")
             wait_res = await hi_cap.call(
                 "wait_for_choice",

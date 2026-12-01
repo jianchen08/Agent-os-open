@@ -38,7 +38,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from agentos_plugin_sdk.process_runtime import ProcessInfo
+from agentos_plugin_sdk.process_runtime import ProcessInfo, ProcessRef
 from agentos_plugin_sdk.process_runtime import InputHandler
 from agentos_plugin_sdk.process_runtime import (
     ContainerProcessBackend,
@@ -116,6 +116,14 @@ def _make_manager(tmp_path: Path, **kwargs: Any) -> ProcessManager:
     return ProcessManager(log_dir=tmp_path / "logs", **kwargs)
 
 
+_RUN = "run-test"
+
+
+def _ref(pid: int) -> ProcessRef:
+    """进程表键统一取命令引用（ADR 2026-11-25：裸 pid 不是键）。"""
+    return ProcessRef(pid, _RUN)
+
+
 def _register(
     mgr: ProcessManager,
     pid: int,
@@ -139,7 +147,7 @@ def _register(
         metadata=metadata or {},
         output_task=output_task,
     )
-    mgr.active_processes[pid] = info
+    mgr.active_processes[_ref(pid)] = info
     return info
 
 
@@ -371,9 +379,10 @@ async def test_container_compound_command_wraps_with_inner_sh(tmp_path):
         return _fake_container_process(host_pid=42, container_pid=100)
 
     with patch("agentos_plugin_sdk.process_runtime.manager.asyncio.create_subprocess_exec", side_effect=fake_exec):
-        pid, _ = await mgr.start_process(command='echo "标签" && ls', container_id="cid")
+        ref, _ = await mgr.start_process(command='echo "标签" && ls', container_id="cid")
 
-    assert pid == 42
+    assert ref.pid == 42
+    assert ref.run_id, "返回值必须携带命令身份"
     wrapped = captured[captured.index("-c") + 1]
     assert wrapped.startswith("echo $$; exec sh -c "), f"实际包装: {wrapped}"
     assert "set -o pipefail 2>/dev/null; " in wrapped
@@ -499,20 +508,27 @@ def test_is_compound_command_escape_and_substitution(command: str, expected: boo
 
 
 @pytest.mark.asyncio
-async def test_real_process_on_output_streams_lines_with_stderr_prefix(tmp_path, monkeypatch):
+async def test_real_process_on_output_streams_lines_with_stderr_prefix(tmp_path):
     """关键路径（真实子进程）：on_output 逐行回调且 stderr 带 [stderr] 前缀；
-    进程退出即时清理后磁盘日志仍可按 pid 回读、退出码正确。"""
+    进程退出即时清理后磁盘日志仍可按命令引用回读、退出码正确。
+
+    不桩 platform.system 强制 POSIX 路由：Windows 宿主上裸 ``bash`` 经
+    CreateProcess 命中 ``C:\\Windows\\System32\\bash.exe``（WSL 启动器，
+    --version 报 pc-linux-gnu），该启动器转交 -c 脚本时剥单引号、预展开
+    $var、吃反斜杠——pipefail 豁免 trap 体被拆散 → exit 2（2026-11-26 实证
+    定案）。去掉桩后走真实路由（Windows=wsl -e bash -c，CI ubuntu=POSIX
+    bash 分支，两端皆健康）；owner 随生产注入面对齐传入。"""
     _require_bash()
-    monkeypatch.setattr(platform, "system", lambda: "Linux")
     mgr = ProcessManager(log_dir=tmp_path / "logs")
     collected: list[str] = []
     try:
-        pid, log_file = await mgr.start_process(
+        ref, log_file = await mgr.start_process(
             "echo out-a; echo err-b 1>&2",
             working_dir=str(tmp_path),
             on_output=collected.append,
+            owner="sess-it",
         )
-        await _wait_cleaned(mgr, pid)
+        await _wait_cleaned(mgr, ref)
     finally:
         await mgr.shutdown_all()
 
@@ -521,17 +537,19 @@ async def test_real_process_on_output_streams_lines_with_stderr_prefix(tmp_path,
     assert "[stderr] err-b\n" in joined
     assert collected and all(line.endswith("\n") for line in collected)
     assert log_file.exists() and "out-a" in log_file.read_text(encoding="utf-8")
-    data = mgr.read_log_by_pid(pid)
+    data = mgr.read_log(ref)  # ref = start_process 返回的命令引用
     assert data is not None
     assert data["exit_code"] == 0
     assert "out-a" in data["output"] and "err-b" in data["output"]
 
 
 @pytest.mark.asyncio
-async def test_real_process_on_output_exception_isolated(tmp_path, monkeypatch, caplog):
-    """on_output 回调抛异常 → 逐次隔离（debug 记录），不影响命令执行与日志完整。"""
+async def test_real_process_on_output_exception_isolated(tmp_path, caplog):
+    """on_output 回调抛异常 → 逐次隔离（debug 记录），不影响命令执行与日志完整。
+
+    不桩 platform.system 强制 POSIX 路由（同上一条的 WSL 启动器 argv 损毁
+    定案）；owner 随生产注入面对齐传入。"""
     _require_bash()
-    monkeypatch.setattr(platform, "system", lambda: "Linux")
     mgr = ProcessManager(log_dir=tmp_path / "logs")
 
     def broken(_line: str) -> None:
@@ -539,15 +557,15 @@ async def test_real_process_on_output_exception_isolated(tmp_path, monkeypatch, 
 
     with caplog.at_level(logging.DEBUG, logger="agentos_plugin_sdk.process_runtime.manager"):
         try:
-            pid, log_file = await mgr.start_process(
-                "echo boom-line; echo second", working_dir=str(tmp_path), on_output=broken
+            ref, log_file = await mgr.start_process(
+                "echo boom-line; echo second", working_dir=str(tmp_path), on_output=broken, owner="sess-it"
             )
-            await _wait_cleaned(mgr, pid)
+            await _wait_cleaned(mgr, ref)
         finally:
             await mgr.shutdown_all()
 
     assert any("进度回调异常" in r.getMessage() for r in caplog.records)
-    data = mgr.read_log_by_pid(pid)
+    data = mgr.read_log(ref)  # ref = start_process 返回的命令引用
     assert data is not None
     assert data["exit_code"] == 0, "回调异常不得影响命令执行与退出码"
     assert "boom-line" in data["output"] and "second" in data["output"]
@@ -577,9 +595,9 @@ async def test_read_output_stream_error_keeps_exit_code(tmp_path):
         pid=777, command="x", start_time=0.0, log_file=log_file,
         process=_Proc(), status="running",
     )
-    mgr.active_processes[777] = info
+    mgr.active_processes[_ref(777)] = info
 
-    await mgr._read_output(777, info.process, log_file)
+    await mgr._read_output(_ref(777), info.process, log_file)
 
     assert info.status == "error"
     assert info.exit_code == 3
@@ -595,9 +613,9 @@ def test_on_output_task_done_records_task_exception(tmp_path, caplog):
             raise RuntimeError("reader exploded")
 
     info = _register(mgr, 211, status="running")
-    mgr._on_output_task_done(211, _FailedTask())
+    mgr._on_output_task_done(_ref(211), _FailedTask())
     assert any("输出读取任务异常" in r.getMessage() for r in caplog.records)
-    assert 211 in mgr.active_processes
+    assert _ref(211) in mgr.active_processes
     assert info.status == "running"
 
 
@@ -636,7 +654,7 @@ async def test_send_input_rejects_invalid_payload(tmp_path, payload, expect_frag
     proc.stdin = _RecordingStdin(writes)
     _register(mgr, 96, process=proc)
 
-    ok, err = await mgr.send_input(96, payload)
+    ok, err = await mgr.send_input(_ref(96), payload)
 
     assert ok is False
     assert expect_fragment in (err or "")
@@ -651,7 +669,7 @@ async def test_send_input_reports_generic_write_failure(tmp_path):
     proc.stdin = _RecordingStdin([], error=ValueError("transport closed"))
     info = _register(mgr, 97, process=proc)
 
-    ok, err = await mgr.send_input(97, "hi")
+    ok, err = await mgr.send_input(_ref(97), "hi")
 
     assert ok is False
     assert "发送输入失败" in (err or "")
@@ -688,7 +706,7 @@ async def test_terminate_process_gentle_wait_timeout_escalates(
     proc = FakeProcess(pid=61, wait_forever=True)
     info = _register(mgr, 61, process=proc, backend=backend)
 
-    ok, err = await mgr.terminate_process(61, force=force)
+    ok, err = await mgr.terminate_process(_ref(61), force=force)
 
     assert (ok, err) == (True, None)
     assert info.status == "terminated"
@@ -706,7 +724,7 @@ async def test_wait_output_settled_swallows_wait_errors(tmp_path):
             return False
 
     _register(mgr, 161, output_task=_NeverDone())
-    await mgr.wait_output_settled(161, timeout=0.05)  # 不抛
+    await mgr.wait_output_settled(_ref(161), timeout=0.05)  # 不抛
 
 
 @pytest.mark.parametrize(
@@ -716,13 +734,15 @@ async def test_wait_output_settled_swallows_wait_errors(tmp_path):
         "# Process ended with exit code:",
     ],
 )
-def test_read_log_by_pid_tolerates_malformed_exit_code(tmp_path, tail_line):
+def test_read_log_tolerates_malformed_exit_code(tmp_path, tail_line):
     """磁盘日志尾部退出码不可解析 → exit_code=None，其余内容照常返回。"""
     mgr = _make_manager(tmp_path)
-    log = mgr.log_dir / "bash_311.log"
+    session_dir = mgr._session_log_dir(mgr.log_dir, None)
+    session_dir.mkdir(parents=True)
+    log = session_dir / "bash_311_run-311.log"
     log.write_text(f"out line\n{tail_line}\n", encoding="utf-8")
 
-    data = mgr.read_log_by_pid(311)
+    data = mgr.read_log(ProcessRef(311, "run-311"))
 
     assert data is not None
     assert data["exit_code"] is None
@@ -730,7 +750,7 @@ def test_read_log_by_pid_tolerates_malformed_exit_code(tmp_path, tail_line):
 
 
 def _register_completed(mgr: ProcessManager, pid: int) -> None:
-    mgr.active_processes[pid] = ProcessInfo(
+    mgr.active_processes[_ref(pid)] = ProcessInfo(
         pid=pid,
         command=f"cmd-{pid}",
         start_time=0.0,
@@ -747,7 +767,7 @@ def test_cleanup_if_needed_boundary(tmp_path, caplog, count, expect_remaining):
         _register_completed(mgr, 7000 + i)
 
     with caplog.at_level(logging.INFO, logger="agentos_plugin_sdk.process_runtime.manager"):
-        mgr.get_process_info(7000)
+        mgr.get_process_info(_ref(7000))
 
     assert len(mgr.active_processes) == expect_remaining
     over_logs = [r for r in caplog.records if "进程数超过限制" in r.getMessage()]
@@ -837,8 +857,8 @@ async def test_watchdog_check_once_high_watermark_triggers_idle_cleanup(tmp_path
     await mgr._watchdog_check_once()
 
     assert [pid for pid, _ in backend.killed] == [181], "先杀 idle 最大的最闲进程"
-    assert mgr.active_processes[181].status == "terminated"
-    assert mgr.active_processes[182].status == "running", "杀到回落前只杀一个（重采样判定）"
+    assert mgr.active_processes[_ref(181)].status == "terminated"
+    assert mgr.active_processes[_ref(182)].status == "running", "杀到回落前只杀一个（重采样判定）"
 
 
 @pytest.mark.asyncio
@@ -889,9 +909,9 @@ async def test_read_output_flushes_batch_at_line_threshold(tmp_path):
         pid=888, command="x", start_time=0.0, log_file=log_file,
         process=_Proc(), status="running",
     )
-    mgr.active_processes[888] = info
+    mgr.active_processes[_ref(888)] = info
 
-    await mgr._read_output(888, info.process, log_file)
+    await mgr._read_output(_ref(888), info.process, log_file)
 
     lines = [ln for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.startswith("line")]
     assert len(lines) == 600
@@ -913,7 +933,7 @@ async def test_watchdog_kill_without_backend_falls_back_to_terminate(tmp_path, m
     info = _register(mgr, 2**28, process=proc, backend=None)
     info.log_file.write_text("# Bash Command Log\n", encoding="utf-8")
 
-    await mgr._watchdog_kill(2**28, info, "orphan")
+    await mgr._watchdog_kill(_ref(2**28), info, "orphan")
 
     assert info.status == "terminated"
     # 回退路径经 terminate_process 收尾：真实原因穿透，终止行 = watchdog+具体原因（ADR 2026-11-07 决策 3）
@@ -933,7 +953,7 @@ async def test_reap_after_kill_force_kill_failure_keeps_status(tmp_path, fast_ti
     info.log_file.write_text("# Bash Command Log\n", encoding="utf-8")
 
     with pytest.raises(PermissionError), caplog.at_level(logging.WARNING):
-        await asyncio.wait_for(mgr._reap_after_kill(62, info, "unit_memory"), timeout=5.0)
+        await asyncio.wait_for(mgr._reap_after_kill(info, "unit_memory"), timeout=5.0)
 
     assert proc.kill_called == 1
     assert info.status == "running", "reap 失败不得谎报 terminated"

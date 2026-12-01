@@ -495,7 +495,8 @@ class TestMultiRoundCompression:
             for m in result
             if isinstance(m.get("metadata"), dict) and "compression_ref" in m["metadata"]
         ]
-        assert sorted(block_seqs) == [1, 2, 3, 4]
+        # 状态单件收敛：批1 快照槽（seq2）淘汰，块面 = 两过程块 + 末批快照块
+        assert sorted(block_seqs) == [1, 3, 4]
         kept_recent = [m["seq"] for m in result if "metadata" not in m]
         assert kept_recent == [6]
         # LLM 只被首轮的两个批次调用（第二轮无料可压，不浪费调用）

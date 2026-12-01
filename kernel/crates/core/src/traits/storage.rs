@@ -29,8 +29,11 @@ pub trait StorageBackend: Send + Sync {
     /// 获取运行记录（由 state 运行簿记键合成；按 run_id 反查所属管道）。
     async fn get_run(&self, run_id: &str) -> Result<RunRecord, StorageError>;
 
-    /// 运行开始簿记：写 state 运行键（run_id/run_status='running'/run_started_at/
-    /// run_config_hash）。`started_at` 由调用方（引擎 run_init 单写者）显式传入，
+    /// 运行开始簿记：写 state 运行键（run_id/run_status='running'/run_started_at），
+    /// 并清上一轮逐 run 簿记（run_ended_at / suspended_reason / suspend_request_id
+    /// 真删、run_stop_reason 落未署名空串）——新 run 行不继承上一轮的终点、署名
+    /// 与审批挂起凭据。
+    /// `started_at` 由调用方（引擎 run_init 单写者）显式传入，
     /// 本方法只持久化、不自产时间戳——双写自产第二时间戳会让插件层字符串相等
     /// renewal 判定误判新 run（刀5 根因）。默认 no-op（mock/null store），
     /// SqliteStore 覆盖。
@@ -183,6 +186,39 @@ pub trait StorageBackend: Send + Sync {
         Ok(std::collections::HashMap::new())
     }
 
+    /// 按键集拉取持久化标量字段（列裁剪读面）：
+    /// - 以 `.` 结尾且去尾点后非空的条目按尾点前缀匹配（区分大小写、锁段边界）；
+    /// - 裸 `"."` 忽略；
+    /// - 其余条目精确匹配。
+    ///
+    /// 返回键集 ⊆ 请求键集，缺键不造；空键集直接返回空 map。
+    /// 默认实现为全量拉取后内存过滤，SQLite 实现覆盖为 SQL 下推。
+    async fn load_pipeline_state_keys(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+        keys: &[String],
+    ) -> Result<std::collections::HashMap<String, serde_json::Value>, StorageError> {
+        let mut out = std::collections::HashMap::new();
+        if keys.is_empty() {
+            return Ok(out);
+        }
+        let all = self.load_pipeline_state(pipeline_id, tenant_id).await?;
+        for key in keys {
+            if let Some(stem) = key.strip_suffix('.') {
+                if stem.is_empty() {
+                    continue;
+                }
+                for (k, v) in all.iter().filter(|(k, _)| k.starts_with(key.as_str())) {
+                    out.insert(k.clone(), v.clone());
+                }
+            } else if let Some(v) = all.get(key) {
+                out.insert(key.clone(), v.clone());
+            }
+        }
+        Ok(out)
+    }
+
     /// 批量真删 pipeline_state 行（update 的 delete_keys 落点）。
     ///
     /// 与 upsert_state_fields 对称的批量接口：SqliteStore 覆盖为逐键
@@ -223,6 +259,38 @@ pub trait StorageBackend: Send + Sync {
         _tenant_id: &str,
     ) -> Result<Option<(i64, serde_json::Value)>, StorageError> {
         Ok(None)
+    }
+
+    /// 取最近 checkpoint 并按键集裁剪顶层 state 键（列裁剪读面）：
+    /// - 键匹配语义与 [`Self::load_pipeline_state_keys`] 一致：非空尾点条目按
+    ///   区分大小写的尾点前缀匹配，裸 `"."` 忽略，其余精确匹配；
+    /// - 请求键全不在时仍返回 `Some((step, {}))`（保留 checkpoint 在场语义）；
+    /// - 默认实现为全量拉取后内存过滤，SQLite 实现覆盖为 SQL 下推。
+    async fn load_latest_checkpoint_keys(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+        keys: &[String],
+    ) -> Result<Option<(i64, serde_json::Value)>, StorageError> {
+        let Some((step, state)) = self.load_latest_checkpoint(pipeline_id, tenant_id).await? else {
+            return Ok(None);
+        };
+        let mut out = serde_json::Map::new();
+        if let Some(obj) = state.as_object() {
+            for key in keys {
+                if let Some(stem) = key.strip_suffix('.') {
+                    if stem.is_empty() {
+                        continue;
+                    }
+                    for (k, v) in obj.iter().filter(|(k, _)| k.starts_with(key.as_str())) {
+                        out.insert(k.clone(), v.clone());
+                    }
+                } else if let Some(v) = obj.get(key.as_str()) {
+                    out.insert(key.clone(), v.clone());
+                }
+            }
+        }
+        Ok(Some((step, serde_json::Value::Object(out))))
     }
 
     /// 取目标消息序号之前最近的一份 checkpoint（step_no 最大且

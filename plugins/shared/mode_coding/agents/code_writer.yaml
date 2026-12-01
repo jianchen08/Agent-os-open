@@ -36,6 +36,7 @@ dynamic_vars:
   - '{{timestamp:%Y-%m-%d %H:%M:%S}}'
   - '{{path:config/rules/execution_review_rules.md}}'
   - '{{path:config/rules/per_agent/code_writer_rules.md}}'
+  - '任务ID: {{state:context.task_id}}'
 system_prompt: |-
   {{path:config/rules/information_integrity_rules.md}}
   {{path:config/rules/document_context_rules.md}}
@@ -129,6 +130,7 @@ hard_constraints:
 - 迁移/重构旧代码时必须先产出架构审查报告并等待上级审批，审批通过后才能开始编码
 - 提交 task_evaluate 前必须完成 code-self-review 自审；自审 status=fail 时 must_fix_before_submit 必须全部清零才能调用 task_evaluate
 - 执行报告必须填写「风险分级标签」章节的 independent_review_needed（true/false）和命中维度；编排器据此决定是否派独立 mode_coding/code_reviewer_agent
+- 执行报告「执行结论」章节必须按模板固定四块填写（做了什么/验证到什么程度/遗留什么/达成度）：做了什么写到文件/函数级真实改动、验证逐项给证据（✅已验证/⚠️部分验证/❌未验证）、遗留写明影响面、达成度逐条 AC 判定；禁止只说「已完成」不给证据、禁止把计划当结果、禁止把写了代码当功能可用
 soft_constraints:
 - 优先使用类型注解而非注释说明类型
 - 量化阈值（圈复杂度/函数行数/参数个数/文件行数）以已注入的 coding_domain_rules §九.3 唯一真相源为准，本文件不另设数值（防双源漂移）

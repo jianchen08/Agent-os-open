@@ -50,7 +50,10 @@ def collect(working: Path) -> dict[str, list[Path]]:
         rel = md.relative_to(working)
         if rel.parts[0] in EXCLUDED_DIRS:
             continue
-        grouped["" if len(rel.parts) == 1 else str(rel.parent)].append(md)
+        # 分组键用 POSIX 形态（str(Path.parent) 在 Windows 产出反斜杠，
+        # 会让标题行落 `## dir\sub/` 的混合分隔符，Linux CI 重生成即与
+        # Windows 本地产物分裂——与下方排序键同类跨平台不变量问题）。
+        grouped["" if len(rel.parts) == 1 else rel.parent.as_posix()].append(md)
     # 排序键平台不变量化（POSIX 语义 str 序）：Path 对象的内置排序在
     # Windows 大小写不敏感、Linux 敏感——INDEX 生成序跨平台分裂，
     # working-index-fresh 闸在 CI 恒红的真因（2026-11-06 三轮 CI 实证）。

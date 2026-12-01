@@ -7,16 +7,19 @@
 归因静默不写；task_reminder 漏 `reminder_seen_result_fp` 致 5 条任务误判
 `reminder_exhausted`）都是纯静态可判的漏声明，故用机械闸拦。
 
-本文件锁三件事：
+本文件锁四件事：
 1. **扫描器正反例**——三形态读点必中；注释/文档串、写语境下标、动态键不误判；
 2. **控制键单一真源**——白名单直接解析 Rust 侧 `STATE_SLICE_CONTROL_KEYS`，
    且 `_libs/testing/state_slice.py` 的镜像与之逐字相等（测试夹具漂移即红）；
 3. **基线双向棘轮**——实测违规集与 `.github/state-reads-baseline.txt` 必须
-   逐条相等：基线外新增 = 红（新漏声明），条目失效 = 红（须同刀摘除）。
+   逐条相等：基线外新增 = 红（新漏声明），条目失效 = 红（须同刀摘除）；
+4. **第四形态形态面**——`前缀.*` 只认合法形态（畸形声明逐个判红）、声明通配的
+   插件集合等于显式允许清单；既有三形态不过形态面、漏声明基线保持 0 条。
 """
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -163,4 +166,111 @@ class TestRepositoryStateRatchet:
         assert leaked == [], f"prompt_build 不得进基线（读点由插件行为锁覆盖）：{leaked}"
 
     def test_checker_cli_green(self) -> None:
+        assert csr.main([]) == 0
+
+    def test_baseline_stays_at_zero(self) -> None:
+        """漏声明基线已清偿到 0 条，只减不增——形态面新增不得把基线重新养起来。"""
+        assert csr.load_baseline() == set()
+
+
+class TestWildcardFormContract:
+    """`state.reads` 第四形态 `前缀.*`：形态面与显式允许清单（输入表同内核单测
+    `state_reads_wildcard_head_accepts_only_literal_namespace_prefix`）。"""
+
+    @pytest.mark.parametrize(
+        ("entry", "head"),
+        [
+            ("approval.tickets.*", "approval.tickets"),
+            ("task.owned.*", "task.owned"),
+            ("lineage.*", "lineage"),
+            ("a-b_c.d1.*", "a-b_c.d1"),
+        ],
+    )
+    def test_legal_wildcard_yields_head(self, entry: str, head: str) -> None:
+        assert csr.wildcard_head(entry) == head
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            "task.status",
+            "messages",
+            "messages_tail:50",
+            "*",
+            ".*",
+            "a..*",
+            ".a.*",
+            "a.*.b",
+            "a*b.*",
+            "a .b.*",
+            "中文.*",
+        ],
+    )
+    def test_non_wildcard_and_malformed_yield_none(self, entry: str) -> None:
+        assert csr.wildcard_head(entry) is None
+
+    def test_pattern_mirrors_test_helper(self) -> None:
+        """闸与测试夹具的合法前缀头形态必须逐字相等（两处漂移即红）。"""
+        assert csr.WILDCARD_HEAD_PATTERN == state_slice.WILDCARD_HEAD_PATTERN
+
+    @staticmethod
+    def _plugin(tmp_path: Path, name: str, reads: list[str]) -> None:
+        plugin = tmp_path / "plugins" / "shared" / name
+        plugin.mkdir(parents=True)
+        (plugin / "plugin.json").write_text(json.dumps({"id": name, "state": {"reads": reads}}), encoding="utf-8")
+
+    @pytest.mark.parametrize("entry", ["*", ".*", "a..*", ".a.*", "a*b.*", "a.*.b", ""])
+    def test_malformed_entry_is_flagged(self, tmp_path: Path, entry: str) -> None:
+        self._plugin(tmp_path, "p_bad", ["task.status", entry])
+
+        assert csr.find_malformed_reads(tmp_path) == {"p_bad": [entry]}
+
+    @pytest.mark.parametrize(
+        "reads",
+        [
+            [],
+            ["task.status", "messages", "messages_tail:50"],
+            ["task.status", "approval.tickets.*"],
+        ],
+    )
+    def test_existing_forms_and_legal_wildcard_are_not_flagged(self, tmp_path: Path, reads: list[str]) -> None:
+        """既有三形态与合法通配不过形态面（既有行为不变）。"""
+        self._plugin(tmp_path, "p_ok", reads)
+
+        assert csr.find_malformed_reads(tmp_path) == {}
+
+    def test_wildcard_declarers_on_real_repo_equal_allow_list(self) -> None:
+        """显式允许清单等值断言：声明通配的插件集合 == 清单（多一个少一个都红）。"""
+        assert csr.plugins_declaring_wildcards() == csr.WILDCARD_READS_ALLOWED
+
+    @pytest.mark.parametrize(
+        ("patch", "expect_fragment"),
+        [
+            ({"find_malformed_reads": lambda: {"p_bad": ["a..*"]}}, "畸形 reads 条目"),
+            ({"find_malformed_reads": lambda: {"p_bad": [""]}}, "畸形 reads 条目"),
+            (
+                {"plugins_declaring_wildcards": lambda: {"human", "task_reminder"}},
+                "清单外插件声明了前缀通配",
+            ),
+            ({"plugins_declaring_wildcards": set}, "已不再声明前缀通配"),
+        ],
+    )
+    def test_cli_goes_red_on_shape_or_allow_list_drift(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        patch: dict[str, object],
+        expect_fragment: str,
+    ) -> None:
+        monkeypatch.setattr(csr, "find_malformed_reads", lambda: {})
+        monkeypatch.setattr(csr, "plugins_declaring_wildcards", lambda: {"human"})
+        for name, replacement in patch.items():
+            monkeypatch.setattr(csr, name, replacement)
+
+        assert csr.main([]) == 1
+        assert expect_fragment in capsys.readouterr().out
+
+    def test_cli_stays_green_when_shape_and_allow_list_hold(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(csr, "find_malformed_reads", lambda: {})
+        monkeypatch.setattr(csr, "plugins_declaring_wildcards", lambda: {"human"})
+
         assert csr.main([]) == 0

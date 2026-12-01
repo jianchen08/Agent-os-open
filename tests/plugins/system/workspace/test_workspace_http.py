@@ -59,6 +59,31 @@ def server() -> Any:
     return _load_server()
 
 
+@pytest.fixture(autouse=True)
+def _reset_workspace_module_state() -> Any:
+    """每测前后清空 workspace_service 模块级读面与缓存（防跨测试串扰）。
+
+    workspace_service 持有三份模块级状态：state 聚合读面、点查读面、坐标
+    解析缓存（``_resolve_cache``，TTL 300s + 活目录校验——pytest tmp 目录
+    跨测试存活，旧测试缓存的新鲜条目会命中）。各测试经 monkeypatch 直改
+    ``_state_reader`` 不走 ``set_state_reader``，缓存不会被失效——前一测试
+    （如 file-content 重定位）落下的 ``t1`` 坐标条目会顶掉后续测试同 id 的
+    真实行（归属闸/file-tree 断言全歪）。单跑绿、共跑红的经典串扰，读面与
+    缓存一并复位。
+    """
+    ws_mod = sys.modules.get("workspace_service")
+    if ws_mod is not None:
+        ws_mod.set_state_reader(None)
+        ws_mod.set_state_point_reader(None)
+        ws_mod.clear_resolve_cache()
+    yield
+    ws_mod = sys.modules.get("workspace_service")
+    if ws_mod is not None:
+        ws_mod.set_state_reader(None)
+        ws_mod.set_state_point_reader(None)
+        ws_mod.clear_resolve_cache()
+
+
 @pytest.fixture
 def ws_dir(tmp_path: Path) -> str:
     """真实工作空间目录（create-entry 等 FS 操作目标）。"""
@@ -389,27 +414,31 @@ class TestFileContent:
         self, server: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """已合并 worktree 的死路径 → 重定位到 project_root 读取；返回体仍携带
-        原请求路径（文件卡片契约不变）。"""
+        原请求路径（文件卡片契约不变）。
+
+        重定位判定走 hint 点查单源（7ef457c88 删全量兜底），行注入点查读面：
+        同一行同时供坐标解析（workspace_path → project_root，副本已删回落）与
+        重定位映射（project_root + 相对后缀）两处消费。
+        """
         project = tmp_path / "proj"
         project.mkdir()
         (project / "merged.txt").write_text("merged-content", encoding="utf-8")
         dead = tmp_path / "proj__wt_deadbeef" / "merged.txt"
         ws_mod = sys.modules["workspace_service"]
-        monkeypatch.setattr(
-            ws_mod,
-            "_state_reader",
-            lambda: [
-                {
-                    "pipeline_id": "t1",
-                    "task.submitted_by": "u-1",
-                    "ws_meta": {
-                        "mode": "worktree",
-                        "path": str(dead.parent),
-                        "project_root": str(project),
-                    },
-                }
-            ],
-        )
+        row = {
+            "pipeline_id": "t1",
+            "task.submitted_by": "u-1",
+            "ws_meta": {
+                "mode": "worktree",
+                "path": str(dead.parent),
+                "project_root": str(project),
+            },
+        }
+
+        async def _point(pid: str, keys: list[str]) -> list[dict[str, Any]]:  # noqa: ARG001
+            return [row]
+
+        monkeypatch.setattr(ws_mod, "_state_point_reader", _point, raising=False)
         status, body = _decode_http(
             _call(
                 server,

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -160,7 +161,9 @@ class TestFileWrite:
     async def test_append(self, tmp_path: Path) -> None:
         f = tmp_path / "append.txt"
         f.write_text("line1\n")
-        result = await file_write(str(f), action="append", content="line2\n", create_backup=False, workspace=str(tmp_path))
+        result = await file_write(
+            str(f), action="append", content="line2\n", create_backup=False, workspace=str(tmp_path),
+        )
         assert result.success
         assert f.read_text() == "line1\nline2\n"
 
@@ -179,7 +182,9 @@ class TestFileWrite:
     async def test_insert_line(self, tmp_path: Path) -> None:
         f = tmp_path / "insert.txt"
         f.write_text("A\nC\n")
-        result = await file_write(str(f), action="insert", content="B", line=1, create_backup=False, workspace=str(tmp_path))
+        result = await file_write(
+            str(f), action="insert", content="B", line=1, create_backup=False, workspace=str(tmp_path),
+        )
         assert result.success
         lines = f.read_text().split("\n")
         assert lines[1] == "B"
@@ -188,80 +193,242 @@ class TestFileWrite:
     async def test_delete_lines(self, tmp_path: Path) -> None:
         f = tmp_path / "del.txt"
         f.write_text("L1\nL2\nL3\n")
-        result = await file_write(str(f), action="delete_lines", start_line=2, end_line=2, create_backup=False, workspace=str(tmp_path))
+        result = await file_write(
+            str(f), action="delete_lines", start_line=2, end_line=2, create_backup=False, workspace=str(tmp_path),
+        )
         assert result.success
         assert "L2" not in f.read_text()
 
 
-class TestFileWriteDiffOutput:
-    """file_write 输出 old_content/new_content（plugin.json ui.chat_card diff 块数据源）。
+class TestFileWriteStatusOnlyOutput:
+    """file_write 只回执行状态摘要，不回显写入内容（用户裁定 2026-12-01）。
 
-    契约：每个 action 的成功输出必须带写前全文（old_content，新建为空串）与
-    写后全文（new_content）——前端 diff 卡与"完整文件"视图据此渲染。
+    契约：五 action 的成功输出带 file/action/added/removed/size/delta_bytes/
+    backup[/replacements]，永不含 old_content/new_content——55KB 文档改一句话
+    曾回显 ~112KB 双份全文。内容核对走 file_read（读类工具不受影响）。
     """
 
+    # 输出键集合（唯一状态契约面，含 search_replace 专属 replacements）
+    _ALLOWED_KEYS = {
+        "file", "action", "added", "removed", "replacements",
+        "size", "delta_bytes", "backup", "created", "container",
+    }
+
+    async def _status_only(self, result: Any) -> dict[str, Any]:
+        """成功 + 键集合白名单（不含任何内容回显字段）的合并断言。"""
+        assert result.success, result.error
+        assert set(result.output) <= self._ALLOWED_KEYS, (
+            f"输出含未声明的回显字段: {set(result.output) - self._ALLOWED_KEYS}"
+        )
+        return result.output
+
     @pytest.mark.asyncio
-    async def test_write_new_file_diff_output(self, tmp_path: Path) -> None:
+    async def test_write_new_file_status_only(self, tmp_path: Path) -> None:
         f = tmp_path / "new.txt"
         result = await file_write(str(f), action="write", content="hello", workspace=str(tmp_path))
-        assert result.success
-        assert result.output["old_content"] == ""
-        assert result.output["new_content"] == "hello"
+        out = await self._status_only(result)
+        assert out["action"] == "write"
+        assert out["added"] == 1
+        assert out["delta_bytes"] == 5  # 新建：写后 5B - 写前 0
 
     @pytest.mark.asyncio
-    async def test_overwrite_diff_output(self, tmp_path: Path) -> None:
+    async def test_overwrite_status_only(self, tmp_path: Path) -> None:
         f = tmp_path / "exist.txt"
         f.write_text("old text")
-        result = await file_write(str(f), action="write", content="new text", create_backup=False, workspace=str(tmp_path))
-        assert result.success
-        assert result.output["old_content"] == "old text"
-        assert result.output["new_content"] == "new text"
+        result = await file_write(
+            str(f), action="write", content="new text", create_backup=False, workspace=str(tmp_path),
+        )
+        out = await self._status_only(result)
+        assert out["delta_bytes"] == 0  # old text(8B) → new text(8B)，净变化 0
+        assert out["removed"] == 0
 
     @pytest.mark.asyncio
-    async def test_append_diff_output(self, tmp_path: Path) -> None:
+    async def test_append_status_only(self, tmp_path: Path) -> None:
         f = tmp_path / "append.txt"
-        f.write_text("line1\n")
-        result = await file_write(str(f), action="append", content="line2\n", create_backup=False, workspace=str(tmp_path))
-        assert result.success
-        assert result.output["old_content"] == "line1\n"
-        assert result.output["new_content"] == "line1\nline2\n"
+        f.write_text("line1\n", encoding="utf-8")
+        before = f.stat().st_size
+        result = await file_write(
+            str(f), action="append", content="line2\n", create_backup=False, workspace=str(tmp_path),
+        )
+        out = await self._status_only(result)
+        assert out["delta_bytes"] == f.stat().st_size - before
+        assert out["delta_bytes"] > 0
+        assert out["added"] == 2
 
     @pytest.mark.asyncio
-    async def test_search_replace_diff_output(self, tmp_path: Path) -> None:
+    async def test_search_replace_status_only(self, tmp_path: Path) -> None:
         f = tmp_path / "replace.txt"
         f.write_text("hello world")
         result = await file_write(
             str(f), action="search_replace", old_str="world", new_str="Rust", create_backup=False,
             workspace=str(tmp_path),
         )
-        assert result.success
-        assert result.output["old_content"] == "hello world"
-        assert result.output["new_content"] == "hello Rust"
+        out = await self._status_only(result)
+        assert out["replacements"] == 1
+        assert out["delta_bytes"] == -1  # world(5B) -> Rust(4B)
+        assert out["action"] == "search_replace"
 
     @pytest.mark.asyncio
-    async def test_insert_diff_output(self, tmp_path: Path) -> None:
+    async def test_insert_status_only(self, tmp_path: Path) -> None:
         f = tmp_path / "insert.txt"
-        f.write_text("A\nC")
-        result = await file_write(str(f), action="insert", content="B", line=1, create_backup=False, workspace=str(tmp_path))
-        assert result.success
-        assert result.output["old_content"] == "A\nC"
-        assert result.output["new_content"] == "A\nB\nC"
+        f.write_text("A\nC", encoding="utf-8")
+        before = f.stat().st_size
+        result = await file_write(
+            str(f), action="insert", content="B", line=1, create_backup=False, workspace=str(tmp_path),
+        )
+        out = await self._status_only(result)
+        assert out["delta_bytes"] == f.stat().st_size - before
+        assert out["delta_bytes"] > 0
+        assert out["added"] == 1
 
     @pytest.mark.asyncio
-    async def test_delete_lines_diff_output(self, tmp_path: Path) -> None:
+    async def test_delete_lines_status_only(self, tmp_path: Path) -> None:
         f = tmp_path / "del.txt"
-        f.write_text("L1\nL2\nL3")
-        result = await file_write(str(f), action="delete_lines", start_line=2, end_line=2, create_backup=False, workspace=str(tmp_path))
-        assert result.success
-        assert result.output["old_content"] == "L1\nL2\nL3"
-        assert result.output["new_content"] == "L1\nL3"
+        f.write_text("L1\nL2\nL3", encoding="utf-8")
+        before = f.stat().st_size
+        result = await file_write(
+            str(f), action="delete_lines", start_line=2, end_line=2, create_backup=False, workspace=str(tmp_path),
+        )
+        out = await self._status_only(result)
+        assert out["removed"] == 1
+        assert out["delta_bytes"] == f.stat().st_size - before
+        assert out["delta_bytes"] < 0
 
-    def test_output_schema_declares_diff_fields(self) -> None:
-        """diff 数据源字段必须在 output_schema 声明（契约锁步，防再断链）。"""
-        schema = FILE_WRITE_OUTPUT_SCHEMA
-        props = schema["properties"]
-        assert "old_content" in props
-        assert "new_content" in props
+    @pytest.mark.asyncio
+    async def test_created_true_for_new_file(self, tmp_path: Path) -> None:
+        """created=True 标记新建（产物新增/修改分类判据，接替退役 old_content 判定）。"""
+        f = tmp_path / "brand_new.txt"
+        result = await file_write(str(f), action="write", content="x", workspace=str(tmp_path))
+        out = await self._status_only(result)
+        assert out["created"] is True
+
+    @pytest.mark.asyncio
+    async def test_created_false_for_existing_file(self, tmp_path: Path) -> None:
+        f = tmp_path / "exist.txt"
+        f.write_text("here")
+        result = await file_write(
+            str(f), action="append", content="!", create_backup=False, workspace=str(tmp_path)
+        )
+        out = await self._status_only(result)
+        assert out["created"] is False
+
+    @pytest.mark.asyncio
+    async def test_replace_echo_within_200_bytes(self, tmp_path: Path) -> None:
+        """AC1：改一段（大文件局部替换）返回体 <200 字节。"""
+        f = tmp_path / "big.md"
+        f.write_text(
+            "前文铺底。" * 2000 + "目标句子甲在此。" + "后文铺底。" * 2000, encoding="utf-8"
+        )
+        result = await file_write(
+            str(f), action="search_replace", old_str="目标句子甲在此", new_str="目标句子乙在此",
+            create_backup=False, workspace=str(tmp_path),
+        )
+        assert result.success
+        # 口径：file 是前端「打开文件」指针（R174 契约，随工作区路径长度变化，
+        # 非内容回显），归一为固定标记后再计 <200B 预算。
+        out = dict(result.output)
+        out["file"] = "<abs>"
+        blob = json.dumps({"success": True, "output": out}, ensure_ascii=False)
+        size = len(blob.encode("utf-8"))
+        assert size < 200, f"返回体 {size}B 超限: {blob[:160]}"
+
+    @pytest.mark.asyncio
+    async def test_search_replace_miss_reports_snippet(self, tmp_path: Path) -> None:
+        """AC3：匹配失败明确报错，错误含目标片段（可定位锚点）。"""
+        f = tmp_path / "r.txt"
+        f.write_text("hello world")
+        result = await file_write(
+            str(f), action="search_replace", old_str="目标句子甲在此", create_backup=False,
+            workspace=str(tmp_path),
+        )
+        assert not result.success
+        assert "old_str not found" in result.error
+        assert "目标句子甲在此" in result.error
+
+    @pytest.mark.asyncio
+    async def test_search_replace_miss_truncates_long_snippet(self, tmp_path: Path) -> None:
+        """超长 old_str 失败报错只带首行 120 字符片段（不回显全文）。"""
+        f = tmp_path / "r.txt"
+        f.write_text("hello world")
+        result = await file_write(
+            str(f),
+            action="search_replace",
+            old_str="锚" * 300,
+            create_backup=False,
+            workspace=str(tmp_path),
+        )
+        assert not result.success
+        assert "锚" * 120 in result.error
+        assert "锚" * 121 not in result.error
+        assert "…" in result.error
+
+    @pytest.mark.asyncio
+    async def test_search_replace_miss_truncates_multiline_snippet(self, tmp_path: Path) -> None:
+        """多行 old_str 匹配失败时只取首行作为定位片段，不回显后续行。"""
+        f = tmp_path / "multi.txt"
+        f.write_text("hello world")
+        result = await file_write(
+            str(f),
+            action="search_replace",
+            old_str="首行锚点\n次行机密内容不应回显",
+            create_backup=False,
+            workspace=str(tmp_path),
+        )
+        assert not result.success
+        assert "首行锚点" in result.error
+        assert "次行机密内容不应回显" not in result.error
+
+    @pytest.mark.asyncio
+    async def test_container_file_write_created_flag(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """容器路由新建文件返回 created=True，覆盖既有文件返回 created=False。"""
+        from agentos_builtin_tools import fs_tools
+
+        seen_cmds: list[str] = []
+
+        async def _fake_exec_new(
+            cid: str, cmd: str, args: list[str] | None = None, **kw: Any
+        ) -> tuple[int, str, str]:
+            seen_cmds.append(cmd)
+            if cmd.startswith("cat "):
+                return (1, "", "No such file")
+            return (0, "", "")
+
+        monkeypatch.setattr(fs_tools, "_container_exec", _fake_exec_new)
+        res_new = await file_write(
+            "new.txt", action="write", content="abc", _container_id="c1", _container_workdir="/w"
+        )
+        out_new = await self._status_only(res_new)
+        assert out_new["created"] is True
+        assert out_new["delta_bytes"] == 3
+        assert "|| true" not in seen_cmds[0]
+
+        async def _fake_exec_exist(
+            cid: str, cmd: str, args: list[str] | None = None, **kw: Any
+        ) -> tuple[int, str, str]:
+            if cmd.startswith("cat "):
+                return (0, "old!", "")
+            return (0, "", "")
+
+        monkeypatch.setattr(fs_tools, "_container_exec", _fake_exec_exist)
+        res_exist = await file_write(
+            "exist.txt",
+            action="write",
+            content="ab",
+            _container_id="c1",
+            _container_workdir="/w",
+        )
+        out_exist = await self._status_only(res_exist)
+        assert out_exist["created"] is False
+        assert out_exist["delta_bytes"] == -2
+
+    def test_output_schema_declares_status_fields(self) -> None:
+        """状态摘要字段必须在 output_schema 声明（契约锁步，防再断链）。"""
+        props = FILE_WRITE_OUTPUT_SCHEMA["properties"]
+        for key in ("file", "action", "added", "removed", "size", "delta_bytes", "backup", "created"):
+            assert key in props
+        assert "replacements" in props
+        assert "old_content" not in props
+        assert "new_content" not in props
 
 
 class TestFileWriteSizeOutput:

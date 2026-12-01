@@ -519,12 +519,9 @@ class TaskTool(BuiltinTool):
 
             ended_raw = str(run.get("ended_at") or "")
 
-            # 终点只采信终态 run 的 ended_at。非终态 run 上残留的 ended_at 是
-            # 「上一轮终态没被清」的脏值：内核 record_run_start 只覆盖写
-            # run_id/run_status/run_started_at，不清上一轮 run_ended_at
-            # （store.rs record_run_start），于是新一轮 run 带着旧终点。若照单
-            # 收下，终点（旧）早于起点（新）→ 耗时为负（2026-11-16 实证
-            # -26.4s）。非终态一律改用当前时间。
+            # 终点只采信终态 run 的 ended_at。运行簿记契约：新 run 起步同事务
+            # 真删上一轮终点（record_run_start 清 run_ended_at），运行中/挂起行
+            # 不携带该键；在飞 run 尚无终点可言，非终态一律不计入耗时面。
             if status not in _TERMINAL_RUN_STATUSES:
                 all_terminal = False
                 continue
@@ -616,6 +613,55 @@ class TaskTool(BuiltinTool):
             raise StateRowsReadError("state 聚合返回非列表形态")
         return [r for r in rows if isinstance(r, dict)]
 
+    async def _reconcile_runtime_divergences(self, rows: list[dict[str, Any]]) -> None:
+        """读路径运行期对账（丢事件治愈，2026-11-22 审查立项）。
+
+        运行期事件随写丢失（订阅处理器能力句柄缺席/插件热重载窗口/总线故障）
+        会留下「投影未决 × 簿记终态」分歧，原只能等内核重启由启动对账治愈。
+        本方法在 get/list 取行后就地执行治愈计划——上级监控收账读取即对账。
+
+        判据与裁决域单源 = tasks 插件 ``reconcile.runtime_heal_plan``（纯函数：
+        未决投影 × 簿记 failed → 补 failed+死因透传（崩溃清扫行 deferred）；
+        × cancelled → 补 stopped；running × suspended ∧ suspended_reason 在位 →
+        补 stopped 排空刀；completed 侧红线/合法审批停泊/无 run 证据不裁）。
+        本方法只桥接执行：state_writer（任务域 task.* 声明面）落补随写，行内
+        投影就地回写（本次读取即见真值，无需重读）。桥未注入/解析失败/计划
+        异常/写失败一律降级跳过——对账是读面增益，不阻断任务读取。
+        """
+        writer = _state_writer
+        if writer is None or not rows:
+            return
+        try:
+            # 裸名懒导入（_get_task_service 同款先例）——service_access 模块头
+            # 三级 sys.path 自举是 `tasks` 命名空间包解析前提（组根不随内核
+            # bootstrap 注入，需用方自持）；命名空间限定导入（M3 防误解析
+            # 契约，service_access.py 限定导入注释同源）。
+            import service_access  # noqa: F401,PLC0415
+            from tasks.reconcile import runtime_heal_plan  # noqa: PLC0415
+        except Exception:  # noqa: BLE001 — 桥未就绪降级跳过
+            return
+        for row in rows:
+            try:
+                plan = runtime_heal_plan(row)
+            except Exception:  # noqa: BLE001 — 单行异常不牵连整批读取
+                continue
+            if plan is None or not plan["fields"]:
+                continue
+            try:
+                await writer(plan["pipeline_id"], plan["fields"])
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "[TaskTool] 读路径治愈写失败（降级留痕，下次读取重试）"
+                    "| pipeline=%s | kind=%s | err=%s",
+                    plan["pipeline_id"], plan["kind"], exc,
+                )
+                continue
+            row.update(plan["fields"])  # 行内投影就地回写：本次读取立即一致
+            logger.warning(
+                "[TaskTool] 读路径运行期治愈（已补随写）| kind=%s | pipeline=%s | task=%s",
+                plan["kind"], plan["pipeline_id"], plan["task_id"],
+            )
+
     async def _get_task_from_state(self, task_id: str) -> TaskModel | None:
         """从 state 聚合行组装任务对象（GAP-1 统一：task = pipeline）。
 
@@ -631,6 +677,7 @@ class TaskTool(BuiltinTool):
         rows = await self._read_state_rows()
         if rows is None:
             return None
+        await self._reconcile_runtime_divergences(rows)
         row = next(
             (r for r in rows if str(r.get("pipeline_id") or "") == task_id),
             None,
@@ -651,6 +698,7 @@ class TaskTool(BuiltinTool):
         rows = await self._read_state_rows()
         if rows is None:
             return None
+        await self._reconcile_runtime_divergences(rows)
         out: list[TaskModel] = []
         for row in rows:
             # 任务行判定与内核收紧口径一致（kernel server.rs has_task_marker）：

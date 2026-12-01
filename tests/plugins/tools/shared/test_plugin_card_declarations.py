@@ -163,28 +163,35 @@ def _chat_card_source_texts(chat_card: dict) -> list[str]:
 
 
 def _referenced_output_fields(texts: list[str]) -> set[str]:
-    """从 source 表达式提取引用的 output 一级字段名。
+    """从 source 表达式提取受 output_schema 约束的字段名。
 
-    表达式语法：`output.X || result.Y | filter:arg`（|| 回退 + 过滤器管道），
-    仅取 output./result. 根的首段字段；args./error./duration_ms. 等非输出根跳过。
+    表达式语法：`args.X || output.Y || result.Z | filter:arg`（|| 回退 + 过滤器
+    管道）。仅取每条表达式**首个备选**（主数据源）的 output./result. 根首段
+    字段做 schema 对表——主源是现行契约的数据面，缺失即块静默不渲染，必须
+    声明；`||` 之后的备选是历史落库消息的回退读（如 file_write 的
+    old_content/new_content 已随 ADR 2026-12-01-write-tools-status-only-echo
+    从 output_schema 退役，仅存于历史消息，回退 miss 属预期降级），对现行
+    schema 无从对表，豁免。args./error./duration_ms. 等非输出根跳过。
     """
     fields: set[str] = set()
     for text in texts:
-        for alt in text.split("||"):
-            path = alt.split("|")[0].strip()
-            root, _, rest = path.partition(".")
-            if root in ("output", "result") and rest:
-                fields.add(rest.split(".")[0])
+        # 仅首个备选受 schema 约束；后续备选 = 历史数据回退链（见 docstring）
+        path = text.split("||")[0].split("|")[0].strip()
+        root, _, rest = path.partition(".")
+        if root in ("output", "result") and rest:
+            fields.add(rest.split(".")[0])
     return fields
 
 
 @pytest.mark.parametrize("path", TOOL_PLUGIN_JSONS, ids=lambda p: str(p.relative_to(_TOOLS_ROOT.parent)))
 def test_chat_card_sources_in_output_schema(path: Path) -> None:
-    """chat_card 引用的 output/result 字段必须存在于该工具的 output_schema。
+    """chat_card 主数据源（首个 || 备选）引用的 output/result 字段必须存在于
+    该工具的 output_schema。
 
     防声明与实现断链（前端解释器对缺失字段静默判空，坏声明=卡片块悄悄不渲染，
-    无任何报错）：diff 块/统计/内容块的 source 引用了 output_schema 未声明的
-    字段即视为契约漂移。
+    无任何报错）：diff 块/统计/内容块的主 source 引用了 output_schema 未声明的
+    字段即视为契约漂移。`||` 后续备选为历史消息回退链，豁免（见
+    _referenced_output_fields）。
     """
     for tool in _tool_entries(path):
         chat_card = (tool.get("ui") or {}).get("chat_card")
@@ -198,9 +205,28 @@ def test_chat_card_sources_in_output_schema(path: Path) -> None:
             continue
         missing = sorted(f for f in referenced if f not in props)
         assert not missing, (
-            f"{path.name}/{tool['name']}: chat_card 引用了 output_schema 未声明的字段 {missing}——"
+            f"{path.name}/{tool['name']}: chat_card 主数据源引用了 output_schema 未声明的字段 {missing}——"
             f"要么输出侧补字段，要么声明侧改引用（现状=前端对应块静默不渲染）"
         )
+
+
+def test_fallback_chain_primary_checked_alternatives_exempt() -> None:
+    """|| 链 schema 约束范围回归锁：主源（首个备选）受检，历史回退备选豁免。
+
+    锁 2026-12-01 R2 契约（d5943c8d7）：file_write diff 块数据源绑工具入参
+    （args.old_str 主源），output./result. 侧 old_content/new_content 是历史
+    落库消息的回退读，字段已随 ADR 2026-12-01-write-tools-status-only-echo
+    从 output_schema 退役——回退链引用退役字段不算契约漂移。
+    """
+    # 入参主源 + 退役字段回退链：全部豁免（file_write diff 块现状声明）
+    assert (
+        _referenced_output_fields(["args.old_str || output.old_content || result.old_content"])
+        == set()
+    )
+    # 主源本身是 output 字段 → 受检（含 output 包装/扁平双形态声明）
+    assert _referenced_output_fields(["output.file || result.file"]) == {"file"}
+    # 主源引用未声明字段 → 仍被拦截（防声明漂移的本体判据不弱化）
+    assert _referenced_output_fields(["output.fiel || result.file"]) == {"fiel"}
 
 
 def test_all_tool_plugins_have_card_declaration() -> None:

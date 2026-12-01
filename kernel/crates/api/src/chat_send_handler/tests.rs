@@ -1520,6 +1520,125 @@ async fn no_dispatch_merges_into_existing_registry_entry() {
     registry.remove("default", &pid);
 }
 
+// ── no_dispatch 写透运行中管道（外部写信托盘）──────────────────────────
+//
+// no_dispatch 是 review / task_submit 往**运行中的**任务管道写 task.owned.* /
+// task.subtasks_pending.* 的通道。登记落库成功后经与 pipeline-state.update 同一
+// 投递面进托盘：目标管道有 run 在飞时，引擎在步骤边界把它并入工作态，读自己
+// 管道的插件经 state.reads 切片即可见到。窗口未开不缓存（DB / registry 侧已生效，
+// 后续 run 从它们恢复初始 state）；落库失败不投（DB 先行）。
+
+fn live_write(fields: Value) -> agentos_engine::live_writes::LiveWrite {
+    agentos_engine::live_writes::LiveWrite {
+        fields: fields.as_object().expect("fields 对象").clone(),
+        delete_keys: Vec::new(),
+    }
+}
+
+/// 真库 + 已落会话映射的目标管道（租户 default）。
+async fn linked_pipeline(tag: &str) -> (Arc<agentos_engine::SqliteStore>, String) {
+    let store = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    seed_default_user(&*store, "u1").await;
+    let pid = format!("pipe_nd_{tag}_{}", uuid::Uuid::new_v4().simple());
+    store
+        .link_pipeline_session(&pid, &format!("thread-nd-{tag}"), "default")
+        .await
+        .unwrap();
+    (store, pid)
+}
+
+fn no_dispatch_params(pid: &str) -> Value {
+    json!({
+        "pipeline_id": pid,
+        "message": "登记复盘管道",
+        "user_id": "u1",
+        "no_dispatch": true,
+        "state": {
+            "task.owned.rev-1.title": "复盘 t1",
+            "task.owned.rev-1.submitted_by": "review_system",
+        },
+    })
+}
+
+async fn register(h: &ChatSendHandler, pid: &str) -> Result<Value, agentos_mcp::McpError> {
+    h.handle("send_message", no_dispatch_params(pid)).await
+}
+
+/// 目标管道 run 在飞：登记落库的 overlay 原样投递托盘（供引擎步边界并入）。
+#[tokio::test]
+async fn no_dispatch_for_running_pipeline_is_forwarded_to_live_mailbox() {
+    let (store, pid) = linked_pipeline("fwd").await;
+    let _window = agentos_engine::live_writes::LiveWriteWindow::open("default", &pid);
+    let (h, d) = handler_with_store(Some(store.clone()));
+
+    let res = register(&h, &pid).await.expect("登记应成功");
+
+    assert_eq!(res["status"], "recorded");
+    assert!(d.calls.lock().unwrap().is_empty(), "no_dispatch 不得派发");
+    assert_eq!(
+        agentos_engine::live_writes::drain("default", &pid),
+        vec![live_write(no_dispatch_params(&pid)["state"].clone())],
+        "落库内容原样投递，无键删"
+    );
+}
+
+/// 目标管道无 run 在飞：登记照常成功但不进托盘，事后开窗也不补出。
+#[tokio::test]
+async fn no_dispatch_without_running_pipeline_is_not_cached() {
+    let (store, pid) = linked_pipeline("idle").await;
+    let (h, _) = handler_with_store(Some(store.clone()));
+
+    register(&h, &pid).await.expect("无 run 在飞时登记照常成功");
+
+    let _window = agentos_engine::live_writes::LiveWriteWindow::open("default", &pid);
+    assert!(
+        agentos_engine::live_writes::drain("default", &pid).is_empty(),
+        "未开窗期间的登记不缓存（DB / registry 侧已生效）"
+    );
+    let stored = StorageBackend::load_pipeline_state(store.as_ref(), &pid, "default")
+        .await
+        .expect("state 查询成功");
+    assert_eq!(
+        stored.get("task.owned.rev-1.title"),
+        Some(&json!("复盘 t1"))
+    );
+}
+
+/// 落库失败不投递（DB 先行）：库只读时登记整体失败，托盘零内容。
+#[tokio::test]
+async fn no_dispatch_whose_persistence_fails_forwards_nothing() {
+    let (store, pid) = linked_pipeline("ro").await;
+    let _window = agentos_engine::live_writes::LiveWriteWindow::open("default", &pid);
+    store
+        .with_conn(|conn| conn.execute_batch("PRAGMA query_only = 1;"))
+        .expect("置只读");
+    let (h, _) = handler_with_store(Some(store.clone()));
+
+    let err = register(&h, &pid).await.expect_err("库只读时登记必须失败");
+
+    assert!(err.to_string().contains("持久化失败"), "{err}");
+    assert!(
+        agentos_engine::live_writes::drain("default", &pid).is_empty(),
+        "落库失败时托盘不得收到登记"
+    );
+}
+
+/// 无持久化装配（store 缺席，内存即唯一落点）：投递同样生效。
+#[tokio::test]
+async fn no_dispatch_without_store_still_forwards_to_live_mailbox() {
+    let pid = format!("pipe_nd_nostore_{}", uuid::Uuid::new_v4().simple());
+    let _window = agentos_engine::live_writes::LiveWriteWindow::open("default", &pid);
+    let (h, _) = handler();
+
+    register(&h, &pid).await.expect("无 store 时登记照常成功");
+
+    assert_eq!(
+        agentos_engine::live_writes::drain("default", &pid),
+        vec![live_write(no_dispatch_params(&pid)["state"].clone())]
+    );
+    agentos_session::pipeline_state_registry::global_registry().remove("default", &pid);
+}
+
 /// 只让 `upsert_state_field` 失败、其余转发真实库的探针 store。
 struct UpsertFailStore {
     inner: Arc<agentos_engine::SqliteStore>,

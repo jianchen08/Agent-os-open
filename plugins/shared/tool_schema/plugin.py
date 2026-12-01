@@ -355,16 +355,9 @@ class ToolSchemaPlugin(IInputPlugin):
                 merged.append(item)
 
         if boundary_reliant:
-            # 隔离边界整面剥离（存量 + 新增统一过闸）：宿主 GUI 自动化工具触达
-            # 隔离边界之外，跨 run 残留的存量定义与新引入定义同一清单剥离——
-            # 剥离只作用于本插件产出面（state 原值不动），被剥条目进 errors 可观测。
-            kept: list[dict[str, Any]] = []
-            for item in merged:
-                if str(item.get("name") or "") in HOST_GUI_TOOL_IDS:
-                    errors.append({"name": str(item.get("name") or ""), "reason": "host_gui_tool_in_boundary_reliant_session"})
-                else:
-                    kept.append(item)
-            merged = kept
+            # 隔离边界整面剥离（存量 + 新增统一过闸）：剥离逻辑与原因码见
+            # _strip_boundary_reliant_gui；本函数只做委派，保持组装主干简洁。
+            merged = self._strip_boundary_reliant_gui(merged, errors)
 
         if len(merged) > DYNAMIC_TOOL_LIMIT:
             # 超限丢最旧（插入序在前的），本轮新引入的定义优先保留。
@@ -384,6 +377,25 @@ class ToolSchemaPlugin(IInputPlugin):
             "dynamic_tools_errors": errors,
             DYNAMIC_REFS_KEY: self._build_dynamic_refs(merged),
         }
+    @staticmethod
+    def _strip_boundary_reliant_gui(
+        merged: list[dict[str, Any]], errors: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """隔离边界整面剥离（存量 + 新增统一过闸）：剥出宿主 GUI 自动化工具。
+
+        宿主 GUI 自动化工具触达隔离边界之外，跨 run 残留的存量定义与新引入
+        定义同一清单剥离——剥离只作用于本插件产出面（state 原值不动），
+        被剥条目进 errors 可观测（模型可自纠、运维可排障）。
+        """
+        kept: list[dict[str, Any]] = []
+        for item in merged:
+            if str(item.get("name") or "") in HOST_GUI_TOOL_IDS:
+                errors.append({"name": str(item.get("name") or ""), "reason": "host_gui_tool_in_boundary_reliant_session"})
+            else:
+                kept.append(item)
+        return kept
+
+
 
     @staticmethod
     def _build_dynamic_refs(defs: list[dict[str, Any]]) -> dict[str, int]:

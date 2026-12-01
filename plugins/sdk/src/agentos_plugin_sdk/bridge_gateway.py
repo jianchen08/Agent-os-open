@@ -318,7 +318,7 @@ def _spawn_lock(path: str) -> Iterator[bool]:
         return
     acquired = False
     try:
-        if os.name == "nt":  # pragma: no cover - Windows 分支
+        if sys.platform == "win32":  # pragma: no cover - Windows 分支
             import msvcrt
 
             with contextlib.suppress(OSError):
@@ -336,7 +336,7 @@ def _spawn_lock(path: str) -> Iterator[bool]:
     finally:
         if acquired:  # pragma: no cover - 释放失败无需处理（进程退出即释放）
             with contextlib.suppress(OSError):
-                if os.name == "nt":
+                if sys.platform == "win32":
                     import msvcrt
 
                     msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)

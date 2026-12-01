@@ -4,5 +4,13 @@
 # 权限模式持久化文件落点覆盖（permission_modes_file）：仅在用户空间
 # （user_space.user_data_dir）不可用的回落分支生效——主落点恒为用户数据根
 # （读写同源公理）。留空 = plugins/shared/data/permission_modes.json（历史缺省）。
-version: 1
+# 旁路档高风险 effect 类清单（bypass_high_risk_effects）：旁路档（隔离默认/
+# 显式旁路/管道级「本管道后续免审批」覆盖）免审批之外仍逐次人审的分级
+# effect 类（取值域 = grants 分级表 config/plugins/grants/tool_policy.yaml
+# 的 effect 字段）。缺失/形状不符回落内置默认（device_control/financial）；
+# 显式空列表 = 用户裁定旁路档零逐次人审类，如实生效。
+version: 2
 permission_modes_file: ""
+bypass_high_risk_effects:
+- device_control
+- financial

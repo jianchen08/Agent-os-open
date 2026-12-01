@@ -1,0 +1,25 @@
+# 管道步骤插件存储读取调用点存量基线（双向棘轮：基线外新增=红，条目失效=红须同刀摘除）
+# 执法器 scripts/check_pipeline_step_io.py；行格式：
+#   <插件>:<文件>:<函数>#<序号> | <身份段> | owner=<归属修复线> | remove_when=<摘除时机>
+# 身份段把条目钉在被豁免的那次读取上（V-D-01）：faces=<读面[,读面…]> 或 readers=<读取器[,读取器…]>
+#   二选一，点查另加 id=<id键[,id键…]>。调用点的方法一变，旧条目判「已失效」、新读取判「新增违规」，
+#   两侧都红。未写身份段的遗留条目只覆盖 pipeline-state.list 且无 id 键的形态（存量债历史唯一形态），
+#   其余读取一律判新增；下次 --init 重建即补齐身份段。
+# 语义：步骤插件读本管道 state 只走 manifest state.reads 声明 + 引擎切片投喂；下列调用点待所属修复线
+#       改写为「声明 + 投喂」后同刀摘除。设计上合法的非每轮路径走豁免名单，不进本基线。
+# entries=<条数> 是摘要行（检查器校验与条数一致；基线总表据此取数）——改条目须同步，或以 --init 重建。
+#   <插件>:<文件>:<函数>#<序号> | owner=<归属修复线> | remove_when=<摘除时机>
+#
+# 摘除指引（闸会对已消除的调用点反报「基线条目已失效」，届时同刀摘除对应行并同步 entries）：
+#   - 已摘除：stop_check 那行——并行线 C 把任务终态读取改为引擎切片投喂（f26240a133），
+#     调用点消除，闸反报条目失效后摘行。
+#   - 已摘除：human 那行——任务书 H 把 approval.fold 改为读投喂 state（manifest
+#     state.reads 声明 approval.tickets.* 前缀通配 + prompt.dynamic_vars），调用点消除。
+#   - 已摘除：workspace_lifecycle 那行——任务书 H 把本管道键改为读投喂 state、父链
+#     回退改为 pipeline-state.get 单行点查（类二豁免，见豁免名单），全量聚合读取器删除。
+#   - task_reminder 的 3 行长期留存：该目录有他人在飞改动，未指派；解锁后由调度方改派
+#     修复线，改写入库时同刀摘除这 3 行。
+entries=3
+task_reminder:plugin.py:TaskReminder._db_task_status#1 | readers=active_children.py:read_state_rows,server.py:_on_load.<locals>._read_state_rows | owner=未指派（该目录有他人在飞改动，解锁后由调度方改派） | remove_when=task_reminder「声明 + 投喂」改写入库的同刀
+task_reminder:plugin.py:TaskReminder._has_active_children#1 | readers=active_children.py:find_active_children,server.py:_on_load.<locals>._read_state_rows | owner=未指派（该目录有他人在飞改动，解锁后由调度方改派） | remove_when=task_reminder「声明 + 投喂」改写入库的同刀
+task_reminder:server.py:_on_load.<locals>._read_state_rows#1 | faces=pipeline-state.list | owner=未指派（该目录有他人在飞改动，解锁后由调度方改派） | remove_when=task_reminder「声明 + 投喂」改写入库的同刀

@@ -12,6 +12,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:harness": "vite build --config vite.harness.config.ts",
+    "preview:harness": "vite preview --config vite.harness.config.ts",
     "postbuild": "node scripts/compat-color-mix.mjs",
     "typecheck": "tsc -b",
     "test": "vitest --run",
@@ -19,6 +21,8 @@
     "test:watch": "vitest",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
+    "lint:fast": "eslint --config eslint.config.fast.js .",
+    "lint:type": "eslint --config eslint.config.type.js .",
     "format": "prettier --write \"src/**/*.{js,jsx,ts,tsx,json,css,md}\"",
     "format:check": "prettier --check \"src/**/*.{js,jsx,ts,tsx,json,css,md}\"",
     "gen:page": "node scripts/gen-page.mjs",
@@ -26,6 +30,7 @@
     "postinstall": "node scripts/patch-lobehub-ui.mjs"
   },
   "dependencies": {
+    "@braintree/sanitize-url": "^7.1.2",
     "@e965/xlsx": "^0.20.3",
     "@lobehub/fluent-emoji": "^4.1.0",
     "@lobehub/icons": "^5.10.0",

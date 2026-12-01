@@ -386,8 +386,12 @@ def test_crash_swept_running_tasks_are_relaunched_at_boot(monkeypatch):
     assert [r["pipeline_id"] for r in resumed] == ["pipe_drain", "pipe_crash"]
 
 
-def test_crash_swept_success_keeps_running_and_clears_signature(monkeypatch):
-    """拉起成功：任务保持 running（不写 failed），只清旧 run 的 crash_swept 署名。"""
+def test_crash_swept_success_keeps_running_and_writes_nothing(monkeypatch):
+    """拉起成功：任务保持 running（不写 failed），插件不发任何 state 写入。
+
+    旧 run 的 crash_swept 署名由内核在新 run 起步时覆写为未署名空串
+    （record_run_start）。run 域键不在本插件 manifest ``state.writes`` 声明内，
+    经 pipeline-state.update 写它会被内核声明闸拒绝——插件侧不得再写。"""
     state = _FakeStateCap(
         [
             _crash_row(
@@ -403,9 +407,7 @@ def test_crash_swept_success_keeps_running_and_clears_signature(monkeypatch):
 
     assert calls == ["pipe_crash"]
     assert resumed == [{"pipeline_id": "pipe_crash", "dispatched": True}]
-    assert state.updates == [
-        {"pipeline_id": "pipe_crash", "fields": {"run_stop_reason": None}}
-    ]
+    assert state.updates == [], "拉起成功路径不得写任何 state 键"
 
 
 def test_crash_swept_relaunch_failure_projects_failed(monkeypatch):

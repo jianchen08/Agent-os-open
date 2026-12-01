@@ -141,16 +141,25 @@ providers:
   # ②Win11 24H2 26100.9278+/25H2 26200.9278+（processcontainer）③linux-bash
   # 档需 WSL ≥3.0.5（WSLC）。execution_profile 缺省 linux-bash（与现状兼容）。
   mxc_native:
-    enabled: false
+    enabled: true
     backends:
       linux-bash: wslc
       native-win: processcontainer
     default_profile: linux-bash
-    # executor: null                # 绝对路径或 PATH 名；null = 读 AGENTOS_MXC_EXECUTOR
+    # dev 实测（2026-11-24）：executor 指本仓 fetch_mxc_runtime.py 产物（相对
+    # 路径由 provider 按系统根锚定）；image_tar = docker 侧镜像加速拉取后
+    # docker save 的本地 tar（本机直连 registry-1.docker.io 不通，MXC 引擎
+    # 直拉超时，docker daemon 有加速可拉）——tar 落 .ai_workspaces（gitignored）。
+    executor: build/mxc-runtime/x64/wxc-exec.exe
+    image_tar: .ai_workspaces/mxc-images/alpine.tar
     # executor_args: ["{request}"]  # {request} 替换为一次性请求 JSON 路径
     # state_dir: .ai_workspaces/mxc_native_envs   # metadata/策略档目录
     # cache_root: null              # 编译缓存根（只读基线 + 任务可写层）
-    image: agentos-linux:latest
+    # image: alpine:latest（2026-11-24 dev 实测：本机 docker 有加速可拉、
+    # MXC 引擎直连 registry-1.docker.io 超时——agentos-linux:latest 未入
+    # wslc 缓存，以 image_tar 本地 tar 供给替代直拉；tar 由
+    # docker save alpine:latest 产出落 .ai_workspaces/mxc-images/）
+    image: alpine:latest
     require_wsl: true               # linux-bash 档校验 WSL ≥3.0.5
     # ProcessContainer ui 段：disable 缺省 false —— 锁 Win32k 会让 git/
     # powershell 等控制台程序 STATUS_DLL_INIT_FAILED（真机实证 2026-11-17）；

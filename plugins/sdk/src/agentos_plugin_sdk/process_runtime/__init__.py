@@ -7,7 +7,7 @@ ADR 2026-10-21-tool-isolation-capability-declaration）——bash 工具与任�
 对外形状对齐官方 MCP Tasks（SEP-1686 Final，状态机 submitted→working→
 input_required→completed/failed/cancelled）：句柄立即返回不阻塞（call-now-
 fetch-later），状态查询/结果获取/交互输入/取消一一对应。Tasks API 见
-EnvProcessRuntime；实现载体是 ProcessManager（pid 句柄 + 日志真理源 +
+EnvProcessRuntime；实现载体是 ProcessManager（命令引用 ProcessRef + 日志真理源 +
 看门狗孤儿回收）。
 """
 
@@ -21,6 +21,7 @@ from agentos_plugin_sdk.process_runtime.input_handler import InputHandler
 from agentos_plugin_sdk.process_runtime.log_compressor import LogCompressor
 from agentos_plugin_sdk.process_runtime.manager import (
     BackendUnhealthyError,
+    ProcessLogCreateError,
     ProcessLogReadError,
     ProcessManager,
     SpawnFirstLineTimeoutError,
@@ -43,6 +44,7 @@ from agentos_plugin_sdk.process_runtime.types import (
     OutputType,
     ProcessBackend,
     ProcessInfo,
+    ProcessRef,
     WorkUnit,
 )
 
@@ -61,8 +63,10 @@ __all__ = [
     "OutputType",
     "ProcessBackend",
     "ProcessInfo",
+    "ProcessLogCreateError",
     "ProcessLogReadError",
     "ProcessManager",
+    "ProcessRef",
     "SpawnFirstLineTimeoutError",
     "TaskStateError",
     "TaskStatus",

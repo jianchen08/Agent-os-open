@@ -6,8 +6,8 @@
     "multimodal"
   ],
   "name": "Builtin Tools",
-  "description": "7 个高频内置工具（文件读写/搜索/文件管理）MCP 封装。1.1.0 增（R20 定稿）：file_read 图像模态按当前模型视觉输入上限做原生分辨率网格切分（原图+分块一次注入，multimodal.split_image 消费）",
-  "version": "1.1.0",
+  "description": "7 个高频内置工具（文件读写/搜索/文件管理）MCP 封装。1.3.0：file_write 卡 diff 视图恢复，数据源绑定工具入参（args.old_str/new_str；历史消息回退 result 侧全文）；1.2.0：写入类工具只回执行状态摘要，不回显写入内容（用户裁定 2026-12-01）；1.1.0 增（R20 定稿）：file_read 图像模态原生分辨率网格切分（原图+分块一次注入，multimodal.split_image 消费）",
+  "version": "1.3.0",
   "plugin_type": "tool",
   "language": "python",
   "host_type": "sidecar",
@@ -183,8 +183,8 @@
               {
                 "type": "diff",
                 "label": "差异对比",
-                "diffOldSource": "output.old_content || result.old_content",
-                "diffNewSource": "output.new_content || result.new_content",
+                "diffOldSource": "args.old_str || output.old_content || result.old_content",
+                "diffNewSource": "args.new_str || output.new_content || result.new_content",
                 "collapsible": true,
                 "defaultExpanded": true
               },
@@ -193,9 +193,9 @@
                 "id": "content",
                 "label": "写入内容",
                 "source": "args.content",
-                "unless": "output.old_content || result.old_content",
                 "collapsible": true,
-                "defaultExpanded": false
+                "defaultExpanded": false,
+                "unless": "args.old_str || output.old_content || result.old_content"
               }
             ],
             "actions": [
@@ -279,15 +279,27 @@
               "type": "string",
               "description": "写盘后的宿主绝对路径（前端卡片「打开文件」用；args.path 是写入前的原始参数，可能为相对路径打不开）"
             },
+            "action": {
+              "type": "string",
+              "description": "本次执行的写动作"
+            },
             "added": {
               "type": "integer"
             },
             "removed": {
               "type": "integer"
             },
+            "replacements": {
+              "type": "integer",
+              "description": "search_replace 专属：替换发生次数"
+            },
             "size": {
               "type": "integer",
               "description": "写后磁盘字节数（前端 file_card 大小徽标数据源）"
+            },
+            "delta_bytes": {
+              "type": "integer",
+              "description": "内容变化字节数（写后磁盘字节 − 写前磁盘字节；新建按写前 0 计）"
             },
             "backup": {
               "type": [
@@ -295,19 +307,9 @@
                 "null"
               ]
             },
-            "old_content": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "description": "写前全文（diff 卡数据源；文件新建时为空串）"
-            },
-            "new_content": {
-              "type": [
-                "string",
-                "null"
-              ],
-              "description": "写后全文（diff 卡数据源 + 完整文件视图）"
+            "created": {
+              "type": "boolean",
+              "description": "是否为新建文件（True=写入前文件不存在）。产物新增/修改分类判据"
             }
           }
         },

@@ -66,7 +66,7 @@ def _install_caps(
 ) -> tuple[list[tuple[str, dict[str, Any]]], list[tuple[str, dict[str, Any]]]]:
     """注入假的 capability 句柄，返回 (human_calls, pipeline_calls) 调用记录。
 
-    - human.create_choice → create_res（默认 {"request_id": "req-test"}）
+    - human.create → create_res（默认 {"request_id": "req-test"}）
     - human.wait_for_choice → wait_res，或 raise wait_exc
     - pipeline.suspend → {"run_id":"run-1","branch_id":"b1","seq":1}
     - pipeline.resume → resume_ok 时 {}，否则 raise（模拟 executor 恢复失败）
@@ -82,7 +82,7 @@ def _install_caps(
         method: str, params: dict[str, Any], timeout: float | None = None
     ) -> Any:
         human_calls.append((method, params))
-        if method == "create_choice":
+        if method == "create":
             return create_res if create_res is not None else {"request_id": "req-test"}
         if method == "wait_for_choice":
             if wait_exc is not None:
@@ -331,13 +331,13 @@ class TestResumeFailureHonesty:
 
 class TestApprovalDefaultTimeout:
     async def test_default_timeout_is_86400_and_propagates(self) -> None:
-        """不传 timeout 时，默认 86400 透传给 human-interaction.create_choice。"""
+        """不传 timeout 时，默认 86400 透传给 human-interaction.create。"""
         human_calls, _ = _install_caps(
             wait_res={"request_id": "req-test", "selected_option": "0"}
         )
         await server.create_choice(title="t", options=["a"], run_id="run-1")
 
-        create_call = [c for c in human_calls if c[0] == "create_choice"][0]
+        create_call = [c for c in human_calls if c[0] == "create"][0]
         assert create_call[1]["timeout_seconds"] == 86400
 
     async def test_caller_can_override_timeout(self) -> None:
@@ -347,7 +347,7 @@ class TestApprovalDefaultTimeout:
         )
         await server.create_choice(title="t", options=["a"], run_id="run-1", timeout=30)
 
-        create_call = [c for c in human_calls if c[0] == "create_choice"][0]
+        create_call = [c for c in human_calls if c[0] == "create"][0]
         assert create_call[1]["timeout_seconds"] == 30
 
     def test_module_default_is_86400(self) -> None:

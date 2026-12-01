@@ -11,17 +11,18 @@
 //!    判否 → 独占宿主键 `plugin:llm_service`、按自身 entry 拉起，host.py 组形态
 //!    退役（host.py 本身通用，无成员路由特判，无需改动）；
 //! 3) llm_service 的 `llm.complete_stream` 服务契约全程冻结（声明面不变）；
-//! 4) 独立拉起的 venv 供给面切换：不再作为合宿成员被排除，进独立 sidecar 的
-//!    venv 重建选集（装机态由内核 autoprovision 建 <USER_ROOT>/plugin-venvs/<id>）；
+//! 4) 独立拉起的 venv 供给面切换：不再作为合宿成员被排除——内核构建路径已
+//!    退役（ADR 2026-11-28-plugin-uv-provision-decouple-kernel D2），venv 可用性
+//!    检查语义见 plugin_watcher 测试；本文件锁定 `is_cohost_member` 判否
+//!    （独立 sidecar 供给判定的前提面）；
 //! 5) /api/v1/plugins 出口 visibility 字段（前端插件管理页过滤 private 的数据源）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentos_api::routes::plugins_status_handler;
 use agentos_api::routes::AppState;
-use agentos_api::venv_provision::select_missing_venv_plugins;
 use agentos_core::traits::{HostType, PluginManifest, PluginVisibility};
 use axum::extract::State;
 use tokio::sync::RwLock;
@@ -173,71 +174,5 @@ async fn plugins_payload_exposes_visibility_field() {
         find(public_manifest.id.as_str())["visibility"],
         serde_json::json!("public"),
         "缺省可见的插件出口 visibility=public（旧 manifest 宽容读面）"
-    );
-}
-
-/// 环境变量守卫（AGENTOS_PLUGIN_VENVS_DIR 指向空目录，隔离真实用户空间 venv）。
-struct VenvsDirGuard {
-    prev: Option<String>,
-}
-
-impl VenvsDirGuard {
-    fn isolate(dir: &Path) -> Self {
-        let prev = std::env::var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV).ok();
-        std::env::set_var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV, dir);
-        Self { prev }
-    }
-}
-
-impl Drop for VenvsDirGuard {
-    fn drop(&mut self) {
-        match self.prev.take() {
-            Some(v) => std::env::set_var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV, v),
-            None => std::env::remove_var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV),
-        }
-    }
-}
-
-/// 独立拉起的 venv 供给面切换：批 2 前 llm_service 是合宿成员（select 恒排除，
-/// 运行期只认 _host 共享 venv）；去 host_group 后进独立 sidecar venv 重建选集。
-#[test]
-#[serial_test::serial]
-fn group_retirement_moves_llm_service_into_solo_venv_selection() {
-    let tmp = tempfile::tempdir().unwrap();
-    let _venvs = VenvsDirGuard::isolate(&tmp.path().join("empty-venvs"));
-
-    let plugin_dir = tmp.path().join("llm");
-    std::fs::create_dir_all(&plugin_dir).unwrap();
-    std::fs::write(plugin_dir.join("pyproject.toml"), "[project]\nname = 'x'\n").unwrap();
-
-    let solo = repo_manifest("llm");
-    let mut grouped = solo.clone();
-    grouped.id = "llm_service_grouped".to_string();
-    grouped.host_group = Some("light".to_string());
-    let grouped_dir = tmp.path().join("grouped");
-    std::fs::create_dir_all(&grouped_dir).unwrap();
-    std::fs::write(
-        grouped_dir.join("pyproject.toml"),
-        "[project]\nname = 'y'\n",
-    )
-    .unwrap();
-
-    let manifests = vec![solo, grouped];
-    let dirs: HashMap<String, PathBuf> = [
-        ("llm_service".to_string(), plugin_dir),
-        ("llm_service_grouped".to_string(), grouped_dir),
-    ]
-    .into_iter()
-    .collect();
-
-    let selected = select_missing_venv_plugins(&manifests, &dirs);
-    let ids: Vec<&str> = selected.iter().map(|(id, _)| id.as_str()).collect();
-    assert!(
-        ids.contains(&"llm_service"),
-        "去 host_group 后 llm_service 必须进独立 venv 重建选集（实际 {ids:?}）"
-    );
-    assert!(
-        !ids.contains(&"llm_service_grouped"),
-        "对照：仍声明 host_group 的插件照旧被排除（`_host` 共享 venv 供给）"
     );
 }

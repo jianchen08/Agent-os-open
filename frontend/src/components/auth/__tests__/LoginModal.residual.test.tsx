@@ -3,7 +3,8 @@
  * LoginModal 免填自动登录链的残余分支 + 手动提交等待条：
  * - 上一发仍在路上（isLoading）→ 本轮让路不叠加并发登录，间隔后重试
  * - 用户手动编辑后链挂起（不再轮询），等待秒数越过硬上限 → 强制裁断等待态
- *   并落「本机内核未能启动」终态（放弃机制不可被绕过的兜底）
+ *   并落中性「内核长时间未能就绪」终态（放弃机制不可被绕过的兜底；兜底查不了
+ *   心跳，文案对「内核没起/起了没通」两种世界都真）
  * - 手动提交等待条：提交 ≥3s 出现「已等待 N 秒」、秒数递增、登录结束清零
  *
  * mock 边界：authStore（登录网络动作）、壳本地凭据桥（原生壳能力）。计时全走
@@ -102,10 +103,10 @@ describe('LoginModal — 等待态硬上限兜底', () => {
     await vi.advanceTimersByTimeAsync(10_000)
     expect(authState.login).toHaveBeenCalledTimes(1)
 
-    // 越过硬上限（600s + 20s 余量）：渲染层兜底裁断等待态
-    await vi.advanceTimersByTimeAsync(630_000)
+    // 越过硬上限（1200s + 20s 余量）：渲染层兜底裁断等待态
+    await vi.advanceTimersByTimeAsync(1_220_000)
 
-    expect(screen.getByTestId('login-kernel-giveup')).toHaveTextContent('本机内核未能启动')
+    expect(screen.getByTestId('login-kernel-giveup')).toHaveTextContent('内核长时间未能就绪')
     expect(screen.queryByTestId('login-kernel-status')).not.toBeInTheDocument()
   })
 })

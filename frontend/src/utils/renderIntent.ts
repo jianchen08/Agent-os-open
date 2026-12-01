@@ -93,7 +93,9 @@ export function isNamespacedRenderCard(card: string): boolean {
  * 词表 = 生成物 RENDER_CARD_VOCABULARY（内建卡白名单）；词表外接受
  * `<pluginId>/<name>` 命名空间卡型（chat.toolview 槽出口）；其余即弃，
  * 回落数据路由。 */
-function normalizeRenderIntent(raw: Record<string, unknown> | undefined): ToolRenderIntent | undefined {
+function normalizeRenderIntent(
+  raw: Record<string, unknown> | undefined,
+): ToolRenderIntent | undefined {
   if (!raw || typeof raw !== 'object') return undefined
   const card = raw.card
   if (typeof card !== 'string' || !(RENDER_CARD_VOCABULARY as readonly string[]).includes(card)) {
@@ -127,9 +129,12 @@ function normalizeRenderIntent(raw: Record<string, unknown> | undefined): ToolRe
 type SourceData = Record<string, unknown> | undefined | null
 
 /** 按 `args.x` / `result.y` / `error` 路径取值（缺失返回 undefined）。 */
-function resolvePath(source: 'args' | 'result' | 'error', path: string, ctx: RenderContext): unknown {
-  const root: SourceData =
-    source === 'args' ? ctx.args : source === 'result' ? ctx.result : null
+function resolvePath(
+  source: 'args' | 'result' | 'error',
+  path: string,
+  ctx: RenderContext,
+): unknown {
+  const root: SourceData = source === 'args' ? ctx.args : source === 'result' ? ctx.result : null
   if (root == null || typeof root !== 'object') return undefined
   let current: unknown = root
   for (const key of path.split('.')) {
@@ -150,7 +155,9 @@ function pickField(
   if (bound) {
     const source: 'args' | 'result' | 'error' = bound.startsWith('args.')
       ? 'args'
-      : bound.startsWith('error') ? 'error' : 'result'
+      : bound.startsWith('error')
+        ? 'error'
+        : 'result'
     const path = bound.slice(bound.indexOf('.') + 1)
     const v = resolvePath(source, path, ctx)
     if (v !== undefined) return v
@@ -170,21 +177,32 @@ export interface RenderContext {
   result: SourceData
   error?: string | ErrorEnvelope | null
   duration_ms?: number | null
+  /** 所属任务容器 ID（卡片文件块打开文件定位任务工作空间用；缺省 null） */
+  container_task_id?: string | null
 }
 
 // ── 卡片字段族默认路径（灵汐工具约定） ─────────────────────────────────
 
 const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined)
-const num = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) ? v : undefined)
+const num = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) ? v : undefined
 
 /** terminal 卡 payload（DSH canonicalBashResult 字族 + 灵汐 bash 字族）。 */
-export function terminalPayload(ctx: RenderContext, intent: ToolRenderIntent): Record<string, unknown> | null {
+export function terminalPayload(
+  ctx: RenderContext,
+  intent: ToolRenderIntent,
+): Record<string, unknown> | null {
   const command = str(pickField('command', ['args.command', 'args.cmd'], ctx, intent))
   if (command === undefined) return null
-  const stdout = pickField('output', ['result.stdout.text', 'result.stdout', 'result.output'], ctx, intent)
+  const stdout = pickField(
+    'output',
+    ['result.stdout.text', 'result.stdout', 'result.output'],
+    ctx,
+    intent,
+  )
   const stderr = pickField('stderr', ['result.stderr.text', 'result.stderr'], ctx, intent)
   const exit = num(pickField('exitCode', ['result.exit_code', 'result.exitCode'], ctx, intent))
-  const output = [str(stdout) ?? '', str(stderr) ?? ''].filter(s => s !== '').join('\n')
+  const output = [str(stdout) ?? '', str(stderr) ?? ''].filter((s) => s !== '').join('\n')
   return {
     command,
     cwd: str(pickField('cwd', ['args.working_dir', 'args.cwd'], ctx, intent)),
@@ -195,8 +213,13 @@ export function terminalPayload(ctx: RenderContext, intent: ToolRenderIntent): R
 }
 
 /** read 卡 payload（DSH read 结果 {path, offset, lines, totalLines} 字族）。 */
-export function readPayload(ctx: RenderContext, intent: ToolRenderIntent): Record<string, unknown> | null {
-  const path = str(pickField('path', ['result.path', 'result.file', 'args.file_path', 'args.path'], ctx, intent))
+export function readPayload(
+  ctx: RenderContext,
+  intent: ToolRenderIntent,
+): Record<string, unknown> | null {
+  const path = str(
+    pickField('path', ['result.path', 'result.file', 'args.file_path', 'args.path'], ctx, intent),
+  )
   if (path === undefined) return null
   let lines = pickField('lines', ['result.lines'], ctx, intent)
   if (!Array.isArray(lines)) {
@@ -210,70 +233,110 @@ export function readPayload(ctx: RenderContext, intent: ToolRenderIntent): Recor
   if (!Array.isArray(lines)) return null
   const mapped = lines
     .filter((l): l is Record<string, unknown> => typeof l === 'object' && l !== null)
-    .map(l => ({ number: num(l.number) ?? 0, text: String(l.text ?? '') }))
-  const totalLines = num(pickField('totalLines', ['result.totalLines', 'result.total_lines'], ctx, intent)) ?? mapped.length
-  return { label: intent.title ?? path, lines: mapped, totalLines, lang: str(pickField('lang', ['result.lang'], ctx, intent)) }
+    .map((l) => ({ number: num(l.number) ?? 0, text: String(l.text ?? '') }))
+  const totalLines =
+    num(pickField('totalLines', ['result.totalLines', 'result.total_lines'], ctx, intent)) ??
+    mapped.length
+  return {
+    label: intent.title ?? path,
+    lines: mapped,
+    totalLines,
+    lang: str(pickField('lang', ['result.lang'], ctx, intent)),
+  }
 }
 
 /** diff 卡 payload（DSH FileDiff {path, oldText, newText}[] 字族 + 灵汐 file_write 老新对）。 */
-export function diffPayload(ctx: RenderContext, intent: ToolRenderIntent): Record<string, unknown> | null {
+export function diffPayload(
+  ctx: RenderContext,
+  intent: ToolRenderIntent,
+): Record<string, unknown> | null {
   const diffs = pickField('diffs', ['result.diffs'], ctx, intent)
   if (Array.isArray(diffs)) {
     const mapped = diffs
       .filter((d): d is Record<string, unknown> => typeof d === 'object' && d !== null)
-      .map(d => ({
+      .map((d) => ({
         path: str(d.path) ?? str(d.file_path) ?? '',
-        oldText: typeof d.oldText === 'string' ? d.oldText : (typeof d.old_text === 'string' ? d.old_text : null),
+        oldText:
+          typeof d.oldText === 'string'
+            ? d.oldText
+            : typeof d.old_text === 'string'
+              ? d.old_text
+              : null,
         newText: str(d.newText) ?? str(d.new_text) ?? '',
       }))
     if (mapped.length > 0) return { diffs: mapped }
   }
   // 灵汐 file_write 族：old_content/new_content 单文件对（path 缺省 ''，
   // diff 内容才是关键——数据路由对「仅有 old/new 无 path」的结果也判 diff 形状）
-  const path = str(pickField('path', ['args.file_path', 'result.path', 'args.path'], ctx, intent)) ?? ''
+  const path =
+    str(pickField('path', ['args.file_path', 'result.path', 'args.path'], ctx, intent)) ?? ''
   const oldText = pickField('oldText', ['result.old_content', 'result.oldText'], ctx, intent)
   const newText = pickField('newText', ['result.new_content', 'result.newText'], ctx, intent)
   if (typeof newText === 'string' || typeof oldText === 'string') {
     return {
-      diffs: [{
-        path,
-        oldText: typeof oldText === 'string' ? oldText : null,
-        newText: typeof newText === 'string' ? newText : '',
-      }],
+      diffs: [
+        {
+          path,
+          oldText: typeof oldText === 'string' ? oldText : null,
+          newText: typeof newText === 'string' ? newText : '',
+        },
+      ],
     }
   }
   return null
 }
 
 /** search 卡 payload（DSH SearchResultView：matches（分组行）/ paths（平铺））。 */
-export function searchPayload(ctx: RenderContext, intent: ToolRenderIntent): Record<string, unknown> | null {
+export function searchPayload(
+  ctx: RenderContext,
+  intent: ToolRenderIntent,
+): Record<string, unknown> | null {
   // matches 形态：result.files[{path, matches:[{lineNumber,line}]}] 或 result.matches
   const groups = pickField('files', ['result.files'], ctx, intent)
   if (Array.isArray(groups)) {
     const files = groups
       .filter((g): g is Record<string, unknown> => typeof g === 'object' && g !== null)
-      .map(g => ({
+      .map((g) => ({
         path: str(g.path) ?? str(g.file) ?? str(g.filename) ?? '',
         matches: Array.isArray(g.matches)
           ? g.matches
               .filter((m): m is Record<string, unknown> => typeof m === 'object' && m !== null)
-              .map(m => ({ lineNumber: num(m.lineNumber) ?? num(m.line_number) ?? 0, line: String(m.line ?? m.text ?? '') }))
+              .map((m) => ({
+                lineNumber: num(m.lineNumber) ?? num(m.line_number) ?? 0,
+                line: String(m.line ?? m.text ?? ''),
+              }))
           : [],
       }))
-      .filter(g => g.path !== '' || g.matches.length > 0)
+      .filter((g) => g.path !== '' || g.matches.length > 0)
     if (files.length > 0) {
-      return { kind: 'matches' as const, files, truncated: false, total: files.reduce((s, f) => s + f.matches.length, 0) }
+      return {
+        kind: 'matches' as const,
+        files,
+        truncated: false,
+        total: files.reduce((s, f) => s + f.matches.length, 0),
+      }
     }
   }
   // paths 形态：result.paths（DSH glob）/ result.results[].path
   const pathsRaw = pickField('paths', ['result.paths'], ctx, intent)
-  if (Array.isArray(pathsRaw) && pathsRaw.every(p => typeof p === 'string')) {
-    return { kind: 'paths' as const, paths: pathsRaw as string[], truncated: false, total: pathsRaw.length }
+  if (Array.isArray(pathsRaw) && pathsRaw.every((p) => typeof p === 'string')) {
+    return {
+      kind: 'paths' as const,
+      paths: pathsRaw as string[],
+      truncated: false,
+      total: pathsRaw.length,
+    }
   }
   const results = pickField('results', ['result.results'], ctx, intent)
   if (Array.isArray(results)) {
     const paths = results
-      .map((r) => (typeof r === 'string' ? r : (typeof r === 'object' && r !== null ? str((r as Record<string, unknown>).path) : undefined)))
+      .map((r) =>
+        typeof r === 'string'
+          ? r
+          : typeof r === 'object' && r !== null
+            ? str((r as Record<string, unknown>).path)
+            : undefined,
+      )
       .filter((p): p is string => p !== undefined)
     if (paths.length > 0) {
       return { kind: 'paths' as const, paths, truncated: false, total: paths.length }
@@ -283,24 +346,39 @@ export function searchPayload(ctx: RenderContext, intent: ToolRenderIntent): Rec
 }
 
 /** web 卡 payload（DSH WebResultView：search（sources）/ fetch（url+status））。 */
-export function webPayload(ctx: RenderContext, intent: ToolRenderIntent): Record<string, unknown> | null {
+export function webPayload(
+  ctx: RenderContext,
+  intent: ToolRenderIntent,
+): Record<string, unknown> | null {
   const sources = pickField('sources', ['result.sources', 'result.results'], ctx, intent)
   if (Array.isArray(sources) && sources.length > 0) {
     const mapped = sources
       .filter((s): s is Record<string, unknown> => typeof s === 'object' && s !== null)
-      .map(s => ({
+      .map((s) => ({
         url: str(s.url) ?? str(s.link) ?? '',
         title: str(s.title) ?? str(s.name),
         snippet: str(s.snippet) ?? str(s.content),
         publishedAt: str(s.publishedAt) ?? str(s.published_at) ?? str(s.date),
       }))
-      .filter(s => s.url !== '')
+      .filter((s) => s.url !== '')
     if (mapped.length > 0) {
-      return { kind: 'search' as const, answer: str(pickField('answer', ['result.answer', 'result.summary'], ctx, intent)), sources: mapped, truncated: false }
+      return {
+        kind: 'search' as const,
+        answer: str(pickField('answer', ['result.answer', 'result.summary'], ctx, intent)),
+        sources: mapped,
+        truncated: false,
+      }
     }
   }
   const url = str(pickField('url', ['result.url', 'args.url'], ctx, intent))
-  const statusCode = num(pickField('statusCode', ['result.status_code', 'result.statusCode', 'result.status'], ctx, intent))
+  const statusCode = num(
+    pickField(
+      'statusCode',
+      ['result.status_code', 'result.statusCode', 'result.status'],
+      ctx,
+      intent,
+    ),
+  )
   if (url !== undefined) {
     return { kind: 'fetch' as const, url, statusCode: statusCode ?? 200, truncated: false }
   }
@@ -312,17 +390,29 @@ export function webPayload(ctx: RenderContext, intent: ToolRenderIntent): Record
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|svg|bmp)$/i
 
 /** 结果/参数中的路径候选（file/image 卡共用字段族）。 */
-const PATH_FIELDS = ['result.file_path', 'result.path', 'result.file', 'args.file_path', 'args.path'] as const
+const PATH_FIELDS = [
+  'result.file_path',
+  'result.path',
+  'result.file',
+  'args.file_path',
+  'args.path',
+] as const
 
 /** image 卡 payload：路径以图片扩展名结尾（媒体产物/截图）。 */
-export function imagePayload(ctx: RenderContext, intent: ToolRenderIntent): Record<string, unknown> | null {
+export function imagePayload(
+  ctx: RenderContext,
+  intent: ToolRenderIntent,
+): Record<string, unknown> | null {
   const path = str(pickField('path', PATH_FIELDS, ctx, intent))
   if (!path || !IMAGE_EXT_RE.test(path)) return null
   return { path }
 }
 
 /** file 卡 payload：结果中的文件路径（下载产物/文件操作），排除 URL。 */
-export function filePayload(ctx: RenderContext, intent: ToolRenderIntent): Record<string, unknown> | null {
+export function filePayload(
+  ctx: RenderContext,
+  intent: ToolRenderIntent,
+): Record<string, unknown> | null {
   const path = str(pickField('path', PATH_FIELDS, ctx, intent))
   if (!path || /^https?:\/\//i.test(path)) return null
   return { path }
@@ -333,7 +423,10 @@ export function filePayload(ctx: RenderContext, intent: ToolRenderIntent): Recor
  * 写前/写后全文。路径必填（无路径/URL → null 级联）；写前/写后全文缺失
  * （在途调用）不由本函数截断，由 blocks 层级联回后续声明分支。
  */
-export function fileCardPayload(ctx: RenderContext, intent: ToolRenderIntent): Record<string, unknown> | null {
+export function fileCardPayload(
+  ctx: RenderContext,
+  intent: ToolRenderIntent,
+): Record<string, unknown> | null {
   const path = str(pickField('path', PATH_FIELDS, ctx, intent))
   if (!path || /^https?:\/\//i.test(path)) return null
   const oldText = pickField('oldText', ['result.old_content', 'result.oldText'], ctx, intent)
@@ -363,7 +456,9 @@ function rowsToStrings(rows: unknown): string[][] | null {
       mapped.push(row.map((c) => (c == null ? '' : String(c))))
     } else if (typeof row === 'object' && row !== null) {
       // 对象行（无表头）→ 值列
-      mapped.push(Object.values(row as Record<string, unknown>).map((c) => (c == null ? '' : String(c))))
+      mapped.push(
+        Object.values(row as Record<string, unknown>).map((c) => (c == null ? '' : String(c))),
+      )
     } else {
       return null
     }
@@ -377,7 +472,10 @@ function rowsToStrings(rows: unknown): string[][] | null {
  * - 形态 B：result.d 二维数组（task_manage 列表，无表头 → 列1..N）；
  * - 形态 C：result.items 对象数组（list_directory，列名 = 对象 key 并集）。
  */
-export function tablePayload(ctx: RenderContext, intent: ToolRenderIntent): Record<string, unknown> | null {
+export function tablePayload(
+  ctx: RenderContext,
+  intent: ToolRenderIntent,
+): Record<string, unknown> | null {
   const result = ctx.result
   if (result && typeof result === 'object') {
     // 形态 A：*_h + *_d 配对
@@ -393,7 +491,11 @@ export function tablePayload(ctx: RenderContext, intent: ToolRenderIntent): Reco
     }
     // 形态 C：items 对象数组（列名 = 首行 key 序）
     const items = pickField('items', ['result.items'], ctx, intent)
-    if (Array.isArray(items) && items.length > 0 && items.every((i) => typeof i === 'object' && i !== null)) {
+    if (
+      Array.isArray(items) &&
+      items.length > 0 &&
+      items.every((i) => typeof i === 'object' && i !== null)
+    ) {
       const first = items[0] as Record<string, unknown>
       const columns = Object.keys(first)
       const rows = items.map((i) => {
@@ -418,16 +520,45 @@ export function tablePayload(ctx: RenderContext, intent: ToolRenderIntent): Reco
 
 /** 常用字段名中文化（form 卡 label 翻译）。 */
 const FIELD_LABEL_ZH: Record<string, string> = {
-  task_id: '任务ID', title: '标题', status: '状态', message: '消息', warning: '警告',
-  target_id: '目标Agent', target_type: '目标类型', priority: '优先级', max_retries: '最大重试',
-  task_scope: '任务范围', workspace: '工作空间', workspace_mode: '空间拓扑', isolation_level: '隔离级别',
-  parent_task_id: '父任务ID', acceptance_criteria: '验收标准', goal_title: '任务目标',
-  goal_description: '任务描述', pipeline_id: '管道ID', overall_passed: '评估通过', summary: '摘要',
-  metrics: '评估指标', reason: '原因', action: '操作',
+  task_id: '任务ID',
+  title: '标题',
+  status: '状态',
+  message: '消息',
+  warning: '警告',
+  target_id: '目标Agent',
+  target_type: '目标类型',
+  priority: '优先级',
+  max_retries: '最大重试',
+  task_scope: '任务范围',
+  workspace: '工作空间',
+  workspace_mode: '空间拓扑',
+  isolation_level: '隔离级别',
+  parent_task_id: '父任务ID',
+  acceptance_criteria: '验收标准',
+  goal_title: '任务目标',
+  goal_description: '任务描述',
+  pipeline_id: '管道ID',
+  overall_passed: '评估通过',
+  summary: '摘要',
+  metrics: '评估指标',
+  reason: '原因',
+  action: '操作',
   // 文件/命令/网络
-  file_path: '文件路径', path: '路径', command: '命令', output: '输出', exit_code: '退出码',
-  url: 'URL', status_code: '状态码', size: '大小', duration: '耗时', avg_speed: '平均速度',
-  count: '数量', success: '成功', error: '错误', error_code: '错误码', hint: '提示',
+  file_path: '文件路径',
+  path: '路径',
+  command: '命令',
+  output: '输出',
+  exit_code: '退出码',
+  url: 'URL',
+  status_code: '状态码',
+  size: '大小',
+  duration: '耗时',
+  avg_speed: '平均速度',
+  count: '数量',
+  success: '成功',
+  error: '错误',
+  error_code: '错误码',
+  hint: '提示',
 }
 
 function zhLabel(key: string): string {
@@ -542,18 +673,39 @@ export interface CardMeta {
 }
 
 /** search 卡的查询词字段族（args 侧）。 */
-const QUERY_FIELDS = ['args.query', 'args.pattern', 'args.keyword', 'args.q', 'args.search', 'args.regex'] as const
+const QUERY_FIELDS = [
+  'args.query',
+  'args.pattern',
+  'args.keyword',
+  'args.q',
+  'args.search',
+  'args.regex',
+] as const
 
 /**
  * 通用对象摘要字段族：专属卡摘要（read→路径、terminal→命令等）缺位时的
  * 兜底推导顺序——args 侧"操作对象"字段按特异性排序，result 侧收尾。
  */
 const SUMMARY_FIELDS: readonly string[] = [
-  'args.path', 'args.file_path', 'args.save_path', 'args.source', 'args.url',
-  'args.query', 'args.pattern', 'args.keyword', 'args.title', 'args.goal_title',
-  'args.task_id', 'args.name', 'args.workspace', 'args.tool_call_id',
-  'args.pipeline_run_id', 'args.trigger_id', 'args.session_id',
-  'args.message', 'args.content',
+  'args.path',
+  'args.file_path',
+  'args.save_path',
+  'args.source',
+  'args.url',
+  'args.query',
+  'args.pattern',
+  'args.keyword',
+  'args.title',
+  'args.goal_title',
+  'args.task_id',
+  'args.name',
+  'args.workspace',
+  'args.tool_call_id',
+  'args.pipeline_run_id',
+  'args.trigger_id',
+  'args.session_id',
+  'args.message',
+  'args.content',
   'result.task_id',
 ]
 
@@ -595,7 +747,7 @@ export function deriveCardMeta(ctx: RenderContext, intent: ToolRenderIntent): Ca
       if (Array.isArray(diffs) && diffs.length > 0) {
         const paths = diffs
           .filter((d): d is Record<string, unknown> => typeof d === 'object' && d !== null)
-          .map(d => str(d.path) ?? str(d.file_path))
+          .map((d) => str(d.path) ?? str(d.file_path))
           .filter((p): p is string => p !== undefined)
         if (paths.length > 1) {
           return { summary: `${paths[0]} 等 ${paths.length} 个文件` }
@@ -661,9 +813,15 @@ export function deriveCardMeta(ctx: RenderContext, intent: ToolRenderIntent): Ca
       if (!message) return {}
       const idsArg = pickField('taskIds', ['args.task_ids'], ctx, intent)
       const firstOfIds = Array.isArray(idsArg) ? str(idsArg[0]) : undefined
-      const pipelineId = str(pickField('targetPipelineId', [
-        'args.task_id', 'result.pipeline_id', 'result.task_id',
-      ], ctx, intent)) ?? firstOfIds
+      const pipelineId =
+        str(
+          pickField(
+            'targetPipelineId',
+            ['args.task_id', 'result.pipeline_id', 'result.task_id'],
+            ctx,
+            intent,
+          ),
+        ) ?? firstOfIds
       if (!pipelineId) return {}
       return { summary: message, pipelineId, taskId: pipelineId }
     }
@@ -675,7 +833,10 @@ export function deriveCardMeta(ctx: RenderContext, intent: ToolRenderIntent): Ca
 // ── 主入口：渲染意图 → ActivityDetailBlock[] ────────────────────────
 
 /** 卡型 → payload 构造器（导出仅供词汇表 lockstep 契约测试对账；运行时行为不变）。 */
-export const PAYLOAD_BUILDERS: Record<Exclude<RenderIntentCard, 'generic'>, (ctx: RenderContext, intent: ToolRenderIntent) => Record<string, unknown> | null> = {
+export const PAYLOAD_BUILDERS: Record<
+  Exclude<RenderIntentCard, 'generic'>,
+  (ctx: RenderContext, intent: ToolRenderIntent) => Record<string, unknown> | null
+> = {
   terminal: terminalPayload,
   diff: diffPayload,
   read: readPayload,
@@ -717,7 +878,15 @@ export function renderIntentToBlocks(
     case 'image':
     case 'file': {
       const path = typeof payload.path === 'string' ? payload.path : ''
-      return [{ label: intent.title ?? (intent.card === 'image' ? '图片' : '文件'), content: '', contentType: intent.card, path }]
+      return [
+        {
+          label: intent.title ?? (intent.card === 'image' ? '图片' : '文件'),
+          content: '',
+          contentType: intent.card,
+          path,
+          ...(ctx.container_task_id ? { containerTaskId: ctx.container_task_id } : {}),
+        },
+      ]
     }
     case 'file_card': {
       // 展开形态二分（对齐成熟 AI 编码产品的文件卡）：修改已有文件 → 改前/
@@ -729,56 +898,68 @@ export function renderIntentToBlocks(
       if (newText === null) return []
       const label = intent.title ?? basenameOf(typeof payload.path === 'string' ? payload.path : '')
       if (oldText === null) {
-        return [{
-          id: 'file-card-preview',
-          label,
-          content: newText,
-          contentType: 'code',
-          collapsible: true,
-          defaultExpanded: true,
-        }]
+        return [
+          {
+            id: 'file-card-preview',
+            label,
+            content: newText,
+            contentType: 'code',
+            collapsible: true,
+            defaultExpanded: true,
+          },
+        ]
       }
-      return [{
-        id: 'file-card-diff',
-        label,
-        content: '',
-        contentType: 'diff',
-        diffOld: oldText,
-        diffNew: newText,
-      }]
+      return [
+        {
+          id: 'file-card-diff',
+          label,
+          content: '',
+          contentType: 'diff',
+          diffOld: oldText,
+          diffNew: newText,
+        },
+      ]
     }
     case 'table': {
-      const columns = Array.isArray(payload.columns) ? payload.columns as string[] : []
-      const rows = Array.isArray(payload.rows) ? payload.rows as string[][] : []
-      return [{
-        label: intent.title ?? '表格',
-        content: '',
-        contentType: 'table',
-        table: { columns, rows },
-        collapsible: true,
-        defaultExpanded: true,
-      }]
+      const columns = Array.isArray(payload.columns) ? (payload.columns as string[]) : []
+      const rows = Array.isArray(payload.rows) ? (payload.rows as string[][]) : []
+      return [
+        {
+          label: intent.title ?? '表格',
+          content: '',
+          contentType: 'table',
+          table: { columns, rows },
+          collapsible: true,
+          defaultExpanded: true,
+        },
+      ]
     }
     // task_card 详情 = form 同构（kv 标量 + json 折叠），差异全在 meta 面
     // （标题=任务名、摘要=任务 id、pipelineId 开入口）——块形态不另立组件。
     case 'form':
     case 'task_card': {
-      const kvItems = Array.isArray(payload.kvItems) ? payload.kvItems as { key: string; value: string }[] : []
-      const jsonItems = Array.isArray(payload.jsonItems) ? payload.jsonItems as { label: string; content: unknown }[] : []
-      return [{
-        label: intent.title ?? '详情',
-        content: '',
-        contentType: 'form',
-        kvItems,
-        jsonItems,
-        collapsible: true,
-        defaultExpanded: true,
-      }]
+      const kvItems = Array.isArray(payload.kvItems)
+        ? (payload.kvItems as { key: string; value: string }[])
+        : []
+      const jsonItems = Array.isArray(payload.jsonItems)
+        ? (payload.jsonItems as { label: string; content: unknown }[])
+        : []
+      return [
+        {
+          label: intent.title ?? '详情',
+          content: '',
+          contentType: 'form',
+          kvItems,
+          jsonItems,
+          collapsible: true,
+          defaultExpanded: true,
+        },
+      ]
     }
     case 'diff': {
       // 多文件 diffs → 每文件一块（块标题 = 文件路径）；单文件对 → 一块
       const diffs = Array.isArray(payload.diffs)
-        ? payload.diffs as { path: string; oldText: string | null; newText: string }[]
+        ? (payload.diffs as { path: string; oldText: string | null; newText: string }[])
         : []
       return diffs.map((d, i) => ({
         id: `diff-${i}`,
@@ -791,92 +972,112 @@ export function renderIntentToBlocks(
     }
     case 'read': {
       const lines = Array.isArray(payload.lines)
-        ? payload.lines as { number: number; text: string }[]
+        ? (payload.lines as { number: number; text: string }[])
         : []
       const totalLines = typeof payload.totalLines === 'number' ? payload.totalLines : lines.length
-      return [{
-        label: (typeof payload.label === 'string' && payload.label !== '' ? payload.label : intent.title) ?? '文件内容',
-        content: '',
-        contentType: 'read',
-        read: {
-          lines,
-          totalLines,
-          ...(typeof payload.lang === 'string' ? { lang: payload.lang } : {}),
+      return [
+        {
+          label:
+            (typeof payload.label === 'string' && payload.label !== ''
+              ? payload.label
+              : intent.title) ?? '文件内容',
+          content: '',
+          contentType: 'read',
+          read: {
+            lines,
+            totalLines,
+            ...(typeof payload.lang === 'string' ? { lang: payload.lang } : {}),
+          },
         },
-      }]
+      ]
     }
     case 'terminal': {
-      return [{
-        label: (typeof payload.command === 'string' ? payload.command : intent.title) ?? '命令',
-        content: '',
-        contentType: 'terminal',
-        terminal: {
-          command: typeof payload.command === 'string' ? payload.command : '',
-          ...(typeof payload.cwd === 'string' ? { cwd: payload.cwd } : {}),
-          output: typeof payload.output === 'string' ? payload.output : '',
-          ...(typeof payload.exitCode === 'number' ? { exitCode: payload.exitCode } : {}),
-          running: payload.running === true,
+      return [
+        {
+          label: (typeof payload.command === 'string' ? payload.command : intent.title) ?? '命令',
+          content: '',
+          contentType: 'terminal',
+          terminal: {
+            command: typeof payload.command === 'string' ? payload.command : '',
+            ...(typeof payload.cwd === 'string' ? { cwd: payload.cwd } : {}),
+            output: typeof payload.output === 'string' ? payload.output : '',
+            ...(typeof payload.exitCode === 'number' ? { exitCode: payload.exitCode } : {}),
+            running: payload.running === true,
+          },
         },
-      }]
+      ]
     }
     case 'search': {
       if (payload.kind === 'paths') {
-        const paths = Array.isArray(payload.paths) ? payload.paths as string[] : []
-        return [{
+        const paths = Array.isArray(payload.paths) ? (payload.paths as string[]) : []
+        return [
+          {
+            label: intent.title ?? '搜索结果',
+            content: '',
+            contentType: 'search',
+            search: {
+              kind: 'paths',
+              paths,
+              truncated: payload.truncated === true,
+              total: typeof payload.total === 'number' ? payload.total : paths.length,
+            },
+          },
+        ]
+      }
+      const files = Array.isArray(payload.files)
+        ? (payload.files as { path: string; matches: { lineNumber: number; line: string }[] }[])
+        : []
+      return [
+        {
           label: intent.title ?? '搜索结果',
           content: '',
           contentType: 'search',
           search: {
-            kind: 'paths',
-            paths,
+            kind: 'matches',
+            files,
             truncated: payload.truncated === true,
-            total: typeof payload.total === 'number' ? payload.total : paths.length,
+            total: typeof payload.total === 'number' ? payload.total : 0,
           },
-        }]
-      }
-      const files = Array.isArray(payload.files)
-        ? payload.files as { path: string; matches: { lineNumber: number; line: string }[] }[]
-        : []
-      return [{
-        label: intent.title ?? '搜索结果',
-        content: '',
-        contentType: 'search',
-        search: {
-          kind: 'matches',
-          files,
-          truncated: payload.truncated === true,
-          total: typeof payload.total === 'number' ? payload.total : 0,
         },
-      }]
+      ]
     }
     case 'web': {
       if (payload.kind === 'fetch') {
-        return [{
-          label: intent.title ?? '网页抓取',
+        return [
+          {
+            label: intent.title ?? '网页抓取',
+            content: '',
+            contentType: 'web',
+            web: {
+              kind: 'fetch',
+              url: typeof payload.url === 'string' ? payload.url : '',
+              statusCode: typeof payload.statusCode === 'number' ? payload.statusCode : 0,
+              truncated: payload.truncated === true,
+            },
+          },
+        ]
+      }
+      const sources = Array.isArray(payload.sources)
+        ? (payload.sources as {
+            url: string
+            title?: string
+            snippet?: string
+            publishedAt?: string
+          }[])
+        : []
+      return [
+        {
+          label: intent.title ?? '联网搜索',
           content: '',
           contentType: 'web',
           web: {
-            kind: 'fetch',
-            url: typeof payload.url === 'string' ? payload.url : '',
-            statusCode: typeof payload.statusCode === 'number' ? payload.statusCode : 0,
+            kind: 'search',
+            ...(typeof payload.answer === 'string' ? { answer: payload.answer } : {}),
+            sources,
             truncated: payload.truncated === true,
           },
-        }]
-      }
-      const sources = Array.isArray(payload.sources)
-        ? payload.sources as { url: string; title?: string; snippet?: string; publishedAt?: string }[]
-        : []
-      return [{
-        label: intent.title ?? '联网搜索',
-        content: '',
-        contentType: 'web',
-        web: {
-          kind: 'search',
-          ...(typeof payload.answer === 'string' ? { answer: payload.answer } : {}),
-          sources,
-          truncated: payload.truncated === true,
         },
-      }]
+      ]
     }
   }
   // 词表内建卡型已被上方 case 全覆盖（switch 穷尽 RenderCardValue）；
@@ -890,7 +1091,10 @@ export function renderIntentToBlocks(
  * 仅处理插件显式声明的 render 意图；无声明返回 null（调用方继续走 chat_card
  * 声明 → 数据路由 → 通用数据渲染级联）。
  */
-export function applyRenderIntent(activity: ActivityData, toolCall: MessageToolCall): ActivityData | null {
+export function applyRenderIntent(
+  activity: ActivityData,
+  toolCall: MessageToolCall,
+): ActivityData | null {
   if (activity.type !== 'tool_call' || !activity.toolName) return null
   const intent = getRenderIntent(activity.toolName)
   if (!intent) return null
@@ -908,7 +1112,10 @@ export function applyRenderIntent(activity: ActivityData, toolCall: MessageToolC
  * 推断渲染形式。由 toolCardRegistry 在 chat_card 声明之后调用——插件显式声明
  * 永远优先于自动推断。未命中返回 null（调用方落手写 registry / L0 通用渲染）。
  */
-export function applyDataDrivenIntent(activity: ActivityData, toolCall: MessageToolCall): ActivityData | null {
+export function applyDataDrivenIntent(
+  activity: ActivityData,
+  toolCall: MessageToolCall,
+): ActivityData | null {
   if (activity.type !== 'tool_call' || !activity.toolName) return null
   const intent = inferRenderIntent(buildRenderContext(toolCall))
   if (!intent) return null
@@ -926,5 +1133,6 @@ export function buildRenderContext(toolCall: MessageToolCall): RenderContext {
     result: (toolCall.resultData ?? toolCall.result ?? undefined) as SourceData,
     error: toolCall.error ?? null,
     duration_ms: toolCall.duration_ms ?? null,
+    container_task_id: toolCall.containerTaskId ?? null,
   }
 }

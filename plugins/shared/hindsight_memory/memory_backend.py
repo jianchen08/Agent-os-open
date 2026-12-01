@@ -62,6 +62,7 @@ class IMemoryBackend(ABC):
         metadata: dict[str, str] | None = None,
         document_id: str = "",
         update_mode: str | None = None,
+        extract: bool = True,
     ) -> str:
         """写入一条记忆，返回 memory id。
 
@@ -79,6 +80,9 @@ class IMemoryBackend(ABC):
                 可确认，2026-09-22 真机契约）
             update_mode: 可选更新语义（'replace' 替换同 document_id 文档 /
                 'append' 追加），服务端文档级操作
+            extract: 是否在落库时做 LLM 事实抽取。调用方已完成抽取时
+                （上下文压缩产物）传 False 直存，不再二次抽取（2026-11-24
+                用户裁定：压缩即抽取，压缩后直存）
 
         Returns:
             memory id（即 document id）；调用失败/服务端报错/降级签名上抛
@@ -192,6 +196,7 @@ class HindsightBackend(IMemoryBackend):
         metadata: dict[str, str] | None = None,
         document_id: str = "",
         update_mode: str | None = None,
+        extract: bool = True,
     ) -> str:
         """写入记忆，经 tool-executor.invoke 调用 hindsight.retain。
 
@@ -200,6 +205,9 @@ class HindsightBackend(IMemoryBackend):
         塞入（否则所有带 tags 的写入失败）。tags 序列化为 JSON 串；
         sidecar retain 会解析并提升为 hindsight 真实 tags（供
         list_documents/recall 服务端 tag 过滤）。
+
+        extract=False 时 wire args 追加 ``extract=False``（hindsight.retain
+        直存通道）；缺省/True 不携带该键，既有调用方的 wire 形态不变。
         """
         wire_meta: dict[str, str] = {}
         if metadata:
@@ -232,6 +240,8 @@ class HindsightBackend(IMemoryBackend):
         args["document_id"] = document_id
         if update_mode:
             args["update_mode"] = update_mode
+        if not extract:
+            args["extract"] = False
         params = {
             "tool_name": "hindsight.retain",
             "plugin_id": "hindsight_memory_service",

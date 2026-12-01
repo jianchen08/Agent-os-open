@@ -22,6 +22,7 @@ from enum import StrEnum
 __all__ = [
     "InteractionErrorCode",
     "OptionSemantics",
+    "derive_blocking",
     "is_valid_semantics",
     "semantics_values",
 ]
@@ -67,6 +68,26 @@ def is_valid_semantics(raw: object) -> bool:
     """
     return isinstance(raw, str) and raw in semantics_values()
 
+
+
+
+# ── blocking 派生单点（统一交互入口用户裁定 2026-12-01）──────────────────
+# 唯一派生站点：human 数据面（record/ticket）、human 行为面（是否阻塞等待）、
+# approval 事件面（approval.created blocking 字段）全部 import 本函数。
+# 禁止任何调用方自行书写 ``(category or "generic") == "permission"`` ——
+# 同判据多站点=漂移温床（M1 事故与 M2a 只修 choice 路径的同构复发根因）。
+
+
+def derive_blocking(category: str | None) -> bool:
+    """按审批分类派生阻塞性（全仓唯一站点）。
+
+    - ``permission``  → True（权限审批须当场作答）
+    - ``decision`` / ``generic`` / 缺省/None → False（入非阻塞队列，
+      决定稍后经审批页作出、下一轮注入面送达）
+    - 未知词形 → False（fail-open 到非阻塞队列——通知可见即可，不得把
+      未知分类静默升级为阻塞卡死工具调用）
+    """
+    return (category or "generic") == "permission"
 
 class InteractionErrorCode(StrEnum):
     """交互通道错误码（ADR 2026-10-01 决策 8）。

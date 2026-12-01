@@ -72,6 +72,7 @@ AgentOS 侧任务勿假设其存在；需要时按工具插件立项补位。
 - **agent 生命周期互斥**：唯一生命周期持有者原则；非持有者任务书死写禁实例操作。
 - **模块归属判据=通用潜力非导入数**（todo 设计裁定随附）；todo 用标记路线否工具版（省 LLM 推理调用），capabilities.steps 双步骤单插件。
 - **长跑直派契约**：title+description+`inherit_from=<源任务ID>` 接续（整份承接该任务工作空间的 worktree/分支/基座坐标，上下文重新开始）+plain 提示词；任务书禁宿主绝对路径。
+- **压缩即抽取，压缩后直存**：上下文压缩 LLM 是唯一抽取点——产物落记忆库直存（零 LLM，不二次抽取）；压缩读入面与执行请求走同一出站投影（fork=执行请求真前缀）。压缩期间前端看门狗不得撤「压缩中」（ADR 2026-11-24-compression-single-extraction-point）。
 
 ### 环境与操作铁律（坑集）
 
@@ -180,6 +181,10 @@ commit**，不要留到"最后一起提交"。commit 前的调查/验证工作�
   提交；方案倒退（用旧方案须说明为何该场景正确）。
 - **攒批提交**：文档/设计类迭代攒批提交，里程碑收口一笔；消息只说改了什么与
   为什么，细节住文档本体（碎片化微提交=噪音，自审清单承接可见化）。
+- **管道步骤 IO 按需（用户裁定 2026-11-25）**：步骤插件读本管道 state 只走 `state.reads`
+  声明 + 引擎切片投喂，每轮执行路径不做全库聚合读、常规插件不查库；工具执行 + LLM 调用
+  时长占比 ≥95%（run 边界口径，运维度量）。机械闸 `pipeline-step-io`；全文
+  `config/rules/per_domain/coding_domain_rules.md` §八 / §8.4。
 - **Must Fix 阈值**：嵌套 ≤4 层、函数圈/认知复杂度 >25、函数体 >200 行、新增
   Bug/漏洞 >0；覆盖率 P0 核心逻辑 100% 分支 / P1 90% / P2 80%；文件行数机械闸
   （新文件 1500/3000 硬、存量触线 2500/5000，`file-length-baseline` gate）。
@@ -263,10 +268,13 @@ commit**，不要留到"最后一起提交"。commit 前的调查/验证工作�
 
 ## 常用操作速查
 
-- **构建产物不入库（ADR 2026-10-16-build-artifacts-out-of-git）**：
-  `app-mobile/*.apk`、`app-mobile/www/`、根 `pack_linux.tar.gz` 已 gitignore；
-  APK 交付走 release/<版本>/ 发行位，git 只承载源码与配方；add 产物路径被拒
-  即跳过，**勿 `git add -f` 强推回库**（两远端 100MB 单文件硬限兜底）。
+- **构建产物三层政策（ADR 2026-12-01-artifact-policy-and-history-slim，取代
+  2026-10-16 一刀切）**：最新编译二进制可进仓（唯一承载位 `kernel/dist/`，随
+  发布轮单点替换）；过程缓存禁入（cargo target 全族/rlib/rmeta/pdb/node_modules/
+  sccache/agentos_kernel.db*）；打包应用禁入（灵汐 APK/NSIS 安装器/云 tar，
+  发行位=release/<版本>/，git 只承载源码与配方）。历史已于 2026-12-01 全量
+  清洗（filter-repo，5.35GB→549MB，GitHub 已强推；gitee 待配额 GC 后补推）；
+  add 产物路径被拒即跳过，**勿 `git add -f` 强推回库**。
 - 加 provider 插件（llm_provider.<type>）：`plugins/shared/llm_provider_<type>/`（provides namespace + 同名 service 背书 + via=plugin 接 llm.yaml；见 ADR 2026-11-04-llm-default-gateway-and-provider-plugins）；网关自路由兜底链=llm.yaml defaults.tiers.fallback_chain
 - 加工具插件：`plugins/shared/<name>/`（plugin.json 声明 + 实现 + 测试），
   加入 agentos.yaml 的 tool_ids，补 output_schema/render。

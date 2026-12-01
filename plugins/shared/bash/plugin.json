@@ -5,7 +5,7 @@
   ],
   "name": "Bash Tool",
   "description": "Shell 命令执行四工具面（bash/log/input/kill）：进程状态由 sidecar 内单例 ProcessManager 跨调用维护，handle（不透明串，内含 pid+owner+校验和）取代裸 pid 定位，越权校验两段式（handle 内 owner vs 调用方注入 owner、vs 活进程/磁盘日志头 owner）。",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "plugin_type": "tool",
   "language": "python",
   "host_type": "sidecar",

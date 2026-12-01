@@ -293,6 +293,7 @@ export function handleStreamError(eventData: any) {  // 先刷写缓冲区，确
     clearStopRequested(pipelineId)
     // 收尾快照清空：错误终态不再保留队列深度/停止中标记
     pipelineStore.getState().setStopping(pipelineId, false)
+    pipelineStore.getState().setGenerationSettled(pipelineId, false)
     pipelineStore.getState().setRoundQueueDepth(pipelineId, 0)
     // 管道注册表实时同步：failed
     usePipelineRegistryStore.getState().applyStreamStatus(pipelineId, 'failed')
@@ -387,6 +388,17 @@ export function handleStreamError(eventData: any) {  // 先刷写缓冲区，确
   })
 }
 
+/** 输出收敛（generation_settled，任务 ffdb6d087487）：llm_core 纯文本轮完成时直发
+ *  （早于 post 链）——生成观感先行消除，不等 run 级终态。工具轮间不发（llm_core
+ *  门控）；链尾 drain 由 queue_depth 判定不受影响。不清除口在此：settled 只置真。
+ *  清除由 run 终态三出口（round_finished/stream_error/run_failed）与新输入
+ *  （user_message_confirmed）承担。 */
+export function handleGenerationSettled(eventData: { data?: { pipeline_id?: string } }) {
+  const pipelineId = resolvePipelineId(eventData)
+  if (!pipelineId) return
+  pipelineStore.getState().setGenerationSettled(pipelineId, true)
+}
+
 /** 处理 run 级收尾事件（pipeline_round_finished）——生成态的唯一成功终止信号。
  *
  * 引擎逐轮发射 stream_end（一轮 = 一条消息），轮收尾不代表整次执行结束：
@@ -417,6 +429,7 @@ export function handlePipelineRoundFinished(eventData: any) {
   // 收尾快照：队列深度 >0 = 链尾 drain 还要继续消费（前端不得显示空闲）；
   // 停止中标记随终止事件清除。
   pipelineStore.getState().setRoundQueueDepth(pipelineId, queueDepth)
+  pipelineStore.getState().setGenerationSettled(pipelineId, false)
   pipelineStore.getState().setStopping(pipelineId, false)
   // cancelled = 用户停止导致的终态（有产出的中断消息 status=interrupted），
   // 不再显示成 completed。
@@ -519,6 +532,7 @@ export function handleRunFailed(eventData: RunFailedEvent) {
   sweepEmptyStreamingPlaceholders(pipelineId)
   terminatePipeline(pipelineId)
   pipelineStore.getState().setStopping(pipelineId, false)
+  pipelineStore.getState().setGenerationSettled(pipelineId, false)
   pipelineStore.getState().setRoundQueueDepth(pipelineId, 0)
   usePipelineRegistryStore.getState().applyStreamStatus(pipelineId, 'failed')
   invalidatePipelineStates()

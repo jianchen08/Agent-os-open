@@ -1,0 +1,13 @@
+[project]
+name = "agentos-plugin-uv-provision"
+version = "0.1.0"
+description = "Lingxi AgentOS 0.2 plugin — uv_provision（插件 venv 供给唯一主体，方案 D1）"
+requires-python = ">=3.11"
+dependencies = [
+    "agentos-plugin-sdk>=0.2.0",
+]
+
+# 本地 SDK 源映射（uv lock 解析必需——agentos-plugin-sdk 不在任何 registry）：
+# editable 链接 plugins/sdk/src 源码目录（与 agent_config_load 判例同轨）。
+[tool.uv.sources]
+agentos-plugin-sdk = { path = "../../sdk", editable = true }

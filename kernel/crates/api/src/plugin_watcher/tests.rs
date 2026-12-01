@@ -54,6 +54,9 @@ struct MockInvoker {
     list_tools: std::collections::HashMap<String, serde_json::Value>,
     /// 置 true 时 list_plugin_tools 返回错误（模拟 spawn/上报失败）。
     list_tools_fail: bool,
+    /// 置 true 时 list_plugin_tools 返回 venv 解释器缺失错误（模拟首启
+    /// uv_provision 插件供给未完成；code/message 与 invoker 实产错误同字面量）。
+    venv_missing_fail: bool,
     /// 按 id 观测失败（boot 扇出失败隔离测试：只对这些 id 返回 Err）。
     fail_ids: std::collections::HashSet<String>,
     /// list_plugin_tools 应答前注入延迟 ms（boot 扇出并行时序测试；0 = 不延迟）。
@@ -123,6 +126,16 @@ impl PluginInvoker for MockInvoker {
         if self.delay_ms > 0 {
             tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
         }
+        if self.venv_missing_fail {
+            return Err(PluginError {
+                message: format!(
+                    "插件 {plugin_id} 的 venv 解释器缺失（插件目录 /tmp/p 的 \
+                     .venv/Scripts/python.exe 与 .venv/bin/python 均不存在）"
+                ),
+                code: Some("VENV_INTERPRETER_MISSING".to_string()),
+                source: Some("plugin-invoker".to_string()),
+            });
+        }
         if self.list_tools_fail
             || self.fail_ids.contains(plugin_id)
             || calls < self.list_tools_fail_times
@@ -166,6 +179,7 @@ impl MockInvoker {
             fail: false,
             list_tools,
             list_tools_fail: false,
+            venv_missing_fail: false,
             fail_ids: std::collections::HashSet::new(),
             delay_ms: 0,
             list_tools_fail_times: 0,
@@ -257,6 +271,7 @@ async fn sync_once_propagates_discover_error() {
         fail: true,
         list_tools: std::collections::HashMap::new(),
         list_tools_fail: false,
+        venv_missing_fail: false,
         fail_ids: std::collections::HashSet::new(),
         delay_ms: 0,
         list_tools_fail_times: 0,
@@ -2497,6 +2512,298 @@ async fn verify_incomplete_reverify_budget_expires_to_verify_failed_terminal() {
     assert!(st.gates.reverified_ts.is_some(), "转正必留复验时间戳");
 }
 
+// ── 首启 venv 供给时序缝（2026-11-26 r297 实证；内核构建退役后供给主体 =
+// uv_provision 插件，ADR 2026-11-28-plugin-uv-provision-decouple-kernel D2）──
+// 全新覆盖安装首启：sidecar 的 venv 解释器缺失，G2 boot 观测失败挂
+// verify_incomplete；uv_provision 插件构建（落用户空间 plugin-venvs/）需数分钟。
+// watcher 逐轮复验的连击预算（默认 3 轮）在供给完成前烧完 → 落 verify_failed
+// 终态停止自动重验；而终态唯一重开触发（声明/代码指纹变化）对 venv 供给永不
+// 成立（供给不触碰插件文件）→ 门禁 503 死锁到手动重启。venv 解释器缺失 =
+// 「供给未完成」的自愈态，不是「插件真坏」：此类观测失败必须豁免复验预算，
+// watcher 逐轮重观测，venv 就绪即自动复验转正解除门禁。
+
+/// venv 缺失类观测失败不烧复验预算：超预算轮次账本保持 verify_incomplete
+/// （不落 verify_failed 终态），供给完成后下一轮复验自动发生并转正（门禁解除）。
+#[tokio::test(start_paused = true)]
+async fn venv_missing_observe_failure_keeps_reverify_alive_until_provision_recovers() {
+    let scopes = PluginScopeRegistry::new();
+    let registry_arc = Arc::new(CapabilityRegistryImpl::new());
+    let mut known = HashSet::new();
+    let mut hashes = HashMap::new();
+    let mut code_hashes = HashMap::new();
+    let mut code_fp_streaks = HashMap::new();
+    let ledger = crate::contract::ContractLedger::new();
+    // 连击账目跨轮持久（同一 HashMap 贯穿全部轮次，预算判定才真实）
+    let mut obs_fail_streaks = HashMap::new();
+
+    // 首轮：新插件注册，观测失败 = venv 解释器缺失（uv_provision 供给未完成）
+    let mut inv_venv_missing = MockInvoker::new(vec![mk_manifest("vp1", "tool", &["t1"], false)]);
+    inv_venv_missing.venv_missing_fail = true;
+    sync_once_with_store_hyst(
+        &inv_venv_missing,
+        &registry_arc,
+        &scopes,
+        &mut known,
+        &mut None,
+        None,
+        &mut hashes,
+        &mut code_hashes,
+        &mut obs_fail_streaks,
+        &mut code_fp_streaks,
+        None,
+        None,
+        Some(&ledger),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        ledger
+            .get("vp1")
+            .expect("账本应有 vp1")
+            .gates
+            .g2_consistency,
+        "verify_incomplete",
+        "venv 缺失观测失败照旧挂校验未完成（门禁拦截语义不变）"
+    );
+
+    // 供给完成前：连续超过预算上限的轮次，仍逐轮重观测、不落终态
+    let rounds = g2_reverify_max_consecutive_fails() + 2;
+    for round in 1..=rounds {
+        sync_once_with_store_hyst(
+            &inv_venv_missing,
+            &registry_arc,
+            &scopes,
+            &mut known,
+            &mut None,
+            None,
+            &mut hashes,
+            &mut code_hashes,
+            &mut obs_fail_streaks,
+            &mut code_fp_streaks,
+            None,
+            None,
+            Some(&ledger),
+        )
+        .await
+        .unwrap();
+        let st = ledger.get("vp1").expect("账本应有 vp1");
+        assert_ne!(
+            st.gates.g2_consistency, "verify_failed",
+            "第 {round} 轮：venv 缺失类失败不得烧预算落终态（装机首启时序缝）"
+        );
+    }
+
+    // venv 供给完成（观测恢复）：下一轮复验必须真实发生并转正——门禁解除
+    let inv_ready = MockInvoker::new(vec![mk_manifest("vp1", "tool", &["t1"], false)]);
+    sync_once_with_store_hyst(
+        &inv_ready,
+        &registry_arc,
+        &scopes,
+        &mut known,
+        &mut None,
+        None,
+        &mut hashes,
+        &mut code_hashes,
+        &mut obs_fail_streaks,
+        &mut code_fp_streaks,
+        None,
+        None,
+        Some(&ledger),
+    )
+    .await
+    .unwrap();
+    assert!(
+        inv_ready
+            .list_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0,
+        "venv 供给完成后必须发生真实复验观测"
+    );
+    let st = ledger.get("vp1").expect("账本应有 vp1");
+    assert_eq!(
+        st.gates.g2_consistency, "ok",
+        "复验通过即转正（G2 门禁解除）"
+    );
+    assert!(st.gates.reverified_ts.is_some(), "转正必留复验时间戳");
+}
+
+/// 分类器三口径：直败结构化 code 命中；spawn 退避/熔断包装错误（外层 code
+/// 已换成 HOST_SPAWN_BACKOFF/BREAKER_OPEN、原错误内嵌「末次错误:」文本）经
+/// message 标记命中；无关观测失败不误判（预算照烧语义不变）。
+#[test]
+fn observe_failure_awaiting_provision_classifies_only_venv_missing() {
+    let classify = |code: Option<&str>, message: &str| {
+        super::observe_failure_awaiting_provision(&PluginError {
+            message: message.to_string(),
+            code: code.map(|c| c.to_string()),
+            source: None,
+        })
+    };
+    // 直败：结构化 code
+    assert!(classify(
+        Some(agentos_invoker::VENV_INTERPRETER_MISSING_CODE),
+        "任意文本（分类以 code 为准）"
+    ));
+    // 包装层：code 丢失，message 内嵌标记（模拟「宿主 … spawn 退避中 …；
+    // 末次错误: 插件 x 的 venv 解释器缺失…」）
+    assert!(classify(
+        Some("HOST_SPAWN_BACKOFF"),
+        "宿主 plugin:x spawn 退避中（2.7s 后可重试）；末次错误: 插件 x 的 venv 解释器缺失（…）"
+    ));
+    assert!(classify(
+        Some("HOST_SPAWN_BREAKER_OPEN"),
+        "宿主 plugin:x 连续 spawn 失败已熔断…末次错误: 插件 x 的 venv 解释器缺失（…）"
+    ));
+    // 无关错误：不误判（复验预算照烧，终态语义保持）
+    assert!(!classify(None, "list_tools boom"));
+    assert!(!classify(
+        Some("PYPROJECT_MISSING"),
+        "插件 x 缺 pyproject.toml"
+    ));
+    // 防拟合：code 正确但 message 标记缺席、message 命中但 code 无关——
+    // 双口径是「或」不是「且」，各自独立命中
+    assert!(classify(
+        None,
+        agentos_invoker::VENV_INTERPRETER_MISSING_MSG_MARKER
+    ));
+}
+
+/// G2 观测失败分类落 outcome：venv 缺失错误 → observe_awaiting_provision=true
+/// （预算豁免依据）；非 venv 观测失败 → false（照旧烧预算落终态）。
+#[tokio::test(start_paused = true)]
+async fn g2_outcome_marks_awaiting_provision_only_for_venv_missing_failure() {
+    let manifest = mk_manifest("vp2", "tool", &["t1"], false);
+    let mut inv_venv = MockInvoker::new(vec![manifest.clone()]);
+    inv_venv.venv_missing_fail = true;
+    let outcome = super::g2_verify_and_sanitize(&inv_venv, manifest.clone()).await;
+    assert!(outcome.spawn_failed, "venv 缺失 = 观测失败");
+    assert!(
+        outcome.observe_awaiting_provision,
+        "venv 缺失观测失败必须标记供给未完成（预算豁免依据）"
+    );
+
+    let mut inv_generic = MockInvoker::new(vec![manifest.clone()]);
+    inv_generic.list_tools_fail = true;
+    let outcome = super::g2_verify_and_sanitize(&inv_generic, manifest).await;
+    assert!(outcome.spawn_failed, "通用观测失败照旧");
+    assert!(
+        !outcome.observe_awaiting_provision,
+        "非 venv 观测失败不得误标供给未完成（终态语义保持）"
+    );
+}
+
+/// venv 检查语义·可用面（内核构建退役后的检查者角色，ADR
+/// 2026-11-28-plugin-uv-provision-decouple-kernel D2）：venv 解释器可用 =
+/// enable 进面——工具注册进表面、账本 ok、零待供给标记、不入调用拦截名单。
+#[tokio::test(start_paused = true)]
+async fn venv_check_available_enables_plugin_into_surface() {
+    let scopes = PluginScopeRegistry::new();
+    let registry_arc = Arc::new(CapabilityRegistryImpl::new());
+    let mut known = HashSet::new();
+    let mut hashes = HashMap::new();
+    let mut code_hashes = HashMap::new();
+    let mut obs_fail_streaks = HashMap::new();
+    let mut code_fp_streaks = HashMap::new();
+    let ledger = crate::contract::ContractLedger::new();
+
+    let inv = MockInvoker::new(vec![mk_manifest("chk_ok", "tool", &["t1"], false)]);
+    super::sync_once_with_store_hyst(
+        &inv,
+        &registry_arc,
+        &scopes,
+        &mut known,
+        &mut None,
+        None,
+        &mut hashes,
+        &mut code_hashes,
+        &mut obs_fail_streaks,
+        &mut code_fp_streaks,
+        None,
+        None,
+        Some(&ledger),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        registry_arc
+            .list_tools()
+            .iter()
+            .any(|t| t.plugin_id == "chk_ok" && t.name == "t1"),
+        "venv 可用 = enable 进面：工具必须注册进表面"
+    );
+    let st = ledger.get("chk_ok").expect("账本应有 chk_ok");
+    assert_eq!(st.gates.g2_consistency, "ok", "可用插件账本转正");
+    assert_eq!(
+        st.gates.awaiting_provision, None,
+        "可用面不得携带待供给标记"
+    );
+    assert!(st.gates.last_error.is_none(), "可用面零缺因");
+    assert!(
+        !ledger
+            .verify_pending_plugin_ids()
+            .contains(&"chk_ok".to_string()),
+        "可用插件不入调用拦截名单"
+    );
+}
+
+/// venv 检查语义·不可用面：venv 解释器缺失 = disabled 态——声明注册保留但
+/// 调用进拦截名单，插件状态上报缺因（last_error 指明 venv 缺失与供给主体）+
+/// 待供给标记（awaiting_provision，供 uv_provision 插件消费决定构建）。
+#[tokio::test(start_paused = true)]
+async fn venv_check_unavailable_intercepts_and_reports_state() {
+    let scopes = PluginScopeRegistry::new();
+    let registry_arc = Arc::new(CapabilityRegistryImpl::new());
+    let mut known = HashSet::new();
+    let mut hashes = HashMap::new();
+    let mut code_hashes = HashMap::new();
+    let mut obs_fail_streaks = HashMap::new();
+    let mut code_fp_streaks = HashMap::new();
+    let ledger = crate::contract::ContractLedger::new();
+
+    let mut inv = MockInvoker::new(vec![mk_manifest("chk_dn", "tool", &["t1"], false)]);
+    inv.venv_missing_fail = true;
+    super::sync_once_with_store_hyst(
+        &inv,
+        &registry_arc,
+        &scopes,
+        &mut known,
+        &mut None,
+        None,
+        &mut hashes,
+        &mut code_hashes,
+        &mut obs_fail_streaks,
+        &mut code_fp_streaks,
+        None,
+        None,
+        Some(&ledger),
+    )
+    .await
+    .unwrap();
+
+    let st = ledger.get("chk_dn").expect("账本应有 chk_dn");
+    assert_eq!(
+        st.gates.g2_consistency, "verify_incomplete",
+        "不可用 = 校验未完成态（声明注册保留、调用拦截的 disabled 形态）"
+    );
+    assert_eq!(
+        st.gates.awaiting_provision,
+        Some(true),
+        "不可用面必须携带待供给标记（uv_provision 构建输入信号）"
+    );
+    let reason = st.gates.last_error.as_deref().expect("缺因必上报");
+    assert!(
+        reason.contains("venv 解释器缺失") && reason.contains("uv_provision"),
+        "缺因须指明 venv 缺失与供给主体，实际: {reason}"
+    );
+    assert!(
+        ledger
+            .verify_pending_plugin_ids()
+            .contains(&"chk_dn".to_string()),
+        "不可用插件必须进调用拦截名单（disabled 的运行期形态）"
+    );
+}
+
 /// 合宿成员观测域化（BUG-51 验证链）：本成员带前缀剥前缀保留、他组前缀条目
 /// 剔除、裸名保留。健康成员经宿主聚合上报对照后可落 ok（转正链路不失真）。
 #[test]
@@ -4155,6 +4462,7 @@ async fn verify_failed_crossing_notifies_once_until_recovered() {
         drift: false,
         soft_drift: false,
         spawn_failed: false,
+        observe_awaiting_provision: false,
         smoke_failed: false,
         stub_armed: false,
     };

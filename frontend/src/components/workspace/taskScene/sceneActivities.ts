@@ -64,7 +64,66 @@ export function extractSceneActivities(messages: readonly Message[]): SceneActiv
       if (activity) out.push(activity)
     }
   }
-  return out
+  return applyColdPathToolResults(out, messages)
+}
+
+/**
+ * 冷路径工具结果注入（历史消息面）。
+ *
+ * 历史消息里工具结果住在独立 role=tool 消息（Message: toolCallId/toolResultData/
+ * toolError/status），assistant 的 tool_call part 只有声明——数据层不合并
+ * （session.ts getMessages「合并移到渲染层」），对话渲染层有
+ * mergeConsecutiveAssistantMessages 做注入，现场页此前没有等价物 → 历史 bash 行
+ * 全部 streaming、stdout 不可见（任务 3c0f02d59f71 API 实测根因）。
+ *
+ * 注入规则（与 mergeConsecutiveAssistantMessages 同语义）：
+ * - 仅当活动无终态证据（result/resultData/error 全缺）时注入——热路径
+ *   tool_result 事件已写入的结果不覆盖（热路径权威序）；
+ * - state 派生：任一失败信号（toolError / status==='failed'）→ 'error'，否则 'done'；
+ * - 活动缺容器坐标时补注 tool 消息的 containerTaskId（历史截图才有缩略图
+ *   取流前提；热路径已带 → 不覆盖）；
+ * - 无结果消息的活动保持原状（孤儿在途语义不变，不猜终态）。
+ */
+function applyColdPathToolResults(
+  activities: SceneActivity[],
+  messages: readonly Message[],
+): SceneActivity[] {
+  const toolMessageByCallId = new Map<string, Message>()
+  for (const message of messages) {
+    if (message.role !== 'tool' || !message.toolCallId) continue
+    // 同 callId 后到覆盖先到（重试场景以最新结果为准）
+    toolMessageByCallId.set(message.toolCallId, message)
+  }
+  if (toolMessageByCallId.size === 0) return activities
+  return activities.map((activity) => {
+    const toolMessage = toolMessageByCallId.get(activity.callId)
+    if (!toolMessage) return activity
+    const hasTerminalEvidence =
+      activity.result !== undefined ||
+      activity.resultData !== undefined ||
+      activity.error !== undefined
+    if (hasTerminalEvidence) return activity
+    const result = toolMessage.toolResult ?? undefined
+    const resultData = toolMessage.toolResultData ?? undefined
+    const error = toolMessage.toolError ?? undefined
+    const failed = !!error || (toolMessage.status as string) === 'failed'
+    return {
+      ...activity,
+      state: failed ? 'error' : 'done',
+      ...(result !== undefined ? { result } : {}),
+      ...(resultData !== undefined ? { resultData } : {}),
+      ...(error !== undefined ? { error } : {}),
+      ...(typeof toolMessage.durationMs === 'number'
+        ? { durationMs: toolMessage.durationMs }
+        : {}),
+      // 容器坐标补注（缺才补——热路径已带不覆盖）：历史截图活动的缩略图
+      // 取流前提（SceneThumbnail 按 containerTaskId 拼取流端点，缺坐标只渲染
+      // 不可点的「截图」角标——cdf4b2b0c870 问题B修复面）。
+      ...(activity.containerTaskId === undefined && toolMessage.containerTaskId
+        ? { containerTaskId: toolMessage.containerTaskId }
+        : {}),
+    }
+  })
 }
 
 /** 单 part → 活动条目（非 tool_call 返回 null） */

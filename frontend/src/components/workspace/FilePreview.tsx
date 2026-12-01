@@ -304,7 +304,7 @@ export function FilePreview({
     URL.revokeObjectURL(url)
   }, [content, fileName])
 
-  /** 图片预览 */
+  // 选区引用/评审浮条由外层容器 FileCitationContainer 统一提供，本预览组件零感知。
   if (previewType === 'image') {
     return (
       <div className={cn('flex h-full flex-col', className)}>

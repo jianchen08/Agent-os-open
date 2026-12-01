@@ -171,10 +171,34 @@ class TestFsTreeErrors:
 
     def test_unreadable_dir_reports_fs_error(self, srv: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """目录不可读（PermissionError/OSError）= 如实报错，不伪装空目录。"""
-        def _boom(_target: str) -> list[str]:
+        def _boom(_target: str) -> Any:
             raise PermissionError("denied")
 
-        monkeypatch.setattr("os.listdir", _boom)
+        monkeypatch.setattr("os.scandir", _boom)
         result = _run(srv.fs_tree(str(tmp_path)))
         assert result["workspace_status"] == "fs_error"
         assert result["entries"] == []
+
+    def test_layer_uses_scandir_entry_cache(self, srv: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """单层列举走 scandir 条目类型缓存（d_type），无逐条目独立 stat。
+
+        80c95423c674 修复口径（工作区 _list_layer）对齐：listdir + 逐条目
+        islink/isdir 判定在网络文件系统（9p/WinFsp）上每条目 2-3 次往返
+        （stat 风暴，203 条 ≈664ms），scandir 分类零逐条目 stat。经 os.stat
+        Python 层计数断言：除 fs_tree 入口 is_dir 校验外无任何 stat。
+        """
+        import os
+
+        _make_tree(tmp_path)
+        stat_calls = {"n": 0}
+        real_stat = os.stat
+
+        def _counting_stat(*args: Any, **kwargs: Any) -> Any:
+            stat_calls["n"] += 1
+            return real_stat(*args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", _counting_stat)
+        result = _run(srv.fs_tree(str(tmp_path)))
+        assert result["truncated"] is False
+        # 性质断言：条目类型判定零逐条目 stat（旧实现 4 条目 ≈8 次 + 入口 1 次）
+        assert stat_calls["n"] <= 1

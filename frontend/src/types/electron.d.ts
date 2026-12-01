@@ -147,6 +147,8 @@ export interface ElectronAPI {
   authSession?: ElectronAuthSessionAPI
   /** 装机版自动登录凭据子 API（仅装机形态返回非空；Web/dev 壳下缺失，消费方判空） */
   adminCredential?: ElectronAdminCredentialAPI
+  /** 内核日志判活子 API（Electron 环境存在；Web/旧版壳下缺失，消费方判空） */
+  kernelLiveness?: ElectronKernelLivenessAPI
   /** 系统通知子 API（Electron 环境存在；Web/旧版壳下可能缺失，消费方须判空） */
   notification?: ElectronNotificationAPI
   /** 原生对话框子 API（Electron 环境存在；Web/旧版壳下缺失，消费方须判空） */
@@ -180,6 +182,12 @@ export interface ElectronAuthSessionAPI {
 export interface ElectronAdminCredentialAPI {
   /** 读取自动登录凭据；dev/浏览器形态或 launcher 未播种 AGENTOS_ADMIN_PASSWORD 时为 null */
   load: () => Promise<{ username: string; password: string } | null>
+}
+
+/** 内核日志判活子 API（登录链放弃判定消费；轮询器 boot 后才有快照，未起=无证据档） */
+export interface ElectronKernelLivenessAPI {
+  /** 拉取当前判活快照（形态同 ElectronKernelLiveness；旧包壳缺失此键，消费方判空） */
+  get: () => Promise<ElectronKernelLiveness>
 }
 
 /** 前端通过 window.electronAPI 访问（Electron 环境下存在，Web 下为 undefined） */

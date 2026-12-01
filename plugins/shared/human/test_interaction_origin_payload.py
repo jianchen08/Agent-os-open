@@ -103,7 +103,7 @@ def test_service_create_choice_full_origin_payload(seeded: tuple[Any, _FakeBus])
     async def _create_and_settle() -> str:
         # 建卡与 0.2s 超时计时器的收敛同循环：服务不跨循环安全（event 绑定
         # 创建循环），环关闭前让 _setup_timeout 的 handler 走完，不留悬置协程
-        rid = (await mod.interaction_create_choice(
+        rid = (await mod.interaction_create(
             session_id="sess-1", thread_id="sess-1", tab_id="", title="授权写入 data/interp",
             description="工具 file_write 要写的路径在写区外",
             options=[{"id": "pipeline", "label": "仅本管道"}],
@@ -141,7 +141,7 @@ def test_service_create_choice_partial_origin_omits_missing_keys(
 
     async def _create_and_settle() -> str:
         # 同全量用例：建卡与 0.2s 计时器收敛同循环，不留悬置协程
-        rid = (await mod.interaction_create_choice(
+        rid = (await mod.interaction_create(
             session_id="sess-2", thread_id="sess-2", tab_id="", title="安全审批: bash_execute",
             options=[{"id": "approve", "label": "批准"}],
             agent_level="L1",
@@ -182,6 +182,9 @@ def test_llm_tool_path_normalizes_parent_agent_level(seeded: tuple[Any, _FakeBus
             session_id="sess-3", pipeline_id="pipe-llm",
             parent_agent_level=3,
             timeout_seconds=30,
+            # permission 类=阻塞等待（统一入口后缺省非阻塞）——本测试验证的
+            # 阻塞超时收敛语义须显式声明权限类
+            category="permission",
         )
         await asyncio.sleep(0.05)
         return result
@@ -232,11 +235,11 @@ def test_conversation_service_path_carries_pipeline_and_level(seeded: tuple[Any,
     async def _create_and_settle() -> str:
         # 建卡与 0.2s 超时计时器的收敛同循环（conversation 现与 choice 同挂
         # _setup_timeout；服务不跨循环安全，环关闭前让 handler 走完）
-        rid = await svc.create_conversation_request(
+        rid = await svc.create_interaction_request(
             session_id="sess-5", thread_id="sess-5", tab_id="pipe-conv",
             title="请到对话页确认", initial_message="方案已就绪",
             options=[{"id": "ok", "label": "确认"}],
-            pipeline_id="pipe-conv", agent_level="L2",
+            pipeline_id="pipe-conv", agent_level="L2", presentation="conversation",
         )
         await asyncio.sleep(0.25)
         return rid

@@ -80,6 +80,14 @@ export const API_ENDPOINTS = {
     CATALOG: '/api/v1/pipelines',
     /** 某管道的 pending 输入队列（FIFO，等待窗口内可改/删） */
     PENDING_INPUTS: (pipelineId: string) => `/api/v1/pipelines/${pipelineId}/pending-inputs`,
+    /** 管道行管理动作（task_service 插件 pipelines 域端点；任务管理面板行级
+     *  操作——会话管道等无任务面行的删除/暂停/恢复，任务行走 TASKS 既有键） */
+    DELETE: (pipelineId: string) =>
+      TASK_SERVICE_ENDPOINTS.pipeline_delete.replace('{pipeline_id}', pipelineId),
+    PAUSE: (pipelineId: string) =>
+      TASK_SERVICE_ENDPOINTS.pipeline_pause.replace('{pipeline_id}', pipelineId),
+    RESUME: (pipelineId: string) =>
+      TASK_SERVICE_ENDPOINTS.pipeline_resume.replace('{pipeline_id}', pipelineId),
     /** 单条 pending 输入 */
     PENDING_INPUT: (pipelineId: string, inputId: string) =>
       `/api/v1/pipelines/${pipelineId}/pending-inputs/${inputId}`,
@@ -276,6 +284,8 @@ export const API_ENDPOINTS = {
     VIEWED: (requestId: string) =>
       APPROVAL_SERVICE_ENDPOINTS.interaction_viewed.replace('{request_id}', requestId),
     PENDING: APPROVAL_SERVICE_ENDPOINTS.interaction_pending,
+    /** 审批 inbox 聚合读面（审批非阻塞 M1 端点；M2a 前端存量对账数据源） */
+    INBOX: APPROVAL_SERVICE_ENDPOINTS.approval_inbox,
     GET: (requestId: string) =>
       APPROVAL_SERVICE_ENDPOINTS.interaction_get.replace('{request_id}', requestId),
   },

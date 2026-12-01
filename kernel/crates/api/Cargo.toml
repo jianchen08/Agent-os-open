@@ -73,6 +73,8 @@ windows-sys = { version = "0.52", features = [
 [dev-dependencies]
 tempfile = "3"
 async-trait = "0.1"
+# test-util：tokio paused time（fake clock）供复验退避时序测试（start_paused）
+tokio = { workspace = true, features = ["full", "test-util"] }
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
 tower = { version = "0.5", features = ["util"] }

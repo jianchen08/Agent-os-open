@@ -6,11 +6,13 @@
 1. 会话工作区键：session_id 优先 / pipeline_id 兜底 / 短 id 派生（剥
    thread- 前缀与连字符取前 12 位）/ 非目录安全字符清洗 / 清洗后为空回落
    default——同基目录下所有会话共用一层隔离目录，不外溢。
-2. state 聚合行刷新：reader 未注入早退；reader 返回协程 / 返回 list（非 dict
-   条目剔除）/ 非 list（保留旧快照）；reader 抛异常沿用旧快照且留痕。
-3. _ExecutionContextTaskTree.get_task：聚合行命中 / 行缺失且非当前任务 → None /
-   行缺失且是当前任务 → lineage 兜底 / 行命中 → 父链 + ws_meta 透传
-   （原生 dict 与跨边界 JSON 字符串两形态）。
+2. 父行点查预取（1.1.5 契约，ADR 2026-11-26-cross-pipeline-state-read-by-id，
+   全量聚合快照退役）：reader 未注入 / 无父管道 → 缓存显式置 None；reader 返回
+   协程被 await / 非 dict 结果与异常 → 缓存置 None（不保留旧快照——坐标绑定防
+   串管道）且留痕。
+3. _ExecutionContextTaskTree.get_task：own-id 读投喂 state（lineage 兜底 +
+   task.ws_meta 透传）；父-id 读预取缓存（坐标命中 / 非当前 id → None；父链由
+   父行 lineage 键上溯；原生 dict 与跨边界 JSON 字符串两形态都过 as_dict）。
 4. 服务实例化：manager 已缓存直接复用；实例化异常 → None（任务管道显式报错，
    主会话仅跳过 skills 同步）；base_path_hint 优先于 config.base_path。
 5. execute 分发：current_phase=init/exit/其它（main 零产出）；exit 零操作。
@@ -236,71 +238,98 @@ class TestSessionWorkspaceKey:
 # ═══════════════ state 聚合行刷新 ═══════════════
 
 
-class TestRefreshStateRows:
-    def test_no_reader_keeps_cache_untouched(self, plugin_mod: Any) -> None:
-        """reader 未注入 → 直接返回，缓存保持原值（主会话/单体进程形态）。"""
-        plugin_mod.set_state_reader(None)
-        plugin_mod._state_rows_cache = [{"pipeline_id": "keep"}]
+class TestPrefetchParentRow:
+    """父行点查预取（1.1.5 契约，ADR 2026-11-26-cross-pipeline-state-read-by-id）。
 
-        asyncio.run(plugin_mod.refresh_state_rows())
+    全量聚合快照（refresh_state_rows/_state_rows_cache）已退役：本管道键读
+    引擎投喂 state，跨管道只允许按 lineage.parent_pipeline_id 单行点查一次。
+    行为映射：sync/async reader 均被消费（保留）；非 dict 结果与异常 → 缓存
+    置 None（演进：不再保留旧快照——缓存按坐标绑定，旧管道父行是脏数据，
+    可能给错工作空间坐标，比无坐标 fail-closed 更危险）；reader 未注入 →
+    入口显式置 None（演进：同 sidecar 复用下无残留）；失败 warn 留痕（保留，
+    文案更新）。
+    """
 
-        assert plugin_mod._state_rows_cache == [{"pipeline_id": "keep"}]
-        plugin_mod._state_rows_cache = []
+    def test_no_reader_clears_cache(self, plugin_mod: Any) -> None:
+        """reader 未注入 → 早退且缓存显式置 None（入口即刷新，无残留）。"""
+        plugin_mod.set_parent_row_reader(None)
+        plugin_mod._parent_row.set(("keep", {"pipeline_id": "keep"}))
 
-    def test_sync_reader_list_filters_non_dict(self, plugin_mod: Any) -> None:
-        """同步 reader 返回 list → 只保留 dict 条目（下游按键读取零防御）。"""
-        plugin_mod.set_state_reader(lambda: [{"pipeline_id": "a"}, "junk", None, 7, {"pipeline_id": "b"}])
+        async def scenario() -> Any:
+            # 预取与断言须在同一 asyncio 上下文（ContextVar 随任务副本传播）
+            await plugin_mod.prefetch_parent_row({"lineage.parent_pipeline_id": "p1"})
+            return plugin_mod._parent_row.get()
 
-        asyncio.run(plugin_mod.refresh_state_rows())
+        assert asyncio.run(scenario()) is None
 
-        assert plugin_mod._state_rows_cache == [{"pipeline_id": "a"}, {"pipeline_id": "b"}]
-        plugin_mod.set_state_reader(None)
-        plugin_mod._state_rows_cache = []
+    def test_no_parent_id_clears_cache_without_calling_reader(self, plugin_mod: Any) -> None:
+        """无父管道 → 零点查，缓存置 None。"""
+        plugin_mod._parent_row.set(("old", {"pipeline_id": "old"}))
+
+        async def scenario() -> Any:
+            await plugin_mod.prefetch_parent_row({})
+            return plugin_mod._parent_row.get()
+
+        assert asyncio.run(scenario()) is None
+
+    def test_non_dict_result_sets_cache_none(self, plugin_mod: Any) -> None:
+        """点查结果非 dict（list/None）→ 缓存置 None（缓存里只会有 dict，下游零防御）。"""
+
+        async def _list_reader(pid: str) -> Any:
+            return [{"pipeline_id": pid}]
+
+        async def _none_reader(pid: str) -> Any:
+            return None
+
+        async def scenario(reader: Any) -> Any:
+            await plugin_mod.prefetch_parent_row({"lineage.parent_pipeline_id": "a"})
+            return plugin_mod._parent_row.get()
+
+        plugin_mod.set_parent_row_reader(_list_reader)
+        assert asyncio.run(scenario(_list_reader)) is None
+
+        plugin_mod.set_parent_row_reader(_none_reader)
+        assert asyncio.run(scenario(_none_reader)) is None
+        plugin_mod.set_parent_row_reader(None)
 
     def test_async_reader_awaited(self, plugin_mod: Any) -> None:
         """异步 reader（coroutine）→ await 后取结果（sidecar capability 形态）。"""
-        async def _reader() -> list[Any]:
-            return [{"pipeline_id": "async-1"}]
+        async def _reader(pid: str) -> dict[str, Any]:
+            return {"pipeline_id": pid, "ws_meta": {"mode": "shared"}}
 
-        plugin_mod.set_state_reader(_reader)
+        plugin_mod.set_parent_row_reader(_reader)
 
-        asyncio.run(plugin_mod.refresh_state_rows())
+        async def scenario() -> Any:
+            await plugin_mod.prefetch_parent_row({"lineage.parent_pipeline_id": "async-1"})
+            return plugin_mod._parent_row.get()
 
-        assert plugin_mod._state_rows_cache == [{"pipeline_id": "async-1"}]
-        plugin_mod.set_state_reader(None)
-        plugin_mod._state_rows_cache = []
+        assert asyncio.run(scenario()) == (
+            "async-1",
+            {"pipeline_id": "async-1", "ws_meta": {"mode": "shared"}},
+        )
+        plugin_mod.set_parent_row_reader(None)
+        plugin_mod._parent_row.set(None)
 
-    def test_non_list_result_keeps_previous_snapshot(self, plugin_mod: Any) -> None:
-        """reader 返回非 list（None/dict）→ 保留旧快照（不清空可用数据）。"""
-        plugin_mod._state_rows_cache = [{"pipeline_id": "old"}]
-
-        plugin_mod.set_state_reader(lambda: None)
-        asyncio.run(plugin_mod.refresh_state_rows())
-        assert plugin_mod._state_rows_cache == [{"pipeline_id": "old"}]
-
-        plugin_mod.set_state_reader(lambda: {"pipeline_id": "not-a-list"})
-        asyncio.run(plugin_mod.refresh_state_rows())
-        assert plugin_mod._state_rows_cache == [{"pipeline_id": "old"}]
-        plugin_mod.set_state_reader(None)
-        plugin_mod._state_rows_cache = []
-
-    def test_reader_exception_keeps_previous_snapshot(
+    def test_reader_exception_clears_cache_and_warns(
         self, plugin_mod: Any, caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """reader 抛异常 → 沿用旧快照 + warning 留痕（失败可排障）。"""
-        plugin_mod._state_rows_cache = [{"pipeline_id": "survivor"}]
+        """reader 抛异常 → 缓存置 None（缺失降级）+ warning 留痕（失败可排障）。"""
+        plugin_mod._parent_row.set(("survivor", {"pipeline_id": "survivor"}))
 
-        def _boom() -> Any:
+        def _boom(pid: str) -> Any:
             raise RuntimeError("registry down")
 
-        plugin_mod.set_state_reader(_boom)
-        with caplog.at_level("WARNING"):
-            asyncio.run(plugin_mod.refresh_state_rows())
+        plugin_mod.set_parent_row_reader(_boom)
 
-        assert plugin_mod._state_rows_cache == [{"pipeline_id": "survivor"}]
-        assert any("state 聚合行刷新失败" in r.message for r in caplog.records)
-        plugin_mod.set_state_reader(None)
-        plugin_mod._state_rows_cache = []
+        async def scenario() -> Any:
+            with caplog.at_level("WARNING"):
+                await plugin_mod.prefetch_parent_row({"lineage.parent_pipeline_id": "p1"})
+            return plugin_mod._parent_row.get()
+
+        assert asyncio.run(scenario()) is None
+        assert any("父管道行点查失败" in r.message for r in caplog.records)
+        plugin_mod.set_parent_row_reader(None)
+        plugin_mod._parent_row.set(None)
 
 
 # ═══════════════ _ExecutionContextTaskTree ═══════════════
@@ -309,10 +338,10 @@ class TestRefreshStateRows:
 class TestExecutionContextTaskTree:
     @pytest.fixture(autouse=True)
     def _reset_cache(self, plugin_mod: Any) -> Any:
-        plugin_mod._state_rows_cache = []
+        plugin_mod._parent_row.set(None)
         token = plugin_mod._current_pipeline_state.set(None)
         yield
-        plugin_mod._state_rows_cache = []
+        plugin_mod._parent_row.set(None)
         plugin_mod._current_pipeline_state.reset(token)
 
     def _tree(self, plugin_mod: Any, state: dict[str, Any]) -> Any:
@@ -327,7 +356,12 @@ class TestExecutionContextTaskTree:
         assert tree.get_task("other") is None
 
     def test_row_missing_current_task_uses_lineage_fallback(self, plugin_mod: Any) -> None:
-        """当前任务行缺失 → 用本 state 的 lineage 扁平键兜底（不返回 None）。"""
+        """当前任务 → 投喂 state 的 lineage 扁平键解析父链（不返回 None）。
+
+        断言面随 1.1.5 迁移：聚合行查找退役，own-id 直接读投喂 state；无坐标
+        键时 metadata.ws_meta 为 None（as_dict 缺席语义），消费端取 path 同样为
+        空——与旧「metadata == {}」等价。
+        """
         tree = self._tree(plugin_mod, {
             "task.id": "cur", "lineage.parent_pipeline_id": "parent-1",
         })
@@ -336,7 +370,7 @@ class TestExecutionContextTaskTree:
 
         assert task.id == "cur"
         assert task.parent_task_id == "parent-1"
-        assert task.metadata == {}
+        assert task.metadata == {"ws_meta": None}
 
     def test_row_missing_current_task_no_parent_yields_none_parent(self, plugin_mod: Any) -> None:
         """当前任务无父管道 → parent_task_id 为 None（根任务语义）。"""
@@ -347,28 +381,53 @@ class TestExecutionContextTaskTree:
         assert task.parent_task_id is None
 
     def test_row_hit_carries_parent_and_ws_meta(self, plugin_mod: Any) -> None:
-        """聚合行命中 → 父链由行的 lineage 键解析，坐标单键 task.ws_meta 并入 metadata。"""
-        plugin_mod._state_rows_cache = [{
-            "pipeline_id": "t-child",
-            "lineage.parent_pipeline_id": "t-parent",
-            "task.ws_meta": {"mode": "shared", "path": "/ws/parent"},
-        }]
-        tree = self._tree(plugin_mod, {"task.id": "t-child"})
+        """行命中带父链与坐标 → 两条读取路径都透传（断言面随 1.1.5 迁移）。
 
-        task = tree.get_task("t-child")
+        own-id：task.ws_meta 直接在投喂 state 里（本管道数据不走读面）；父-id：
+        预取的父行缓存按坐标命中，父链由父行的 lineage 键上溯、坐标单键
+        task.ws_meta 并入 metadata。
+        """
+        plugin_mod._parent_row.set((
+            "t-parent",
+            {
+                "pipeline_id": "t-parent",
+                "lineage.parent_pipeline_id": "t-grand",
+                "task.ws_meta": {"mode": "shared", "path": "/ws/parent"},
+            },
+        ))
+        tree = self._tree(
+            plugin_mod,
+            {"task.id": "t-child", "task.ws_meta": {"mode": "shared", "path": "/ws/own"}},
+        )
 
-        assert task.parent_task_id == "t-parent"
-        assert task.metadata["ws_meta"] == {"mode": "shared", "path": "/ws/parent"}
+        own = tree.get_task("t-child")
+        parent = tree.get_task("t-parent")
+
+        assert own is not None
+        assert own.metadata["ws_meta"] == {"mode": "shared", "path": "/ws/own"}
+        assert parent is not None
+        assert parent.parent_task_id == "t-grand"
+        assert parent.metadata["ws_meta"] == {"mode": "shared", "path": "/ws/parent"}
 
     def test_row_ws_meta_json_string_restored(self, plugin_mod: Any) -> None:
-        """跨边界序列化形态（JSON 字符串）→ 还原为 dict（state_fields 契约）。"""
-        plugin_mod._state_rows_cache = [{
-            "pipeline_id": "t-2",
-            "task.ws_meta": '{"mode": "plain", "path": "/ws/p"}',
-        }]
-        tree = self._tree(plugin_mod, {"task.id": "t-2"})
+        """跨边界序列化形态（JSON 字符串）→ 还原为 dict（state_fields 契约）。
+
+        断言面随 1.1.5 迁移：两条读取路径都过 as_dict——own-id（投喂 state 的
+        冷恢复形态）与父-id（点查父行的冷恢复形态）。
+        """
+        plugin_mod._parent_row.set((
+            "t-parent",
+            {"pipeline_id": "t-parent", "task.ws_meta": '{"mode": "shared", "path": "/ws/p0"}'},
+        ))
+        tree = self._tree(
+            plugin_mod,
+            {"task.id": "t-2", "task.ws_meta": '{"mode": "plain", "path": "/ws/p"}'},
+        )
 
         assert tree.get_task("t-2").metadata["ws_meta"] == {"mode": "plain", "path": "/ws/p"}
+        parent = tree.get_task("t-parent")
+        assert parent is not None
+        assert parent.metadata["ws_meta"] == {"mode": "shared", "path": "/ws/p0"}
 
     def test_save_task_is_persistence_noop(self, plugin_mod: Any) -> None:
         """save_task 是持久化 no-op：原样返回入参（ws_meta 由 state 承载）。"""

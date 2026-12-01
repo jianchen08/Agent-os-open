@@ -11,6 +11,10 @@ docs/ARCHITECTURE.md、docs/vision.md、docs/plugin-protocol.md、docs/guides/*.
 判定：文中 `config/...`、`plugins/...`、`docs/...` 形态的仓库相对路径
 （反引号内），逐个验证文件/目录存在；不存在即红。
 
+评估面：缺省全量（全部活文档）；提交通道设了 ``AGENTOS_GATE_CHECK_SET_FILE``
+（检查集文件）时只看检查集内的活文档——未改动的活文档不在集内，其引用漂移归
+全量车道（ADR 2026-11-25-precommit-incremental-neighborhood）。
+
 用法：python scripts/check_doc_paths.py
 """
 
@@ -21,6 +25,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import gate_neighborhood as gn  # noqa: E402 —— 检查集读取（提交通道子集模式的唯一契约）
 
 LIVE_DOCS = [
     ROOT / "AGENTS.md",
@@ -39,7 +48,17 @@ PATH_RE = re.compile(r"`((?:config|plugins|docs|scripts)/[A-Za-z0-9_\-./]+\.(?:y
 def main() -> int:
     errors: list[str] = []
     checked = 0
-    for doc in LIVE_DOCS:
+    try:
+        check_set = gn.load_check_set()
+    except gn.CheckSetError as exc:
+        print(f"doc-paths: {exc}", file=sys.stderr)
+        return 2
+    docs = [
+        doc
+        for doc in LIVE_DOCS
+        if check_set is None or doc.relative_to(ROOT).as_posix() in check_set  # 检查集子集：只看集内活文档
+    ]
+    for doc in docs:
         if not doc.exists():
             errors.append(f"活文档缺失: {doc.relative_to(ROOT)}")
             continue
@@ -55,7 +74,8 @@ def main() -> int:
         for e in errors:
             print(f"  - {e}", file=sys.stderr)
         return 1
-    print(f"doc-paths: 通过（活文档 {len(LIVE_DOCS)} 篇，路径引用 {checked} 处全部存在）。")
+    scope = f"活文档 {len(LIVE_DOCS)} 篇" if check_set is None else f"检查集内活文档 {len(docs)}/{len(LIVE_DOCS)} 篇"
+    print(f"doc-paths: 通过（{scope}，路径引用 {checked} 处全部存在）。")
     return 0
 
 

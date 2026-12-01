@@ -23,6 +23,7 @@ agent_manager/monitoring 同款），plugin.json ``http_endpoints`` 声明
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import os
 import sys
@@ -52,6 +53,7 @@ from _root_api import (  # noqa: E402
 from workspace_service import (  # noqa: E402
     WorkspaceService,
     get_workspace_service,
+    set_state_point_reader,
     set_state_reader,
 )
 
@@ -116,6 +118,14 @@ async def _on_load(params: dict[str, Any]) -> None:
             return rows if isinstance(rows, list) else []
 
         set_state_reader(_read_state_rows)
+
+        async def _read_state_row_point(
+            pipeline_id: str, keys: list[str]
+        ) -> list[dict[str, Any]]:
+            rows = await handle.call("get", {"pipeline_id": pipeline_id, "keys": keys})
+            return rows if isinstance(rows, list) else []
+
+        set_state_point_reader(_read_state_row_point)
     except Exception as exc:  # noqa: BLE001 — 注入失败降级（无读面即无坐标）
         logger.warning("[workspace] pipeline-state 读面注入失败（无坐标解析能力）: %s", exc)
     logger.info("工作空间服务已加载")
@@ -208,13 +218,17 @@ def _fs_root_layer() -> list[dict[str, Any]]:
 def _fs_list_layer(target: str) -> dict[str, Any]:
     """列出任意绝对目录的一层子项（与工作区文件树同口径）。
 
-    同口径三件：单层封顶 truncated 标记、点前缀/``__pycache__`` 隐藏条目过滤、
-    类型判定复用 ``WorkspaceService._entry_type``（链接优先于目录——junction/
-    symlink 是设备分支的预期形态，isdir 会穿透链接，判定次序不可换）。
-    目录不可读 = 业务级错误信封（组件渲染在层错误位），不伪装空目录。
+    同口径四件：scandir 单次遍历携带条目类型缓存（d_type，零逐条目 stat——
+    与工作区 ``_list_layer`` 80c95423c674 同款修复：网络文件系统上 listdir +
+    逐条目判定每条目 2-3 次往返是 stat 风暴，203 条 ≈664ms vs scandir 1.2ms）、
+    单层封顶 truncated 标记、点前缀/``__pycache__`` 隐藏条目过滤、类型判定复用
+    ``WorkspaceService._classify_entry``（链接优先于目录——junction/symlink
+    是设备分支的预期形态，isdir 会穿透链接，判定次序不可换）。目录不可读 =
+    业务级错误信封（组件渲染在层错误位），不伪装空目录。
     """
     try:
-        names = sorted(os.listdir(target))  # noqa: PTH208
+        with os.scandir(target) as it:
+            raw_entries = sorted(it, key=lambda e: e.name)  # noqa: PTH208
     except (PermissionError, OSError) as exc:
         logger.warning("[workspace] 目录不可读: %s | %s", target, exc)
         return {
@@ -224,20 +238,18 @@ def _fs_list_layer(target: str) -> dict[str, Any]:
             "error": f"目录不可读: {target}",
         }
 
-    entry_type = WorkspaceService._entry_type
+    classify = WorkspaceService._classify_entry
     entries: list[dict[str, Any]] = []
     truncated = False
-    for name in names:
+    for entry in raw_entries:
+        name = entry.name
         if name == "__pycache__" or name.startswith("."):
             continue
         if len(entries) >= _FS_LAYER_MAX_ENTRIES:
             truncated = True
             break
-        full = os.path.join(target, name)
-        entries.append({"name": name, "type": entry_type(full), "path": full})
+        entries.append({"name": name, "type": classify(entry), "path": os.path.join(target, name)})
     return {"entries": entries, "truncated": truncated}
-
-
 def _fs_error(message: str) -> dict[str, Any]:
     """业务级错误信封：``workspace_status=fs_error``（200 信封内携带，前端
     FileTreeWidget 据此渲染诚实错误态——与工作区文件树同字段契约）。"""
@@ -305,6 +317,89 @@ def _read_to_end(full_path: Path, start: int) -> str:
     return chunk.decode("utf-8", errors="replace")
 
 
+# 图片扩展名 → MIME（二进制面出图用；未知扩展名返回 None 走文本面）
+_IMAGE_MIME_BY_EXT: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".ico": "image/x-icon",
+    ".svg": "image/svg+xml",
+}
+
+
+def _image_mime_of(file_name: str) -> str | None:
+    """按文件名扩展名判图片 MIME（大小写不敏感；非图片返回 None）。"""
+    return _IMAGE_MIME_BY_EXT.get(Path(file_name).suffix.lower())
+
+
+def _resolve_read_target_sync(path: str, workspace_path_str: str | None) -> Path:
+    """二进制面路径解析同步体（由 ``to_thread`` 承载，同 ``_read_to_end`` 口径）。
+
+    ``resolve``/``is_file`` 是磁盘与规范化 I/O，出事件循环免饿死合宿宿主
+    （async-blocking 门禁：文本面同位逻辑为基线存量，二进制面为新增须直修）。
+    与文本面同源：绝对路径直读，相对路径锚定工作空间/项目根，仅定位不越界。
+    """
+    raw_path = Path(path)
+    if raw_path.is_absolute():
+        return raw_path.resolve()
+    project_root = _get_project_root()
+    anchor = Path(workspace_path_str).resolve() if workspace_path_str else project_root
+    return (anchor / path).resolve()
+
+
+async def get_file_content_binary(
+    container_task_id: str,
+    path: str,
+    caller: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """图片文件 → HttpHandleResponse 二进制体（base64 body + image/*）。
+
+    缺陷C 修复面：``get_file_content`` 的 ``read_text(utf-8, replace)`` 会把
+    图片二进制损坏成乱码文本，前端 ``<img>`` 拿不到可渲染字节。本分支对图片
+    扩展名走 ``read_bytes`` 原字节出图（``Content-Type: image/*`` +
+    ``body_encoding: base64``，内核 dispatcher 原样回写——插件全权控制响应）。
+    非图片扩展名 / 文件不存在 → None（调用方回落 JSON 文本面，契约不变）。
+
+    路径解析与文本面同源（``_resolve_container_path`` + worktree 死路径重定位），
+    两种形态读到同一文件不漂移；读字节出事件循环（与文本面 P2-2 同口径）。
+    """
+    mime = _image_mime_of(Path(path).name)
+    if mime is None:
+        return None
+
+    workspace_path_str = await _resolve_container_path(container_task_id, caller)
+    full_path = await asyncio.to_thread(_resolve_read_target_sync, path, workspace_path_str)
+
+    if not await asyncio.to_thread(full_path.is_file):
+        # 与文本面同源：已合并 worktree 死路径重定位后仍不存在 → 回落文本面报错
+        try:
+            remapped = await get_workspace_service().resolve_merged_worktree_target(
+                str(full_path), hint_pipeline_id=container_task_id or None
+            )
+        except Exception as exc:  # noqa: BLE001 — 显式失败回落文本面产出带原因的信封（文案单源）
+            logger.debug("图片面重定位显式失败（回落文本面信封）: %s | path=%s", exc, path)
+            return None
+        remapped_path = Path(remapped) if remapped else None
+        if remapped_path is None or not await asyncio.to_thread(remapped_path.is_file):
+            return None
+        full_path = remapped_path
+
+    try:
+        data = await asyncio.to_thread(full_path.read_bytes)
+    except OSError as exc:
+        logger.warning("读取图片失败: %s | path=%s", exc, path)
+        return None
+    return {
+        "status": 200,
+        "headers": {"Content-Type": mime, "Cache-Control": "no-store"},
+        "body": base64.b64encode(data).decode("ascii"),
+        "body_encoding": "base64",
+    }
+
+
 async def get_file_content(
     container_task_id: str,
     path: str,
@@ -343,9 +438,16 @@ async def get_file_content(
         # 已合并 worktree 的死路径重定位：任务过程产出的 worktree 绝对路径
         # （文件卡片等）在合并清理后失效，按 state 的 worktree 元数据映射回
         # project_root 读取；返回体仍携带原请求路径，前端契约不变。
-        remapped = await get_workspace_service().resolve_merged_worktree_target(
-            str(full_path)
-        )
+        try:
+            remapped = await get_workspace_service().resolve_merged_worktree_target(
+                str(full_path), hint_pipeline_id=container_task_id or None
+            )
+        except Exception as exc:  # noqa: BLE001 — 点查显式失败 → 业务信封（错误是值，含原因可诊断）
+            logger.warning("worktree 重定位显式失败: %s | path=%s", exc, path)
+            return {
+                "success": False,
+                "message": f"文件不存在且重定位失败（{exc}）: {path}",
+            }
         if remapped and Path(remapped).is_file():
             logger.info("已合并 worktree 路径重定位 | %s -> %s", full_path, remapped)
             full_path = Path(remapped)
@@ -886,6 +988,15 @@ async def http_handle(
                         _json_response(await get_file_tree(cid, path=q.get("path", ""), caller=caller))
                     )
                 if action == "file-content" and method == "GET":
+                    # 图片扩展名先走二进制面（缺陷C）：文本面 read_text(utf-8,
+                    # replace) 会损坏图片字节，前端 <img> 拿不到可渲染内容；
+                    # None（非图片/文件不存在/读取失败）回落下方 JSON 文本面，
+                    # 既有分页与错误契约不变
+                    binary = await get_file_content_binary(
+                        cid, path=q.get("path", ""), caller=caller
+                    )
+                    if binary is not None:
+                        return _ok(binary)
                     # 分页参数（字节窗口，用户裁定 2026-10-24 按需加载）：
                     # 非法值按缺省容错（offset=0 / limit=读到尾），不 400
                     try:

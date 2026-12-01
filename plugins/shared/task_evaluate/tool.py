@@ -29,6 +29,10 @@ from typing import Any, NamedTuple
 import worktree_merge  # noqa: E402 — 本插件平铺模块（bootstrap 注入自身目录）
 from _eval_core import sanitize_eval_paths
 from _executor import load_metric_definitions
+from _libs.verification_tier_gate import (  # noqa: E402 — _libs 共享件（档位→指标集过滤）
+    filter_metrics_by_tier,
+    resolve_task_tier,
+)
 from _root_api import (
     now_iso_utc as _now_iso,  # 共享时间戳单点（task.ended_at 落 state）
     resolve_repo_root as _resolve_repo_root,
@@ -404,17 +408,14 @@ def _probe_commit_evidence(workspace: str, since_text: str) -> _CommitEvidence:
         return _CommitEvidence(
             has_new_commit=False,
             degrade_reason=(
-                f"工作空间为共享仓根子目录（toplevel={toplevel}），commit 不可归属到单个任务"
-                "（ADR 2026-11-04 决策 3）"
+                f"工作空间为共享仓根子目录（toplevel={toplevel}），commit 不可归属到单个任务（ADR 2026-11-04 决策 3）"
             ),
         )
     anchor = _resolve_repo_root()
     if anchor is not None and _path_key(str(anchor)) == _path_key(workspace):
         return _CommitEvidence(
             has_new_commit=False,
-            degrade_reason=(
-                "工作空间为多会话共享仓根，commit 不可归属到单个任务（ADR 2026-11-04 决策 3）"
-            ),
+            degrade_reason=("工作空间为多会话共享仓根，commit 不可归属到单个任务（ADR 2026-11-04 决策 3）"),
         )
     try:
         log = _git_stdout(["log", f"--since={since_text}", "--oneline", "--", "."], workspace)
@@ -424,7 +425,6 @@ def _probe_commit_evidence(workspace: str, since_text: str) -> _CommitEvidence:
         has_new_commit=log.returncode == 0 and bool(log.stdout.strip()),
         degrade_reason="",
     )
-
 
 
 def _build_required_files_receipt(task_id: str, violations: list[str], baseline_text: str) -> str:
@@ -459,16 +459,13 @@ def _build_commit_evidence_receipt(task_id: str, baseline_text: str) -> str:
     return "\n".join(
         [
             f"评估不通过：任务 {task_id} 交付未落库，commit 后再完赛：",
-            "- 请先 git 提交：工作空间在任务创建基线之后没有新 commit"
-            "（未提交的改动不算交付证据）",
+            "- 请先 git 提交：工作空间在任务创建基线之后没有新 commit（未提交的改动不算交付证据）",
             f"判定基线：工作空间须存在晚于任务创建时间（{baseline_text}）的新 commit。",
         ]
     )
 
 
-def _reject_incomplete_delivery(
-    task_id: str, receipt: str, *, metric_id: str, detail: str
-) -> ToolExecutionResult:
+def _reject_incomplete_delivery(task_id: str, receipt: str, *, metric_id: str, detail: str) -> ToolExecutionResult:
     """交付证据不足拒绝结果（result=retry，任务不落 completed）——形态单点产出。"""
     logger.info(
         "[TaskEvaluate] 完赛交付证据不足，拒绝完赛 | task=%s | 面=%s | %s",
@@ -815,7 +812,7 @@ class TaskEvaluateTool(BuiltinTool):
                 error_code="METRIC_ID_REQUIRED",
             )
 
-        metric_ids = self._get_metric_ids(task)
+        metric_ids = self._metrics_by_tier(task)
         if len(metric_ids) == 1:
             logger.info(
                 "[TaskEvaluate] 单指标任务自动转为完全评估 | task_id=%s | metric_count=%d",
@@ -954,7 +951,7 @@ class TaskEvaluateTool(BuiltinTool):
             task.id,
             self._get_metric_ids(task),
         )
-        metric_ids = self._get_metric_ids(task)
+        metric_ids = self._metrics_by_tier(task)
         try:
             input_params = self._get_input_params(task)
         except ValueError as exc:
@@ -1328,9 +1325,7 @@ class TaskEvaluateTool(BuiltinTool):
                 }
                 collisions = worktree_merge.last_collision_report()
                 if collisions:
-                    recover_state["task.merge_notes"] = "；".join(
-                        f"{c['path']}→{c['action']}" for c in collisions
-                    )
+                    recover_state["task.merge_notes"] = "；".join(f"{c['path']}→{c['action']}" for c in collisions)
                 state_persisted = await _write_task_state(task.id, recover_state)
                 terminal_written = recover_state
             except Exception as e:
@@ -1388,9 +1383,7 @@ class TaskEvaluateTool(BuiltinTool):
                 "task.evaluation": self._build_result_data(eval_result),
             }
             if collisions:
-                completed_state["task.merge_notes"] = "；".join(
-                    f"{c['path']}→{c['action']}" for c in collisions
-                )
+                completed_state["task.merge_notes"] = "；".join(f"{c['path']}→{c['action']}" for c in collisions)
             state_persisted = await _write_task_state(task.id, completed_state)
             if not state_persisted:
                 logger.error(
@@ -1408,9 +1401,7 @@ class TaskEvaluateTool(BuiltinTool):
         if terminal_written is not None:
             # 终态投影字段同批带进成功结果（tool_core 消费，见 terminal_written 注）；
             # task.evaluation 大对象不进在飞 state。
-            result_data["terminal_fields"] = {
-                k: v for k, v in terminal_written.items() if k != "task.evaluation"
-            }
+            result_data["terminal_fields"] = {k: v for k, v in terminal_written.items() if k != "task.evaluation"}
         return create_success_result(
             data=result_data,
             metadata={
@@ -1501,10 +1492,7 @@ class TaskEvaluateTool(BuiltinTool):
         Returns:
             None = 证据校验通过或降级放行；ToolExecutionResult = 证据不足拒绝。
         """
-        required_files = [
-            _resolve_task_placeholder(p, str(task.id))
-            for p in _required_files_declared(task.metadata)
-        ]
+        required_files = [_resolve_task_placeholder(p, str(task.id)) for p in _required_files_declared(task.metadata)]
         ws_meta = await self._read_task_ws_meta(task)
         workspace = str(ws_meta.get("path") or "")
         acceptance_files = [
@@ -1513,9 +1501,7 @@ class TaskEvaluateTool(BuiltinTool):
         ]
         exempt = bool(acceptance_files) and not _is_worktree_workspace(ws_meta)
         face = (
-            "文件面（acceptance files 豁免轨）"
-            if exempt
-            else ("文件面+commit 面" if required_files else "commit 面")
+            "文件面（acceptance files 豁免轨）" if exempt else ("文件面+commit 面" if required_files else "commit 面")
         )
         if not workspace or not os.path.isdir(workspace):
             logger.warning(
@@ -1528,8 +1514,7 @@ class TaskEvaluateTool(BuiltinTool):
         baseline = _parse_created_at_epoch(getattr(task, "created_at", ""))
         if baseline is None:
             logger.warning(
-                "[TaskEvaluate] 完赛证据校验降级放行（任务创建基线缺失/不可解析）"
-                "| task=%s | 面=%s | created_at=%r",
+                "[TaskEvaluate] 完赛证据校验降级放行（任务创建基线缺失/不可解析）| task=%s | 面=%s | created_at=%r",
                 task.id,
                 face,
                 getattr(task, "created_at", ""),
@@ -1553,8 +1538,7 @@ class TaskEvaluateTool(BuiltinTool):
         commit = await asyncio.to_thread(_probe_commit_evidence, workspace, since_text)
         if commit.degrade_reason:
             logger.warning(
-                "[TaskEvaluate] 完赛证据校验降级（commit 面跳过，放行）"
-                "| task=%s | 面=%s | ws=%s | 原因=%s",
+                "[TaskEvaluate] 完赛证据校验降级（commit 面跳过，放行）| task=%s | 面=%s | ws=%s | 原因=%s",
                 task.id,
                 face,
                 workspace,
@@ -1809,8 +1793,7 @@ class TaskEvaluateTool(BuiltinTool):
         if row is None:
             return None
         if str(row.get("task.id") or "") == "" and not any(
-            str(k).startswith("lineage.") and row[k] is not None and row[k] != ""
-            for k in row
+            str(k).startswith("lineage.") and row[k] is not None and row[k] != "" for k in row
         ):
             return None
         status_str = str(row.get("task.status") or "pending")
@@ -2010,6 +1993,40 @@ class TaskEvaluateTool(BuiltinTool):
                 return list(ac.keys())
         return []
 
+    def _metrics_by_tier(self, task: Any) -> list[str]:
+        """声明指标集按档位过滤（agent 型指标只属 T2；缺省/不可判定=全量）。
+
+        fail-open：档位推导不可判定（无配置/非 git 仓/空变更集）按全量执行，
+        不降 T2 档检查强度；过滤结论与 task_submit 档位闸同源（同一推导引擎），
+        逐次调用重推（变更集随任务推进变化，档位只会升不会降——就高不就低）。
+        """
+        metric_ids = self._get_metric_ids(task)
+        if not metric_ids:
+            return metric_ids
+        ws_meta = (task.metadata or {}).get("ws_meta") if task.metadata else None
+        workspace = ws_meta.get("path") if isinstance(ws_meta, dict) else None
+        created = (
+            (task.metadata or {}).get("created_at") or (task.metadata or {}).get("task.created_at")
+            if task.metadata
+            else None
+        )
+        if not workspace or not created:
+            # 任务窗口不可知（无工作空间坐标/无创建时间）→ 档位不可判定，
+            # fail-open 全量（不拿共享工作区的无关脏文件误判档）
+            return list(metric_ids)
+        tier = resolve_task_tier(str(workspace), created_at=str(created))
+        definitions = load_metric_definitions()
+        agent_metrics = {name for name, d in definitions.items() if str(d.get("evaluator_type") or "tool") == "agent"}
+        filtered = filter_metrics_by_tier(metric_ids, tier, agent_metrics)
+        if len(filtered) != len(metric_ids):
+            logger.info(
+                "[TaskEvaluate] 指标集按档过滤 | tier=%s | %d -> %d（agent 型指标仅 T2 强制）",
+                tier.tier if tier else "unknown(fail-open 全量)",
+                len(metric_ids),
+                len(filtered),
+            )
+        return filtered
+
     def _get_input_params(self, task: Any) -> dict[str, dict[str, Any]]:
         """从任务模型的 acceptance_criteria 中提取各指标的输入参数。
 
@@ -2151,9 +2168,7 @@ class TaskEvaluateTool(BuiltinTool):
         return sorted(
             child.name
             for child in shared_dir.iterdir()
-            if child.is_dir()
-            and not child.name.startswith("_")
-            and (child / "plugin.json").is_file()
+            if child.is_dir() and not child.name.startswith("_") and (child / "plugin.json").is_file()
         )
 
     def _apply_glob_templates(
@@ -2188,7 +2203,7 @@ class TaskEvaluateTool(BuiltinTool):
                     continue
                 val_norm = val.replace("\\", "/")
                 if val_norm.startswith(ws_prefix):
-                    origin, raw = "abs", val_norm[len(ws_prefix):]
+                    origin, raw = "abs", val_norm[len(ws_prefix) :]
                 elif not Path(val_norm).is_absolute():
                     origin, raw = "rel", val_norm
                 else:

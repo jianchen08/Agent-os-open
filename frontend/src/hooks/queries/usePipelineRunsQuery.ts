@@ -21,8 +21,9 @@
 
 import { useQuery } from '@tanstack/react-query'
 import {
-  fetchPipelineRuns,
   fetchPipelineStates,
+  fetchPipelineRuns,
+  PIPELINE_RUNS_MAX_LIMIT,
   type PipelineStateInfo,
 } from '@/services/api/pipelines'
 import { queryClient } from '@/services/query/queryClient'
@@ -59,9 +60,10 @@ function mapStatesToRecord(items: PipelineStateInfo[]): Record<string, PipelineS
   return next
 }
 
-/** queryFn：拉取 runs 快照并归并（原 registry fetch 的 runs 侧逻辑） */
+/** queryFn：拉取 runs 快照并归并（原 registry fetch 的 runs 侧逻辑）——按服务端
+ *  上限取（固定 100 时窗口外的管道在面板上被当成会话管道渲染） */
 async function fetchRunsForQuery(): Promise<Record<string, PipelineRunInfo>> {
-  const items = await fetchPipelineRuns({ limit: 100 })
+  const items = await fetchPipelineRuns({ limit: PIPELINE_RUNS_MAX_LIMIT })
   return mapRunsToRecord(items)
 }
 
@@ -98,6 +100,11 @@ export function usePipelineStatesQuery(
 /** 非组件环境读当前缓存的 runs 注册表（无缓存返回空对象，调用方无需空值分支） */
 export function readPipelineRuns(): Record<string, PipelineRunInfo> {
   return queryClient.getQueryData<Record<string, PipelineRunInfo>>(queryKeys.pipelineRuns) ?? {}
+}
+
+/** 非组件环境读当前缓存的 states 注册表（无缓存返回空对象；审批来源行管道标题用） */
+export function readPipelineStates(): Record<string, PipelineStateInfo> {
+  return queryClient.getQueryData<Record<string, PipelineStateInfo>>(queryKeys.pipelineStates) ?? {}
 }
 
 /** 更新缓存的 runs 注册表（WS 流式事件增量写；无缓存视同 {}） */

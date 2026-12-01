@@ -7,7 +7,7 @@ approval 不自建 request 结构；仅在创建审批后发一条 ``approval.cr
 事件（fire-and-forget），驱动前端全屏审批浮层（SchemaFullscreenHost）。
 
 能力依赖（由内核 initialize 注入）：
-- human-interaction: create_choice/create_conversation/wait_for_choice——交互请求全权委托
+- human-interaction: create（统一交互入口）/wait_for_choice——交互请求全权委托
 - pipeline-executor: suspend/resume——挂起/恢复管道（approval 独有职责）
 - event-bus: emit approval.created——通知前端全屏审批浮层
 - logger: 结构化日志
@@ -21,7 +21,7 @@ HTTP 面（interaction 域 7 端点）：
   其余插件一致）。
 
 闭环：
-    创建审批 → human-interaction.create_choice（弹窗）+ pipeline-executor.suspend（挂起）
+    创建审批 → human-interaction.create（统一交互入口）+ pipeline-executor.suspend（挂起）
     → 用户选择 → human-interaction.wait_for_choice 返回
     → pipeline-executor.resume（恢复管道）
 
@@ -45,7 +45,7 @@ from agentos_plugin_sdk import (
     DbReadQueryError as _DbReadQueryError,
     db_read_query as _db_read_query,
 )
-from agentos_plugin_sdk.approval_contract import OptionSemantics, is_valid_semantics
+from agentos_plugin_sdk.approval_contract import OptionSemantics, derive_blocking, is_valid_semantics
 from agentos_plugin_sdk.bootstrap import bootstrap_plugin
 
 bootstrap_plugin(__file__)  # plugins/shared 根（http_json）入 sys.path
@@ -222,7 +222,7 @@ def _record_owner(request: dict[str, Any]) -> dict[str, str]:
 async def _resolve_owner(service: Any, request_id: str) -> dict[str, str]:
     """归属解析：_ownership 优先，缺失时取 human 侧请求记录归因。
 
-    human.create_choice 直建的交互（security_check/triggers_ext/LLM 工具）
+    human 统一交互入口（interaction.create）直建的交互（security_check/triggers_ext/LLM 工具）
     不经审批创建链路，_ownership 无记录——创建者 user_id 由创建方服务端
     注入记录（param_inject/state，LLM 不可伪造），归属校验据此放行本人。
     记录也取不到（请求已收敛/服务降级）→ 不可归因，决策面按 admin-only 收口。
@@ -396,6 +396,13 @@ async def _emit_approval_created(
         "mode": "choice",
         "run_id": run_id or "",
         "created_at": datetime.now(UTC).isoformat(),
+        # M2a 审查 MF-1：分类/阻塞随事件下发（前端徽标/计数/排序数据面）。
+        # 本 emit 仅决策审批挂起路径（approval.create_choice 工具），category 恒 decision；
+        # blocking 单点派生（统一交互入口 2026-12-01，SDK derive_blocking）：
+        # 决策=非阻塞队列，「须当场处理」只在权限行出现；权限审批不经此事件
+        # （走 inbox 对账 + approval_inbox_changed）。
+        "category": "decision",
+        "blocking": derive_blocking("decision"),
     }
     if choice_options:
         payload["choice_options"] = choice_options
@@ -632,7 +639,7 @@ async def create_choice(
     # 由 human 侧记录承载（_resolve_owner 的记录归因回退按 msg_data.user_id
     # 归因——param_inject 服务端注入，LLM 不可伪造），run 锚反查降级不丢归属。
     session_id = run_id or "approval"
-    create_res = await hi.call("create_choice", {
+    create_res = await hi.call("create", {
         "session_id": session_id,
         "thread_id": session_id,
         "tab_id": session_id,
@@ -649,7 +656,7 @@ async def create_choice(
         "user_id": user_id or "",
     })
     if not isinstance(create_res, dict) or create_res.get("error"):
-        return {"error": f"create_choice failed: {create_res}"}
+        return {"error": f"interaction.create failed: {create_res}"}
     request_id = create_res.get("request_id", "")
 
     # 归属记录先行于等待窗口：approve/deny 在 wait 期间到达，需据此校验
@@ -967,7 +974,7 @@ class _HumanInteractionCapabilityProxy:
 
     async def mark_as_viewed(self, request_id: str) -> bool:
         """标记请求已查看——human sidecar 目前无 interaction.mark_viewed 工具
-        （工具面仅 send_notification/create_choice/wait_for_choice/respond/cancel/
+        （工具面仅 send_notification/create/wait_for_choice/respond/cancel/
         get_pending），本端点保留为前端确认标记：成功应答、不落库——与提交类
         端点语义区分。
         """

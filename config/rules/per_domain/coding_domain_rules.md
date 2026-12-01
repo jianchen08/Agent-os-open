@@ -1,4 +1,4 @@
-<!-- seed-version: 1 -->
+<!-- seed-version: 2 -->
 # 编程领域规则
 
 ---
@@ -349,6 +349,7 @@ tests/
 | 无注解的 any / @ts-ignore | 绕过类型系统，隐藏真实问题 | 若确实无法正确标注（如第三方类型缺陷），必须加 `// HACK: <原因> — <触发条件或计划修复时间>`，审查 Agent 检查此项 |
 | 隐性技术债务（无标记） | 故意留下的简化实现，但未说明理由与升级条件，延期变永久 | 简化实现必须显性说明：(1) 妥协的具体内容，(2) 触发改进的条件（如"用户量 >10k 时重构"），(3) 时间上限；审查 Agent 检查此项 |
 | 测试拟合实现（teaching to the test） | 实现仅为让测试变绿而硬编码期望值/路径/分支，无真实逻辑；特征：换一组测试集之外的同契约输入即失效 | 实现必须满足契约而非具体测试用例；实现须通过泛化性自检（§6.5），硬编码只允许作 TDD 中间过渡且必须由后续用例驱动移除，一次开发任务禁止以硬编码作为终态 |
+| 管道步骤插件每轮读存储（绕过投喂 / 全库聚合读） | 为读自己一行的 state 每轮做一次全库聚合，在单连接存储上与其它管道排队（实证：装机 4.5 天 LLM 调用 29.3% + 工具执行 23.8% = 53.2%，远低于 95%） | 本管道 state 只走 manifest `state.reads` 声明 + 引擎切片投喂；确需本管道以外数据才读存储，且逐调用点显式豁免（细则 §8.4，ADR 2026-11-25-pipeline-step-io-on-demand-gate） |
 
 ### 8.0 软约束（审查 Agent 建议修改，不强制打回）
 
@@ -375,6 +376,16 @@ tests/
 5. **最少代码**：以上都不行，才写最少的代码
 
 - 每跳一级需在代码审查时说明理由
+
+### 8.4 管道步骤 IO 与执行时长 SLO [error]
+
+**使用条件**：编写或修改管道步骤提供方（manifest `plugin_type` 为 pipeline，或声明了 `invoke_entry` / `capabilities.steps` 的插件）时。
+
+**怎么使用**：
+- 读本管道 state 的唯一合法路径 = manifest `state.reads` 声明 + 引擎切片投喂。包内非测试代码不得经 capability 或存储读管道 state——无参全量聚合（如 `pipeline-state.list`）与带 pipeline_id 的点查一律算违规；读不到要的键 = 补声明，不是自己去读库。
+- 常规插件不查库。确需本管道以外数据（任务管理一类）才读存储，且须在 `.github/pipeline-step-io-exemptions.txt` 逐调用点登记：非每轮执行路径的，须指到能到达它的已注册入口；跨管道按 id 点查的，须写明外部数据是什么、取哪个 id 的行。全量聚合方法拿不到豁免。
+- 提交前跑 `python scripts/check_pipeline_step_io.py`（CI 恒跑，门禁 `pipeline-step-io`）。修掉基线 `.github/pipeline-step-io-baseline.txt` 里的调用点时，同刀摘除对应行并同步 `entries`。
+- **执行时长 SLO：工具执行 + LLM 调用时长占比 ≥ 95%**。这是运维度量，不是 CI 门禁。口径 = run 边界口径（真值 `docs/project/任务轨迹时间线/需求结构化.md` 与同目录 `方案.md`）：`human_interaction` 调用的等待记「等待人工」（`human_wait`），不计入活跃时长（`active_ms = llm_ms + tool_ms + framework_ms`，等待人工与空闲一样不进分子分母）；空闲判定以 `docs/project/任务轨迹时间线/方案.md` §4.2 的区间分类状态机为准（含无收尾的中断形态），不在本节另写窄化定义；run 内其余按相邻 trace 类型分 LLM 调用 / 工具执行 / 框架开销。度量入口是 `scripts/` 下的外壳脚本，分类实现单源于 `plugins/shared/task_trajectory/trajectory_core.py`（此前不得另写一份分类实现）。装机修复前后用同一口径对比。
 
 ---
 

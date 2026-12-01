@@ -80,6 +80,16 @@ pub struct ContractGates {
     /// 注册表↔磁盘 manifest 一致性检出（validate-all 写入）：`None` = 未检出
     /// （磁盘不可读/未覆盖），`Some(vec![])` = 已检一致，非空 = 已偏离磁盘声明。
     pub registry_disk_diffs: Option<Vec<RegistryDiskDiff>>,
+    /// 待供给标记（内核 venv 构建退役后的对接缝，ADR
+    /// 2026-11-28-plugin-uv-provision-decouple-kernel D2）：G2 观测失败为
+    /// **venv 解释器缺失**类时置 `Some(true)`——插件 id（本条目键）+ 缺因
+    /// （`last_error`）+ 本标记构成供给状态载荷，供 uv_provision 插件消费
+    /// 决定构建。`None`/缺席 = 非待供给态；复验转正（`ok`）随整体换新清除
+    /// （账本粘滞语义下与 `last_error` 同生同灭）。
+    /// 形态假设：挂在既有契约状态面（GET /api/v1/plugins/contract-status）
+    /// 为最简可用载荷，不另立事件/推送面；消费方按需拉取，内核零轮询零轰炸。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub awaiting_provision: Option<bool>,
 }
 
 /// 每插件一条契约状态（闸2·观测模型，`gates` 与前端 ContractStatusPanel 对齐）。
@@ -96,12 +106,20 @@ pub struct PluginContractState {
 impl PluginContractState {
     /// 从单插件校验结果推导契约状态（boot/热发现/reenable 收口通用）。
     pub fn derived(plugin: &PluginManifest, enabled: bool, g2: Option<&G2VerifyOutcome>) -> Self {
-        let (g2_consistency, smoke_result, last_error, rejected_tools, sanitized) = match g2 {
+        let (
+            g2_consistency,
+            smoke_result,
+            last_error,
+            rejected_tools,
+            sanitized,
+            awaiting_provision,
+        ) = match g2 {
             None => (
                 "not_covered".to_string(),
                 "not_covered".to_string(),
                 None,
                 Vec::new(),
+                None,
                 None,
             ),
             Some(o) => {
@@ -129,7 +147,17 @@ impl PluginContractState {
                 } else {
                     "skipped"
                 };
-                let last_error = if o.spawn_failed {
+                // 待供给标记（D2 对接缝）：venv 解释器缺失类观测失败 =
+                // 「供给未完成」态（uv_provision 插件的构建输入信号），区别于
+                // 观测通道真故障——缺因与标记一并上报为插件状态。
+                let awaiting_provision =
+                    (o.spawn_failed && o.observe_awaiting_provision).then_some(true);
+                let last_error = if awaiting_provision.is_some() {
+                    Some(
+                        "venv 解释器缺失（待 uv_provision 插件供给；供给完成后复验自动转正）"
+                            .to_string(),
+                    )
+                } else if o.spawn_failed {
                     Some("校验未完成（观测通道故障：spawn/tools-list 重试后仍失败，声明注册保留待复验）".to_string())
                 } else if o.rejected_tools.is_empty() {
                     None
@@ -176,6 +204,7 @@ impl PluginContractState {
                     last_error,
                     o.rejected_tools.clone(),
                     sanitized,
+                    awaiting_provision,
                 )
             }
         };
@@ -195,6 +224,7 @@ impl PluginContractState {
                 sanitized,
                 reverified_ts: None,
                 registry_disk_diffs: None,
+                awaiting_provision,
             },
             last_scan_ts: now_ms(),
         }
@@ -225,6 +255,7 @@ impl PluginContractState {
                 sanitized: None,
                 reverified_ts: None,
                 registry_disk_diffs: None,
+                awaiting_provision: None,
             },
             last_scan_ts: now_ms(),
         }
@@ -251,6 +282,7 @@ impl PluginContractState {
                 sanitized: None,
                 reverified_ts: None,
                 registry_disk_diffs: None,
+                awaiting_provision: None,
             },
             last_scan_ts: now_ms(),
         }
@@ -374,6 +406,7 @@ impl ContractLedger {
                             sanitized: None,
                             reverified_ts: None,
                             registry_disk_diffs: Some(diffs),
+                            awaiting_provision: None,
                         },
                         last_scan_ts: now_ms(),
                     },
@@ -543,6 +576,7 @@ mod tests {
             drift,
             soft_drift: false,
             spawn_failed,
+            observe_awaiting_provision: false,
             smoke_failed: false,
             stub_armed: false,
         }
@@ -575,6 +609,54 @@ mod tests {
             st.gates.last_error.is_some(),
             "观测失败可见：校验未完成待复验"
         );
+    }
+
+    /// 待供给标记（D2 对接缝）：venv 解释器缺失类观测失败 → 插件状态携带
+    /// awaiting_provision 标记 + 缺因（last_error 指明待 uv_provision 供给），
+    /// 供给完成复验转正（ok）后标记与缺因一并清除。
+    #[test]
+    fn awaiting_provision_marks_venv_missing_and_clears_on_ok() {
+        let mut o = outcome(false, true);
+        o.observe_awaiting_provision = true;
+        let st = PluginContractState::derived(&manifest("a"), true, Some(&o));
+        assert_eq!(st.gates.awaiting_provision, Some(true), "待供给标记必置位");
+        let reason = st.gates.last_error.as_deref().expect("缺因必上报");
+        assert!(
+            reason.contains("venv 解释器缺失") && reason.contains("uv_provision"),
+            "缺因须指明 venv 缺失与供给主体，实际: {reason}"
+        );
+        // 序列化面（contract-status 载荷）：标记在列；通道故障类（非 awaiting）
+        // 不带该键（skip_serializing_if，前端/消费方零噪音）。
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!(v["gates"]["awaiting_provision"], true);
+
+        let plain = PluginContractState::derived(&manifest("b"), true, Some(&outcome(false, true)));
+        let v2 = serde_json::to_value(&plain).unwrap();
+        assert!(
+            v2["gates"].get("awaiting_provision").is_none(),
+            "非待供给类观测失败不得携带该键"
+        );
+
+        // 供给完成 → 复验转正：ok 唯一清除口，标记与缺因一并消失。
+        l_ok_clears(&o);
+    }
+
+    fn l_ok_clears(awaiting: &G2VerifyOutcome) {
+        let l = ContractLedger::new();
+        l.upsert(PluginContractState::derived(
+            &manifest("a"),
+            true,
+            Some(awaiting),
+        ));
+        l.upsert(PluginContractState::derived(
+            &manifest("a"),
+            true,
+            Some(&outcome(false, false)),
+        ));
+        let st = l.get("a").expect("账本应有 a");
+        assert_eq!(st.gates.g2_consistency, "ok");
+        assert_eq!(st.gates.awaiting_provision, None, "转正即清除待供给标记");
+        assert!(st.gates.last_error.is_none());
     }
 
     #[test]

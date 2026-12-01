@@ -1,3 +1,4 @@
+// @feature: FP-0.2.一 插件协议 | @ci: rust-test
 //! 插件加载器实现
 //!
 //! 实现双根扫描、manifest 解析校验、按需加载。
@@ -165,6 +166,14 @@ pub struct PluginLoaderImpl {
     service_providers: RwLock<HashMap<String, Vec<String>>>,
     /// 已加载的插件状态 {plugin_id: LoadedPlugin}
     loaded: RwLock<HashMap<String, LoadedPlugin>>,
+    /// `loaded` 条目的清单文件戳 {plugin_id: 路径 + mtime + 字节长}。
+    ///
+    /// `load()` 每次取磁盘现值比对：一致 → 缓存命中；不一致（plugin.json 被
+    /// 编辑/换源/丢失）→ 重读并只替换条目里的 manifest（加载状态与时刻沿用
+    /// ——清单变更 ≠ 实例重载）。变更检测在每次 load 时做，无 TTL 无延迟，
+    /// 插件级重载/禁用启用/手工编辑一律覆盖。已知不可检测窗口（如实声明，
+    /// 与 [`Self::config_cache`] 同）：同 mtime 同 size 的原位改写。
+    manifest_stamps: RwLock<HashMap<String, agentos_core::config_scan::YamlFileStamp>>,
     /// 全量配置快照缓存（mtime 指纹）：`load_config` 的解析结果 + 扫描面
     /// 指纹（文件集 × (路径, mtime, size)，factory 根 + 用户覆盖根并集）。
     ///
@@ -206,6 +215,18 @@ fn parse_version(raw: &str) -> Option<semver::Version> {
     semver::Version::parse(stripped).ok()
 }
 
+/// 清单文件现值戳（路径 + mtime + 字节长，与 config_cache 同款缓存键）。
+/// 文件不可 stat → `None`：永不与缓存戳相等，即强制重读——由读盘失败给出
+/// 显式错误（MANIFEST_READ），不静默沿用旧副本。
+fn manifest_stamp(path: &Path) -> Option<agentos_core::config_scan::YamlFileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(agentos_core::config_scan::YamlFileStamp {
+        path: path.to_path_buf(),
+        modified: meta.modified().ok()?,
+        size: meta.len(),
+    })
+}
+
 impl PluginLoaderImpl {
     /// 创建插件加载器。
     ///
@@ -222,6 +243,7 @@ impl PluginLoaderImpl {
             manifests: RwLock::new(HashMap::new()),
             service_providers: RwLock::new(HashMap::new()),
             loaded: RwLock::new(HashMap::new()),
+            manifest_stamps: RwLock::new(HashMap::new()),
             config_cache: RwLock::new(None),
         }
     }
@@ -715,23 +737,36 @@ impl PluginLoaderImpl {
         }
 
         // ── state.reads 读面声明格式校验（schema 收录阶段）：`messages_tail:N`
-        // 条目要求 N 为正整数；非法条目 warn + 忽略该条目（不拒载——读面
-        // 声明单条错误只影响该插件的投喂范围，warn 不拒载与既有校验风格
-        // 一致）。键名 / `messages` 形态由文档约定，本阶段不校验；合法条目
-        // 原样透传到运行时 manifest 视图（投喂消费由后续任务接入）。──
+        // 条目要求 N 为正整数；含 `*` 的条目必须是合法的前缀通配（字面量命名
+        // 空间前缀 + `.*`，判定单源 `state_reads_wildcard_head`）；非法条目
+        // warn + 忽略该条目（不拒载——读面声明单条错误只影响该插件的投喂范围，
+        // warn 不拒载与既有校验风格一致）。键名 / `messages` 形态由文档约定，
+        // 本阶段不校验；合法条目原样透传到运行时 manifest 视图（投喂消费由
+        // 后续任务接入）。──
         if let Some(state) = manifest.state.as_mut() {
             state.reads.retain(|entry| {
-                let valid = match entry.strip_prefix("messages_tail:") {
-                    Some(n) => n.parse::<u64>().is_ok_and(|n| n > 0),
-                    None => true,
+                let invalid_reason = match entry.strip_prefix("messages_tail:") {
+                    Some(n) if !n.parse::<u64>().is_ok_and(|n| n > 0) => {
+                        Some("messages_tail:N requires N to be a positive integer")
+                    }
+                    Some(_) => None,
+                    None
+                        if entry.contains('*')
+                            && agentos_core::traits::state_reads_wildcard_head(entry)
+                                .is_none() =>
+                    {
+                        Some("a `*` is only allowed as the `.*` tail of a literal namespace prefix (`<prefix>.*`)")
+                    }
+                    None => None,
                 };
-                if !valid {
+                if let Some(reason) = invalid_reason {
                     warn!(
-                        "Ignoring invalid state.reads entry {:?} in plugin {}: messages_tail:N requires N to be a positive integer",
-                        entry, manifest.id
+                        "Ignoring invalid state.reads entry {:?} in plugin {}: {}",
+                        entry, manifest.id, reason
                     );
+                    return false;
                 }
-                valid
+                true
             });
         }
 
@@ -1008,47 +1043,83 @@ impl PluginLoader for PluginLoaderImpl {
         &self,
         plugin_id: &str,
     ) -> Result<LoadedPlugin, agentos_core::types::PluginError> {
-        {
-            let loaded = self.loaded.read();
-            if let Some(plugin) = loaded.get(plugin_id) {
-                return Ok(plugin.clone());
-            }
-        }
-
         // 查找 manifest（缓存只持路径，完整 manifest 按需读盘解析）
-        let manifest = {
+        let path = {
             let manifests = self.manifests.read();
-            let path = manifests.get(plugin_id).cloned().ok_or_else(|| {
-                agentos_core::types::PluginError {
+            manifests
+                .get(plugin_id)
+                .cloned()
+                .ok_or_else(|| agentos_core::types::PluginError {
                     message: format!("plugin not found: {plugin_id}"),
                     code: Some("PLUGIN_NOT_FOUND".to_string()),
                     source: Some("plugin-loader".to_string()),
-                }
-            })?;
-            self.read_manifest(&path)
-                .map_err(|e| agentos_core::types::PluginError {
-                    message: format!("plugin manifest unreadable: {}: {e}", path.display()),
-                    code: Some("MANIFEST_READ".to_string()),
-                    source: Some("plugin-loader".to_string()),
                 })?
         };
+        // 文件戳先行（免读内容）：与上次加载时的戳一致 → 缓存命中；不一致
+        // （磁盘清单被编辑/换源/丢失）→ 重读。戳早于内容读取：竞态窗口最坏
+        // 一次多余重读，绝不缓存「戳新于内容」的条目。
+        let stamp = manifest_stamp(&path);
+        {
+            let loaded = self.loaded.read();
+            if let Some(plugin) = loaded.get(plugin_id) {
+                if self.manifest_stamps.read().get(plugin_id).cloned() == stamp {
+                    return Ok(plugin.clone());
+                }
+            }
+        }
+        let manifest = self
+            .read_manifest(&path)
+            .map_err(|e| agentos_core::types::PluginError {
+                message: format!("plugin manifest unreadable: {}: {e}", path.display()),
+                code: Some("MANIFEST_READ".to_string()),
+                source: Some("plugin-loader".to_string()),
+            })?;
 
-        // 组合插件不实例化（ADR ⑥），只标记为 Active
-        let loaded_plugin = LoadedPlugin {
-            manifest: manifest.clone(),
-            status: PluginStatus::Active,
-            loaded_at: Some(chrono::Utc::now()),
+        // 组合插件不实例化（ADR ⑥），只标记为 Active。已加载过的条目只换
+        // manifest：加载状态与时刻沿用（清单变更 ≠ 实例重载）。
+        let (loaded_plugin, first_load) = {
+            let mut loaded = self.loaded.write();
+            match loaded.remove(plugin_id) {
+                Some(prev) => (
+                    LoadedPlugin {
+                        manifest: manifest.clone(),
+                        status: prev.status,
+                        loaded_at: prev.loaded_at,
+                    },
+                    false,
+                ),
+                None => (
+                    LoadedPlugin {
+                        manifest: manifest.clone(),
+                        status: PluginStatus::Active,
+                        loaded_at: Some(chrono::Utc::now()),
+                    },
+                    true,
+                ),
+            }
         };
-
+        // 戳取不到（None）则不入册：下次比对必不相等，自然重读。
+        if let Some(stamp) = stamp {
+            self.manifest_stamps
+                .write()
+                .insert(plugin_id.to_string(), stamp);
+        }
         {
             let mut loaded = self.loaded.write();
             loaded.insert(plugin_id.to_string(), loaded_plugin.clone());
         }
 
-        info!(
-            "Plugin loaded: id={} type={:?}",
-            plugin_id, manifest.plugin_type
-        );
+        if first_load {
+            info!(
+                "Plugin loaded: id={} type={:?}",
+                plugin_id, manifest.plugin_type
+            );
+        } else {
+            info!(
+                "Plugin manifest reloaded from disk: id={} type={:?}",
+                plugin_id, manifest.plugin_type
+            );
+        }
 
         Ok(loaded_plugin)
     }
@@ -1058,6 +1129,7 @@ impl PluginLoader for PluginLoaderImpl {
         let mut loaded = self.loaded.write();
         if let Some(mut plugin) = loaded.remove(plugin_id) {
             plugin.status = PluginStatus::Unloaded;
+            self.manifest_stamps.write().remove(plugin_id);
             info!("Plugin unloaded: id={}", plugin_id);
             Ok(())
         } else {

@@ -2,26 +2,11 @@
 
 import React, { useState, useCallback, useMemo, useEffect, useRef } from 'react'
 import {
-  ChevronRight,
-  FolderOpen,
-  Folder,
-  File,
   Search,
   FolderTree,
-  CircleDot,
-  CheckCircle2,
-  XCircle,
-  Ban,
-  PauseCircle,
-  ClipboardList,
-  PlayCircle,
   Loader2,
-  AlertCircle,
-  MessageSquare,
-  ExternalLink,
   ArrowUpDown,
   Plus,
-  Link,
 } from '@/assets/icons'
 import { Button } from '@/components/ui/button'
 import apiClient from '@/services/api/client'
@@ -30,9 +15,7 @@ import { isLazyTreeSource } from '@/services/schema/treeDataSources'
 import { CreateTaskFormModal } from './CreateTaskFormModal'
 import {
   getFileTreeDomainBinding,
-  type FileTreeStatusConfigItem as StatusConfigItem,
   type TreeNodeData,
-  type TreeWidgetConfig,
 } from './fileTreeActions'
 import {
   FileTreeContextMenu,
@@ -40,313 +23,38 @@ import {
   type ContextMenuTreeNode,
 } from './FileTreeContextMenu'
 import { extractRequestError, loadErrorDomain } from './fileTreeErrors'
-import { formatTime, PRIORITY_LABELS } from './fileTreeFormatting'
-import { openWorkspaceTreeTab } from './workspaceTreeTab'
+import {
+  EMPTY_ACTIVE_SET,
+  collectDescendantIds,
+  collectExpandedIds,
+  extractTreeConfig,
+  extractTreeData,
+  filterNodes,
+  filterNodesByStatus,
+  findChildrenById,
+  getNodeField,
+  getStableNodeId,
+  isExpandableType,
+  loadExpandedIds,
+  mergeLazyChildren,
+  saveExpandedIds,
+  sortNodes,
+  type SortMode,
+  type StatusFilterVocabulary,
+} from './fileTreeUtils'
+import { TreeNode } from './FileTreeWidgetNode'
 
-/** 树展开状态的 localStorage 持久化工具 */
-const TREE_EXPANDED_PREFIX = 'tree_expanded_'
-
-/** 获取树展开状态的 localStorage key */
-function getExpandedStorageKey(treeKey: string): string {
-  return `${TREE_EXPANDED_PREFIX}${treeKey}`
-}
-
-/** 保存展开节点 ID 集合到 localStorage */
-function saveExpandedIds(treeKey: string, ids: Set<string>): void {
-  try {
-    localStorage.setItem(getExpandedStorageKey(treeKey), JSON.stringify([...ids]))
-  } catch { /* ignore */ }
-}
-
-/** 从 localStorage 读取展开节点 ID 集合 */
-function loadExpandedIds(treeKey: string): Set<string> | null {
-  try {
-    const raw = localStorage.getItem(getExpandedStorageKey(treeKey))
-    if (!raw) return null
-    const arr = JSON.parse(raw)
-    if (Array.isArray(arr)) return new Set(arr)
-  } catch { /* ignore */ }
-  return null
-}
-
-/** 状态筛选比较口径（归一化 + 活跃集合）——由注册的域绑定提供；未注册时
- *  归一化为恒等、活跃集合为空（筛选退化为字面值比较） */
-interface StatusFilterVocabulary {
-  normalize: (status: string) => string
-  active: ReadonlySet<string>
-}
-
-/** 空活跃集合（无域绑定时的筛选项径） */
-const EMPTY_ACTIVE_SET: ReadonlySet<string> = new Set()
-
-/** 递归按状态过滤树节点 过滤策略：保留自身或任意后代匹配状态的节点，保持树状结构不变。 */
-function filterNodesByStatus(
-  nodes: TreeNodeData[],
-  statusValue: string,
-  statusField: string,
-  childrenField: string,
-  vocabulary: StatusFilterVocabulary,
-): TreeNodeData[] {
-  if (!statusValue) return nodes
-
-  const result: TreeNodeData[] = []
-
-  for (const node of nodes) {
-    const nodeStatus = String(getNodeField(node, statusField) ?? '')
-    const children = getNodeField(node, childrenField) as TreeNodeData[] | undefined
-    const filteredChildren = children
-      ? filterNodesByStatus(children, statusValue, statusField, childrenField, vocabulary)
-      : []
-
-    const statusMatch =
-      statusValue === '__active__'
-        ? vocabulary.active.has(vocabulary.normalize(nodeStatus))
-        : vocabulary.normalize(nodeStatus) === vocabulary.normalize(statusValue)
-
-    // 自身匹配 或 有匹配的后代 → 保留此节点（保持树结构）
-    if (statusMatch || filteredChildren.length > 0) {
-      result.push({
-        ...node,
-        [childrenField]: filteredChildren.length > 0 ? filteredChildren : children,
-      })
-    }
-  }
-
-  return result
-}
-
-
-/** 从 props 中提取树形组件配置 */
-function extractTreeConfig(rawProps: Record<string, unknown>): TreeWidgetConfig {
-  const nestedProps = rawProps.props
-  if (typeof nestedProps === 'object' && nestedProps !== null) {
-    return nestedProps as TreeWidgetConfig
-  }
-  return rawProps as unknown as TreeWidgetConfig
-}
-
-/** 从 props 中提取树节点数据 优先使用 props.data，其次使用 props.items */
-function extractTreeData(rawProps: Record<string, unknown>): TreeNodeData[] {
-  const config = extractTreeConfig(rawProps)
-  if (Array.isArray(config.data)) return config.data
-  if (Array.isArray(rawProps.data)) return rawProps.data as TreeNodeData[]
-  if (Array.isArray(rawProps.items)) return rawProps.items as TreeNodeData[]
-  return []
-}
-
-/** 获取节点指定字段的值 */
-function getNodeField(node: TreeNodeData, field: string): unknown {
-  return node[field]
-}
-
-/** 获取节点稳定唯一标识 优先使用 node.id，其次使用 node.path（文件树场景）， */
-function getStableNodeId(node: TreeNodeData): string {
-  if (node.id) return node.id
-  const path = node.path as string | undefined
-  if (path) return path
-  const title = (node.title ?? node.name) as string | undefined
-  if (title) return String(title)
-  return String(Math.random())
-}
-
-/** 根据状态配置获取状态图标组件（normalize = 域词表归一化，缺省恒等） */
-function getStatusIcon(
-  status: string,
-  config: Record<string, StatusConfigItem>,
-  normalize: (status: string) => string = (s) => s,
-): { icon: React.ReactNode; color: string; label: string } {
-  const statusConf = config[normalize(status)] ?? config[status]
-  if (!statusConf) {
-    return { icon: <CircleDot className="h-4 w-4" />, color: 'text-status-pending', label: status }
-  }
-
-  const color = statusConf.color
-  const iconMap: Record<string, React.ReactNode> = {
-    clock: <AlertCircle className={`h-4 w-4 ${color}`} />,
-    loader: <Loader2 className={`h-4 w-4 ${color} animate-spin`} />,
-    check: <CheckCircle2 className={`h-4 w-4 ${color}`} />,
-    'x-circle': <XCircle className={`h-4 w-4 ${color}`} />,
-    ban: <Ban className={`h-4 w-4 ${color}`} />,
-    pause: <PauseCircle className={`h-4 w-4 ${color}`} />,
-    clipboard: <ClipboardList className={`h-4 w-4 ${color}`} />,
-    play: <PlayCircle className={`h-4 w-4 ${color}`} />,
-  }
-
-  return {
-    icon: iconMap[statusConf.icon] ?? <CircleDot className={`h-4 w-4 ${color}`} />,
-    color,
-    label: statusConf.label,
-  }
-}
-
-/** 根据 text-* 颜色类名返回对应的半透明背景色类名，提高状态标签对比度 */
-function statusBgClass(colorClass: string): string {
-  const bgMap: Record<string, string> = {
-    'text-status-success': 'bg-status-success/15',
-    'text-status-error': 'bg-status-error/15',
-    'text-status-warning': 'bg-status-warning/15',
-    'text-status-info': 'bg-status-info/15',
-    'text-status-running': 'bg-status-running/15',
-    'text-status-pending': 'bg-status-pending/15',
-  }
-  return bgMap[colorClass] ?? ''
-}
-
-/** 递归收集所有节点 ID（用于初始展开） */
-function collectExpandedIds(
-  nodes: TreeNodeData[],
-  childrenField: string,
-  maxLevel: number,
-  currentLevel: number = 0,
-): Set<string> {
-  const ids = new Set<string>()
-
-  for (const node of nodes) {
-    const children = getNodeField(node, childrenField) as TreeNodeData[] | undefined
-    if (!children || children.length === 0) continue
-
-    const nodeId = getStableNodeId(node)
-    if (maxLevel === -1 || currentLevel < maxLevel) {
-      ids.add(nodeId)
-      const childIds = collectExpandedIds(children, childrenField, maxLevel, currentLevel + 1)
-      for (const id of childIds) {
-        ids.add(id)
-      }
-    }
-  }
-
-  return ids
-}
-
-/** 递归收集节点及其所有后代节点的 ID 用于级联开关：当切换一个节点时，其所有子节点也需要同步切换 */
-function collectDescendantIds(
-  nodes: TreeNodeData[],
-  childrenField: string,
-): string[] {
-  const ids: string[] = []
-  for (const node of nodes) {
-    const childId = getStableNodeId(node)
-    ids.push(childId)
-    const children = getNodeField(node, childrenField) as TreeNodeData[] | undefined
-    if (children && children.length > 0) {
-      ids.push(...collectDescendantIds(children, childrenField))
-    }
-  }
-  return ids
-}
-
-/** 在树中查找目标节点的直接子节点列表 */
-function findChildrenById(
-  nodes: TreeNodeData[],
-  targetId: string,
-  childrenField: string,
-): TreeNodeData[] | null {
-  for (const node of nodes) {
-    const nodeId = getStableNodeId(node)
-    if (nodeId === targetId) {
-      return (getNodeField(node, childrenField) as TreeNodeData[] | undefined) ?? null
-    }
-    const children = getNodeField(node, childrenField) as TreeNodeData[] | undefined
-    if (children) {
-      const result = findChildrenById(children, targetId, childrenField)
-      if (result !== null) return result
-    }
-  }
-  return null
-}
-
-/** 递归过滤匹配搜索关键词的节点 */
-function filterNodes(
-  nodes: TreeNodeData[],
-  keyword: string,
-  titleField: string,
-  childrenField: string,
-): TreeNodeData[] {
-  if (!keyword.trim()) return nodes
-
-  const lowerKeyword = keyword.toLowerCase()
-  const result: TreeNodeData[] = []
-
-  for (const node of nodes) {
-    const title = String(getNodeField(node, titleField) ?? '').toLowerCase()
-    const children = getNodeField(node, childrenField) as TreeNodeData[] | undefined
-    const filteredChildren = children ? filterNodes(children, keyword, titleField, childrenField) : []
-
-    if (title.includes(lowerKeyword) || filteredChildren.length > 0) {
-      result.push({
-        ...node,
-        [childrenField]: filteredChildren.length > 0 ? filteredChildren : children,
-      })
-    }
-  }
-
-  return result
-}
-
-/** 节点是否为可展开形态：目录或链接（junction/symlink，展开列目标第一层） */
-function isExpandableType(node: TreeNodeData): boolean {
-  const type = node.type as string | undefined
-  return type === 'directory' || type === 'link'
-}
-
-/** workspace 懒加载合并：把已拉取子层与层错误并入节点树。
- *  未拉取的目录/链接节点保持无 children——展开形态由 type 判定，
- *  拉取过（含空层）的节点打 lazyLoaded 防止重复请求。 */
-function mergeLazyChildren(
-  nodes: TreeNodeData[],
-  childrenField: string,
-  childrenByDir: Record<string, TreeNodeData[]>,
-  layerErrors: Record<string, string>,
-): TreeNodeData[] {
-  return nodes.map((node) => {
-    if (!isExpandableType(node)) return node
-    const path = (node.path as string) ?? ''
-    const merged: TreeNodeData = { ...node }
-    const loaded = childrenByDir[path]
-    if (loaded !== undefined) {
-      merged[childrenField] = mergeLazyChildren(loaded, childrenField, childrenByDir, layerErrors)
-      merged.lazyLoaded = true
-    }
-    const err = layerErrors[path]
-    if (err) merged.error = err
-    return merged
-  })
-}
-
-/** 排序模式 */
-type SortMode = 'none' | 'name-asc' | 'name-desc' | 'type'
-
-/** 递归排序树节点 */
-function sortNodes(
-  nodes: TreeNodeData[],
-  mode: SortMode,
-  titleField: string,
-  childrenField: string,
-): TreeNodeData[] {
-  const sorted = [...nodes].sort((a, b) => {
-    const titleA = String(getNodeField(a, titleField) ?? '').toLowerCase()
-    const titleB = String(getNodeField(b, titleField) ?? '').toLowerCase()
-    const childrenA = getNodeField(a, childrenField) as TreeNodeData[] | undefined
-    const childrenB = getNodeField(b, childrenField) as TreeNodeData[] | undefined
-    // 目录判定带 type：懒加载下未展开的目录没有 children 数组，不能据此当文件
-    const isDirA = Array.isArray(childrenA) || isExpandableType(a)
-    const isDirB = Array.isArray(childrenB) || isExpandableType(b)
-
-    if (isDirA !== isDirB) return isDirA ? -1 : 1
-
-    const cmp = titleA.localeCompare(titleB)
-    if (mode === 'name-desc') return -cmp
-    return cmp
-  })
-
-  return sorted.map((node) => {
-    const children = getNodeField(node, childrenField) as TreeNodeData[] | undefined
-    if (!Array.isArray(children) || children.length === 0) return node
-    return { ...node, [childrenField]: sortNodes(children, mode, titleField, childrenField) }
-  })
-}
 
 // ═════════════════════════════════════════════════════════════════
+/** 排序模式循环切换（模块级常量：与组件实例状态无关，hook 稳定引用） */
+const SORT_CYCLE: SortMode[] = ['none', 'name-asc', 'name-desc', 'type']
+const SORT_LABELS: Record<SortMode, string> = {
+  none: '默认排序',
+  'name-asc': '名称 A→Z',
+  'name-desc': '名称 Z→A',
+  type: '文件夹优先',
+}
+
 /** 通用树形组件 支持递归嵌套、展开/折叠动画、状态图标、进度条、 */
 export function FileTreeWidget(rawProps: Record<string, unknown>) {
   const config = extractTreeConfig(rawProps)
@@ -426,8 +134,12 @@ export function FileTreeWidget(rawProps: Record<string, unknown>) {
   /** workspace 根层截断标记（后端单层条目数封顶时为 true，底部渲染截断提示） */
   const [rootTruncated, setRootTruncated] = useState(false)
 
-  /** childrenByDir / expandedIds 的 ref 镜像：刷新流程（loadTreeData）需要读取
-   *  展开集合与已加载目录来重拉可见层，避免把高频变化的 state 依赖进加载 effect */
+  /** childrenByDir / expandedIds 的 ref 镜像：懒加载触发（handleExpandLazy）读
+   *  已加载目录去重、刷新流程（loadTreeData）读展开集合做展开链补拉——避免把
+   *  高频变化的 state 依赖进回调与加载 effect */
+  /** 在飞单层请求（目录路径 → 在飞 Promise）：折叠再展开（缓存未落定）等并发触发合并
+   *  为一次请求——真实链路单层秒级时延，mock 秒回会掩盖此窗口（UI 实测 AC3 实证） */
+  const inFlightLayersRef = useRef<Map<string, Promise<TreeNodeData[]>>>(new Map())
   const childrenByDirRef = useRef<Record<string, TreeNodeData[]>>({})
   const expandedIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
@@ -484,34 +196,47 @@ export function FileTreeWidget(rawProps: Record<string, unknown>) {
 
   /** 拉取单个目录层（workspace 懒加载专用）：成功/失败/截断都落确定的 state */
   const fetchLayerInto = useCallback(
-    async (dirPath: string) => {
-      try {
-        const ref = parseDataSourceRef(rawProps.dataSource as string)
-        const resolved = resolveDataSource(ref)
-        const params: Record<string, unknown> = {
-          ...(resolved.params as Record<string, string>),
-          path: dirPath,
-        }
-        const response = await apiClient.get(resolved.endpoint, { params })
-        const raw = response.data
-        // 与根层同口径：业务级错误（无坐标/目录缺失）进层错误位，不伪装空目录
-        const wsStatus = (raw as { workspace_status?: string })?.workspace_status
-        if (wsStatus) {
-          throw new Error((raw as { error?: string })?.error || '工作区不可用')
-        }
-        const entries = ((raw as { entries?: TreeNodeData[] })?.entries ?? []) as TreeNodeData[]
-        setChildrenByDir((prev) => ({ ...prev, [dirPath]: entries }))
-        const truncated = (raw as { truncated?: boolean })?.truncated
-        setLayerErrors((prev) => {
-          const next = { ...prev }
-          delete next[dirPath]
-          if (truncated) next[dirPath] = '该层条目过多，已截断显示'
-          return next
-        })
-      } catch (e) {
-        setChildrenByDir((prev) => ({ ...prev, [dirPath]: [] }))
-        setLayerErrors((prev) => ({ ...prev, [dirPath]: extractRequestError(e) }))
-      }
+    (dirPath: string): Promise<TreeNodeData[]> => {
+      // 在飞合并：折叠再展开（缓存未落定）等并发触发复用同一在飞 Promise，只发一次请求
+      const existing = inFlightLayersRef.current.get(dirPath)
+      if (existing) return existing
+      const promise: Promise<TreeNodeData[]> = (async () => {
+        try {
+          const ref = parseDataSourceRef(rawProps.dataSource as string)
+          const resolved = resolveDataSource(ref)
+          const params: Record<string, unknown> = {
+            ...(resolved.params as Record<string, string>),
+            path: dirPath,
+          }
+          const response = await apiClient.get(resolved.endpoint, { params })
+          const raw = response.data
+          // 与根层同口径：业务级错误（无坐标/目录缺失）进层错误位，不伪装空目录
+          const wsStatus = (raw as { workspace_status?: string })?.workspace_status
+          if (wsStatus) {
+            throw new Error((raw as { error?: string })?.error || '工作区不可用')
+          }
+          const entries = ((raw as { entries?: TreeNodeData[] })?.entries ?? []) as TreeNodeData[]
+          setChildrenByDir((prev) => ({ ...prev, [dirPath]: entries }))
+          const truncated = (raw as { truncated?: boolean })?.truncated
+          setLayerErrors((prev) => {
+            const next = { ...prev }
+            delete next[dirPath]
+            if (truncated) next[dirPath] = '该层条目过多，已截断显示'
+            return next
+          })
+          // 返回本层条目：刷新流程的展开链补拉沿返回值逐层下探（state 异步更新，
+          // ref 镜像在本轮 effect 前不保证可见，不能依赖 childrenByDirRef 判链）
+          return entries
+        } catch (e) {
+          setChildrenByDir((prev) => ({ ...prev, [dirPath]: [] }))
+          setLayerErrors((prev) => ({ ...prev, [dirPath]: extractRequestError(e) }))
+          return []
+        } finally {
+            inFlightLayersRef.current.delete(dirPath)
+          }
+      })()
+      inFlightLayersRef.current.set(dirPath, promise)
+      return promise
     },
     [rawProps.dataSource],
   )
@@ -620,11 +345,11 @@ export function FileTreeWidget(rawProps: Record<string, unknown>) {
 
         if (filteredData.length > 0) {
           setRemoteTreeData(filteredData)
-        } else if (sessionId) {
-          // 产品决策（有意保留）：会话域查询为空时回退去掉 session_id 的宽域请求——
-          // 会话尚未产生数据时仍展示全局任务树，避免新会话开局一棵空树。
-          // 宽域回退发生时 debug 一次，供排查"真没数据"与"查错作用域"混淆。
-          console.debug('[FileTreeWidget] 会话域任务树为空，回退全局树（宽域请求）: session=%s', sessionId)
+        } else if (sessionId && !isLazySource) {
+          // 懒加载源（workspace/fsbrowse）豁免宽域回退：单层协议下空根层 =
+          // 工作区/根目录就是空，补发宽域请求只会白拉一次同层（与懒加载
+          // 契约冲突）；宽域回退仅供数据驱动的任务树等聚合数据源使用
+          console.warn('[FileTreeWidget] 会话域任务树为空，回退全局树（宽域请求）: session=%s', sessionId)
           const fallbackParams: Record<string, string> = { ...resolved.params as Record<string, string> }
           const fallbackResp = await apiClient.get(resolved.endpoint, { params: fallbackParams })
           if (cancelled) return
@@ -635,23 +360,28 @@ export function FileTreeWidget(rawProps: Record<string, unknown>) {
         } else {
           setRemoteTreeData([])
         }
-        if (isLazySource) {
-          setRootTruncated(!!raw?.truncated)
-          // 子层缓存整体失效：根层已是新扫描，展开中的目录重拉（操作连贯性——
-          // 右键建/删/改后刷新应看到新内容而非旧层缓存）。重拉范围 = 展开集合
-          // 与根层目录类型的交集 ∪ 之前拉取过的目录（嵌套展开层根层不可见）。
-          const prevDirs = childrenByDirRef.current
-          setChildrenByDir({})
-          setLayerErrors({})
-          const rootDirPaths = new Set(
-            filteredData
-              .filter((n) => isExpandableType(n))
-              .map((n) => (n.path as string) ?? ''),
-          )
-          for (const p of expandedIdsRef.current) {
-            if (rootDirPaths.has(p) || prevDirs[p] !== undefined) void fetchLayerInto(p)
+          if (isLazySource) {
+            setRootTruncated(!!raw?.truncated)
+            // 子层缓存整体失效：根层已是新扫描，展开中的目录重拉（操作连贯性——
+            // 右键建/删/改后刷新应看到新内容而非旧层缓存）。重拉自根层沿展开链
+            // 逐层下探（每层恰好一次单层请求）：localStorage 恢复的展开集合含
+            // 根层不可见的深层路径，逐层下探让恢复展开的深层各层各拉一次到位，
+            // 不依赖用户重新逐层点击；已折叠层不在展开集合内，不重拉。
+            setChildrenByDir({})
+            setLayerErrors({})
+            // 缓存失效同时作废在飞表：刷新前的在飞请求不再并入新缓存代
+            inFlightLayersRef.current.clear()
+            const restoreChain = async (nodes: TreeNodeData[]): Promise<void> => {
+              for (const n of nodes) {
+                if (!isExpandableType(n)) continue
+                const p = (n.path as string) ?? ''
+                if (!p || !expandedIdsRef.current.has(p)) continue
+                const loaded = await fetchLayerInto(p)
+                await restoreChain(loaded)
+              }
+            }
+            void restoreChain(filteredData)
           }
-        }
         hasLoadedRef.current = true
       } catch (e) {
         if (!cancelled) {
@@ -688,7 +418,7 @@ export function FileTreeWidget(rawProps: Record<string, unknown>) {
   const [searchKeyword, setSearchKeyword] = useState('')
   /** 展开的节点 ID 集合（优先从 localStorage 恢复） */
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => restoredExpandedIds ?? new Set<string>())
-  /** expandedIds 的 ref 镜像（刷新流程读取，见 childrenByDirRef 注释） */
+  /** expandedIds 的 ref 镜像（刷新流程展开链补拉读取，见 childrenByDirRef 注释） */
   useEffect(() => {
     expandedIdsRef.current = expandedIds
   }, [expandedIds])
@@ -793,14 +523,6 @@ export function FileTreeWidget(rawProps: Record<string, unknown>) {
   /** 排序模式 */
   const [sortMode, setSortMode] = useState<SortMode>('none')
 
-  /** 排序模式循环切换标签 */
-  const SORT_CYCLE: SortMode[] = ['none', 'name-asc', 'name-desc', 'type']
-  const SORT_LABELS: Record<SortMode, string> = {
-    none: '默认排序',
-    'name-asc': '名称 A→Z',
-    'name-desc': '名称 Z→A',
-    type: '文件夹优先',
-  }
 
   /** 过滤 + 排序后的数据 */
   const filteredData = useMemo(() => {
@@ -1114,391 +836,5 @@ export function FileTreeWidget(rawProps: Record<string, unknown>) {
       />
     </div>
   )
-}
-
-/** 树节点组件属性 */
-interface TreeNodeProps {
-  /** 节点数据 */
-  node: TreeNodeData
-  /** 当前深度 */
-  depth: number
-  /** 展开的节点 ID 集合 */
-  expandedIds: Set<string>
-  /** 选中的节点 ID */
-  selectedId: string | null
-  /** 是否显示状态图标 */
-  showStatus: boolean
-  /** 是否显示进度条 */
-  showProgress: boolean
-  /** 是否显示启用/禁用开关 */
-  showEnabledToggle: boolean
-  /** 节点图标字段名 */
-  nodeIconField: string
-  /** 节点标题字段名 */
-  nodeTitleField: string
-  /** 节点状态字段名 */
-  nodeStatusField: string
-  /** 子节点字段名 */
-  nodeChildrenField: string
-  /** 状态配置映射 */
-  statusConfig: Record<string, StatusConfigItem>
-  /** 展开/折叠回调 */
-  onToggle: (nodeId: string) => void
-  /** 选中回调 */
-  onSelect: (nodeId: string) => void
-  /** 节点点击回调（用于打开对话） */
-  onNodeClick?: (node: TreeNodeData) => void
-  /** 文件节点点击回调（用于打开文件编辑器） */
-  onFileClick?: (filePath: string, fileName: string) => void
-  /** 目录/链接行点击回调（目录选择场景追踪当前目录） */
-  onDirectoryClick?: (node: TreeNodeData) => void
-  /** 数据刷新回调（暂停/恢复操作后触发） */
-  onRefresh?: () => void
-  /** 正在切换中的节点 ID 集合 */
-  togglingIds: Set<string>
-  /** 开关受控值判定：节点当前是否启用（域绑定注入；缺省恒 false） */
-  isNodeEnabled?: (status: string | undefined) => boolean
-  /** 容器节点判定（域绑定注入；缺省恒 false） */
-  isContainerNode?: (node: TreeNodeData) => boolean
-  /** 状态归一化（域词表折叠，图标/筛选比较用；缺省恒等） */
-  normalizeStatus?: (status: string) => string
-  /** 级联切换启用/禁用回调 */
-  onToggleEnabled: (nodeId: string, enabled: boolean) => void
-  /** 右键菜单回调（用于文件操作上下文菜单） */
-  onContextMenu?: (e: React.MouseEvent, node: TreeNodeData) => void
-  /** 懒加载触发回调（workspace 文件树：展开未加载的目录/链接节点时拉取该层） */
-  onExpandLazy?: (node: TreeNodeData) => void
-}
-
-/** 树节点组件 递归渲染单个树节点及其子节点，处理展开/折叠动画、 */
-function TreeNode({
-  node,
-  depth,
-  expandedIds,
-  selectedId,
-  showStatus,
-  showProgress,
-  showEnabledToggle,
-  nodeIconField,
-  nodeTitleField,
-  nodeStatusField,
-  nodeChildrenField,
-  statusConfig,
-  onToggle,
-  onSelect,
-  onNodeClick,
-  onFileClick,
-  onDirectoryClick,
-  onRefresh,
-  togglingIds,
-  isNodeEnabled,
-  isContainerNode,
-  normalizeStatus,
-  onToggleEnabled,
-  onContextMenu,
-  onExpandLazy,
-}: TreeNodeProps): React.ReactNode {
-  const nodeId = getStableNodeId(node)
-  const title = String(getNodeField(node, nodeTitleField) ?? '未命名')
-  const icon = getNodeField(node, nodeIconField) as string | undefined
-  const status = getNodeField(node, nodeStatusField) as string | undefined
-  const children = getNodeField(node, nodeChildrenField) as TreeNodeData[] | undefined
-  const progress = node.progress as number | undefined
-  const priority = node.priority as string | undefined
-  const createdAt = node.created_at as string | undefined
-  const error = node.error as string | undefined
-  const pipelineRunId = node.pipeline_run_id as string | undefined
-  const wsMode = node.ws_mode as string | undefined
-  const wsPath = node.ws_path as string | undefined
-  const agentName = node.agent_name as string | undefined
-  const hasChildren = Array.isArray(children) && children.length > 0
-  const isExpanded = expandedIds.has(nodeId)
-  const isSelected = selectedId === nodeId
-  const isContainer = isContainerNode?.(node) ?? false
-  const hasPipeline = !!pipelineRunId && !isContainer
-  const hasWorkspace = !!wsMode && wsMode !== 'shared' && !!wsPath
-  /** 可展开形态：有已加载子项，或类型本身可展开（懒加载目录/链接未拉取前无 children） */
-  const isExpandable = hasChildren || isExpandableType(node)
-  /** 子层是否已拉取过（含空目录），拉取过就不再重复触发懒加载 */
-  const lazyLoaded = node.lazyLoaded === true
-  const isLinkNode = (node.type as string) === 'link'
-
-  /** 当前节点是否启用（由域绑定的状态词表判定，后端状态驱动） */
-  const isEnabled = isNodeEnabled?.(status) ?? false
-
-  /** 是否有元信息需要显示第二行 */
-  const hasMeta = error && error.trim().length > 0
-
-  const handleClick = useCallback(() => {
-    onSelect(nodeId)
-    if (isExpandable) {
-      // 目录/链接行点击：目录选择场景追踪当前目录（回调在先，展开照旧）
-      onDirectoryClick?.(node)
-      // 未拉取过子层先触发懒加载（收起态重复点击由上层按已加载去重），
-      // 展开/收起状态照常切换——子项就位后随合并数据自动呈现
-      if (!lazyLoaded) onExpandLazy?.(node)
-      onToggle(nodeId)
-    } else if (onFileClick) {
-      // 文件节点点击：使用 path 字段作为文件路径，fallback 到 nodeId
-      const filePath = (node.path as string) ?? nodeId
-      onFileClick(filePath, title)
-    }
-  }, [nodeId, isExpandable, lazyLoaded, onExpandLazy, node, onToggle, onSelect, onFileClick, onDirectoryClick, title])
-
-  const handleChevronClick = useCallback(
-    (e: React.MouseEvent) => {
-      e.stopPropagation()
-      onToggle(nodeId)
-    },
-    [nodeId, onToggle],
-  )
-
-  /** 处理对话按钮点击 仅当节点拥有 pipeline_run_id 时才触发对话打开， */
-  const handleConversationClick = useCallback(
-    (e: React.MouseEvent) => {
-      e.stopPropagation()
-      if (onNodeClick && hasPipeline) {
-        onNodeClick(node)
-      }
-    },
-    [onNodeClick, hasPipeline, node],
-  )
-
-  /** 处理打开工作空间按钮点击 通过 component-based tab 创建文件树标签，数据由 FileTreeWidget */
-  const handleOpenWorkspace = useCallback(
-    (e: React.MouseEvent) => {
-      e.stopPropagation()
-      if (!nodeId || !wsPath) return
-      try {
-        openWorkspaceTreeTab(nodeId, title || '')
-      } catch {
-        // 静默失败
-      }
-    },
-    [nodeId, wsPath, title],
-  )
-
-  /** 处理开关切换点击 级联切换：将自身及所有下级子任务统一设置为新状态 */
-  const handleEnabledToggle = useCallback(
-    (e: React.MouseEvent) => {
-      e.stopPropagation()
-      if (!nodeId) return
-      onToggleEnabled(nodeId, !isEnabled)
-    },
-    [nodeId, isEnabled, onToggleEnabled],
-  )
-
-  const statusInfo = showStatus && status ? getStatusIcon(status, statusConfig, normalizeStatus) : null
-
-  const clampedProgress =
-    typeof progress === 'number' ? Math.max(0, Math.min(100, progress)) : null
-
-  /** 优先级配置 */
-  const priorityConf = priority ? PRIORITY_LABELS[priority] ?? PRIORITY_LABELS.normal : null
-
-  /** 格式化创建时间 */
-  const formattedTime = formatTime(createdAt)
-
-  /** 是否有操作按钮需要显示 */
-  const hasActions = hasPipeline || hasWorkspace
-
-  // 失败/完成/暂停等非活跃任务统一使用 opacity-80（0.8 不透明度）。
-  // 注意：opacity 仅作用于"当前节点行"的 div，不能加在包住子节点的外层 div 上，
-  // 否则 TreeNode 递归时父子 opacity 会乘法叠加（0.8 × 0.8 × ...），
-  // 导致越深的子节点越透明、越看不清。
-  const inactiveOpacityClass = showEnabledToggle && !isEnabled ? 'opacity-80' : ''
-
-  return (
-    <div
-      onContextMenu={(e) => onContextMenu?.(e, node)}
-    >
-      <div
-        className={`group flex cursor-pointer items-start py-1.5 transition-colors hover:bg-muted ${
-          isSelected
-            ? 'bg-accent/50 border-l-2 border-l-status-info'
-            : 'border-l-2 border-l-transparent'
-        } ${inactiveOpacityClass}`}
-        style={{ paddingLeft: `${depth * 20 + 8}px` }}
-        onClick={handleClick}
-      >
-        <div className="flex shrink-0 items-center pt-0.5">
-          {showEnabledToggle && (
-          <button
-            className={`mr-1.5 flex h-4 w-7 shrink-0 items-center rounded-full p-0.5 transition-colors ${
-              isEnabled
-                ? 'bg-status-info justify-end'
-                : 'bg-muted justify-start'
-            }`}
-            onClick={handleEnabledToggle}
-            title={isEnabled ? '点击禁用（将级联禁用所有子任务）' : '点击启用'}
-            tabIndex={-1}
-          >
-            <div className={`h-3 w-3 rounded-full shadow-sm transition-transform ${
-              isEnabled ? 'bg-status-info-foreground' : 'bg-muted-foreground'
-            }`} />
-          </button>
-          )}
-          <button
-            className={`mr-1 flex h-5 w-5 items-center justify-center rounded transition-transform ${
-              isExpandable
-                ? 'text-muted-foreground hover:text-foreground'
-                : 'invisible'
-            }`}
-            onClick={handleChevronClick}
-            tabIndex={-1}
-          >
-            <ChevronRight
-              className={`h-3.5 w-3.5 transition-transform duration-200 ${
-                isExpanded ? 'rotate-90' : ''
-              }`}
-            />
-          </button>
-
-          {icon ? (
-            <span className="mr-1.5 shrink-0 text-sm">{icon}</span>
-          ) : isLinkNode ? (
-            // 链接节点（junction/symlink）——图标随行文本 currentColor 继承（显式 status-info 选中行对比不足）
-            <Link className="mr-1.5 h-4 w-4 shrink-0" />
-          ) : isExpandable ? (
-            isExpanded ? (
-              <FolderOpen className="text-status-warning mr-1.5 h-4 w-4 shrink-0" />
-            ) : (
-              <Folder className="text-status-warning mr-1.5 h-4 w-4 shrink-0" />
-            )
-          ) : (
-            <File className="text-muted-foreground mr-1.5 h-4 w-4 shrink-0" />
-          )}
-
-          {statusInfo && (
-            <span className="mr-1.5 shrink-0" title={statusInfo.label}>
-              {statusInfo.icon}
-            </span>
-          )}
-        </div>
-
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            <span className={`truncate text-sm ${isSelected ? 'text-foreground font-medium' : 'text-foreground/90'}`}>
-              {title}
-            </span>
-            {agentName && agentName.trim() && (
-              <span className="shrink-0 rounded bg-primary/10 px-1.5 py-0 text-[10px] text-primary/70">
-                {agentName.trim()}
-              </span>
-            )}
-            {statusInfo && (
-              <span className={`shrink-0 rounded px-1 text-[10px] font-medium ${statusInfo.color} ${statusBgClass(statusInfo.color)}`}>
-                {statusInfo.label}
-              </span>
-            )}
-            {hasChildren && (
-              <span className="text-muted-foreground/50 shrink-0 text-[10px]">
-                [{children!.length}]
-              </span>
-            )}
-          </div>
-
-          {hasMeta && (
-            <div className="mt-0.5 space-y-0.5">
-              {error && error.trim().length > 0 && (
-                <p className="truncate text-[11px] leading-tight text-status-error">
-                  ⚠ {error}
-                </p>
-              )}
-              <div className="flex items-center gap-2 text-[10px] text-muted-foreground/50">
-                {priorityConf && priority !== 'normal' && (
-                  <span className={priorityConf.color}>{priorityConf.label}</span>
-                )}
-                {formattedTime && (
-                  <span>{formattedTime}</span>
-                )}
-              </div>
-            </div>
-          )}
-
-          {showProgress && clampedProgress !== null && (
-            <div className="mt-1 flex items-center gap-2">
-              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-muted">
-                <div
-                  className="h-full rounded-full bg-status-info transition-all duration-500 ease-out"
-                  style={{ width: `${clampedProgress}%` }}
-                />
-              </div>
-              <span className="text-muted-foreground shrink-0 text-[10px] tabular-nums">
-                {clampedProgress}%
-              </span>
-            </div>
-          )}
-        </div>
-
-        {/* 操作按钮区域 */}
-        {hasActions && (
-          <div className="flex shrink-0 items-center gap-0.5 pr-2 pt-0.5">
-            {/* 对话按钮：仅当节点拥有 pipeline_run_id 时显示 */}
-            {hasPipeline && (
-              <button
-                className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                onClick={handleConversationClick}
-                title="打开对话"
-                tabIndex={-1}
-              >
-                <MessageSquare className="h-3.5 w-3.5" />
-              </button>
-            )}
-
-            {/* 打开工作空间按钮：当节点具有独立工作空间时显示 */}
-            {hasWorkspace && (
-              <button
-                className="flex h-6 w-6 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-                onClick={handleOpenWorkspace}
-                title={`打开工作空间: ${wsPath}`}
-                tabIndex={-1}
-              >
-                <ExternalLink className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
-        )}
-      </div>
-
-      {hasChildren && isExpanded && (
-        <div>
-          {children!.map((child) => (
-            <TreeNode
-              key={getStableNodeId(child)}
-              node={child}
-              depth={depth + 1}
-              expandedIds={expandedIds}
-              selectedId={selectedId}
-              showStatus={showStatus}
-              showProgress={showProgress}
-              showEnabledToggle={showEnabledToggle}
-              nodeIconField={nodeIconField}
-              nodeTitleField={nodeTitleField}
-              nodeStatusField={nodeStatusField}
-              nodeChildrenField={nodeChildrenField}
-              statusConfig={statusConfig}
-              onToggle={onToggle}
-              onSelect={onSelect}
-              onNodeClick={onNodeClick}
-              onFileClick={onFileClick}
-              onDirectoryClick={onDirectoryClick}
-              onRefresh={onRefresh}
-              togglingIds={togglingIds}
-              isNodeEnabled={isNodeEnabled}
-              isContainerNode={isContainerNode}
-              normalizeStatus={normalizeStatus}
-              onToggleEnabled={onToggleEnabled}
-              onContextMenu={onContextMenu}
-              onExpandLazy={onExpandLazy}
-            />
-
-          ))}
-
-        </div>
-      )}
-    </div>
-  )
-
 }
 

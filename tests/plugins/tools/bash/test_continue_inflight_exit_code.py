@@ -90,7 +90,10 @@ async def test_block_true_after_cleanup_reads_disk_exit_code(tmp_path: Path) -> 
     await asyncio.sleep(9.5)
     from tool import decode_handle
 
-    assert tool.process_manager.get_process_info(decode_handle(handle)[0]) is None
+    from agentos_plugin_sdk.process_runtime import ProcessRef
+
+    decoded = decode_handle(handle)
+    assert tool.process_manager.get_process_info(ProcessRef(decoded.pid, decoded.run_id)) is None
 
     r2 = await tool.read_log({"handle": handle, "block": True, "workspace": ws})
     assert r2.success, r2.error

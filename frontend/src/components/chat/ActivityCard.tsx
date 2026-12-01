@@ -110,6 +110,7 @@ function getStatusThemeVars(
  * 获取状态图标（导出供单测直接驱动全状态分支；
  * 渲染侧按降噪设计仅对 running/failed 显示图标，其余状态由左边条表达）
  */
+// eslint-disable-next-line react-refresh/only-export-components -- HACK: 导出供单测直接驱动全状态分支
 export function getStatusIcon(status: ActivityStatus): ReactNode {
   const themeVars = getStatusThemeVars(status)
   const breatheStyle: React.CSSProperties =
@@ -117,6 +118,7 @@ export function getStatusIcon(status: ActivityStatus): ReactNode {
       ? { animation: 'breathe 2s ease-in-out infinite', color: themeVars.color }
       : { color: themeVars.color }
 
+  /* eslint-disable no-restricted-syntax -- 动态主题 CSS 变量色值与呼吸动画，静态 Tailwind 类无法承载 */
   switch (status) {
     case 'pending':
       return <Clock className="h-icon-xs w-icon-xs" style={breatheStyle} />
@@ -133,6 +135,7 @@ export function getStatusIcon(status: ActivityStatus): ReactNode {
     default:
       return <Clock className="h-icon-xs w-icon-xs" style={breatheStyle} />
   }
+  /* eslint-enable no-restricted-syntax */
 }
 
 /**
@@ -205,12 +208,14 @@ const ActivityCard: FC<ActivityCardProps> = ({
         activity.customClassName,
         className,
       )}
+      // eslint-disable-next-line no-restricted-syntax -- 外部调用方透传的动态 style 属性
       style={style}
       data-activity-type={activity.type}
       data-activity-id={activity.id}
       data-activity-status={activity.status}
     >
       {/* 状态左边条 */}
+      {/* eslint-disable-next-line no-restricted-syntax -- 动态主题状态色条（CSS 变量 + 运行态呼吸动画） */}
       <span aria-hidden="true" className="absolute inset-y-0 left-0 w-[3px]" style={barStyle} />
 
       {/* 头部 */}
@@ -232,7 +237,9 @@ const ActivityCard: FC<ActivityCardProps> = ({
             className="text-primary min-w-0 cursor-pointer truncate font-medium hover:underline"
             onClick={(e) => {
               e.stopPropagation()
-              activity.onOpenFile?.(activity.filePath!)
+              if (activity.filePath) {
+                activity.onOpenFile?.(activity.filePath)
+              }
             }}
             title={`点击打开文件: ${activity.filePath}`}
           >
@@ -243,7 +250,9 @@ const ActivityCard: FC<ActivityCardProps> = ({
             className="text-primary min-w-0 cursor-pointer truncate font-medium hover:underline"
             onClick={(e) => {
               e.stopPropagation()
-              activity.onOpenPipeline?.(activity.pipelineId!)
+              if (activity.pipelineId) {
+                activity.onOpenPipeline?.(activity.pipelineId)
+              }
             }}
             title={`点击打开任务执行管道: ${activity.title}`}
           >
@@ -254,7 +263,9 @@ const ActivityCard: FC<ActivityCardProps> = ({
             className="text-primary min-w-0 cursor-pointer truncate font-medium hover:underline"
             onClick={(e) => {
               e.stopPropagation()
-              activity.onOpenPanel?.(activity.panelPageId!, activity.panelPageItemId)
+              if (activity.panelPageId) {
+                activity.onOpenPanel?.(activity.panelPageId, activity.panelPageItemId)
+              }
             }}
             title={`点击${activity.panelPageLabel || '打开页面'}: ${activity.title}`}
           >
@@ -339,7 +350,9 @@ const ActivityCard: FC<ActivityCardProps> = ({
           <button
             onClick={(e) => {
               e.stopPropagation()
-              activity.onOpenFile?.(activity.filePath!)
+              if (activity.filePath) {
+                activity.onOpenFile?.(activity.filePath)
+              }
             }}
             className="text-muted-foreground/60 hover:text-primary flex-shrink-0 rounded p-0.5 transition-colors hover:bg-[var(--hover-overlay)]"
             title={`在工作区打开文件: ${activity.filePath}`}
@@ -354,7 +367,9 @@ const ActivityCard: FC<ActivityCardProps> = ({
           <button
             onClick={(e) => {
               e.stopPropagation()
-              activity.onOpenPipeline?.(activity.pipelineId!)
+              if (activity.pipelineId) {
+                activity.onOpenPipeline?.(activity.pipelineId)
+              }
             }}
             className="text-muted-foreground/60 hover:text-primary flex-shrink-0 rounded p-0.5 transition-colors hover:bg-[var(--hover-overlay)]"
             title={`打开任务执行管道: ${activity.title}`}
@@ -369,7 +384,9 @@ const ActivityCard: FC<ActivityCardProps> = ({
           <button
             onClick={(e) => {
               e.stopPropagation()
-              activity.onOpenPanel?.(activity.panelPageId!, activity.panelPageItemId)
+              if (activity.panelPageId) {
+                activity.onOpenPanel?.(activity.panelPageId, activity.panelPageItemId)
+              }
             }}
             className="text-muted-foreground/60 hover:text-primary flex-shrink-0 rounded p-0.5 transition-colors hover:bg-[var(--hover-overlay)]"
             title={`${activity.panelPageLabel || '打开页面'}: ${activity.title}`}
@@ -395,6 +412,7 @@ const ActivityCard: FC<ActivityCardProps> = ({
           <div className="bg-muted/50 h-1 w-full overflow-hidden rounded-full">
             <div
               className="h-full transition-all duration-300 ease-out"
+              // eslint-disable-next-line no-restricted-syntax -- 动态百分比进度条宽度与主题状态色
               style={{
                 backgroundColor: themeVars.color,
                 width: `${Math.min(100, Math.max(0, activity.progress))}%`,
@@ -490,7 +508,11 @@ const ActivityCard: FC<ActivityCardProps> = ({
                     (!action.variant || action.variant === 'default') &&
                       'bg-primary/10 text-primary hover:bg-primary/20',
                   )}
-                  title={action.label}
+                  title={
+                    action.disabled || !action.onClick
+                      ? `${action.label}（不可用：结果缺少文件信息）`
+                      : action.label
+                  }
                 >
                   {action.icon}
                   <span>{action.label}</span>

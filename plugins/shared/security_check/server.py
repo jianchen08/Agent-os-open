@@ -185,7 +185,7 @@ async def _confirm_switch(session_id: str, mode: str, user_id: str = "") -> bool
         logger.warning("[security_check] human-interaction capability 不可用，拒绝切换 | mode=%s", mode)
         return False
     try:
-        create_res = await hi_cap.call("create_choice", {
+        create_res = await hi_cap.call("create", {
             "session_id": session_id,
             "thread_id": session_id,
             "tab_id": "",
@@ -198,7 +198,7 @@ async def _confirm_switch(session_id: str, mode: str, user_id: str = "") -> bool
             "category": "permission",
         })
         if not isinstance(create_res, dict) or create_res.get("error"):
-            raise RuntimeError(f"create_choice failed: {create_res}")
+            raise RuntimeError(f"interaction.create failed: {create_res}")
         request_id = create_res.get("request_id", "")
         wait_res = await hi_cap.call("wait_for_choice", {
             "request_id": request_id,

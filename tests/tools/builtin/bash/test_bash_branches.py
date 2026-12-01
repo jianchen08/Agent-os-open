@@ -32,7 +32,7 @@ from typing import Any
 
 import pytest
 
-from agentos_plugin_sdk.process_runtime import LogCompressorConfig, OutputType, ProcessInfo, WorkUnit
+from agentos_plugin_sdk.process_runtime import LogCompressorConfig, OutputType, ProcessInfo, ProcessRef, WorkUnit
 from agentos_plugin_sdk.process_runtime import LogCompressor
 from agentos_plugin_sdk.process_runtime import (
     ContainerProcessBackend,
@@ -47,6 +47,14 @@ pytestmark = pytest.mark.unit
 
 def _make_manager(tmp_path: Path, **kwargs: Any) -> ProcessManager:
     return ProcessManager(log_dir=tmp_path / "logs", **kwargs)
+
+
+_RUN = "run-test"
+
+
+def _ref(pid: int) -> ProcessRef:
+    """进程表键统一取命令引用（ADR 2026-11-25：裸 pid 不是键）。"""
+    return ProcessRef(pid, _RUN)
 
 
 def _register(
@@ -72,7 +80,7 @@ def _register(
         metadata=metadata or {},
         output_task=output_task,
     )
-    mgr.active_processes[pid] = info
+    mgr.active_processes[_ref(pid)] = info
     return info
 
 
@@ -543,13 +551,14 @@ async def test_container_compound_command_wraps_in_sh_c_with_owner(
 
     monkeypatch.setattr(pm.asyncio, "create_subprocess_exec", fake_exec)
 
-    pid, log_file = await mgr.start_process(
+    ref, log_file = await mgr.start_process(
         command="echo tag && ls -la",
         container_id="cid-1",
         owner="sess-1",
     )
 
-    assert pid == 42
+    assert ref.pid == 42
+    assert ref.run_id, "返回值必须携带命令身份"
     args = captured[0]
     assert args[0] == "docker"
     wrapped = args[args.index("-c") + 1]
@@ -558,12 +567,12 @@ async def test_container_compound_command_wraps_in_sh_c_with_owner(
     assert "pipefail" in wrapped
     assert "echo tag && ls -la" in wrapped
 
-    info = mgr.active_processes[42]
+    info = mgr.active_processes[ref]
     assert info.metadata["container_pid"] == 100
     assert info.metadata["container_id"] == "cid-1"
     assert info.metadata["owner"] == "sess-1"
 
-    await mgr.wait_output_settled(42)
+    await mgr.wait_output_settled(ref)
     await asyncio.sleep(0.05)
     assert "# Owner: sess-1" in log_file.read_text(encoding="utf-8")
 
@@ -595,7 +604,7 @@ async def test_read_output_stream_failure_still_finalizes(tmp_path: Path) -> Non
     proc = DeadProc()
     info = _register(mgr, 171, process=proc)
 
-    await mgr._read_output(171, proc, info.log_file)
+    await mgr._read_output(_ref(171), proc, info.log_file)
 
     assert info.status == "error"
     assert info.exit_code == 3
@@ -682,7 +691,7 @@ async def test_send_input_rejects_forbidden_characters(tmp_path: Path) -> None:
     proc.stdin = _fake_stdin()  # type: ignore[attr-defined]
     _register(mgr, 93, process=proc)
 
-    ok, err = await mgr.send_input(93, "yes\x00please")
+    ok, err = await mgr.send_input(_ref(93), "yes\x00please")
 
     assert ok is False
     assert err is not None and "禁止字符" in err
@@ -694,7 +703,7 @@ async def test_send_input_reports_generic_write_failure(tmp_path: Path) -> None:
     proc.stdin = _fake_stdin(error=RuntimeError("stream closed"))  # type: ignore[attr-defined]
     _register(mgr, 94, process=proc)
 
-    ok, err = await mgr.send_input(94, "hello")
+    ok, err = await mgr.send_input(_ref(94), "hello")
 
     assert ok is False
     assert err is not None and "发送输入失败" in err and "stream closed" in err
@@ -710,7 +719,7 @@ async def test_send_input_log_write_failure_does_not_block_send(tmp_path: Path) 
     info = _register(mgr, 95, process=proc)
     info.log_file = blocker / "bash_95.log"
 
-    ok, err = await mgr.send_input(95, "echo hello")
+    ok, err = await mgr.send_input(_ref(95), "echo hello")
 
     assert (ok, err) == (True, None)
 
@@ -738,7 +747,7 @@ async def test_terminate_process_kills_when_graceful_wait_times_out(
 
     monkeypatch.setattr(pm.asyncio, "wait_for", fake_wait_for)
 
-    ok, err = await mgr.terminate_process(181, force=False)
+    ok, err = await mgr.terminate_process(_ref(181), force=False)
 
     assert (ok, err) == (True, None)
     assert proc.kill_called == 1
@@ -766,7 +775,7 @@ async def test_reap_after_kill_failure_does_not_report_terminated(tmp_path: Path
     info.log_file.write_text("# Bash Command Log\n", encoding="utf-8")
 
     with pytest.raises(RuntimeError):
-        await mgr._reap_after_kill(191, info, "orphan")
+        await mgr._reap_after_kill(info, "orphan")
 
     assert info.status == "running", "reap 失败不得谎报 terminated"
     assert "terminated by watchdog" not in info.log_file.read_text(encoding="utf-8")
@@ -826,7 +835,7 @@ async def test_watchdog_kill_without_backend_falls_back_to_terminate(
     info = _register(mgr, 2**22, process=proc, backend=None)
     info.log_file.parent.mkdir(parents=True, exist_ok=True)
 
-    await mgr._watchdog_kill(2**22, info, "orphan")
+    await mgr._watchdog_kill(_ref(2**22), info, "orphan")
 
     assert info.status == "terminated"
     # 回退路径走 terminate_process：真实原因穿透，终止行 = watchdog+具体原因（ADR 2026-11-07 决策 3）
@@ -870,7 +879,7 @@ async def test_watchdog_check_once_skips_when_all_processes_already_exited(
 
     await mgr._watchdog_check_once()
 
-    assert mgr.active_processes[161].status == "completed"
+    assert mgr.active_processes[_ref(161)].status == "completed"
     assert backend._memory_ratios == [0.99]  # 未触发水位采样
     assert backend.killed == []
 
@@ -894,7 +903,7 @@ async def test_wait_output_settled_swallows_wait_failure(
     import agentos_plugin_sdk.process_runtime.manager as pm
 
     monkeypatch.setattr(pm.asyncio, "wait", broken_wait)
-    await mgr.wait_output_settled(231, timeout=1.0)  # 不抛
+    await mgr.wait_output_settled(_ref(231), timeout=1.0)  # 不抛
 
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
@@ -904,9 +913,11 @@ async def test_wait_output_settled_swallows_wait_failure(
 # ─────────────────────── 读面与惰性清理 ───────────────────────
 
 
-def test_read_log_by_pid_tolerates_unparsable_exit_code(tmp_path: Path) -> None:
+def test_read_log_tolerates_unparsable_exit_code(tmp_path: Path) -> None:
     mgr = _make_manager(tmp_path)
-    log = mgr.log_dir / "bash_211.log"
+    session_dir = mgr._session_log_dir(mgr.log_dir, None)
+    session_dir.mkdir(parents=True)
+    log = session_dir / "bash_211_run-211.log"
     log.write_text(
         "# Command: echo hi\n"
         "out line\n"
@@ -914,7 +925,7 @@ def test_read_log_by_pid_tolerates_unparsable_exit_code(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    data = mgr.read_log_by_pid(211)
+    data = mgr.read_log(ProcessRef(211, "run-211"))
 
     assert data is not None
     assert data["exit_code"] is None
@@ -927,10 +938,10 @@ def test_lazy_cleanup_evicts_finished_processes_over_limit(tmp_path: Path) -> No
         _register(mgr, 1000 + i, status="completed")
     runner = _register(mgr, 2001, process=FakeProcess(pid=2001, returncode=None))
 
-    info = mgr.get_process_info(2001)
+    info = mgr.get_process_info(_ref(2001))
 
     assert info is runner
-    assert set(mgr.active_processes) == {2001}
+    assert set(mgr.active_processes) == {_ref(2001)}
 
 
 async def test_on_output_task_done_with_raised_task_cleans_entry(tmp_path: Path) -> None:
@@ -945,9 +956,9 @@ async def test_on_output_task_done_with_raised_task_cleans_entry(tmp_path: Path)
         await task
     _register(mgr, 241, status="completed")
 
-    mgr._on_output_task_done(241, task)
+    mgr._on_output_task_done(_ref(241), task)
 
-    assert 241 not in mgr.active_processes
+    assert _ref(241) not in mgr.active_processes
 
 
 # ─────────────────────── LocalProcessBackend（psutil 异常面） ───────────────────────

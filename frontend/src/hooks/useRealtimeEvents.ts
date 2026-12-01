@@ -17,7 +17,7 @@ import { notifyPipelineMessage } from '@/lib/systemNotifier'
 import * as tokenLifecycle from '@/services/auth/tokenLifecycle'
 import { subscribeConnectionRebuilt } from '@/services/connectionSelfHeal'
 import { globalWS } from '@/services/websocket/GlobalWebSocket'
-import { extractThreadId } from '@/services/websocket/streaming/handlers/utils'
+import { extractThreadId, rearmStreamWatchdog } from '@/services/websocket/streaming/handlers/utils'
 import { useChatInputStore } from '@/stores/chatInputStore'
 import { useLayoutModeStore } from '@/stores/layoutModeStore'
 import { useLongTermTaskStore } from '@/stores/longTermTaskStore'
@@ -26,6 +26,7 @@ import { usePendingInputStore } from '@/stores/pendingInputStore'
 import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { mainPipelineIdOf } from '@/utils/mappers'
+import type { PendingInputItem } from '@/services/api/pipelines'
 
 /** Hook to subscribe to real-time WebSocket events and update the layout store. Call once in a top-level component (e.g. FiveSpaceHomePage). */
 export function useRealtimeEvents(): void {
@@ -73,7 +74,7 @@ export function useRealtimeEvents(): void {
       // 长期任务列表同样可能错过断线期间的状态迁移（无全量出生/变更事件源），
       // 重连即失效重拉，不等 5s 兜底轮询。
       invalidateLongTermTasks()
-      // 任务面板全量任务列表同权补漏（任务中间态变更无 WS 推送源，面板缓存
+      // 任务面板全量任务列表同权补漏（中间态推送腿单帧不兜底断窗，面板缓存
       // 只靠 30s 轮询——断线窗口内迁移的状态不在此对账就多滞后一个周期）。
       invalidatePipelineAllTasks()
       // 防抖：1 秒内不重复调用 fetchMessages
@@ -154,6 +155,7 @@ export function useRealtimeEvents(): void {
         }
       }
 
+      invalidatePipelineAllTasks()
       bumpWorkspaceDataVersion()
     }
 
@@ -316,8 +318,8 @@ export function useRealtimeEvents(): void {
     })
 
     // Task lifecycle events
-    // （task_status_update / task_status_changed 当前后端推送路径静默跳过、
-    //   待 SDK frontend.emit capability 落地后恢复——见 tasks/service.py，故保留订阅）
+    // （task_status_update：tasks 插件中间态推送腿已接线，经 frontend.emit 出帧；
+    //   task_status_changed 仍无发射源——订阅保留）
     globalWS.subscribe(WS_SERVER_EVENTS.TASK_STATUS_UPDATE, handleTaskStatusUpdate)
     globalWS.subscribe(WS_SERVER_EVENTS.TASK_STATUS_CHANGED, handleTaskStatusChanged)
     globalWS.subscribe(WS_SERVER_EVENTS.TASK_DELETED, handleTaskDeleted)
@@ -417,8 +419,11 @@ export function useRealtimeEvents(): void {
     }) => {
       const data = eventData?.data
       const pipelineId = data?.pipeline_id
+      // 队列消费 = 新 run 起点：清上轮 settled 滞留（ffdb6d087487；直跑路径由
+      // user_message_confirmed 同款承担）
+      if (pipelineId) usePipelineMessageStore.getState().setGenerationSettled(pipelineId, false)
       if (!pipelineId) return
-      const items = (data?.items ?? []) as import('@/services/api/pipelines').PendingInputItem[]
+      const items = (data?.items ?? []) as PendingInputItem[]
       // 轮边界注入消费（docs/working/待输入队列轮边界注入_台账.md R2）：注入
       // 消息走与正常发送同一条认领链——consumed 事件逐条携带权威 record
       // （指纹 record_id/seq/原文），claimUserMessage 裁决 upgrade/insert，
@@ -473,6 +478,8 @@ export function useRealtimeEvents(): void {
       const pipelineId = data?.pipeline_id
       const cmid = data?.client_message_id
       if (!pipelineId || !cmid) return
+      // 直跑新输入 = 新 run 起点：清上轮 settled 滞留（ffdb6d087487）
+      usePipelineMessageStore.getState().setGenerationSettled(pipelineId, false)
       usePipelineMessageStore.getState().claimUserMessage(pipelineId, cmid, {
         id: data.record?.id,
         content: data.record?.content,
@@ -541,6 +548,9 @@ export function useRealtimeEvents(): void {
      *
      * 必达性：compression_ended 在压缩进程被引擎超时丢弃时不会到达，故另有
      * 轮次结束兜底清除（上）。
+     *
+     * 看门狗衔接：压缩期间 90s 流式看门狗不掐流式态（占位气泡保留「压缩中」），
+     * 压缩结束后按新预算重新计时——压缩后的模型等待期拿完整周期。
      */
     const handleCompressionStarted = (eventData: { data?: { pipeline_id?: string } }) => {
       const pipelineId = eventData?.data?.pipeline_id
@@ -551,6 +561,7 @@ export function useRealtimeEvents(): void {
       const pipelineId = eventData?.data?.pipeline_id
       if (!pipelineId) return
       usePipelineMessageStore.getState().setCompressing(pipelineId, false)
+      rearmStreamWatchdog(pipelineId)
     }
     globalWS.subscribe(WS_SERVER_EVENTS.COMPRESSION_STARTED, handleCompressionStarted)
     globalWS.subscribe(WS_SERVER_EVENTS.COMPRESSION_ENDED, handleCompressionEnded)
@@ -716,7 +727,7 @@ export function useRealtimeEvents(): void {
       // 被 4000 踢旧（本页已被超限踢旧替换）：不自动重连，避免重连后再超限
       // 循环（connect() 内部同样拦截，此处显式短路 + 留痕便于排查）
       if (globalWS.wasKickedByReplacement()) {
-        console.info('[useRealtimeEvents] 本页被超限踢旧(code=4000)，回前台不自动重连（刷新页面可恢复）')
+        console.warn('[useRealtimeEvents] 本页被超限踢旧(code=4000)，回前台不自动重连（刷新页面可恢复）')
         return
       }
       // 「用前保证新鲜」（tokenLifecycle 唯一实现）：未过期直接返回当前 token；

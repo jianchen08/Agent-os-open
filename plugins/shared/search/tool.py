@@ -34,6 +34,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
@@ -612,6 +613,88 @@ class ResourceSearchTool:
 
     # ── 搜索：Tool（manifest 扫描 ∩ 内核活注册表）────────────────────
 
+    #: 内置插件根覆盖（内核启动装配钉值）与用户插件根（用户空间，ADR 2026-09-13）。
+    _BUILTIN_ROOT_ENV = "AGENTOS_PLUGINS_DIR"
+    _USER_PLUGINS_ENV = "AGENTOS_USER_PLUGINS_DIR"
+    _USER_ROOT_ENV = "AGENTOS_USER_ROOT"
+
+    @classmethod
+    def _scan_roots(cls) -> list[tuple[Path, bool]]:
+        """清单扫描根 ``[(path, is_user_space)]``：内置根在前、用户根在后。
+
+        插件双源 = 内置根 ∪ 用户插件根（ADR 2026-09-20 BuiltinFirst 裁决），
+        external MCP 受管目录按配置落**任一**根（``loader.rs``
+        ``sync_external_mcp_plugins``：内置条目落 ``builtin_root``、用户条目落
+        ``user_root``）。只扫内置根会漏掉用户根那一半——dev 布局下用户
+        ``mcp.json`` 与内置同文件（``<repo>/config/mcp.json``），用户条目光条目
+        全部落 ``<repo>/user_root/plugins/mcp_*``，内置根一个也没有，于是运行时
+        已注册的 external MCP 工具在检索面整类消失。
+
+        根解析：内置根优先取内核钉值 ``AGENTOS_PLUGINS_DIR``（启动装配值，与本
+        副本装在哪个根无关），缺省回落 ``_PROJECT_ROOT/plugins``；用户根取
+        ``AGENTOS_USER_PLUGINS_DIR`` > ``<AGENTOS_USER_ROOT>/plugins``（用户空间
+        零回落语义：env 未交付 = 无用户根）。去重保序，非目录跳过。
+        """
+        roots: list[tuple[Path, bool]] = []
+        seen: set[Path] = set()
+
+        def _add(raw: str | None, fallback: Path | None, *, is_user: bool) -> None:
+            candidate = Path(raw).expanduser() if raw and raw.strip() else fallback
+            if candidate is None:
+                return
+            try:
+                resolved = candidate.resolve()
+            except OSError:  # pragma: no cover —— 解析失败由下方 is_dir 兜住
+                return
+            if resolved in seen or not resolved.is_dir():
+                return
+            seen.add(resolved)
+            roots.append((resolved, is_user))
+
+        _add(os.environ.get(cls._BUILTIN_ROOT_ENV), _PROJECT_ROOT / "plugins", is_user=False)
+        user_plugins_env = os.environ.get(cls._USER_PLUGINS_ENV)
+        user_root_env = os.environ.get(cls._USER_ROOT_ENV)
+        _add(
+            user_plugins_env,
+            Path(user_root_env).expanduser() / "plugins" if user_root_env else None,
+            is_user=True,
+        )
+        return roots
+
+    @staticmethod
+    def _version_key(manifest: dict[str, Any]) -> tuple[int, ...]:
+        """manifest 版本号比较键（逐段取数字，非数字段记 0；BuiltinFirst 裁决用）。"""
+        key: list[int] = []
+        for segment in str(manifest.get("version") or "").split("."):
+            digits = "".join(ch for ch in segment if ch.isdigit())
+            key.append(int(digits) if digits else 0)
+        return tuple(key) or (0,)
+
+    @classmethod
+    def _collect_all_tool_manifests(cls) -> list[tuple[Path, dict]]:
+        """全部扫描根的 tool 清单，同 id 跨根按 BuiltinFirst 裁决。
+
+        裁决语义（ADR 2026-09-20）：同 id 双源时内置副本胜出，用户副本仅当
+        semver **严格大于**内置副本才接管——与内核装载裁决同口径，避免检索面
+        描述/schema 与运行时实际装载的副本不一致。根内重复先到先得。
+        """
+        merged: list[tuple[Path, dict]] = []
+        index: dict[str, int] = {}
+        for root, is_user in cls._scan_roots():
+            for pj_path, manifest in cls._collect_tool_manifests(root):
+                plugin_id = str(manifest.get("id") or "").strip()
+                if not plugin_id:
+                    merged.append((pj_path, manifest))
+                    continue
+                position = index.get(plugin_id)
+                if position is None:
+                    index[plugin_id] = len(merged)
+                    merged.append((pj_path, manifest))
+                    continue
+                if is_user and cls._version_key(manifest) > cls._version_key(merged[position][1]):
+                    merged[position] = (pj_path, manifest)
+        return merged
+
     @staticmethod
     def _collect_tool_manifests(plugins_dir: Path) -> list[tuple[Path, dict]]:
         """收集 tool 类 plugin.json 清单（同步，由 to_thread 承载）。
@@ -676,11 +759,13 @@ class ResourceSearchTool:
         tool_defs: list[dict] = []
         errors: list[dict] = []
 
-        plugins_dir = _PROJECT_ROOT / "plugins"
+        # 扫描面 = 内置根 ∪ 用户插件根（同 id 按 BuiltinFirst 裁决）：external MCP
+        # 受管目录按配置落任一根（loader.rs sync_external_mcp_plugins），只扫内置根
+        # 会整类漏掉用户根那一半——dev 布局下受管目录全部落用户根。
         # 注册集扫描体提取为同步函数整体下放线程池（os.walk + 逐 manifest
         # open/json.load——async handler 内同步文件 I/O 盲区，2026-11-16
         # 方案文档 P1 配方）；行为零变化（收集顺序/剪枝/过滤语义原样）。
-        manifests = await asyncio.to_thread(self._collect_tool_manifests, plugins_dir)
+        manifests = await asyncio.to_thread(self._collect_all_tool_manifests)
 
         live_plugin_ids = await self._live_tool_plugin_ids()
 

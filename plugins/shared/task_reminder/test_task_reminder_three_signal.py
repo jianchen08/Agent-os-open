@@ -126,7 +126,9 @@ class TestSignalOneToolCallsRouteToTools:
         )
         result = asyncio.run(reminder.execute(_ctx(state)))
         # 信号①轮零评判零副作用（产出基线记账键除外——包装层幂等推进）
-        assert set(result.state_updates) - {_mod._RESULT_FP_KEY} == set(), (
+        assert set(result.state_updates) - {_mod._RESULT_FP_KEY} == {
+            _mod._STALL_COUNT_KEY, _mod._STALL_SIG_KEY
+        }, (
             "信号①轮零评判零副作用，实际 %r" % (result.state_updates,)
         )
         assert "ended" not in result.state_updates and "suspended" not in result.state_updates
@@ -141,7 +143,9 @@ class TestSignalOneToolCallsRouteToTools:
             raw_result="参数已修正，重新派发。",
         )
         result = asyncio.run(reminder.execute(_ctx(state)))
-        assert set(result.state_updates) - {_mod._RESULT_FP_KEY} == set()
+        assert set(result.state_updates) - {_mod._RESULT_FP_KEY} == {
+            _mod._STALL_COUNT_KEY, _mod._STALL_SIG_KEY
+        }  # 卡死窗口记账（91c0e6883e46）；零评判路由语义不变
         assert "evaluate_reminder_count" not in result.state_updates
         assert "messages" not in result.state_updates
 

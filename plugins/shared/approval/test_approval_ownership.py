@@ -385,7 +385,7 @@ class _OwnershipProbeHi:
         self.records: dict[str, dict] = {}
 
     async def call(self, method: str, params: dict) -> dict:
-        if method == "create_choice":
+        if method == "create":
             self.records["req-win"] = {"message_data": {"user_id": params.get("user_id", "")}}
             return {"request_id": "req-win"}
         if method == "wait_for_choice":

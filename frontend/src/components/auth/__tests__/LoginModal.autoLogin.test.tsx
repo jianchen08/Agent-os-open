@@ -276,6 +276,16 @@ describe('LoginModal — 桌面装机档免填自动登录（env 事实源，202
       : undefined
   }
 
+  /** 给 electronAPI 桩补 kernelLiveness 桥（须在 setDesktopCredential 之后调用） */
+  function setKernelLiveness(snapshot: {
+    markerFound: boolean
+    lastOkWriteAgeMs: number | null
+    healthy: boolean
+  }): void {
+    const api = (window as unknown as { electronAPI?: Record<string, unknown> }).electronAPI
+    if (api) api.kernelLiveness = { get: vi.fn(async () => snapshot) }
+  }
+
   afterEach(() => {
     ;(window as unknown as { electronAPI?: unknown }).electronAPI = undefined
   })
@@ -365,6 +375,47 @@ describe('LoginModal — 桌面装机档免填自动登录（env 事实源，202
     })
     expect(authState.login).not.toHaveBeenCalled()
     expect(screen.getByTestId('login-modal-username')).toHaveValue('')
+  })
+
+  it('超窗但内核心跳新鲜（装配未完）：延长等待不落误导终态，硬上限落「运行中未通」', async () => {
+    vi.useFakeTimers()
+    shellAuth.loadShellLocalCredential.mockResolvedValue(null)
+    setDesktopCredential(DESKTOP_CRED)
+    setKernelLiveness({ markerFound: true, lastOkWriteAgeMs: 30_000, healthy: true })
+    authState.login.mockRejectedValue(new Error('connection refused'))
+    renderModal()
+    await vi.advanceTimersByTimeAsync(0)
+    // 600s 窗耗尽：心跳新鲜 → 不落「未能启动」，转延长态继续盲试（2026-11-22 事故修复）
+    await vi.advanceTimersByTimeAsync(610_000)
+    expect(screen.queryByTestId('login-kernel-giveup')).toBeNull()
+    expect(screen.getByTestId('login-kernel-status')).toHaveTextContent('内核运行中，登录持续未通')
+    // 硬上限（20 分钟）：证据仍活 → 落「运行中但登录持续未通」终态（不再「未能启动」）
+    await vi.advanceTimersByTimeAsync(600_000)
+    expect(screen.getByTestId('login-kernel-giveup')).toHaveTextContent('内核运行中但登录持续未通')
+    expect(screen.queryByTestId('login-kernel-status')).toBeNull()
+  })
+
+  it('超窗且心跳停摆（healthy=false）：维持「本机内核未能启动」原判（证据指向未起/停摆）', async () => {
+    vi.useFakeTimers()
+    shellAuth.loadShellLocalCredential.mockResolvedValue(null)
+    setDesktopCredential(DESKTOP_CRED)
+    setKernelLiveness({ markerFound: true, lastOkWriteAgeMs: 700_000, healthy: false })
+    authState.login.mockRejectedValue(new Error('connection refused'))
+    renderModal()
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(610_000)
+    expect(screen.getByTestId('login-kernel-giveup')).toHaveTextContent('本机内核未能启动')
+  })
+
+  it('旧包壳（electronAPI 无 kernelLiveness 键）：无证据回落原判（放弃机制不被旧包架空）', async () => {
+    vi.useFakeTimers()
+    shellAuth.loadShellLocalCredential.mockResolvedValue(null)
+    setDesktopCredential(DESKTOP_CRED)
+    authState.login.mockRejectedValue(new Error('connection refused'))
+    renderModal()
+    await vi.advanceTimersByTimeAsync(0)
+    await vi.advanceTimersByTimeAsync(610_000)
+    expect(screen.getByTestId('login-kernel-giveup')).toHaveTextContent('本机内核未能启动')
   })
 })
 

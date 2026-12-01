@@ -81,6 +81,10 @@ export default defineConfig({
         // 自动生成图标聚合器：零测试引用走 uncovered raw-parse，rolldown 把
         // `import type {` 按 JS 解析崩（公开仓 CI 首跑实证）——生成物不度量
         'src/assets/icons/index.ts',
+        // 布局几何门禁工装（8548000a0e）：sceneHarness/sceneLayoutChecker 由
+        // frontend-e2e 车道消费，非单测度量面——卷入度量面会拉低整体 Lines%
+        // 棘轮（99.20 基线下实测 -0.12%）
+        'src/__preview__/**',
       ],
       thresholds: {
         lines: 1,

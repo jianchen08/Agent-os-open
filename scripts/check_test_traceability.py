@@ -12,6 +12,13 @@
   - 缺 @feature（未标记）→ 按"只减不增"基线锁管控（.github/traceability-baseline.txt），
     首次接入用基线锁避免一次性把全仓锁死，鼓励逐步补标记。
 
+两种评估面：
+  - 全量（缺省，CI / 手动）：遍历全仓测试文件，非法标记硬失败 + 未标记基线锁。
+  - 检查集子集（提交通道）：``AGENTOS_GATE_CHECK_SET_FILE`` 指向检查集文件时，只看
+    检查集里的测试文件（不遍历全仓——并行任务的在途文件不在集内，不再阻断他人提交）；
+    非法标记照旧硬失败，未标记基线锁不在此执行（基线棘轮族归全量车道，
+    ADR 2026-11-25-precommit-incremental-neighborhood）。
+
 用法：
     python scripts/check_test_traceability.py            # 校验（CI 用）
     python scripts/check_test_traceability.py --init     # 用当前未标记数写入基线
@@ -28,6 +35,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(_SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPTS_DIR))
+
+import gate_neighborhood as gn  # noqa: E402 —— 检查集读取（提交通道子集模式的唯一契约）
+
 # 2026-08-26 目录归位(92248f07)后 test_traceability.md 移至 docs/working/
 TRACEABILITY = ROOT / "docs" / "working" / "test_traceability.md"
 T5_AUDIT = ROOT / "reports" / "audit_round3" / "T5_tests.md"
@@ -114,8 +127,13 @@ def is_feature_valid(token: str, valid: set[str]) -> bool:
 
 
 def find_test_files() -> list[Path]:
-    """发现 Python / 前端 / Rust 测试文件（含 Rust src 内嵌 #[cfg(test)]）。"""
+    """发现 Python / 前端 / Rust 测试文件（含 Rust src 内嵌 #[cfg(test)]）。
+
+    枚举面（在哪里遍历、排除哪些目录）与本函数绑定；**分类判定单源**
+    :func:`_is_test_rel`——检查集子集模式用同一谓词判集内路径，两模式不再各写一套（V-D-11）。
+    """
     files: list[Path] = []
+    seen: set[Path] = set()
 
     def excluded(p: Path) -> bool:
         return any(part in EXCLUDE_DIRS or part.startswith(EXCLUDE_DIR_PREFIXES) for part in p.parts)
@@ -128,43 +146,43 @@ def find_test_files() -> list[Path]:
             for fn in filenames:
                 yield Path(dirpath) / fn
 
+    def consider(p: Path) -> None:
+        """候选文件按单一谓词分类；.rs 须读内容判内嵌测试模块。"""
+        text = ""
+        if p.suffix == ".rs":
+            try:
+                text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                return
+        try:
+            rel = p.relative_to(ROOT).as_posix()
+        except ValueError:
+            return
+        if _is_test_rel(rel, text):
+            rp = p.resolve()
+            if rp not in seen:
+                seen.add(rp)
+                files.append(p)
+
     # Python test_*.py（仓库内）
     for p in iter_pruned(ROOT):
-        if p.name.startswith("test_") and p.suffix == ".py" and not excluded(p):
-            files.append(p)
+        if p.suffix == ".py" and not excluded(p):
+            consider(p)
 
     # 前端 *.test.ts(x)（限定 frontend 下，避免扫到 node_modules）
     fe_root = ROOT / "frontend"
     if fe_root.exists():
         for p in iter_pruned(fe_root):
-            if ".test." in p.name and p.suffix in (".ts", ".tsx") and not excluded(p):
-                files.append(p)
+            if p.suffix in (".ts", ".tsx") and not excluded(p):
+                consider(p)
 
-    # Rust tests/*.rs（kernel 下）
+    # Rust tests/*.rs 与 src 内嵌 #[cfg(test)]（kernel 下；按文件计，不展开每个 #[test]）
     kernel = ROOT / "kernel"
     if kernel.exists():
         for p in iter_pruned(kernel):
-            if "tests" in p.parts and p.suffix == ".rs" and not excluded(p):
-                files.append(p)
-        # Rust src 内嵌 #[cfg(test)] 的 .rs（按文件计，不展开每个 #[test]）
-        for p in iter_pruned(kernel):
-            if "src" not in p.parts or p.suffix != ".rs" or excluded(p):
-                continue
-            try:
-                if "#[cfg(test)]" in p.read_text(encoding="utf-8", errors="replace"):
-                    files.append(p)
-            except OSError:
-                continue
-
-    # 去重（同一文件可能被多条规则命中）
-    seen: set[Path] = set()
-    unique: list[Path] = []
-    for p in files:
-        rp = p.resolve()
-        if rp not in seen:
-            seen.add(rp)
-            unique.append(p)
-    return unique
+            if p.suffix == ".rs" and not excluded(p):
+                consider(p)
+    return files
 
 
 # ── 标记解析 ────────────────────────────────────────────────────────────
@@ -269,6 +287,51 @@ def read_commit_face_text(p: Path, rel: str | None, changes: tuple[set[str], set
 # ── 主逻辑 ──────────────────────────────────────────────────────────────
 
 
+def _load_check_set() -> frozenset[str] | None:
+    """检查集（None = 全量模式）；设了旋钮却读不了 → 按无法判定退出，不退化成全量或空集。"""
+    try:
+        return gn.load_check_set()
+    except gn.CheckSetError as exc:
+        print(f"✗ {exc}", file=sys.stderr)
+        raise SystemExit(2) from exc
+
+
+def _is_test_rel(rel: str, text: str) -> bool:
+    """仓库相对路径是否测试文件——分类谓词单源：全量 ``find_test_files`` 与检查集子集共用（V-D-11）。
+
+    规则：``test_*.py``（仓内任意位置，目录排除面归各模式的枚举）；frontend 下的
+    ``*.test.ts(x)``；kernel 下的 .rs（tests/ 目录或 src 内嵌 ``#[cfg(test)]``）。
+    """
+    parts = rel.split("/")
+    name = parts[-1]
+    if name.startswith("test_") and name.endswith(".py"):
+        return True
+    if parts[0] == "frontend" and ".test." in name and name.endswith((".ts", ".tsx")):
+        return True
+    if parts[0] == "kernel" and name.endswith(".rs"):
+        return "tests" in parts or "#[cfg(test)]" in text
+    return False
+
+
+def _index_text(rel: str) -> str | None:
+    """索引内容（``git show :<rel>``）；不在索引面（未跟踪 / 已删除）返回 None。
+
+    只读单个路径：检查集子集模式不调 git_face_changes()——那里的「工作树 vs 索引」
+    全仓 diff 在钩子环境下要把上万个 tracked 文件逐个 stat（钩子的索引由 git 从 HEAD
+    现建，没有 stat 缓存），实测约 10 秒，占掉提交时间的绝大部分。
+    """
+    r = subprocess.run(["git", "show", f":{rel}"], capture_output=True, cwd=ROOT, check=False)
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
+
+def _changed_vs_head(rel: str) -> bool:
+    """该路径在索引里相对 HEAD 有无变化（= 本次提交新增/修改了它）；按路径限定，不全仓 diff。"""
+    r = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "-z", "--", rel], capture_output=True, cwd=ROOT, check=False
+    )
+    return r.returncode == 0 and bool(r.stdout)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="测试追溯标记校验")
     parser.add_argument("--init", action="store_true", help="用当前未标记数写入基线")
@@ -279,14 +342,30 @@ def main() -> int:
     valid_audits = load_valid_audits()
     baseline = read_baseline()
 
-    index = git_index_files()
-    changes = git_face_changes() if index is not None else None
-    files = [p for p in find_test_files() if in_commit_face(p, index)]
+    check_set = _load_check_set()
+    if args.init and check_set is not None:
+        # 子集计数不是全仓未标记数：拿它写基线等于把基线悄悄收紧成假值。
+        print("✗ --init 须在全量模式下运行（先取消 AGENTOS_GATE_CHECK_SET_FILE）", file=sys.stderr)
+        return 2
+    texts: dict[str, str] = {}
+    if check_set is None:
+        index = git_index_files()
+        changes = git_face_changes() if index is not None else None
+        files = [p for p in find_test_files() if in_commit_face(p, index)]
+    else:
+        # 检查集子集：只看集内、且在索引面上的测试文件（逐文件取索引内容，不做全仓 diff）
+        changes = None
+        for rel in sorted(check_set):
+            text = _index_text(rel)
+            if text is not None and _is_test_rel(rel, text):
+                texts[rel] = text
+        files = [ROOT / rel for rel in texts]
     unmarked: list[Path] = []
     invalid: list[tuple[Path, str]] = []
 
     for p in files:
-        text = read_commit_face_text(p, rel_of(p), changes)
+        rel = rel_of(p) or ""
+        text = texts[rel] if check_set is not None and rel in texts else read_commit_face_text(p, rel, changes)
         m = parse_markers(text)
         feat = m["feature"]
         if not feat:
@@ -336,7 +415,21 @@ def main() -> int:
         print("   请修正标记，使其引用 test_traceability.md / T5_tests.md 中已定义的 ID。")
         return 1
 
-    # 基线锁：未标记数只减不增
+    if check_set is not None:
+        # 提交通道子集：本次提交新增/修改的测试文件必须带 @feature（触碰即清）；集内未动的
+        # 存量未标记文件不在此判——全局未标记计数是基线棘轮族，归全量车道。
+        touched = [p for p in unmarked if (touched_rel := rel_of(p)) is not None and _changed_vs_head(touched_rel)]
+        if touched:
+            print(f"\n❌ 本次提交新增/修改的测试文件缺 @feature（{len(touched)} 个，检查集子集）：")
+            for p in touched:
+                print(f"  · {try_relpath(p)}")
+            print("   新增测试文件请补 @feature 标记（见 testing_rules §9）。")
+            return 1
+        print(
+            f"\n✅ 校验通过（检查集子集）：测试文件 {len(files)} 个，非法标记 0，本次提交的测试文件均已标记；集内未动的存量未标记 {len(unmarked)} 个（基线锁归全量车道）。"
+        )
+        return 0
+    # 基线锁：未标记数只减不增（全量模式）
     if len(unmarked) > baseline:
         print(f"\n❌ 未标记测试文件数 {len(unmarked)} > 基线 {baseline}（只减不增）")
         print("   新增测试文件请补 @feature 标记（见 testing_rules §9）；")

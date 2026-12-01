@@ -9,8 +9,17 @@
   （http://127.0.0.1:* http://localhost:*）；connect-src 'none' 恒锁死——本页
   不发任何 fetch，一切宿主往返走 agentos.postMessage 中继。
 
-  状态机：loading → live → 断流(img error)重新换票；available=false（运行时
-  未就绪/无页面）→ 等待态轮询 5s；disabled → unavailable 15s 慢轮询。
+  直连不可达时的帧中继降级（/ext/browser_tool/frame，GET）：srcdoc iframe 继承
+  壳层 CSP 并取交集（宿主 img-src = 'self' data: blob:，不含 Bridge origin，
+  见 electron/app-protocol.ts APP_CSP 与 frontend/vite.config.ts dev 安全头），
+  页面声明 props.csp 只扩本页 meta、扩不进壳层策略——直连 img 会被拦
+  （failure='csp'）。中继经插件 /ext 同源面换票后取单帧 data URL（基线 CSP
+  img-src data: 恒放行），壳层零改动。首帧直连 onerror 即切中继并固定，
+  不回摆直连。
+
+  状态机：loading → live → 断流(img error)：直连态切中继 / 中继态快速重轮询；
+  available=false（运行时未就绪/无页面）→ 等待态轮询 5s；disabled → unavailable
+  15s 慢轮询。
 -->
 <head>
   <meta charset="utf-8" />
@@ -50,24 +59,40 @@
   <script>
     (function () {
       var LIVE_METHOD = '/ext/browser_tool/live';
-      var RETRY_MS = { reconnect: 2000, wait: 5000, unavailable: 15000 };
+      var FRAME_METHOD = '/ext/browser_tool/frame';
+      var RETRY_MS = {
+        reconnect: 2000, wait: 5000, down: 5000, unavailable: 15000, error: 2000,
+        relay: 1200, relay_wait: 5000
+      };
       var HINT = {
         loading: '正在连接浏览器…',
         reconnect: '画面中断，重新换票…',
         wait: '浏览器未在运行——agent 调用浏览器工具后画面将自动出现',
-        unavailable: '浏览器运行时不可用（Bridge 未启动或未启用 browser 段）',
+        down: '浏览器通道不可用',
+        unavailable: '浏览器运行时未启用（未启用 browser 段或插件被禁用）',
         error: '连接失败，正在重试…'
       };
-      var timer = null;
-      var seq = 0;
+      var timer = null;       // 换票路径的重连计时器
+      var relayTimer = null;  // 帧中继轮询计时器
+      // 直连一旦失败即固定中继：壳层 CSP 交集是环境属性，不会本轮被拦下轮放行，
+      // 回摆只会每次都多付一次失败往返
+      var relayOnly = false;
       var frame = document.getElementById('frame');
       var hint = document.getElementById('hint');
       var status = document.getElementById('status');
       var dot = document.getElementById('dot');
 
-      function setPhase(phase) {
+      function clearTimers() {
         if (timer) { clearTimeout(timer); timer = null; }
+        if (relayTimer) { clearTimeout(relayTimer); relayTimer = null; }
+      }
+
+      function setPhase(phase, detail) {
+        clearTimers();
         var text = HINT[phase] || '';
+        // detail = 服务端/中继给的真实原因（换票 error 字段、中继错误消息）——
+        // 通道不可用必须给出可感知的明确原因，不伪装成"浏览器没在运行"。
+        var full = detail ? text + '：' + detail : text;
         if (phase === 'live') {
           dot.className = 'live';
           status.textContent = frame.getAttribute('data-page-url') || '浏览器直播中';
@@ -75,21 +100,56 @@
           hint.style.display = 'none';
         } else {
           dot.className = 'wait';
-          status.textContent = text;
+          status.textContent = full;
           frame.style.display = 'none';
           hint.style.display = 'block';
-          hint.textContent = text;
+          hint.textContent = full;
         }
       }
 
-      function schedule(kind) {
-        setPhase(kind);
+      function scheduleTicket(kind, detail) {
+        setPhase(kind, detail);
         timer = setTimeout(requestTicket, RETRY_MS[kind]);
       }
 
       function requestTicket() {
         // 无 params → 宿主按 GET 中继（auth:user 由内核 /ext 面把关）
         window.agentos.postMessage(LIVE_METHOD);
+      }
+
+      // ── 帧中继（直连被壳层 CSP 交集拦截时的降级通道，见文件头注释）──
+      function pollFrame() {
+        window.agentos.postMessage(FRAME_METHOD);
+      }
+
+      function startRelay() {
+        relayOnly = true;
+        clearTimers();
+        pollFrame();
+      }
+
+      function onFrameResult(data) {
+        if (data && data.available && data.data_url) {
+          frame.setAttribute('data-page-url', data.page_url || '');
+          // data URL 帧 decode 失败 = 页面目标异常：快速重轮询下一帧
+          frame.onerror = function () {
+            clearTimers();
+            relayTimer = setTimeout(pollFrame, RETRY_MS.reconnect);
+          };
+          frame.src = data.data_url;
+          setPhase('live');
+          relayTimer = setTimeout(pollFrame, RETRY_MS.relay);
+        } else if (data && data.available === false && data.reason === 'disabled') {
+          setPhase('unavailable');
+          relayTimer = setTimeout(pollFrame, RETRY_MS.unavailable);
+        } else if (data && data.available === false) {
+          // runtime_down 等通道层不可用：如实展示服务端给的真实原因
+          setPhase('down', data.error || '');
+          relayTimer = setTimeout(pollFrame, RETRY_MS.relay_wait);
+        } else {
+          setPhase('wait');
+          relayTimer = setTimeout(pollFrame, RETRY_MS.relay_wait);
+        }
       }
 
       window.addEventListener('message', function (e) {
@@ -99,17 +159,26 @@
           var data = msg.params || {};
           if (data.mjpeg_url && !data.error) {
             frame.setAttribute('data-page-url', data.page_url || '');
-            // 票一次性：每次（重）连都先换票再挂 src；断流由 onerror 触发重换
-            frame.onerror = function () { schedule('reconnect'); };
+            if (relayOnly) { startRelay(); return; }
+            // 票一次性：每次（重）连都先换票再挂 src；断流由 onerror 触发降级
+            frame.onerror = function () { startRelay(); };
             frame.src = data.mjpeg_url;
             setPhase('live');
           } else if (data.available === false && data.reason === 'disabled') {
-            schedule('unavailable');
+            scheduleTicket('unavailable');
+          } else if (data.available === false) {
+            // runtime_down 等通道层不可用：如实展示服务端给的真实原因
+            scheduleTicket('down', data.error || '');
           } else {
-            schedule('wait');
+            scheduleTicket('wait');
           }
         } else if (msg.method === LIVE_METHOD + '.error') {
-          schedule('wait');
+          scheduleTicket('error');
+        } else if (msg.method === FRAME_METHOD + '.result') {
+          onFrameResult(msg.params || {});
+        } else if (msg.method === FRAME_METHOD + '.error') {
+          setPhase('error');
+          relayTimer = setTimeout(pollFrame, RETRY_MS.error);
         }
       });
 

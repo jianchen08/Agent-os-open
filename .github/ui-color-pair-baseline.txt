@@ -15,7 +15,8 @@
 /components/chat/ContextUsageIndicator.tsx|bg=primary|fg=primary
 /components/chat/MessageItem.tsx|bg=background|fg=status-warning
 /components/chat/MessageItem.tsx|bg=bubble-user|fg=status-error
-/components/chat/MessageItem.tsx|bg=bubble-user|fg=status-info
+# 2026-12-01 清偿（a70b88ed8）：MessageItem 清理气泡审批等待分支后
+# bg=bubble-user|fg=status-info 组合消失——按棘轮删残留行
 /components/chat/PendingInputQueueBar.tsx|bg=muted|fg=muted-foreground
 /components/chat/ReferenceChip.tsx|bg=primary|fg=primary
 /components/chat/VotingPanel.tsx|bg=muted|fg=primary
@@ -34,12 +35,17 @@
 /components/review/ReviewDiff.tsx|bg=background|fg=muted-foreground
 /components/schema/SchemaFullscreenHost.tsx|bg=primary|fg=primary
 /components/schema/widgets/DigitalHumanWidget.tsx|bg=primary|fg=primary
-/components/schema/widgets/FileTreeWidget.tsx|bg=accent|fg=foreground
-/components/schema/widgets/FileTreeWidget.tsx|bg=accent|fg=muted-foreground
-/components/schema/widgets/FileTreeWidget.tsx|bg=accent|fg=status-error
-/components/schema/widgets/FileTreeWidget.tsx|bg=accent|fg=status-warning
+# 2026-11-22 FileTreeWidget 拆分重键（1504 行触硬拆线，TreeNode+状态图标迁
+# FileTreeWidgetNode.tsx，实现逐字搬移零行为改动）：原单文件级键随代码落点
+# 一拆为二——主件保留 primary×primary（状态筛选按钮），TreeNode 侧 6 键随
+# 迁新件；对与比值不变，非新增违例。
 /components/schema/widgets/FileTreeWidget.tsx|bg=primary|fg=primary
-/components/schema/widgets/FileTreeWidget.tsx|bg=status-info|fg=foreground
+/components/schema/widgets/FileTreeWidgetNode.tsx|bg=accent|fg=foreground
+/components/schema/widgets/FileTreeWidgetNode.tsx|bg=accent|fg=muted-foreground
+/components/schema/widgets/FileTreeWidgetNode.tsx|bg=accent|fg=status-error
+/components/schema/widgets/FileTreeWidgetNode.tsx|bg=accent|fg=status-warning
+/components/schema/widgets/FileTreeWidgetNode.tsx|bg=primary|fg=primary
+/components/schema/widgets/FileTreeWidgetNode.tsx|bg=status-info|fg=foreground
 /components/schema/widgets/ModePanelBadge.tsx|bg=primary|fg=primary
 /components/schema/widgets/OnboardingPanel.tsx|bg=accent|fg=muted-foreground
 /components/schema/widgets/PipelineManagerFilterBar.tsx|bg=primary|fg=primary
@@ -90,3 +96,7 @@
 # 预览底 #f6f7fb 改 var(--background)。fg=primary（浅底）与 fg=muted-foreground
 # （pixel-art）两族 30 行随清偿删除，含 PipelineManagerTreeParts primary×muted
 # 与 SceneInstanceBoard muted×muted 两条组件层已重构清偿的残留行。
+
+# 2026-11-23 归因（952cfd9324 审批页 M2a 补登记）：待决策计数徽标与 CitationCardRow/
+# ReferenceChip/ActivityCard 同款 bg-primary/10 text-primary 徽标形态，存量同型债随件收账
+/components/schema/ApprovalGroupList.tsx|bg=primary|fg=primary

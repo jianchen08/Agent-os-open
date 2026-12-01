@@ -1,3 +1,4 @@
+// @feature: FP-0.2.文件打开 | @ci: frontend-test
 /**
  * fileOpener（工具卡片"打开文件"链路）单元测试
  *
@@ -23,6 +24,7 @@ import { apiClient } from '@/services/api/client'
 import { WORKSPACE_SERVICE_ENDPOINTS } from '@/services/api/endpoints.generated'
 import { useLayoutModeStore } from '@/stores/layoutModeStore'
 import { useWidgetEventStore } from '@/stores/widgetEventStore'
+import { useUIStore } from '@/stores/uiStore'
 import { getFileEditorData } from '@/stores/fileEditorRegistry'
 
 vi.mock('@/services/api/client', () => ({
@@ -68,7 +70,7 @@ describe('fileOpener.openFile（工具卡片打开文件链路）', () => {
       params: { path: 'src/main.py', offset: 0, limit: FILE_OPEN_CHUNK_BYTES },
     })
 
-    const data = getFileEditorData('file-local-src_main.py')
+    const data = getFileEditorData('file-task-42-src_main.py')
     expect(data?.content).toBe('print(1)')
     expect(data?.containerTaskId).toBe('task-42')
     expect(data?.fileName).toBe('main.py')
@@ -95,7 +97,7 @@ describe('fileOpener.openFile（工具卡片打开文件链路）', () => {
 
     await openFile('big.log', { containerTaskId: 'task-42' })
 
-    expect(getFileEditorData('file-local-big.log')?.loadedBytes).toBe(FILE_OPEN_CHUNK_BYTES)
+    expect(getFileEditorData('file-task-42-big.log')?.loadedBytes).toBe(FILE_OPEN_CHUNK_BYTES)
   })
 
   it('同一文件重复打开去重：激活现有 Tab，不重复请求', async () => {
@@ -110,8 +112,8 @@ describe('fileOpener.openFile（工具卡片打开文件链路）', () => {
     expect(getMock).not.toHaveBeenCalled()
     // 激活表达在 workspaceTabs[].isActive + visitedTabIds（懒挂载渲染来源）
     const { workspaceTabs, visitedTabIds } = useLayoutModeStore.getState()
-    expect(workspaceTabs.find((t) => t.id === 'file-local-docs_a.txt')?.isActive).toBe(true)
-    expect(visitedTabIds).toContain('file-local-docs_a.txt')
+    expect(workspaceTabs.find((t) => t.id === 'file-task-1-docs_a.txt')?.isActive).toBe(true)
+    expect(visitedTabIds).toContain('file-task-1-docs_a.txt')
   })
 
   it('任务工作空间未命中（success=false）时回退 _local 重试（两侧同带分页参数）', async () => {
@@ -129,7 +131,7 @@ describe('fileOpener.openFile（工具卡片打开文件链路）', () => {
       params: { path: 'config/app.yaml', offset: 0, limit: FILE_OPEN_CHUNK_BYTES },
     })
 
-    const data = getFileEditorData('file-local-config_app.yaml')
+    const data = getFileEditorData('file-task-x-config_app.yaml')
     expect(data?.content).toBe('root content')
     expect(useLayoutModeStore.getState().workspaceTabs).toHaveLength(1)
   })
@@ -272,7 +274,7 @@ describe('fileOpener.loadMoreFileContent（按需加载分页推进）', () => {
     )
     await openFile('big.log', { containerTaskId: 'task-7' })
     getMock.mockClear()
-    return 'file-local-big.log'
+    return 'file-task-7-big.log'
   }
 
   it('加载更多：自 loadedBytes 续拉下一窗口并追加内容', async () => {
@@ -318,5 +320,277 @@ describe('fileOpener.loadMoreFileContent（按需加载分页推进）', () => {
 
     expect(hasMore).toBe(true)
     expect(getFileEditorData(tabId)?.loadedBytes).toBe(9)
+  })
+})
+
+  describe('openFile 跨任务页签冲突（本次修复：打开必须是对应任务的文件）', () => {
+    beforeEach(() => {
+      getMock.mockReset()
+      useLayoutModeStore.setState({ workspaceTabs: [], activeTabId: null, visitedTabIds: [] })
+    })
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+    })
+
+    it('不同任务的同路径文件各建各的页签：tabId 携带任务坐标，第二次点击真实拉取 B 的内容', async () => {
+      getMock.mockResolvedValueOnce(fileContentResp('content-of-task-a') as never)
+      await openFile('docs/plan.md', { containerTaskId: 'task-a' })
+
+      getMock.mockResolvedValueOnce(fileContentResp('content-of-task-b') as never)
+      await openFile('docs/plan.md', { containerTaskId: 'task-b' })
+
+      // 修复前：tabId=file-local-docs_plan.md 与任务无关 → 两任务撞同一页签，
+      // 第二次点击只激活 A 的页签、B 的内容根本没拉取——用户看到 A 的文件冒充 B 的
+      expect(getMock).toHaveBeenCalledTimes(2)
+      const tabs = useLayoutModeStore.getState().workspaceTabs
+      expect(tabs).toHaveLength(2)
+      expect(getFileEditorData('file-task-b-docs_plan.md')?.content).toBe('content-of-task-b')
+      expect(getFileEditorData('file-task-a-docs_plan.md')?.content).toBe('content-of-task-a')
+    })
+
+    it('任务工作空间未命中回退 _local 成功 → 返回 message 说明实际来源（回退不静默）', async () => {
+      getMock
+        .mockResolvedValueOnce({ data: { success: false, message: 'not found' } } as never)
+        .mockResolvedValueOnce(fileContentResp('root content') as never)
+
+      const res = await openFile('config/app.yaml', { containerTaskId: 'task-x' })
+
+      expect(res.success).toBe(true)
+      // 回退打开的是项目根同名文件——不是任务工作空间里的对应文件，必须告知用户
+      expect(res.message).toContain('任务工作空间')
+    })
+
+    it('插件查看器页签同样区分任务坐标（不同任务的同类文件不共用页签）', async () => {
+      loadFileViewers([
+        {
+          plugin_id: 'deck_viewer',
+          contributes: {
+            file_viewers: [
+              {
+                id: 'deck_viewer',
+                label: '幻灯预览',
+                extensions: ['.deck'],
+                render: { widget: 'webview', props: { widgetId: 'deck-live' } },
+              },
+            ],
+          },
+        },
+      ])
+      await openFile('slides/deck.deck', { containerTaskId: 'task-a' })
+      await openFile('slides/deck.deck', { containerTaskId: 'task-b' })
+
+      // 修复前：tabId=file-view-deck_viewer-slides_deck.deck 不含任务坐标 → 撞页签
+      const tabs = useLayoutModeStore.getState().workspaceTabs
+      expect(tabs).toHaveLength(2)
+    })
+  })
+
+  describe('openFile 展开工作区面板（问题 A 修复面：点了必须看得见）', () => {
+    beforeEach(() => {
+      getMock.mockReset()
+      useLayoutModeStore.setState({ workspaceTabs: [], activeTabId: null, visitedTabIds: [] })
+    })
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+      useUIStore.setState({ workspaceCollapsed: false, mobileWorkspaceOpen: false })
+    })
+
+    it('面板折叠状态下打开文件成功 → 自动展开面板（折叠面板里建签用户看不见=「点了没反应」）', async () => {
+      useUIStore.setState({ workspaceCollapsed: true })
+      getMock.mockResolvedValueOnce(fileContentResp('content-c') as never)
+
+      const res = await openFile('docs/c.md', { containerTaskId: 'task-c' })
+
+      expect(res.success).toBe(true)
+      expect(useUIStore.getState().workspaceCollapsed).toBe(false)
+    })
+
+    it('已有页签激活路径同样展开（面板折叠时点同名文件也必须可见）', async () => {
+      getMock.mockResolvedValueOnce(fileContentResp('content-d') as never)
+      await openFile('docs/d.md', { containerTaskId: 'task-d' })
+      useUIStore.setState({ workspaceCollapsed: true })
+
+      // 第二次点击：existingTab 命中走激活分支，不再发请求
+      const res = await openFile('docs/d.md', { containerTaskId: 'task-d' })
+
+      expect(res.success).toBe(true)
+      expect(useUIStore.getState().workspaceCollapsed).toBe(false)
+    })
+
+    it('面板已展开 → 状态保持展开（幂等，不误触折叠态写回）', async () => {
+      useUIStore.setState({ workspaceCollapsed: false })
+      getMock.mockResolvedValueOnce(fileContentResp('content-e') as never)
+
+      await openFile('docs/e.md')
+
+      expect(useUIStore.getState().workspaceCollapsed).toBe(false)
+    })
+
+    it('打开失败（success=false）不展开面板：面板展开但无新页签反而是误操作感', async () => {
+      useUIStore.setState({ workspaceCollapsed: true })
+      getMock
+        .mockResolvedValueOnce({ data: { success: false, message: 'no such file' } } as never)
+        .mockResolvedValueOnce({ data: { success: false, message: 'no such file' } } as never)
+
+      const res = await openFile('docs/ghost.md')
+
+      expect(res.success).toBe(false)
+      expect(useUIStore.getState().workspaceCollapsed).toBe(true)
+    })
+  })
+
+    describe('openFile 移动端展开口径（收抽屉 + 点亮覆盖层，收敛在 workspacePanelOpener 单点）', () => {
+      const setWidth = (w: number) =>
+        Object.defineProperty(window, 'innerWidth', { value: w, configurable: true })
+
+      beforeEach(() => {
+        setWidth(480) // < 768 移动断点（与 FiveSpaceLayout 同一把尺）
+        getMock.mockReset()
+        useLayoutModeStore.setState({ workspaceTabs: [], activeTabId: null, visitedTabIds: [] })
+        useUIStore.setState({ sidebarCollapsed: false, mobileWorkspaceOpen: false })
+      })
+
+      afterEach(() => {
+        setWidth(1280)
+        useUIStore.setState({ sidebarCollapsed: false, mobileWorkspaceOpen: false })
+      })
+
+      it('移动端打开成功 → 收侧栏抽屉 + 点亮工作区覆盖层（抽屉 z-40 会遮住页签，与 openWorkspacePanelByPath 移动端同口径）', async () => {
+        getMock.mockResolvedValueOnce(fileContentResp('m-content') as never)
+
+        const res = await openFile('docs/m.md', { containerTaskId: 'task-m' })
+
+        expect(res.success).toBe(true)
+        expect(useUIStore.getState().sidebarCollapsed).toBe(true)
+        expect(useUIStore.getState().mobileWorkspaceOpen).toBe(true)
+      })
+
+      it('移动端打开失败 → 不收抽屉不点亮覆盖层（可见性让渡只在成功路径）', async () => {
+        getMock
+          .mockResolvedValueOnce({ data: { success: false, message: 'no such file' } } as never)
+          .mockResolvedValueOnce({ data: { success: false, message: 'no such file' } } as never)
+
+        const res = await openFile('docs/ghost-m.md')
+
+        expect(res.success).toBe(false)
+        expect(useUIStore.getState().sidebarCollapsed).toBe(false)
+        expect(useUIStore.getState().mobileWorkspaceOpen).toBe(false)
+      })
+    })
+
+describe('openFile 图片二进制面（缺陷C 同刀收口）', () => {
+  beforeEach(() => {
+    getMock.mockReset()
+    useLayoutModeStore.setState({ workspaceTabs: [], activeTabId: null, visitedTabIds: [] })
+    vi.stubGlobal('URL', {
+      ...URL,
+      createObjectURL: vi.fn(() => 'blob:mock-img'),
+      revokeObjectURL: vi.fn(),
+    })
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('图片走鉴权 blob 取流（不再文本读），objectURL 进 editorData.url', async () => {
+    getMock.mockResolvedValue({ data: new Blob(['png-bytes']) } as never)
+
+    const result = await openFile('shots/a.png', { containerTaskId: 'task-42' })
+
+    expect(result.success).toBe(true)
+    // blob 面取流：同端点 + path 参数，但 responseType=blob（文本面无此键）
+    expect(getMock).toHaveBeenCalledWith(
+      CONTENT_URL('task-42'),
+      expect.objectContaining({
+        params: { path: 'shots/a.png' },
+        responseType: 'blob',
+      }),
+    )
+    const data = getFileEditorData('file-task-42-shots_a.png')
+    expect(data?.url).toBe('blob:mock-img')
+    // 页签照常注册（FilePreview 图片分支直用 editorData.url，优先于裸端点拼接）
+    expect(
+      useLayoutModeStore.getState().workspaceTabs.find((t) => t.id === 'file-task-42-shots_a.png'),
+    ).toBeTruthy()
+  })
+
+  it('blob 取流失败如实返回失败（不静默假装打开成功）', async () => {
+    getMock.mockRejectedValue(new Error('401'))
+
+    const result = await openFile('shots/a.png', { containerTaskId: 'task-42' })
+
+    expect(result.success).toBe(false)
+    expect(result.message).toContain('401')
+    expect(
+      useLayoutModeStore.getState().workspaceTabs.find((t) => t.id === 'file-task-42-shots_a.png'),
+    ).toBeUndefined()
+  })
+})
+
+describe('openFile 同形态覆盖（中文名/深层路径/特殊字符/Windows 反斜杠，f2b45128296d 回归面）', () => {
+  // 用户实测失效的场景族：装机版对这些形态全部打不开。前端契约 = 路径归一
+  // （normalizeFilePath：剥引号/file:// 前缀、反斜杠统一正斜杠）后**原样透传**
+  // 后端，basename 取名兼容两种分隔符——任何形态都不得在前端被截断/改名。
+
+  beforeEach(() => {
+    getMock.mockReset()
+    useLayoutModeStore.setState({ workspaceTabs: [], activeTabId: null, visitedTabIds: [] })
+  })
+
+  const cases = [
+    {
+      name: '中文文件名+深层目录（用户实测目标文件同形态）',
+      path: 'docs/working/e8a64fc70a92_ADR分层审计报告.md',
+      taskId: 'task-cn',
+      expectedTitle: 'e8a64fc70a92_ADR分层审计报告.md',
+    },
+    {
+      name: '路径含空格与括号',
+      path: 'docs/工作文档/报告 (终版 v2).md',
+      taskId: 'task-sp',
+      expectedTitle: '报告 (终版 v2).md',
+    },
+    {
+      name: 'Windows 反斜杠形态（工具结果常见的宿主路径）',
+      path: 'D:' + String.fromCharCode(92) + 'proj' + String.fromCharCode(92) + 'docs' + String.fromCharCode(92) + '报告.md',
+      taskId: 'task-bs',
+      expectedTitle: '报告.md',
+    },
+  ]
+
+  it.each(cases)('$name → 归一后原样请求 + 建签成功（title=basename）', async ({ path, taskId, expectedTitle }) => {
+    getMock.mockResolvedValueOnce(fileContentResp('content') as never)
+
+    const res = await openFile(path, { containerTaskId: taskId })
+
+    expect(res.success).toBe(true)
+    // 发出的请求路径必须已归一：反斜杠清除（Windows 形态统一正斜杠，后端
+    // 切分/解析不再依赖分隔符形态），中文名与空格括号原样保留（编码归 axios）
+    const calledPath = (getMock.mock.calls[0][1] as { params: { path: string } }).params.path
+    expect(calledPath).not.toContain('\\')
+    expect(calledPath).toContain('报告')
+    expect(getMock).toHaveBeenCalledWith(CONTENT_URL(taskId), {
+      params: { path: calledPath, offset: 0, limit: FILE_OPEN_CHUNK_BYTES },
+    })
+    // 页签创建成功：title 取 basename（中文名/空格括号完整保留），任务坐标进 tabId
+    const tabs = useLayoutModeStore.getState().workspaceTabs
+    expect(tabs).toHaveLength(1)
+    expect(tabs[0].title).toBe(expectedTitle)
+    expect(tabs[0].moduleId).toBe('__file_editor__')
+    expect(tabs[0].isActive).toBe(true)
+  })
+
+  it('中文名文件重复打开去重：tabId 稳定，第二次不重复请求', async () => {
+    getMock.mockResolvedValueOnce(fileContentResp('a') as never)
+    await openFile('docs/working/e8a64fc70a92_ADR分层审计报告.md', { containerTaskId: 'task-cn' })
+
+    getMock.mockClear()
+    await openFile('docs/working/e8a64fc70a92_ADR分层审计报告.md', { containerTaskId: 'task-cn' })
+
+    expect(getMock).not.toHaveBeenCalled()
+    expect(useLayoutModeStore.getState().workspaceTabs).toHaveLength(1)
   })
 })

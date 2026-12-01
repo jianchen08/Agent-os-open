@@ -113,10 +113,11 @@ describe('PipelineManagerWidget BUG-21 无时间真值不产假 0ms', () => {
     expect(screen.queryByText('--')).toBeNull()
   })
 
-  it('载荷带 created_at/updated_at 真值（终态任务）：显示真实区间非 0ms', async () => {
+  it('载荷带 created_at/ended_at 真值（终态任务）：显示真实区间非 0ms', async () => {
+    // 结束时刻取任务端点 ended_at（任务域终态随写；updated_at 聚合行恒空串不作终点）
     seedUncoveredTask('completed', {
       created_at: '2026-09-14T07:50:00Z',
-      updated_at: '2026-09-14T07:53:05Z',
+      ended_at: '2026-09-14T07:53:05Z',
     })
     renderPmAllStatuses(<PipelineManagerWidget />)
     expect(await screen.findByText('陈旧待执行任务')).toBeInTheDocument()

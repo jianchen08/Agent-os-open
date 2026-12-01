@@ -311,8 +311,8 @@ async def resource_search(**kwargs: dict[str, Any]) -> dict[str, Any]:
             "tool": {
                 "type": "string",
                 "description": (
-                    "目标工具名，须是本次运行里已由 resource_search(mode='detailed') "
-                    "引入过的动态工具之一（引入后持续有效，不必重搜）"
+                    "目标工具名，须是已由 resource_search(mode='detailed') "
+                    "引入过的动态工具之一（引入一次长期有效，跨轮与跨 run 持久，不必重搜）"
                 ),
             },
             "arguments": {

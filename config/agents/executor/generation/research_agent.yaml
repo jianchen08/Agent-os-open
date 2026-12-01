@@ -44,6 +44,7 @@ dynamic_vars:
   items:
   - '{{timestamp:%Y-%m-%d %H:%M:%S}}'
   - '{{path:config/rules/execution_review_rules.md}}'
+  - '任务ID: {{state:context.task_id}}'
 tool_ids:
 # ── 直接面（2026-11-19 缩减）：web_operate/文件管理四件套/enhanced_search
 # 经两步法动态可达；检索双件为本职保留 ──

@@ -39,7 +39,6 @@ pub mod system_diagnostics;
 pub mod test_env;
 pub mod timeout_nesting;
 pub mod tools;
-pub mod venv_provision;
 pub mod ws_events;
 pub mod ws_session;
 pub mod ws_ticket;

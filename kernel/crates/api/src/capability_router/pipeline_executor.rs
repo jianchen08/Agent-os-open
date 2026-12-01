@@ -381,7 +381,11 @@ impl KernelCapabilityRouter {
         let user_id = match injected_user {
             Some(u) => Some(u),
             None => store
-                .load_pipeline_state(pipeline_id, &tenant_id)
+                .load_pipeline_state_keys(
+                    pipeline_id,
+                    &tenant_id,
+                    &["task.submitted_by".to_string()],
+                )
                 .await
                 .ok()
                 .and_then(|fields| fields.get("task.submitted_by").cloned())

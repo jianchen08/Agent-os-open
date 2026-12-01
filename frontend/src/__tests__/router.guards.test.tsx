@@ -50,19 +50,22 @@ function GuardProbe(): React.ReactElement {
 
 /** 在受保护路径上挂 LazyRoute；未认证分支渲染 AuthGate 本体（原位模态） */
 function renderGuard(): void {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   render(
-    <MemoryRouter initialEntries={['/private']}>
-      <Routes>
-        <Route
-          path="/private"
-          element={
-            <LazyRoute>
-              <GuardProbe />
-            </LazyRoute>
-          }
-        />
-      </Routes>
-    </MemoryRouter>,
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={['/private']}>
+        <Routes>
+          <Route
+            path="/private"
+            element={
+              <LazyRoute>
+                <GuardProbe />
+              </LazyRoute>
+            }
+          />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
   )
 }
 

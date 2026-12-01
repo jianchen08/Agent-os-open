@@ -71,6 +71,8 @@ function seedLongRow() {
     status: 'running',
     pipeline_run_id: 'pipe-1',
     agent_name: LONG_AGENT,
+    // 任务行起点 = 任务创建时间（耗时列数据源，不借 run 起跑时刻）
+    created_at: '2026-10-01T00:00:00Z',
   })
 }
 

@@ -10,6 +10,7 @@
 //! - `pipeline_loop`: PipelineExecutor——统一管道执行器（生产路径）
 //! - `store`: SQLite 存储实现——runs/message_slots/blobs/traces/sessions 等 DDL + CRUD
 //! - `deleted_pipelines`: 已删除管道墓碑——删除后的写屏障（防在途 run 回写孤儿）
+//! - `live_writes`: 运行中管道的外部写信托盘——持久写面在步边界并入工作态
 //! - `template`: 配置模板插值器——解析 `{{state.xxx}}` / `{{path:xxx}}` 表达式
 //!
 //! [来源: docs/0.2_rust_plugin_solution.md §3.6]
@@ -19,6 +20,7 @@
 pub mod compiler;
 pub mod condition;
 pub mod deleted_pipelines;
+pub mod live_writes;
 pub mod metrics;
 pub mod pipeline_loop;
 pub mod round_events;

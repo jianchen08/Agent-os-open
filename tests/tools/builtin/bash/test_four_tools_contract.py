@@ -12,7 +12,8 @@ e) input 向等待输入的进程发文本生效
 f) kill 后 log 仍可读完整输出（T1 击杀前 flush 契约贯通，终止原因 = agent）
 g) 越权 handle 拒绝（owner 校验沿用，pid 复用防劫持双重校验）
 
-外加：handle 编解码契约（不透明串 = pid+owner+校验和，畸形/篡改拒绝）、
+外加：handle 编解码契约（不透明串 = pid+owner+run_id+校验和，畸形/篡改拒绝；
+run_id 是命令身份——同 pid 复用出的两条命令句柄必须可区分，ADR 2026-11-25）、
 MAX_TIMEOUT=600、超长 timeout 钳制、参数缺失错误码。
 
 外部依赖最小桩：无——进程全部真实拉起（python -c），log_dir 指 tmp_path；
@@ -30,9 +31,9 @@ import time
 from pathlib import Path
 
 import pytest
-from tool import BashTool, decode_handle, encode_handle
+from tool import BashTool, HandleRef, decode_handle, encode_handle
 
-from agentos_plugin_sdk.process_runtime import ProcessInfo, ProcessManager
+from agentos_plugin_sdk.process_runtime import ProcessInfo, ProcessManager, ProcessRef
 
 pytestmark = pytest.mark.unit
 
@@ -46,7 +47,7 @@ def _craft_handle(payload: object) -> str:
     """以合法校验和构造任意 payload 的 handle（触发 decode 深层分支）。"""
     body = base64.urlsafe_b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
     digest = hashlib.sha256(body.encode("ascii")).hexdigest()[:8]
-    return f"bs1.{body}.{digest}"
+    return f"bs2.{body}.{digest}"
 
 
 def _py_cmd(code: str) -> str:
@@ -59,12 +60,32 @@ def _make_tool(tmp_path: Path) -> BashTool:
     return t
 
 
+# 不对应任何真实进程的句柄所带的命令身份（合法即可，定位时自然查无此命令）
+_RUN = "run-none"
+
+
+def _run_id_of(pid: int) -> str:
+    """合成条目的命令身份（确定性派生）：条目的进程表键与指向它的句柄同源。"""
+    return f"run-{pid}"
+
+
+def _ref_of(handle: str) -> ProcessRef:
+    """句柄 → SDK 命令引用（pid + run_id）：工具层凭它定位进程，与裸 pid 是两把不同的键。"""
+    decoded = decode_handle(handle)
+    assert decoded is not None
+    return ProcessRef(decoded.pid, decoded.run_id)
+
+
 def _inject_live_process(tool: BashTool, pid: int, owner: str) -> None:
-    """向 ProcessManager 注入一条活进程记录（metadata owner 指定归属）。"""
-    log_file = tool.process_manager.log_dir / f"bash_{pid}.log"
+    """向 ProcessManager 注入一条活进程记录（metadata owner 指定归属）。
+
+    进程表键是命令引用 (pid, run_id)：指向该条目的句柄必须带同一 run_id。
+    """
+    run_id = _run_id_of(pid)
+    log_file = tool.process_manager.log_dir / f"bash_{pid}_{run_id}.log"
     log_file.parent.mkdir(parents=True, exist_ok=True)
     log_file.write_text("out\n", encoding="utf-8")
-    tool.process_manager.active_processes[pid] = ProcessInfo(
+    tool.process_manager.active_processes[ProcessRef(pid, run_id)] = ProcessInfo(
         pid=pid,
         command="echo hi",
         start_time=time.time(),
@@ -81,22 +102,25 @@ def _inject_live_process(tool: BashTool, pid: int, owner: str) -> None:
 
 class TestHandleCodec:
     def test_encode_decode_roundtrip(self) -> None:
-        """编码→解码还原 pid + owner（含 owner=None 双向）。"""
+        """编码→解码还原 pid + owner + run_id（含 owner=None、多组命令身份）。"""
         for owner in ("sess-abc", None, "workspace/中文/会话"):
-            handle = encode_handle(12345, owner)
-            decoded = decode_handle(handle)
-            assert decoded is not None, f"owner={owner!r} 往返失败"
-            assert decoded == (12345, owner)
+            for run_id in ("run-1", "a" * 32):
+                decoded = decode_handle(encode_handle(12345, owner, run_id))
+                assert decoded is not None, f"owner={owner!r} run_id={run_id!r} 往返失败"
+                assert decoded.pid == 12345
+                assert decoded.owner == owner
+                assert decoded.run_id == run_id
 
     def test_handle_is_opaque_no_raw_pid_or_owner(self) -> None:
         """handle 不含裸 pid/owner 明文（不透明引用契约）。"""
-        handle = encode_handle(98765, "sess-owner-1")
+        handle = encode_handle(98765, "sess-owner-1", "run-secret-1")
         assert "98765" not in handle
         assert "sess-owner-1" not in handle
+        assert "run-secret-1" not in handle, "命令身份同样不外露明文"
 
     def test_tampered_body_rejected(self) -> None:
         """篡改 body（换 pid/owner/校验和任一位）→ 解码拒绝，不猜。"""
-        handle = encode_handle(111, "sess-a")
+        handle = encode_handle(111, "sess-a", "run-111")
         scheme, body, digest = handle.split(".")
         # 校验和与 body 不匹配（body 篡改）
         assert decode_handle(f"{scheme}.{body[:-4]}aaaa.{digest}") is None
@@ -114,27 +138,50 @@ class TestHandleCodec:
         assert decode_handle(12345) is None  # type: ignore[arg-type]
 
     def test_handle_carries_owner_for_pid_reuse_guard(self) -> None:
-        """同 pid 不同 owner 编出不同 handle（pid 复用防劫持的编码基础）。"""
-        h_a = encode_handle(42, "sess-a")
-        h_b = encode_handle(42, "sess-b")
+        """同 pid 不同 owner 编出不同 handle（pid 复用防劫持的编码基础）。
+
+        更强：同 pid 同 owner、仅命令身份不同的两条命令（宿主 pid 复用的实况）
+        也必须编出不同 handle——否则旧句柄与新句柄是同一个串，无从区分。
+        """
+        h_a = encode_handle(42, "sess-a", "run-1")
+        h_b = encode_handle(42, "sess-b", "run-1")
         assert h_a != h_b
-        assert decode_handle(h_a) == (42, "sess-a")
+        assert decode_handle(h_a) == HandleRef(42, "sess-a", "run-1")
+        h_c = encode_handle(42, "sess-a", "run-2")
+        assert h_a != h_c, "同 pid 同 owner 的两条命令编出了同一句柄"
+        assert decode_handle(h_c) == HandleRef(42, "sess-a", "run-2")
 
     def test_payload_pid_not_int_rejected(self) -> None:
-        """校验和合法但 payload pid 非整数（int() 失败）/缺 pid/payload 非字典 → 拒绝。"""
-        assert decode_handle(_craft_handle({"pid": "abc", "owner": "s"})) is None
-        assert decode_handle(_craft_handle({"owner": "s"})) is None
+        """校验和合法但 payload pid 非整数（int() 失败）/缺 pid/payload 非字典 → 拒绝。
+
+        payload 带合法 run：确保拒因是 pid 本身，而非缺命令身份。
+        """
+        assert decode_handle(_craft_handle({"pid": "abc", "owner": "s", "run": "r"})) is None
+        assert decode_handle(_craft_handle({"owner": "s", "run": "r"})) is None
         assert decode_handle(_craft_handle([1, 2])) is None
 
     def test_payload_nonpositive_pid_rejected(self) -> None:
-        """pid<=0（伪造/复用残留）→ 拒绝。"""
-        assert decode_handle(_craft_handle({"pid": 0, "owner": "s"})) is None
-        assert decode_handle(_craft_handle({"pid": -3, "owner": "s"})) is None
+        """pid<=0（伪造/复用残留）→ 拒绝（payload 带合法 run，拒因是 pid）。"""
+        assert decode_handle(_craft_handle({"pid": 0, "owner": "s", "run": "r"})) is None
+        assert decode_handle(_craft_handle({"pid": -3, "owner": "s", "run": "r"})) is None
 
     def test_payload_non_string_owner_rejected(self) -> None:
-        """owner 非字符串（类型不符）→ 拒绝，不猜。"""
-        assert decode_handle(_craft_handle({"pid": 7, "owner": 123})) is None
-        assert decode_handle(_craft_handle({"pid": 7, "owner": ["s"]})) is None
+        """owner 非字符串（类型不符）→ 拒绝，不猜（payload 带合法 run，拒因是 owner）。"""
+        assert decode_handle(_craft_handle({"pid": 7, "owner": 123, "run": "r"})) is None
+        assert decode_handle(_craft_handle({"pid": 7, "owner": ["s"], "run": "r"})) is None
+
+    def test_payload_without_command_identity_rejected(self) -> None:
+        """命令身份缺失 / 空串 / 非字符串 → 拒绝：没有 run_id 的句柄无法唯一定位一条命令。"""
+        assert decode_handle(_craft_handle({"pid": 7, "owner": "s"})) is None
+        assert decode_handle(_craft_handle({"pid": 7, "owner": "s", "run": ""})) is None
+        assert decode_handle(_craft_handle({"pid": 7, "owner": "s", "run": 7})) is None
+
+    def test_previous_scheme_handle_rejected(self) -> None:
+        """上一版 bs1（仅 pid + owner）句柄：校验和合法也拒绝——显式失效，不猜不兜。"""
+        payload = json.dumps({"pid": 7, "owner": "s"}, ensure_ascii=False, separators=(",", ":"))
+        body = base64.urlsafe_b64encode(payload.encode("utf-8")).decode("ascii")
+        legacy = f"bs1.{body}.{hashlib.sha256(body.encode('ascii')).hexdigest()[:8]}"
+        assert decode_handle(legacy) is None
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -204,13 +251,11 @@ class TestForegroundTimeoutRunning:
         data = result.output
         assert data["status"] == "running"
         handle = data["handle"]
-        decoded = decode_handle(handle)
-        assert decoded is not None
-        pid = decoded[0]
+        ref = _ref_of(handle)
         assert "captured-before-timeout" in data["output"], "超时返回必须附带已捕获输出"
 
         # 进程不死：仍在 active_processes
-        info = tool.process_manager.get_process_info(pid)
+        info = tool.process_manager.get_process_info(ref)
         assert info is not None, "超时不得杀进程（进程已消失）"
         assert info.status == "running", "超时不得杀进程"
 
@@ -243,7 +288,9 @@ class TestForegroundTimeoutRunning:
         finally:
             decoded = decode_handle(result.output["handle"])
             if decoded:
-                await tool.process_manager.terminate_process(decoded[0], force=True)
+                await tool.process_manager.terminate_process(
+                    ProcessRef(decoded.pid, decoded.run_id), force=True
+                )
 
     def test_max_timeout_is_600(self) -> None:
         """ADR 决策 3：前台超时上限 290 → 600。"""
@@ -274,15 +321,13 @@ class TestBackgroundImmediate:
         assert wall < 10, "background 必须立即返回（sleep 8s 远小于等待上限）"
         assert result.output["status"] == "running"
         handle = result.output["handle"]
-        decoded = decode_handle(handle)
-        assert decoded is not None
-        pid, _owner = decoded
+        ref = _ref_of(handle)
         try:
-            info = tool.process_manager.get_process_info(pid)
+            info = tool.process_manager.get_process_info(ref)
             assert info is not None
             assert info.status == "running"
         finally:
-            await tool.process_manager.terminate_process(pid, force=True)
+            await tool.process_manager.terminate_process(ref, force=True)
 
 
 # ══════════════════════════════════════════════════════════════════
@@ -304,17 +349,15 @@ class TestLogBothModes:
             }
         )
         handle = started.output["handle"]
-        decoded = decode_handle(handle)
-        assert decoded is not None
-        pid = decoded[0]
+        ref = _ref_of(handle)
         try:
-            await _await_output(tool, pid, "early-line")
+            await _await_output(tool, ref, "early-line")
             read = await tool.read_log({"handle": handle, "block": False, "workspace": str(tmp_path)})
             assert read.success, read.error
             assert read.output["status"] == "running"
             assert "early-line" in read.output["output"]
         finally:
-            await tool.process_manager.terminate_process(pid, force=True)
+            await tool.process_manager.terminate_process(ref, force=True)
 
     @pytest.mark.asyncio
     async def test_block_false_disk_path_after_cleanup(self, tmp_path) -> None:
@@ -325,8 +368,8 @@ class TestLogBothModes:
         )
         assert result.success
         handle = result.output["handle"]
-        pid = decode_handle(handle)[0]
-        assert pid not in tool.process_manager.active_processes, "快命令完成后应已被即时清理"
+        ref = _ref_of(handle)
+        assert ref not in tool.process_manager.active_processes, "快命令完成后应已被即时清理"
 
         read = await tool.read_log({"handle": handle, "block": False, "workspace": str(tmp_path)})
         assert read.success, read.error
@@ -365,20 +408,20 @@ class TestLogBothModes:
              "workspace": str(tmp_path)}
         )
         handle = started.output["handle"]
-        pid = decode_handle(handle)[0]
+        ref = _ref_of(handle)
         try:
             read = await tool.read_log({"handle": handle, "block": True, "workspace": str(tmp_path)})
             assert read.success, read.error
             assert read.output["status"] == "running"
             assert read.output["handle"] == handle
         finally:
-            await tool.process_manager.terminate_process(pid, force=True)
+            await tool.process_manager.terminate_process(ref, force=True)
 
     @pytest.mark.asyncio
     async def test_unknown_handle_fails_explicitly(self, tmp_path) -> None:
         """无对应日志的合法 handle（双无身份）：block=false → LOG_FILE_NOT_FOUND。"""
         tool = _make_tool(tmp_path)
-        handle = encode_handle(999999, None)
+        handle = encode_handle(999999, None, _RUN)
         # 不注入 workspace/session_id——caller 与 handle 双无身份走放行兼容路径，
         # 让「日志不存在」的 NOT_FOUND 语义显式呈现
         read = await tool.read_log({"handle": handle, "block": False})
@@ -401,10 +444,11 @@ class TestLogBothModes:
     async def test_block_false_memory_completed_includes_exit_code(self, tmp_path) -> None:
         """block=false：进程仍在内存但已完成 → 终态透出 exit_code（内存路径）。"""
         tool = _make_tool(tmp_path)
-        log_file = tool.process_manager.log_dir / "bash_8101.log"
+        run_id = _run_id_of(8101)
+        log_file = tool.process_manager.log_dir / f"bash_8101_{run_id}.log"
         log_file.parent.mkdir(parents=True, exist_ok=True)
         log_file.write_text("done-out\n", encoding="utf-8")
-        tool.process_manager.active_processes[8101] = ProcessInfo(
+        tool.process_manager.active_processes[ProcessRef(8101, run_id)] = ProcessInfo(
             pid=8101,
             command="echo done-out",
             start_time=time.time(),
@@ -413,18 +457,23 @@ class TestLogBothModes:
             exit_code=3,
             metadata={"owner": "sess-x"},
         )
-        handle = encode_handle(8101, "sess-x")
+        handle = encode_handle(8101, "sess-x", run_id)
         read = await tool.read_log({"handle": handle, "block": False, "session_id": "sess-x"})
         assert read.success, read.error
         assert read.output["status"] == "completed"
         assert read.output["exit_code"] == 3, "内存终态必须透出 exit_code"
+        # 更强：同 pid、仅命令身份不同的句柄读不到这条条目（定位不凭 pid）
+        other = encode_handle(8101, "sess-x", "run-other")
+        stranger = await tool.read_log({"handle": other, "block": False, "session_id": "sess-x"})
+        assert not stranger.success
+        assert stranger.error_code == "LOG_FILE_NOT_FOUND"
 
 
-async def _await_output(tool: BashTool, pid: int, fragment: str, timeout: float = 10.0) -> None:
+async def _await_output(tool: BashTool, ref: ProcessRef, fragment: str, timeout: float = 10.0) -> None:
     """轮询直到输出含 fragment（背景进程输出就绪的确定性等待）。"""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if fragment in tool.process_manager.get_output(pid):
+        if fragment in tool.process_manager.get_output(ref):
             return
         import asyncio
 
@@ -451,7 +500,7 @@ class TestInputSendsText:
             }
         )
         handle = started.output["handle"]
-        pid = decode_handle(handle)[0]
+        ref = _ref_of(handle)
         ws = str(tmp_path)
         try:
             import asyncio
@@ -462,34 +511,34 @@ class TestInputSendsText:
             assert sent.success, sent.error
             assert sent.output["handle"] == handle
 
-            info = await _wait_done(tool, pid)
+            info = await _wait_done(tool, ref)
             assert info["exit_code"] == 0
-            assert "hello" in tool.process_manager.get_output(pid)
+            assert "hello" in tool.process_manager.get_output(ref)
         finally:
-            await tool.process_manager.terminate_process(pid, force=True)
+            await tool.process_manager.terminate_process(ref, force=True)
 
     @pytest.mark.asyncio
     async def test_input_missing_text_rejected(self, tmp_path) -> None:
         """text 缺失 → MISSING_TEXT。"""
         tool = _make_tool(tmp_path)
-        result = await tool.send_input({"handle": encode_handle(1, None)})
+        result = await tool.send_input({"handle": encode_handle(1, None, _RUN)})
         assert not result.success
         assert result.error_code == "MISSING_TEXT"
 
 
-async def _wait_done(tool: BashTool, pid: int, timeout: float = 20.0) -> dict:
+async def _wait_done(tool: BashTool, ref: ProcessRef, timeout: float = 20.0) -> dict:
     """轮询等进程结束，返回 {exit_code}（即时清理时降级磁盘真理源）。"""
     import asyncio
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        info = tool.process_manager.get_process_info(pid)
+        info = tool.process_manager.get_process_info(ref)
         if info is None or info.status != "running":
             exit_code = None
             if info is not None:
                 exit_code = info.exit_code
             else:
-                file_data = tool.process_manager.read_log_by_pid(pid)
+                file_data = tool.process_manager.read_log(ref)
                 exit_code = file_data.get("exit_code") if file_data else None
             assert exit_code is not None, "进程结束后退出码必须可查"
             return {"exit_code": exit_code}
@@ -518,9 +567,9 @@ class TestKillPreservesLog:
             }
         )
         handle = started.output["handle"]
-        pid = decode_handle(handle)[0]
+        ref = _ref_of(handle)
         try:
-            await _await_output(tool, pid, "pre-kill-line")
+            await _await_output(tool, ref, "pre-kill-line")
             killed = await tool.terminate({"handle": handle, "workspace": str(tmp_path)})
             assert killed.success, killed.error
             assert killed.output["status"] == "terminated"
@@ -533,7 +582,7 @@ class TestKillPreservesLog:
             assert read.output.get("terminated_by") == "agent", "agent 发起即 agent 语义"
         finally:
             try:
-                await tool.process_manager.terminate_process(pid, force=True)
+                await tool.process_manager.terminate_process(ref, force=True)
             except Exception:  # noqa: BLE001 — 已终止时兜底清理失败不影响判定
                 pass
 
@@ -541,7 +590,7 @@ class TestKillPreservesLog:
     async def test_kill_unknown_handle_fails(self, tmp_path) -> None:
         """kill 无主 handle → PROCESS_NOT_FOUND。"""
         tool = _make_tool(tmp_path)
-        result = await tool.terminate({"handle": encode_handle(424242, None)})
+        result = await tool.terminate({"handle": encode_handle(424242, None, _RUN)})
         assert not result.success
         assert result.error_code == "PROCESS_NOT_FOUND"
 
@@ -555,7 +604,7 @@ class TestHandleOwnerGuard:
     @pytest.mark.asyncio
     async def test_owner_mismatch_rejected_log(self, tmp_path) -> None:
         tool = _make_tool(tmp_path)
-        handle = encode_handle(6002, "sess-a")
+        handle = encode_handle(6002, "sess-a", _RUN)
         result = await tool.read_log({"handle": handle, "session_id": "sess-b"})
         assert not result.success
         assert result.error_code == "PROCESS_FORBIDDEN"
@@ -563,7 +612,7 @@ class TestHandleOwnerGuard:
     @pytest.mark.asyncio
     async def test_owner_mismatch_rejected_input(self, tmp_path) -> None:
         tool = _make_tool(tmp_path)
-        handle = encode_handle(6003, "sess-a")
+        handle = encode_handle(6003, "sess-a", _RUN)
         result = await tool.send_input({"handle": handle, "text": "hi", "session_id": "sess-b"})
         assert not result.success
         assert result.error_code == "PROCESS_FORBIDDEN"
@@ -571,7 +620,7 @@ class TestHandleOwnerGuard:
     @pytest.mark.asyncio
     async def test_owner_mismatch_rejected_kill(self, tmp_path) -> None:
         tool = _make_tool(tmp_path)
-        handle = encode_handle(6004, "sess-a")
+        handle = encode_handle(6004, "sess-a", _RUN)
         result = await tool.terminate({"handle": handle, "session_id": "sess-b"})
         assert not result.success
         assert result.error_code == "PROCESS_FORBIDDEN"
@@ -580,7 +629,7 @@ class TestHandleOwnerGuard:
     async def test_unidentified_caller_on_owned_handle_rejected(self, tmp_path) -> None:
         """无身份调用方操作有主 handle → 拒绝（严格语义保留）。"""
         tool = _make_tool(tmp_path)
-        handle = encode_handle(6005, "sess-a")
+        handle = encode_handle(6005, "sess-a", _RUN)
         result = await tool.read_log({"handle": handle})
         assert not result.success
         assert result.error_code == "PROCESS_FORBIDDEN"
@@ -589,11 +638,21 @@ class TestHandleOwnerGuard:
     async def test_owner_match_allowed(self, tmp_path) -> None:
         """同会话 handle：放行（对照组）。"""
         tool = _make_tool(tmp_path)
-        handle = encode_handle(6006, "sess-a")
+        handle = encode_handle(6006, "sess-a", _RUN)
         result = await tool.read_log({"handle": handle, "session_id": "sess-a"})
         # 6006 无真实进程/日志——放行后落 LOG_FILE_NOT_FOUND（而非 FORBIDDEN）
         assert not result.success
         assert result.error_code == "LOG_FILE_NOT_FOUND"
+
+    def test_pid_alone_cannot_address_an_entry(self, tmp_path) -> None:
+        """进程表只认命令引用：同 pid 不同命令身份、以及裸 pid，都定位不到条目。"""
+        tool = _make_tool(tmp_path)
+        _inject_live_process(tool, 7201, "sess-live")
+        manager = tool.process_manager
+
+        assert manager.get_process_info(ProcessRef(7201, _run_id_of(7201))) is not None, "前置：条目在表"
+        assert manager.get_process_info(ProcessRef(7201, "run-other")) is None, "同 pid 不同命令身份命中了条目"
+        assert 7201 not in manager.active_processes, "裸 pid 不是任何条目的键"
 
     @pytest.mark.asyncio
     async def test_live_process_owner_mismatch_rejected(self, tmp_path) -> None:
@@ -601,7 +660,7 @@ class TestHandleOwnerGuard:
         tool = _make_tool(tmp_path)
         _inject_live_process(tool, 7001, "sess-live")
         # handle 伪造为 sess-a（合法校验和但归属不符），调用方自称 sess-a 过第一段
-        handle = encode_handle(7001, "sess-a")
+        handle = encode_handle(7001, "sess-a", _run_id_of(7001))
         result = await tool.read_log({"handle": handle, "session_id": "sess-a"})
         assert not result.success
         assert result.error_code == "PROCESS_FORBIDDEN"
@@ -611,7 +670,7 @@ class TestHandleOwnerGuard:
         """block=true 路径的第二段身份校验同样拒绝归属不符的活进程。"""
         tool = _make_tool(tmp_path)
         _inject_live_process(tool, 7101, "sess-live")
-        handle = encode_handle(7101, "sess-a")
+        handle = encode_handle(7101, "sess-a", _run_id_of(7101))
         result = await tool.read_log({"handle": handle, "block": True, "session_id": "sess-a"})
         assert not result.success
         assert result.error_code == "PROCESS_FORBIDDEN"
@@ -621,7 +680,7 @@ class TestHandleOwnerGuard:
         """input 路径的第二段身份校验拒绝归属不符的活进程（发文本前拦截）。"""
         tool = _make_tool(tmp_path)
         _inject_live_process(tool, 7102, "sess-live")
-        handle = encode_handle(7102, "sess-a")
+        handle = encode_handle(7102, "sess-a", _run_id_of(7102))
         result = await tool.send_input({"handle": handle, "text": "hi", "session_id": "sess-a"})
         assert not result.success
         assert result.error_code == "PROCESS_FORBIDDEN"
@@ -631,7 +690,7 @@ class TestHandleOwnerGuard:
         """kill 路径的第二段身份校验拒绝归属不符的活进程（终止前拦截）。"""
         tool = _make_tool(tmp_path)
         _inject_live_process(tool, 7103, "sess-live")
-        handle = encode_handle(7103, "sess-a")
+        handle = encode_handle(7103, "sess-a", _run_id_of(7103))
         result = await tool.terminate({"handle": handle, "session_id": "sess-a"})
         assert not result.success
         assert result.error_code == "PROCESS_FORBIDDEN"

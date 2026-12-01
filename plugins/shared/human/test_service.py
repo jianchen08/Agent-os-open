@@ -213,10 +213,10 @@ async def test_send_notification_without_notifier(make_svc: Any) -> None:
     assert (await svc.get_request(rid)) is not None
 
 
-async def test_create_choice_request_timeout_default_and_extra_fields(make_svc: Any) -> None:
+async def test_create_interaction_request_timeout_default_and_extra_fields(make_svc: Any) -> None:
     """choice 创建：timeout_seconds 缺省收敛到等待上限；agent_level/pipeline_id 条件携带。"""
     svc, notifier = make_svc()
-    rid = await svc.create_choice_request(
+    rid = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=[{"id": "1", "label": "批准"}],
         agent_level="L2", pipeline_id="pipe-1",
     )
@@ -232,7 +232,7 @@ async def test_create_choice_request_timeout_default_and_extra_fields(make_svc: 
     assert notifier is not None and len(notifier.request_calls) == 1
 
     # 区分度输入：显式 timeout + 不传 agent_level/pipeline_id → 不出现该键
-    rid2 = await svc.create_choice_request(
+    rid2 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", timeout_seconds=30,
     )
     msg2 = (await svc.get_request(rid2))["message_data"]
@@ -241,11 +241,11 @@ async def test_create_choice_request_timeout_default_and_extra_fields(make_svc: 
     assert "pipeline_id" not in msg2
 
 
-async def test_create_conversation_request_notifies_start(make_svc: Any) -> None:
-    """对话模式：通知器收到 request + conversation_start 两个事件。"""
+async def test_create_interaction_request_conversation_notifies_start(make_svc: Any) -> None:
+    """对话呈现面（presentation=conversation）：通知器收到 request + conversation_start 两个事件。"""
     svc, notifier = make_svc()
-    rid = await svc.create_conversation_request(
-        "s1", "t1", "tab1", "讨论", initial_message="你好",
+    rid = await svc.create_interaction_request(
+        "s1", "t1", "tab1", "讨论", presentation="conversation", initial_message="你好",
         suggestions=["好的"], options=[{"id": "ok", "label": "确认"}],
         timeout_seconds=30, agent_level="L1", pipeline_id="pipe-2",
     )
@@ -271,10 +271,10 @@ async def test_create_conversation_request_notifies_start(make_svc: Any) -> None
     ]
 
 
-async def test_create_conversation_request_without_notifier(make_svc: Any) -> None:
+async def test_create_interaction_request_conversation_without_notifier(make_svc: Any) -> None:
     """无通知器时对话模式仍创建请求，不触发任何通知。"""
     svc, notifier = make_svc(notifier=None)
-    rid = await svc.create_conversation_request("s1", "t1", "tab1", "讨论")
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "讨论", presentation="conversation")
     assert (await svc.get_request(rid)) is not None
     assert notifier is None
 
@@ -287,7 +287,7 @@ async def test_create_conversation_request_without_notifier(make_svc: Any) -> No
 async def test_wait_for_choice_approved_returns_full_response(make_svc: Any) -> None:
     """审批通过：wait 返回完整响应字段，请求落 completed。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert await svc.submit_response(
         rid, "approved", selected_option="批准", answers=["a1"], feedback="同意",
     ) is True
@@ -314,7 +314,7 @@ async def test_wait_for_choice_approved_returns_full_response(make_svc: Any) -> 
 async def test_wait_for_choice_denied_raises(make_svc: Any, svc_mod: Any) -> None:
     """审批拒绝：wait 抛 InteractionDeniedError 且携带反馈原因。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     await svc.submit_response(rid, "denied", feedback="理由不充分")
     with pytest.raises(svc_mod.InteractionDeniedError) as exc_info:
         await svc.wait_for_choice(rid, timeout=5)
@@ -325,7 +325,7 @@ async def test_wait_for_choice_denied_raises(make_svc: Any, svc_mod: Any) -> Non
 async def test_wait_for_choice_cancelled_raises(make_svc: Any, svc_mod: Any) -> None:
     """用户取消：wait 抛 InteractionCancelledError 且携带原因。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     await svc.submit_response(rid, "cancelled", feedback="改主意了")
     with pytest.raises(svc_mod.InteractionCancelledError) as exc_info:
         await svc.wait_for_choice(rid, timeout=5)
@@ -336,7 +336,7 @@ async def test_wait_for_choice_cancelled_raises(make_svc: Any, svc_mod: Any) -> 
 async def test_wait_for_choice_timeout_raises_and_marks_timeout(make_svc: Any, svc_mod: Any) -> None:
     """等待超时：抛 InteractionTimeoutError，状态落 timeout，通知一次，后台任务清理。"""
     svc, notifier = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=1)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=1)
     start = time.monotonic()
     with pytest.raises(svc_mod.InteractionTimeoutError) as exc_info:
         await svc.wait_for_choice(rid, timeout=0.1)
@@ -373,7 +373,7 @@ async def test_wait_for_choice_creates_event_for_notification_record(make_svc: A
 async def test_wait_for_choice_woken_without_response_raises(make_svc: Any, svc_mod: Any) -> None:
     """event 被置位但无 response（如 mark_as_viewed）：wait 抛超时异常而非悬挂。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert await svc.mark_as_viewed(rid) is True
     with pytest.raises(svc_mod.InteractionTimeoutError):
         await svc.wait_for_choice(rid, timeout=5)
@@ -382,7 +382,7 @@ async def test_wait_for_choice_woken_without_response_raises(make_svc: Any, svc_
 async def test_wait_for_choice_uses_record_timeout_seconds(make_svc: Any, svc_mod: Any) -> None:
     """未传 timeout 时取记录内 timeout_seconds（消息数据契约）。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=0.3)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=0.3)
     start = time.monotonic()
     with pytest.raises(svc_mod.InteractionTimeoutError):
         await svc.wait_for_choice(rid)
@@ -397,7 +397,7 @@ async def test_wait_for_choice_uses_record_timeout_seconds(make_svc: Any, svc_mo
 async def test_respond_routes_nested_payload(make_svc: Any) -> None:
     """respond 解析嵌套 response 并路由到 submit_response（approved 全字段）。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     ok = await svc.respond(
         rid, {"response": {"response_type": "approved", "selected_option": "a", "answers": ["x"], "feedback": "f"}}
     )
@@ -412,12 +412,12 @@ async def test_respond_routes_nested_payload(make_svc: Any) -> None:
 async def test_respond_non_dict_inner_defaults_to_answered(make_svc: Any) -> None:
     """respond 的 response 非 dict / 缺失时按 answered 兜底（不静默丢响应）。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert await svc.respond(rid, {"response": "not-a-dict"}) is True
     resp = await svc.wait_for_choice(rid, timeout=5)
     assert resp["response_type"] == "answered"
 
-    rid2 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid2 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert await svc.respond(rid2, {}) is True
     resp2 = await svc.wait_for_choice(rid2, timeout=5)
     assert resp2["response_type"] == "answered"
@@ -432,7 +432,7 @@ async def test_submit_response_unknown_request_returns_false(make_svc: Any) -> N
 async def test_submit_response_non_pending_returns_false(make_svc: Any) -> None:
     """非 pending 状态（已 completed）再次响应返回 False。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert await svc.submit_response(rid, "approved") is True
     assert await svc.submit_response(rid, "approved") is False
 
@@ -450,7 +450,7 @@ async def test_submit_response_without_event_still_succeeds(make_svc: Any) -> No
 async def test_submit_response_without_wait_direct_set(make_svc: Any) -> None:
     """choice 记录未进入 wait 即提交：event 存在但无等待方循环 → 直接 set。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert await svc.submit_response(rid, "approved") is True
     # 事件已置位：后续 wait 立即返回
     resp = await svc.wait_for_choice(rid, timeout=5)
@@ -466,7 +466,7 @@ async def test_mark_as_viewed_transitions_and_guards(make_svc: Any) -> None:
     """mark_as_viewed：pending → viewed 并记录时间；缺失/非 pending 返回 False。"""
     svc, _ = make_svc()
     assert await svc.mark_as_viewed("no-such") is False
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert await svc.mark_as_viewed(rid) is True
     record = await svc.get_request(rid)
     assert record is not None and record["status"] == "viewed"
@@ -480,7 +480,7 @@ async def test_cancel_request_transitions_and_guards(make_svc: Any, svc_mod: Any
     svc, notifier = make_svc()
     assert await svc.cancel_request("no-such") is False
 
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert await svc.cancel_request(rid, reason="user_abort") is True
     record = await svc.get_request(rid)
     assert record is not None and record["status"] == "cancelled"
@@ -490,10 +490,10 @@ async def test_cancel_request_transitions_and_guards(make_svc: Any, svc_mod: Any
     assert await svc.cancel_request(rid) is False
 
     # completed / timeout 终态同样拒绝取消
-    rid2 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid2 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     await svc.submit_response(rid2, "approved")
     assert await svc.cancel_request(rid2) is False
-    rid3 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=1)
+    rid3 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=1)
     with pytest.raises(svc_mod.InteractionTimeoutError):
         await svc.wait_for_choice(rid3, timeout=0.1)
     assert await svc.cancel_request(rid3) is False
@@ -502,7 +502,7 @@ async def test_cancel_request_transitions_and_guards(make_svc: Any, svc_mod: Any
 async def test_cancel_request_without_notifier(make_svc: Any) -> None:
     """无通知器时取消仍成功（通知跳过）。"""
     svc, notifier = make_svc(notifier=None)
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert await svc.cancel_request(rid, reason="r") is True
     assert notifier is None
 
@@ -516,13 +516,13 @@ async def test_auto_complete_conversation_for_pipeline(make_svc: Any) -> None:
     """自动完成：只处理同管道 pending conversation，choice/其他管道/终态不动。"""
     svc, _ = make_svc()
     # 目标：pending conversation（应完成）
-    rid_target = await svc.create_conversation_request("pipe-1", "t1", "tab1", "讨论")
+    rid_target = await svc.create_interaction_request("pipe-1", "t1", "tab1", "讨论", presentation="conversation")
     # choice 模式（不应动）
-    rid_choice = await svc.create_choice_request("pipe-1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid_choice = await svc.create_interaction_request("pipe-1", "t1", "tab1", "审批", timeout_seconds=30)
     # 其他管道 conversation（不应动）
-    rid_other = await svc.create_conversation_request("pipe-2", "t2", "tab2", "讨论")
+    rid_other = await svc.create_interaction_request("pipe-2", "t2", "tab2", "讨论", presentation="conversation")
     # 同管道已 completed（不应动）
-    rid_done = await svc.create_conversation_request("pipe-1", "t3", "tab3", "讨论")
+    rid_done = await svc.create_interaction_request("pipe-1", "t3", "tab3", "讨论", presentation="conversation")
     await svc.submit_response(rid_done, "approved")
 
     completed = await svc.auto_complete_conversation_for_pipeline("pipe-1")
@@ -536,7 +536,7 @@ async def test_auto_complete_conversation_for_pipeline(make_svc: Any) -> None:
 async def test_auto_complete_survives_single_failure(make_svc: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """自动完成单请求失败不连坐（防御分支：异常仅告警，计数不增）。"""
     svc, _ = make_svc()
-    rid = await svc.create_conversation_request("pipe-1", "t1", "tab1", "讨论")
+    rid = await svc.create_interaction_request("pipe-1", "t1", "tab1", "讨论", presentation="conversation")
 
     async def _boom(*args: Any, **kwargs: Any) -> bool:
         raise RuntimeError("submit down")
@@ -555,11 +555,11 @@ async def test_cancel_pending_for_thread(make_svc: Any) -> None:
     """
     svc, notifier = make_svc()
     # session_id == "t1" 的记录会被取消（thread_id 参数按 session_id 匹配）
-    rid_s = await svc.create_choice_request("t1", "", "tab1", "审批", timeout_seconds=30)
+    rid_s = await svc.create_interaction_request("t1", "", "tab1", "审批", timeout_seconds=30)
     # session_id 为 "s1" 的记录（thread_id 传了 "t1"）不会被取消
-    rid_t = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
-    rid_other = await svc.create_choice_request("s2", "t2", "tab2", "审批", timeout_seconds=30)
-    rid_done = await svc.create_choice_request("t1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid_t = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid_other = await svc.create_interaction_request("s2", "t2", "tab2", "审批", timeout_seconds=30)
+    rid_done = await svc.create_interaction_request("t1", "t1", "tab1", "审批", timeout_seconds=30)
     await svc.submit_response(rid_done, "approved")
 
     cancelled = await svc.cancel_pending_for_thread("t1", reason="new_message_arrived")
@@ -580,7 +580,7 @@ async def test_cancel_pending_for_thread(make_svc: Any) -> None:
 async def test_cancel_pending_for_thread_survives_single_failure(make_svc: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     """批量取消单请求失败不连坐（防御分支）。"""
     svc, _ = make_svc()
-    await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
 
     async def _boom(*args: Any, **kwargs: Any) -> bool:
         raise RuntimeError("cancel down")
@@ -598,10 +598,10 @@ async def test_cancel_pending_for_thread_survives_single_failure(make_svc: Any, 
 async def test_get_pending_requests_filters(make_svc: Any) -> None:
     """待处理列表：session/user/limit 过滤，非 pending 排除。"""
     svc, _ = make_svc()
-    await svc.create_choice_request("s1", "t1", "tab1", "A", user_id="u1", timeout_seconds=30)
+    await svc.create_interaction_request("s1", "t1", "tab1", "A", user_id="u1", timeout_seconds=30)
     await svc.send_notification("s1", "t2", "B", user_id="u2")
-    await svc.create_choice_request("s2", "t3", "tab3", "C", timeout_seconds=30)
-    rid_done = await svc.create_choice_request("s1", "t4", "tab4", "D", timeout_seconds=30)
+    await svc.create_interaction_request("s2", "t3", "tab3", "C", timeout_seconds=30)
+    rid_done = await svc.create_interaction_request("s1", "t4", "tab4", "D", timeout_seconds=30)
     await svc.submit_response(rid_done, "approved")
 
     assert len(await svc.get_pending_requests()) == 3
@@ -615,10 +615,10 @@ async def test_get_pending_requests_filters(make_svc: Any) -> None:
 async def test_get_interaction_history_merges_requests_and_responses(make_svc: Any) -> None:
     """历史：请求 + 响应合并、按 session 过滤、limit 截断。"""
     svc, _ = make_svc()
-    rid1 = await svc.create_choice_request("s1", "t1", "tab1", "A", timeout_seconds=30)
+    rid1 = await svc.create_interaction_request("s1", "t1", "tab1", "A", timeout_seconds=30)
     await svc.submit_response(rid1, "approved")
-    await svc.create_choice_request("s1", "t2", "tab2", "B", timeout_seconds=30)
-    await svc.create_choice_request("s2", "t3", "tab3", "C", timeout_seconds=30)
+    await svc.create_interaction_request("s1", "t2", "tab2", "B", timeout_seconds=30)
+    await svc.create_interaction_request("s2", "t3", "tab3", "C", timeout_seconds=30)
 
     history = await svc.get_interaction_history("s1")
     assert len(history) == 3  # 2 请求 + 1 响应
@@ -685,7 +685,7 @@ async def test_make_request_record_without_extra(svc_mod: Any) -> None:
 async def test_short_timeout_background_no_reminder(make_svc: Any) -> None:
     """短超时（timeout < remind）：后台任务直接收敛，不发提前提醒。"""
     svc, notifier = make_svc(remind_before_seconds=1)
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=0.3)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=0.3)
     await asyncio.sleep(0.8)
     assert notifier is not None
     assert notifier.reminder_calls == []
@@ -697,7 +697,7 @@ async def test_short_timeout_background_no_reminder(make_svc: Any) -> None:
 async def test_long_timeout_reminder_then_timeout(make_svc: Any) -> None:
     """长超时：先提醒（含 payload 契约），到点超时通知一次。"""
     svc, notifier = make_svc(remind_before_seconds=0.2)
-    rid = await svc.create_choice_request(
+    rid = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=[{"id": "1", "label": "批准"}],
         timeout_seconds=0.6,
     )
@@ -723,7 +723,7 @@ async def test_long_timeout_reminder_then_timeout(make_svc: Any) -> None:
 async def test_long_timeout_skips_reminder_when_not_pending(make_svc: Any) -> None:
     """提醒时刻记录已非 pending（viewed）：跳过提醒，超时处理幂等返回。"""
     svc, notifier = make_svc(remind_before_seconds=0.2)
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=0.6)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=0.6)
     await svc.mark_as_viewed(rid)  # viewed 不取消后台任务（与 submit 不同）
     await asyncio.sleep(0.7)
     assert notifier is not None
@@ -736,7 +736,7 @@ async def test_long_timeout_skips_reminder_when_not_pending(make_svc: Any) -> No
 async def test_timeout_without_notifier(make_svc: Any) -> None:
     """无通知器：长超时后台任务正常收敛（通知跳过）。"""
     svc, notifier = make_svc(notifier=None, remind_before_seconds=0.2)
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=0.6)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=0.6)
     await asyncio.sleep(0.7)
     assert notifier is None
     assert (await svc.get_request(rid))["status"] == "timeout"
@@ -747,7 +747,7 @@ async def test_timeout_handler_exception_cleans_registry(make_svc: Any) -> None:
     svc, notifier = make_svc(remind_before_seconds=0.2)
     assert notifier is not None
     notifier.fail_reminder = True
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=0.6)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=0.6)
     await asyncio.sleep(0.7)
     assert rid not in svc._timeout_tasks  # finally 自清理
     record = await svc.get_request(rid)
@@ -757,7 +757,7 @@ async def test_timeout_handler_exception_cleans_registry(make_svc: Any) -> None:
 async def test_timeout_task_cancel_cleans_registry(make_svc: Any) -> None:
     """后台任务运行中被取消：CancelledError 被吞掉，任务正常结束，finally 自清理登记。"""
     svc, _ = make_svc(remind_before_seconds=0.2)
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=5)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=5)
     task = svc._timeout_tasks[rid]
     # 让协程体启动并进入 sleep（否则 finally 不执行，登记残留）
     await asyncio.sleep(0)
@@ -784,7 +784,7 @@ async def test_handle_timeout_unknown_request_notifies(make_svc: Any) -> None:
 async def test_handle_timeout_non_pending_returns_early(make_svc: Any) -> None:
     """_handle_timeout：非 pending 状态幂等返回，不通知。"""
     svc, notifier = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     await svc.submit_response(rid, "approved")
     await svc._handle_timeout(rid)
     assert notifier is not None
@@ -836,7 +836,7 @@ def test_cross_loop_submit_wakes_waiting_loop(svc_mod: Any) -> None:
         async def _main() -> None:
             svc = svc_mod.HumanInteractionService()
             shared["svc"] = svc
-            rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+            rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
             shared["rid"] = rid
             try:
                 shared["resp"] = await svc.wait_for_choice(rid, timeout=10)
@@ -883,31 +883,31 @@ def test_cross_loop_submit_wakes_waiting_loop(svc_mod: Any) -> None:
 async def test_create_choice_caps_timeout_at_default_max(make_svc: Any) -> None:
     """choice 创建超时上限：调用方超时收敛到上限（BUG-14 有界等待；BUG-40 默认上限 600s→86400s=24h）。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批")
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批")
     assert (await svc.get_request(rid))["message_data"]["timeout_seconds"] == 86400
 
     # 区分度输入：显式小超时不被放大；显式大超时被收敛
-    rid2 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid2 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert (await svc.get_request(rid2))["message_data"]["timeout_seconds"] == 30
-    rid3 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=99999)
+    rid3 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=99999)
     assert (await svc.get_request(rid3))["message_data"]["timeout_seconds"] == 86400
 
 
 async def test_choice_max_wait_injectable_and_disablable(make_svc: Any) -> None:
     """上限可经构造参数注入；非正值 = 关闭上限（恢复透传语义）。"""
     svc, _ = make_svc(choice_max_wait_seconds=0.2)
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=86400)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=86400)
     assert (await svc.get_request(rid))["message_data"]["timeout_seconds"] == 0.2
 
     svc_off, _ = make_svc(choice_max_wait_seconds=0)
-    rid2 = await svc_off.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=86400)
+    rid2 = await svc_off.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=86400)
     assert (await svc_off.get_request(rid2))["message_data"]["timeout_seconds"] == 86400
 
 
 async def test_wait_for_choice_bounded_by_choice_max_wait(make_svc: Any, svc_mod: Any) -> None:
     """choice 等待上限：调用方传 86400 也按时收敛（等待与记录上限同源）。"""
     svc, _ = make_svc(choice_max_wait_seconds=0.2)
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=86400)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=86400)
     start = time.monotonic()
     with pytest.raises(svc_mod.InteractionTimeoutError) as exc_info:
         await svc.wait_for_choice(rid, timeout=86400)
@@ -922,7 +922,7 @@ async def test_wait_cap_covers_interactive_family(make_svc: Any, svc_mod: Any) -
     等待上限契约与 choice 同源，不再存在「不同模式语义不同」的豁免。
     """
     svc, _ = make_svc(choice_max_wait_seconds=0.2)
-    rid = await svc.create_conversation_request("s1", "t1", "tab1", "讨论")
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "讨论", presentation="conversation")
     with pytest.raises(svc_mod.InteractionTimeoutError) as exc_info:
         await svc.wait_for_choice(rid, timeout=0.5)
     assert exc_info.value.timeout == 0.2  # 收敛到上限（与 choice 同契约）
@@ -933,7 +933,7 @@ async def test_choice_record_carries_created_at(make_svc: Any, svc_mod: Any) -> 
     from datetime import UTC, datetime
 
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     record = await svc.get_request(rid)
     assert record is not None
     created = datetime.fromisoformat(record["created_at"])
@@ -959,14 +959,14 @@ async def test_denial_arms_memory_and_retry_auto_denied_without_card(
     """拒绝=终局：同会话同标题重试不弹卡直接拒绝，反馈明确告知勿重试。"""
     svc, notifier = make_svc(reject_memory_ttl_seconds=60)
     title = "安全审批: bash_execute"
-    rid1 = await svc.create_choice_request(
+    rid1 = await svc.create_interaction_request(
         "s1", "t1", "tab1", title, options=_approval_options(), timeout_seconds=30,
     )
     assert len(notifier.request_calls) == 1
     # 用户拒绝（前端真实形状：answered + 选中拒绝选项 label）
     assert await svc.submit_response(rid1, "answered", selected_option="拒绝执行") is True
 
-    rid2 = await svc.create_choice_request(
+    rid2 = await svc.create_interaction_request(
         "s1", "t1", "tab1", title, options=_approval_options(), timeout_seconds=30,
     )
     # 不弹卡：无新通知、无等待事件、记录直接终态
@@ -986,10 +986,10 @@ async def test_denial_arms_memory_and_retry_auto_denied_without_card(
 async def test_denied_response_type_also_arms_memory(make_svc: Any, svc_mod: Any) -> None:
     """response_type=denied（不经前端的路径）同样武装拒绝记忆。"""
     svc, notifier = make_svc(reject_memory_ttl_seconds=60)
-    rid1 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid1 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert await svc.submit_response(rid1, "denied", feedback="不通过") is True
 
-    rid2 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid2 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert len(notifier.request_calls) == 1  # 第二条不弹卡
     with pytest.raises(svc_mod.InteractionDeniedError):
         await svc.wait_for_choice(rid2, timeout=5)
@@ -998,19 +998,19 @@ async def test_denied_response_type_also_arms_memory(make_svc: Any, svc_mod: Any
 async def test_reject_memory_scoped_to_session_and_title(make_svc: Any) -> None:
     """拒绝记忆按 (session_id, title) 作用域：异会话/异标题不受牵连（勿跨任务误伤）。"""
     svc, notifier = make_svc(reject_memory_ttl_seconds=60)
-    rid1 = await svc.create_choice_request(
+    rid1 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "安全审批: bash_execute",
         options=_approval_options(), timeout_seconds=30,
     )
     await svc.submit_response(rid1, "answered", selected_option="拒绝执行")
 
     # 异会话同标题：正常弹卡
-    rid2 = await svc.create_choice_request(
+    rid2 = await svc.create_interaction_request(
         "s2", "t2", "tab2", "安全审批: bash_execute",
         options=_approval_options(), timeout_seconds=30,
     )
     # 同会话异标题：正常弹卡
-    rid3 = await svc.create_choice_request(
+    rid3 = await svc.create_interaction_request(
         "s1", "t3", "tab3", "安全审批: file_write",
         options=_approval_options(), timeout_seconds=30,
     )
@@ -1023,11 +1023,11 @@ async def test_approval_does_not_arm_reject_memory(make_svc: Any) -> None:
     """批准（仅本次/免批）与普通回答不武装拒绝记忆：后续同标题仍正常弹卡。"""
     svc, notifier = make_svc(reject_memory_ttl_seconds=60)
     for selected in ("仅本次执行", "本管道内同命令免批"):
-        rid = await svc.create_choice_request(
+        rid = await svc.create_interaction_request(
             "s1", "t1", "tab1", "审批", options=_approval_options(), timeout_seconds=30,
         )
         await svc.submit_response(rid, "answered", selected_option=selected)
-    rid3 = await svc.create_choice_request(
+    rid3 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_approval_options(), timeout_seconds=30,
     )
     assert len(notifier.request_calls) == 3
@@ -1038,13 +1038,13 @@ async def test_timeout_does_not_arm_reject_memory(make_svc: Any, svc_mod: Any) -
     """拒绝记忆降格（ADR 2026-10-01 决策 6）：超时 ≠ 用户拒绝，不武装记忆——
     重试正常弹卡（超时=拒绝裁决的语义只作用于本次 wait，不跨请求放大）。"""
     svc, notifier = make_svc(choice_max_wait_seconds=0.1, reject_memory_ttl_seconds=60)
-    rid1 = await svc.create_choice_request(
+    rid1 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_approval_options(), timeout_seconds=0.1,
     )
     with pytest.raises(svc_mod.InteractionTimeoutError):
         await svc.wait_for_choice(rid1, timeout=0.1)
 
-    rid2 = await svc.create_choice_request(
+    rid2 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_approval_options(), timeout_seconds=30,
     )
     assert len(notifier.request_calls) == 2, "超时后重试必须弹卡（超时不武装记忆）"
@@ -1056,16 +1056,16 @@ async def test_timeout_does_not_arm_reject_memory(make_svc: Any, svc_mod: Any) -
 async def test_reject_memory_expires_after_ttl(make_svc: Any) -> None:
     """TTL 过期后记忆失效：新请求恢复正常弹卡（有界抑制，非永久封锁）。"""
     svc, notifier = make_svc(reject_memory_ttl_seconds=0.2)
-    rid1 = await svc.create_choice_request(
+    rid1 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_approval_options(), timeout_seconds=30,
     )
     await svc.submit_response(rid1, "answered", selected_option="拒绝执行")
 
-    rid2 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid2 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert len(notifier.request_calls) == 1  # TTL 内不弹卡
 
     await asyncio.sleep(0.3)
-    rid3 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid3 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert len(notifier.request_calls) == 2  # 过期后恢复弹卡
     assert rid3 in svc._pending_events
 
@@ -1073,21 +1073,21 @@ async def test_reject_memory_expires_after_ttl(make_svc: Any) -> None:
 async def test_auto_deny_refreshes_memory_window(make_svc: Any) -> None:
     """滑动窗口：自动拒绝刷新记忆时效——持续重试期间压制不失效（防循环复活）。"""
     svc, notifier = make_svc(reject_memory_ttl_seconds=0.2)
-    rid1 = await svc.create_choice_request(
+    rid1 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_approval_options(), timeout_seconds=30,
     )
     await svc.submit_response(rid1, "answered", selected_option="拒绝执行")
 
     await asyncio.sleep(0.12)
-    rid2 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid2 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert len(notifier.request_calls) == 1  # 首次重试被自动拒绝并刷新窗口
 
     await asyncio.sleep(0.12)  # 距首次拒绝已超 TTL(0.2)，但距刷新未超
-    rid3 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid3 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert len(notifier.request_calls) == 1  # 仍被压制
 
     await asyncio.sleep(0.25)  # 距最后一次自动拒绝超 TTL
-    rid4 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid4 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     assert len(notifier.request_calls) == 2  # 模型停止重试后窗口过期，恢复弹卡
     assert rid4 in svc._pending_events
 
@@ -1097,7 +1097,7 @@ async def test_reject_memory_bounded_size(make_svc: Any, svc_mod: Any) -> None:
     svc, _ = make_svc(reject_memory_ttl_seconds=60)
     cap = svc_mod._REJECT_MEMORY_MAX_ENTRIES
     for i in range(cap + 5):
-        rid = await svc.create_choice_request(
+        rid = await svc.create_interaction_request(
             f"s{i}", "t", "tab", "审批", options=_approval_options(), timeout_seconds=30,
         )
         await svc.submit_response(rid, "answered", selected_option="拒绝执行")
@@ -1110,7 +1110,7 @@ async def test_reject_memory_bounded_size(make_svc: Any, svc_mod: Any) -> None:
 async def test_wait_resolves_immediately_for_predenied_request(make_svc: Any, svc_mod: Any) -> None:
     """终态请求直读已存响应：与并发等待路径同形（denied/cancelled 抛错，其余返回）。"""
     svc, _ = make_svc()
-    rid1 = await svc.create_choice_request(
+    rid1 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_approval_options(), timeout_seconds=30,
     )
     await svc.submit_response(rid1, "answered", selected_option="拒绝执行")
@@ -1121,7 +1121,7 @@ async def test_wait_resolves_immediately_for_predenied_request(make_svc: Any, sv
     assert resp["selected_semantics"] == "deny", "拒绝选项按声明/回退表归一语义"
 
     # 取消终态 + 无 response：收敛为取消而非超时（异标题避开拒绝记忆）
-    rid2 = await svc.create_choice_request("s1", "t1", "tab1", "审批B", timeout_seconds=30)
+    rid2 = await svc.create_interaction_request("s1", "t1", "tab1", "审批B", timeout_seconds=30)
     await svc.cancel_request(rid2, reason="user_abort")
     with pytest.raises(svc_mod.InteractionCancelledError) as cancel_info:
         await svc.wait_for_choice(rid2, timeout=5)
@@ -1131,7 +1131,7 @@ async def test_wait_resolves_immediately_for_predenied_request(make_svc: Any, sv
 async def test_rewait_after_timeout_raises_early(make_svc: Any, svc_mod: Any) -> None:
     """已超时请求再 wait：终态直读立即抛超时（不再补建事件空等）。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=0.1)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=0.1)
     await asyncio.sleep(0.3)  # 后台超时任务先收敛
     start = time.monotonic()
     with pytest.raises(svc_mod.InteractionTimeoutError):
@@ -1148,7 +1148,7 @@ async def test_concurrent_wait_then_submit_keeps_exception_paths(
     """
     svc, _ = make_svc(reject_memory_ttl_seconds=0)
 
-    rid1 = await svc.create_choice_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
+    rid1 = await svc.create_interaction_request("s1", "t1", "tab1", "审批", timeout_seconds=30)
     waiter = asyncio.create_task(svc.wait_for_choice(rid1, timeout=10))
     await asyncio.sleep(0)  # 让 waiter 挂到 event 上
     await svc.submit_response(rid1, "denied", feedback="不通过")
@@ -1156,7 +1156,7 @@ async def test_concurrent_wait_then_submit_keeps_exception_paths(
         await waiter
     assert denied_info.value.reason == "不通过"
 
-    rid2 = await svc.create_choice_request("s1", "t1", "tab1", "审批B", timeout_seconds=30)
+    rid2 = await svc.create_interaction_request("s1", "t1", "tab1", "审批B", timeout_seconds=30)
     waiter2 = asyncio.create_task(svc.wait_for_choice(rid2, timeout=10))
     await asyncio.sleep(0)
     await svc.submit_response(rid2, "cancelled", feedback="改主意了")
@@ -1170,13 +1170,13 @@ async def test_reject_memory_disablable_via_ttl_zero(
 ) -> None:
     """TTL=0 关闭拒绝记忆：拒绝后同标题重试仍正常弹卡。"""
     svc, notifier = make_svc(reject_memory_ttl_seconds=0)
-    rid1 = await svc.create_choice_request(
+    rid1 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_approval_options(), timeout_seconds=30,
     )
     await svc.submit_response(rid1, "answered", selected_option="拒绝执行")
     assert svc._reject_memory == {}  # 关闭时拒绝不落记忆
 
-    rid2 = await svc.create_choice_request(
+    rid2 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_approval_options(), timeout_seconds=30,
     )
     assert len(notifier.request_calls) == 2
@@ -1232,12 +1232,12 @@ async def test_wait_for_conversation_arrival_states(make_svc: Any) -> None:
         "status": "timeout", "message": "用户未到达对话页面",
     }
     # 超时
-    rid = await svc.create_conversation_request("s1", "t1", "tab1", "讨论")
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "讨论", presentation="conversation", category="permission")
     assert await svc.wait_for_conversation_arrival(rid, timeout=0.1) == {
         "status": "timeout", "message": "用户在 0.1 秒内未到达对话页面",
     }
     # 到达（mark_as_viewed 置位事件）
-    rid2 = await svc.create_conversation_request("s1", "t2", "tab2", "讨论")
+    rid2 = await svc.create_interaction_request("s1", "t2", "tab2", "讨论", presentation="conversation", category="permission")
     await svc.mark_as_viewed(rid2)
     assert await svc.wait_for_conversation_arrival(rid2, timeout=5) == {
         "status": "arrived", "message": "用户已到达对话页面",
@@ -1294,7 +1294,7 @@ async def test_semantics_declared_card_normalizes_all_word_forms(
 ) -> None:
     """契约卡归一：id/label/历史别名一律收敛为 规范 id + 声明语义，落响应记录。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "审批", options=options, timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "审批", options=options, timeout_seconds=30)
     assert await svc.submit_response(rid, "answered", selected_option=raw) is True
     stored = svc._responses[rid]["message_data"]
     assert stored["selected_option"] == want_id
@@ -1307,7 +1307,7 @@ async def test_semantics_declared_card_normalizes_all_word_forms(
 async def test_alias_resolves_to_declared_option_id(make_svc: Any) -> None:
     """历史别名归一消费面：approve → 卡上 approve_once 语义选项的规范 id（路由词形不再漏到消费方）。"""
     svc, _ = make_svc()
-    rid = await svc.create_choice_request(
+    rid = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_contract_approval_options(), timeout_seconds=30,
     )
     await svc.submit_response(rid, "answered", selected_option="approved")
@@ -1320,7 +1320,7 @@ async def test_unknown_word_form_fails_closed_as_cancel_with_anomaly(
 ) -> None:
     """未知词形 fail-closed：按取消结算 + anomaly 告警事件（不静默吞、不按 answered 宽口径放行）。"""
     svc, notifier = make_svc()
-    rid = await svc.create_choice_request(
+    rid = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_contract_approval_options(), timeout_seconds=30,
     )
     assert await svc.submit_response(rid, "answered", selected_option="approve_all_please") is True
@@ -1337,7 +1337,7 @@ async def test_unknown_word_form_fails_closed_as_cancel_with_anomaly(
 async def test_declared_cancel_option_settles_without_anomaly(make_svc: Any) -> None:
     """卡上显式声明的 cancel 选项：按取消结算但不发未知词形告警（契约内行为）。"""
     svc, notifier = make_svc()
-    rid = await svc.create_choice_request(
+    rid = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批",
         options=[{"id": "abort", "label": "取消", "semantics": "cancel"}], timeout_seconds=30,
     )
@@ -1352,7 +1352,7 @@ async def test_declared_cancel_option_settles_without_anomaly(make_svc: Any) -> 
 async def test_unknown_response_type_fails_closed_as_cancel(make_svc: Any, bad_type: str) -> None:
     """response_type fail-closed：枚举外词形（含别名形状的 approved_once）按取消 + 告警，废宽口径。"""
     svc, notifier = make_svc()
-    rid = await svc.create_choice_request("s1", "t1", "tab1", "问答", timeout_seconds=30)
+    rid = await svc.create_interaction_request("s1", "t1", "tab1", "问答", timeout_seconds=30)
     assert await svc.submit_response(rid, bad_type) is True
     stored = svc._responses[rid]["message_data"]
     assert stored["response_type"] == "cancelled"
@@ -1363,7 +1363,7 @@ async def test_unknown_response_type_fails_closed_as_cancel(make_svc: Any, bad_t
 async def test_settlement_broadcasts_approval_taken_on_respond(make_svc: Any) -> None:
     """结算广播：应答定局即发 approval.taken（携规范 id + 语义），多端对账数据面。"""
     svc, notifier = make_svc()
-    rid = await svc.create_choice_request(
+    rid = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_contract_approval_options(), timeout_seconds=30,
     )
     await svc.submit_response(rid, "answered", selected_option="仅本次执行")
@@ -1378,9 +1378,9 @@ async def test_settlement_broadcasts_approval_taken_on_respond(make_svc: Any) ->
 async def test_settlement_broadcasts_on_cancel_and_timeout(make_svc: Any, svc_mod: Any) -> None:
     """取消与超时同样是结算点：各广播一次 approval.taken（取消=cancel、超时=timeout）。"""
     svc, notifier = make_svc(choice_max_wait_seconds=0.1)
-    rid1 = await svc.create_choice_request("s1", "t1", "tab1", "审批A", timeout_seconds=30)
+    rid1 = await svc.create_interaction_request("s1", "t1", "tab1", "审批A", timeout_seconds=30)
     await svc.cancel_request(rid1, reason="user_abort")
-    rid2 = await svc.create_choice_request("s1", "t1", "tab1", "审批B", timeout_seconds=0.1)
+    rid2 = await svc.create_interaction_request("s1", "t1", "tab1", "审批B", timeout_seconds=0.1)
     with pytest.raises(svc_mod.InteractionTimeoutError):
         await svc.wait_for_choice(rid2, timeout=0.1)
     kinds = [(c["request_id"], c["response_type"]) for c in notifier.settled_calls]
@@ -1393,12 +1393,12 @@ async def test_memory_key_scopes_reject_memory_precisely(make_svc: Any) -> None:
     svc, notifier = make_svc(reject_memory_ttl_seconds=60)
 
     # 同 memory_key、不同标题：仍命中（键随创建方声明，不再随展示标题漂移）
-    rid1 = await svc.create_choice_request(
+    rid1 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "安全审批: bash", options=_contract_approval_options(),
         timeout_seconds=30, memory_key="bash_execute:abc123",
     )
     await svc.submit_response(rid1, "answered", selected_option="拒绝执行")
-    rid2 = await svc.create_choice_request(
+    rid2 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "安全审批: bash（重试）", options=_contract_approval_options(),
         timeout_seconds=30, memory_key="bash_execute:abc123",
     )
@@ -1407,7 +1407,7 @@ async def test_memory_key_scopes_reject_memory_precisely(make_svc: Any) -> None:
     assert record2["status"] == "completed", "同指纹重试直接拒绝不弹卡"
 
     # 同标题、不同 memory_key（换了命令）：不牵连，正常弹卡
-    rid3 = await svc.create_choice_request(
+    rid3 = await svc.create_interaction_request(
         "s1", "t1", "tab1", "安全审批: bash", options=_contract_approval_options(),
         timeout_seconds=30, memory_key="bash_execute:def456",
     )
@@ -1421,11 +1421,11 @@ async def test_approve_and_cancel_do_not_arm_reject_memory(make_svc: Any) -> Non
     """批准/取消/超时都不武装拒绝记忆：仅显式拒绝（语义=deny 或 response_type=denied）武装。"""
     svc, _ = make_svc(reject_memory_ttl_seconds=60)
     for sem_id in ("approved_once", "approved_remember"):
-        rid = await svc.create_choice_request(
+        rid = await svc.create_interaction_request(
             "s1", "t1", "tab1", "审批", options=_contract_approval_options(), timeout_seconds=30,
         )
         await svc.submit_response(rid, "answered", selected_option=sem_id)
-    rid_cancel = await svc.create_choice_request(
+    rid_cancel = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", options=_contract_approval_options(), timeout_seconds=30,
     )
     await svc.cancel_request(rid_cancel, reason="x")

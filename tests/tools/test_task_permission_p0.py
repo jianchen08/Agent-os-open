@@ -218,3 +218,213 @@ async def test_batch_tasks_prechecks_permission_and_skips_dispatch() -> None:
 # ═══════════════════════════════════════════════════════════
 # 回归：合法权限不破坏（L1 操作自己会话的任务仍可继续）
 # ═══════════════════════════════════════════════════════════
+
+
+# ── 读路径运行期对账（丢事件治愈：_reconcile_runtime_divergences 桥接）──
+#
+# 盲区：事件随写（主路径）与启动对账（兜底）之间的运行期窗口——订阅处理器
+# 能力句柄缺席丢事件、插件热重载窗口、总线故障。get/list 读取即治愈
+# （判据单源 = tasks 插件 reconcile.runtime_heal_plan，本文件断桥接执行面：
+# state_writer 落补随写 + 行内投影就地回写）。
+
+
+def _diverged_row() -> dict:
+    return {
+        "pipeline_id": "p-heal",
+        "task.id": "p-heal",
+        "task.goal": "写周报",
+        "task.status": "running",
+        "lineage.origin.kind": "root",
+        "run_status": "failed",
+        "run_stop_reason": "llm_fail_loop",
+        "run_ended_at": "2026-11-21T18:33:17+00:00",
+    }
+
+
+@pytest.mark.asyncio
+async def test_reconcile_runtime_heals_failed_divergence_and_mutates_row():
+    """投影未决 × 簿记 failed → writer 落补随写（死因透传）+ 行内投影就地
+    回写（本次读取即见真值）；在飞行不触碰。"""
+    diverged = _diverged_row()
+    inflight = {
+        "pipeline_id": "p-live",
+        "task.id": "p-live",
+        "task.goal": "写周报",
+        "task.status": "running",
+        "lineage.origin.kind": "root",
+        "run_status": "running",
+    }
+    writes: list[tuple[str, dict]] = []
+
+    async def _writer(pipeline_id, fields):
+        writes.append((pipeline_id, fields))
+        return {"status": "updated"}
+
+    task_tool.set_state_writer(_writer)
+    try:
+        t = _make_tool()
+        await t._reconcile_runtime_divergences([diverged, inflight])
+    finally:
+        task_tool.set_state_writer(None)
+
+    assert writes == [
+        (
+            "p-heal",
+            {
+                "task.status": "failed",
+                "task.failure_class": "run_stopped",
+                "task.failure_reason": "运行终止（LLM 连续同类失败循环）",
+                "task.ended_at": "2026-11-21T18:33:17+00:00",
+            },
+        ),
+    ], "分歧行必须经 state_writer 落补随写（带死因引用）"
+    assert diverged["task.status"] == "failed", "行内投影就地回写"
+    assert inflight["task.status"] == "running", "在飞行（真最新 run）不触碰"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_runtime_writer_absent_degrades_silently():
+    """写面桥未注入 → 静默跳过（对账是读面增益，不阻断读取、不抛）。"""
+    task_tool.set_state_writer(None)
+    t = _make_tool()
+    row = _diverged_row()
+    await t._reconcile_runtime_divergences([row])
+    assert row["task.status"] == "running", "无写面桥不治愈、不回写"
+
+
+@pytest.mark.asyncio
+async def test_list_tasks_from_state_heals_before_projection():
+    """list 读路径挂账：取行后先治愈再投影——本次读取直接返回治愈后状态。"""
+    writes: list[tuple[str, dict]] = []
+
+    async def _writer(pipeline_id, fields):
+        writes.append((pipeline_id, fields))
+        return {"status": "updated"}
+
+    task_tool.set_state_writer(_writer)
+    task_tool.set_state_reader(lambda: [_diverged_row()])
+    t = _make_tool()
+    try:
+        tasks = await t._list_tasks_from_state()
+    finally:
+        task_tool.set_state_reader(None)
+        task_tool.set_state_writer(None)
+
+    assert writes, "list 读路径必须先治愈（丢事件分歧不等内核重启）"
+    assert len(tasks) == 1
+    assert tasks[0].status == TaskStatus.FAILED, "投影消费治愈后的行内投影"
+
+
+@pytest.mark.asyncio
+async def test_get_task_from_state_heals_before_lookup():
+    """get 读路径挂账：取行后先治愈再按 id 查行——单任务详情同刀。"""
+    writes: list[tuple[str, dict]] = []
+
+    async def _writer(pipeline_id, fields):
+        writes.append((pipeline_id, fields))
+        return {"status": "updated"}
+
+    task_tool.set_state_writer(_writer)
+    task_tool.set_state_reader(lambda: [_diverged_row()])
+    t = _make_tool()
+    try:
+        task = await t._get_task_from_state("p-heal")
+    finally:
+        task_tool.set_state_reader(None)
+        task_tool.set_state_writer(None)
+
+    assert writes, "get 读路径必须先治愈（丢事件分歧不等内核重启）"
+    assert task is not None
+    assert task.status == TaskStatus.FAILED, "详情消费治愈后的行内投影"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_runtime_bridge_import_failure_degrades(monkeypatch):
+    """桥导入失败（tasks 命名空间包不可达，播种独立副本形态）→ 静默跳过，
+    读取不受影响、行不回写。"""
+    import sys
+    import types
+
+    writes: list[tuple[str, dict]] = []
+
+    async def _writer(pipeline_id, fields):
+        writes.append((pipeline_id, fields))
+        return {"status": "updated"}
+
+    task_tool.set_state_writer(_writer)
+    # 毒化 tasks 包与子模块缓存（整 suite 下 tasks.reconcile 可能已被先前
+    # 用例缓存，from-import 命中的是 sys.modules["tasks.reconcile"] 直取）：
+    # from tasks.reconcile import ... 即 ImportError/AttributeError
+    monkeypatch.setitem(sys.modules, "tasks", types.SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "tasks.reconcile", types.SimpleNamespace())
+    t = _make_tool()
+    row = _diverged_row()
+    try:
+        await t._reconcile_runtime_divergences([row])
+    finally:
+        task_tool.set_state_writer(None)
+    assert writes == [], "桥不可达零写面"
+    assert row["task.status"] == "running", "桥不可达不回写"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_runtime_plan_row_exception_skips_row_only(monkeypatch):
+    """单行计划异常 → 只跳过该行，不牵连整批（后续分歧行照常治愈）。"""
+    from tasks import reconcile as rec
+
+    writes: list[tuple[str, dict]] = []
+
+    async def _writer(pipeline_id, fields):
+        writes.append((pipeline_id, fields))
+        return {"status": "updated"}
+
+    calls = {"n": 0}
+    orig = rec.runtime_heal_plan
+
+    def flaky(row):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("plan boom")
+        return orig(row)
+
+    monkeypatch.setattr(rec, "runtime_heal_plan", flaky)
+    task_tool.set_state_writer(_writer)
+    t = _make_tool()
+    first = _diverged_row()
+    second = _diverged_row()
+    second["pipeline_id"] = "p-heal-2"
+    second["task.id"] = "p-heal-2"
+    try:
+        await t._reconcile_runtime_divergences([first, second])
+    finally:
+        task_tool.set_state_writer(None)
+        monkeypatch.setattr(rec, "runtime_heal_plan", orig)
+    assert calls["n"] == 2, "两行都进了计划面"
+    assert [w[0] for w in writes] == ["p-heal-2"], "首行异常跳过，次行照常治愈"
+    assert first["task.status"] == "running", "异常行不回写"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_runtime_writer_failure_skips_row_only():
+    """写失败 → 留痕跳过该行（不回写），不抛、不阻断。"""
+    writes: list[tuple[str, dict]] = []
+
+    async def _writer(pipeline_id, fields):
+        if pipeline_id == "p-heal":
+            raise RuntimeError("state write down")
+        writes.append((pipeline_id, fields))
+        return {"status": "updated"}
+
+    task_tool.set_state_writer(_writer)
+    t = _make_tool()
+    first = _diverged_row()
+    second = _diverged_row()
+    second["pipeline_id"] = "p-heal-2"
+    second["task.id"] = "p-heal-2"
+    try:
+        await t._reconcile_runtime_divergences([first, second])
+    finally:
+        task_tool.set_state_writer(None)
+    assert [w[0] for w in writes] == ["p-heal-2"], "失败行跳过，次行照常"
+    assert first["task.status"] == "running", "写失败行不回写（下次读取重试）"
+    assert second["task.status"] == "failed"

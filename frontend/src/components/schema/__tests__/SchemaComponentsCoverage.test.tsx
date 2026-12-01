@@ -20,8 +20,25 @@
  * - ReviewDocumentWidget：多制品切换（activeId 变更改变内容区）、diff 视图开关
  *   按钮切换文案、批注区可关闭（annotation=false）、无制品 → 空态。
  */
+import { QueryClientProvider } from '@tanstack/react-query'
 import { act, fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { PageRenderer } from '@/components/schema/PageRenderer'
+import { SchemaFullscreenHost } from '@/components/schema/SchemaFullscreenHost'
+import {
+  collectFullscreenEventDeclarations,
+  toSchemaEventItem,
+} from '@/components/schema/useApprovalQueue'
+import { InlineEditWidget } from '@/components/schema/widgets/InlineEditWidget'
+import { ReviewDocumentWidget } from '@/components/schema/widgets/ReviewDocumentWidget'
+import { queryClient } from '@/services/query/queryClient'
+import { queryKeys } from '@/services/query/queryKeys'
+import { contributionRegistry } from '@/services/schema/ContributionRegistry'
+import { initializeWidgets } from '@/services/schema/registerWidgets'
+import { widgetRegistry } from '@/services/schema/WidgetRegistry'
+import { slotRegistry } from '@/services/slots/slotRegistry'
+import { loadSchemaIntoRegistries } from '@/test/schemaLoader'
+import type { PageDeclaration, WidgetDeclaration } from '@/services/schema/ContributionRegistry'
 // ── SchemaFullscreenHost 依赖面 mock（与既有测试同构） ──
 const handlers = new Map<string, (raw: Record<string, unknown>) => void>()
 const sendInteractionResponseMock = vi.fn()
@@ -43,20 +60,6 @@ const sessionState = { activeSessionId: 'session-1' }
 vi.mock('@/stores/sessionStore', () => ({
   useSessionStore: Object.assign(() => sessionState, { getState: () => sessionState }),
 }))
-import { PageRenderer } from '@/components/schema/PageRenderer'
-import {
-  SchemaFullscreenHost,
-  collectFullscreenEventDeclarations,
-  toSchemaEventItem,
-} from '@/components/schema/SchemaFullscreenHost'
-import { InlineEditWidget } from '@/components/schema/widgets/InlineEditWidget'
-import { ReviewDocumentWidget } from '@/components/schema/widgets/ReviewDocumentWidget'
-import { contributionRegistry } from '@/services/schema/ContributionRegistry'
-import { initializeWidgets } from '@/services/schema/registerWidgets'
-import { widgetRegistry } from '@/services/schema/WidgetRegistry'
-import { slotRegistry } from '@/services/slots/slotRegistry'
-import { loadSchemaIntoRegistries } from '@/test/schemaLoader'
-import type { PageDeclaration, WidgetDeclaration } from '@/services/schema/ContributionRegistry'
 
 const approvalDecl: WidgetDeclaration = {
   id: 'approval_panel',
@@ -82,38 +85,40 @@ function fire(event: string, payload: Record<string, unknown>) {
 
 /* ---------------------------------- SchemaFullscreenHost ---------------------------------- */
 
+/** 包 QueryClientProvider：宿主挂 usePipelineStatesQuery（P4）需 query client 上下文
+ *  （应用单例 client，与 readPipelineStates() 生产同源）。 */
+function renderHost(ui: Parameters<typeof render>[0]) {
+  return render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>)
+}
+
 describe('SchemaFullscreenHost 队列导航与 conversation 提交', () => {
   beforeEach(() => {
     handlers.clear()
     sendInteractionResponseMock.mockClear()
   })
 
-  it('多条目：首条「上一个」禁用，「下一个」可用；移到末条后「下一个」禁用', () => {
-    render(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+  it('多条目入队：分组列表承载条目，点选切换详情（旧「上一个/下一个」按钮随 M2a 列表化退役）', () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fire('approval.created', { request_id: 'r1', title: '第一条', mode: 'review' })
     fire('approval.created', { request_id: 'r2', title: '第二条', mode: 'review' })
 
-    expect(screen.getByText('1 / 2')).toBeTruthy()
-    const prev = screen.getByTitle('上一个')
-    const next = screen.getByTitle('下一个')
-    // 首条：上一个禁用、下一个可用（边界）
-    expect(prev).toBeDisabled()
-    expect(next).not.toBeDisabled()
+    // 列表双条目齐备；缺省选中首条（列表 + 浮层标题双渲染 → 2 处 / 1 处）
+    expect(screen.getByTestId('approval-item-r1')).toBeTruthy()
+    expect(screen.getByTestId('approval-item-r2')).toBeTruthy()
+    expect(screen.getAllByText('第一条')).toHaveLength(2)
+    expect(screen.getAllByText('第二条')).toHaveLength(1)
 
-    // 点下一个 → 到末条
-    act(() => next.click())
-    expect(screen.getByText('2 / 2')).toBeTruthy()
-    expect(screen.getByTitle('下一个')).toBeDisabled()
-    expect(screen.getByTitle('上一个')).not.toBeDisabled()
-
-    // 点上一个 → 回首条（双向可达）
-    act(() => screen.getByTitle('上一个').click())
-    expect(screen.getByText('1 / 2')).toBeTruthy()
+    // 点选第二条 → 详情切换（选择态随点选迁移，双向可回点）
+    act(() => screen.getByTestId('approval-item-r2').click())
+    expect(screen.getAllByText('第一条')).toHaveLength(1)
+    expect(screen.getAllByText('第二条')).toHaveLength(2)
+    act(() => screen.getByTestId('approval-item-r1').click())
+    expect(screen.getAllByText('第一条')).toHaveLength(2)
   })
 
   it('conversation 模式：空草稿时提交按钮禁用；输入正文后提交带 feedback 发送', () => {
-    render(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fire('approval.created', { request_id: 'rc', title: '请回复', mode: 'conversation' })
 
@@ -140,12 +145,12 @@ describe('SchemaFullscreenHost 队列导航与 conversation 提交', () => {
 
   it('声明 widget 类型既无注册也无降级路径 → 不渲染 + console.warn 报断链', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    render(<SchemaFullscreenHost declarations={[unmappedDecl]} />)
+    renderHost(<SchemaFullscreenHost declarations={[unmappedDecl]} />)
 
     fire('ghost.created', { request_id: 'rg', title: '幽灵面板', mode: 'review' })
 
     // 浮层打开（标题可见），但 widget 区无解析结果 → 无声明组件渲染
-    expect(screen.getByText('幽灵面板')).toBeTruthy()
+    expect(screen.getAllByText('幽灵面板').length).toBeGreaterThan(0)
     expect(screen.queryByTestId('declared-widget-ghost_panel')).toBeNull()
     // 断链诊断：告警列出未解析的声明 id/type
     expect(warnSpy).toHaveBeenCalledWith(
@@ -158,7 +163,7 @@ describe('SchemaFullscreenHost 队列导航与 conversation 提交', () => {
   })
 
   it('review 模式：点「批准」→ 提交 approve_once 语义选项 id（与拒绝成对）', () => {
-    render(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fire('approval.created', {
       request_id: 'r-ok',
@@ -201,35 +206,41 @@ describe('SchemaFullscreenHost 队列导航与 conversation 提交', () => {
     expect(item?.mode).toBe('review')
   })
 
-  it('来源行（用户裁定 2026-10-01）：payload 带来源 → 导航行渲染「来源：agent(级别) · 管道 · 会话 · 时间」', () => {
-    render(<SchemaFullscreenHost declarations={[approvalDecl]} />)
-
-    fire('approval.created', {
-      request_id: 'r-origin',
-      title: '待批准文档',
-      mode: 'review',
-      agent_id: 'coding_dev_agent',
-      agent_name: '编码开发代理',
-      agent_level: 'L3',
-      pipeline_id: 'pipe-42',
-      thread_id: 'th-77',
-      created_at: '2026-10-01T04:30:00Z',
+  it('来源行（用户裁定 2026-11-22 改版）：缓存投影解析 → 「来源：<管道标题> · 会话：<会话标题>」', () => {
+    // 新格式解析源 = pipelineStates(state.title) + 会话缓存，缓存缺失整行不渲染
+    queryClient.setQueryData(queryKeys.pipelineStates, {
+      'pipe-42': { state: { title: '部署管道' } },
     })
+    queryClient.setQueryData(queryKeys.sessions, [{ id: 'th-77', title: '部署会话' }])
+    try {
+      renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
-    const origin = screen.getByText(/来源：编码开发代理（L3） · 管道 pipe-42 · th-77 · /)
-    expect(origin).toBeTruthy()
-    // 完整来源进 title 提示（窄屏截断可悬停全读）
-    expect((origin as HTMLElement).getAttribute('title')).toContain('编码开发代理（L3）')
+      fire('approval.created', {
+        request_id: 'r-origin',
+        title: '待批准文档',
+        mode: 'review',
+        pipeline_id: 'pipe-42',
+        thread_id: 'th-77',
+      })
+
+      const origin = screen.getByText(/来源：部署管道 · 会话：部署会话/)
+      expect(origin).toBeTruthy()
+      // 完整来源进 title 提示（窄屏截断可悬停全读）
+      expect((origin as HTMLElement).getAttribute('title')).toContain('部署管道')
+    } finally {
+      queryClient.removeQueries({ queryKey: queryKeys.pipelineStates })
+      queryClient.removeQueries({ queryKey: queryKeys.sessions })
+    }
   })
 
   it('来源行：payload 无来源字段 → 不渲染「来源：」（旧事件兼容，不显示空来源）', () => {
-    render(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fire('approval.created', { request_id: 'r-noorigin', title: '旧事件', mode: 'review' })
 
     expect(screen.queryByText(/来源：/)).toBeNull()
     // 浮层主链路不受影响
-    expect(screen.getByText('旧事件')).toBeTruthy()
+    expect(screen.getAllByText('旧事件').length).toBeGreaterThan(0)
   })
 })
 

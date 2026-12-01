@@ -661,6 +661,35 @@ impl PipelineExecutor {
         if let Some(obj) = state.as_object_mut() {
             obj.insert("run_status".into(), serde_json::json!(terminal));
         }
+        // run 簿记镜像键写回本轮值（与表行同源同值）——不写回则终态事件载荷与
+        // 常驻快照缺本轮终点、或带着恢复合并带回的上一轮署名，订阅方（tasks
+        // 失败随写）读到错值。折算口径同 api terminal_run_fields：署名取
+        // router.stop_reason（缺席/非字符串 = 未署名空串），挂起轮恒空串（表行
+        // 保持起步空串）；终点只随终态写（挂起不是结束）。
+        let stop_reason = match (
+            terminal == agentos_core::types::RunStatus::Suspended,
+            state.get("router.stop_reason").and_then(|v| v.as_str()),
+        ) {
+            (false, Some(reason)) => reason.to_string(),
+            _ => String::new(),
+        };
+        self.journal_top_key(&state, "run_stop_reason");
+        set_key(
+            &mut state,
+            "run_stop_reason",
+            serde_json::Value::String(stop_reason),
+        );
+        if !matches!(
+            terminal,
+            agentos_core::types::RunStatus::Running | agentos_core::types::RunStatus::Suspended
+        ) {
+            self.journal_top_key(&state, "run_ended_at");
+            set_key(
+                &mut state,
+                "run_ended_at",
+                serde_json::json!(chrono::Utc::now().to_rfc3339()),
+            );
+        }
         // run 收尾窗口：终态折算写入进轨迹；失败经统一落库核重试，耗尽即上抛
         // （与 run_init 同一严格口径，不允许 warn+计数软降级）。
         self.append_window_trace("run_finalize", &state).await?;

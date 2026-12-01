@@ -213,11 +213,36 @@ class _FailBuckets:
 
 def _error_detail(message: str, window: int = 160) -> str:
     """失败详情展示文本：短文全文、长文首尾夹取（类别摘要在头、供应商原文
-    在尾，中部传输前缀不值得整段保留）；易变字段一并剥除。"""
+    在尾，中部传输前缀不值得整段保留）；易变字段一并剥除。
+
+    省略标记与 _clip_text 同族（…（省略 N 字符））：失败归因字段可能同时含
+    两类截断（已截断的工具描述再经本函数夹取），标记词汇统一保证可读。
+    """
     stable = _stable_error_text(message)
     if len(stable) <= window * 2 + 20:
         return stable
-    return f"{stable[:window]}……{stable[-window:]}"
+    mid = f"…（省略 {len(stable) - window * 2} 字符）"
+    return f"{stable[:window]}{mid}{stable[-window:]}"
+
+
+def _clip_text(text: str, limit: int = 120) -> str:
+    """警告文案的参数展示截断：超长保留可辨识前缀 + 省略标记 + 原始长度。
+
+    重复警告会把工具参数回灌给模型，全量回灌浪费 token 且不可读（2026-11-26
+    用户裁定：参数一律截断后输出）；截断后仍要足以判断是不是真的重复，故
+    保留可辨识前缀并标注原始长度。短文原样返回，不做无意义截断。
+
+    Args:
+        text: 参数文本（dict 参数的值先 str 化再传入）
+        limit: 保留前缀的最大字符数
+
+    Returns:
+        短文原样返回；超长返回 ``前 limit 字符 + "…（省略 N 字符）"``
+    """
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}…（省略 {len(text) - limit} 字符）"
+
 
 # count = 重复计数（窗口内首次出现之后的累计出现次数，含本次）；total = count+1 = 含首次的总出现次数
 _HINT_TEMPLATES = {
@@ -912,10 +937,12 @@ class DuplicateCheckPlugin(IOutputPlugin):
             # 输出 {"id","name","arguments"}。
             args = tc.get("arguments", {})
             if isinstance(args, str):
-                parts.append(f"{name}({args})")
+                part = f"{name}({_clip_text(args)})"
             else:
-                args_str = ", ".join(f"{k}={v}" for k, v in args.items())
-                parts.append(f"{name}({args_str})")
+                args_str = ", ".join(f"{k}={_clip_text(str(v))}" for k, v in args.items())
+                part = f"{name}({args_str})"
+            # 参数值逐个截断后，整体仍可能因多参数超长 → 单调用描述再设总上限
+            parts.append(_clip_text(part, 600))
         return "、".join(parts)
 
     def _inject_warning(self, ctx: PluginContext, updates: dict[str, Any], message: str) -> None:

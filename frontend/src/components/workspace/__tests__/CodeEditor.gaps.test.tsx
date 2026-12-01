@@ -17,6 +17,7 @@ import { useSessionStore } from '@/stores/sessionStore'
 import { mockSelection } from '@/test/fakeSelection'
 import { renderWithProviders as render } from '@/test/renderWithProviders'
 import { CodeEditor } from '../CodeEditor'
+import { FileCitationContainer } from '../FileCitationContainer'
 import type * as fileEditorRegistry from '@/stores/fileEditorRegistry'
 
 const onSaveMock = vi.fn()
@@ -77,7 +78,7 @@ function selectInPreview(container: HTMLElement, needle: string) {
 
 describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
   it('单行选中 → 引用到对话：带文件路径与单行号（无函数名回退路径）', () => {
-    render(<CodeEditor {...pyFile} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} /></FileCitationContainer>)
     selectInPreview(codePreviewContainer(), 'line3')
 
     const quoteBtn = screen.getByRole('button', { name: /引用/ })
@@ -96,7 +97,7 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
 
   it('跨行选中且命中函数定义 → 引用文本带函数名与 L2-L4 区间', () => {
     const content = 'def compute(x):\n    return x + 1\n\nresult = compute(2)\n'
-    render(<CodeEditor filePath="src/calc.py" content={content} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="src/calc.py"><CodeEditor filePath="src/calc.py" content={content} onSave={onSaveMock} /></FileCitationContainer>)
     selectInPreview(codePreviewContainer(), 'return x + 1\n\nresult = compute(2)')
 
     fireEvent.click(screen.getByRole('button', { name: /引用/ }))
@@ -112,7 +113,7 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
 
   it('DOM 选区计算失败（createRange 抛错）→ indexOf 定位回退仍产出正确行号', () => {
     const content = 'alpha\nbeta\ngamma\n'
-    render(<CodeEditor filePath="src/fb.py" content={content} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="src/fb.py"><CodeEditor filePath="src/fb.py" content={content} onSave={onSaveMock} /></FileCitationContainer>)
     vi.spyOn(document, 'createRange').mockImplementationOnce(() => {
       throw new DOMException('range boom')
     })
@@ -130,16 +131,23 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
   })
 
   it('选中文字不在本地内容中（回退路径未命中）→ 引用退化为仅文件路径', () => {
-    render(<CodeEditor {...pyFile} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} /></FileCitationContainer>)
     vi.spyOn(document, 'createRange').mockImplementationOnce(() => {
       throw new DOMException('range boom')
     })
-    // 选区文本 'omega' 不在容器内——toString 是选区的真实产物，无需存在于 DOM
+    // 容器机制下端点须在容器内（越界=不弹条，防多浮条契约）；toString 伪造
+    // 未命中文本 'omega'（indexOf 回退未命中 → 引用退化为仅文件路径）
+    const textNode = screen.getByTestId('highlighter').firstChild as Text
     vi.spyOn(window, 'getSelection').mockReturnValue({
       isCollapsed: false,
       toString: () => 'omega',
       rangeCount: 1,
       getRangeAt: () => ({
+        startContainer: textNode,
+        startOffset: 0,
+        endContainer: textNode,
+        endOffset: 1,
+        collapsed: false,
         getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10 }),
       }),
       removeAllRanges: () => {},
@@ -157,7 +165,7 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
   })
 
   it('折叠选区不弹浮动按钮', () => {
-    render(<CodeEditor {...pyFile} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} /></FileCitationContainer>)
     const container = codePreviewContainer()
     vi.spyOn(window, 'getSelection').mockReturnValue({
       isCollapsed: true,
@@ -174,7 +182,7 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
   })
 
   it('纯空白选区不弹浮动按钮', () => {
-    render(<CodeEditor {...pyFile} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} /></FileCitationContainer>)
     // isCollapsed=false 但 toString trim 后为空 → 视为无选中
     vi.spyOn(window, 'getSelection').mockReturnValue({
       isCollapsed: false,
@@ -188,23 +196,23 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
     expect(screen.queryByRole('button', { name: /引用/ })).not.toBeInTheDocument()
   })
 
-  it('选中后的首次点击不关闭按钮（防误触），再次点击空白处才收起', () => {
-    render(<CodeEditor {...pyFile} onSave={onSaveMock} />)
-    const container = codePreviewContainer()
-    selectInPreview(container, 'line2')
-    expect(screen.getByRole('button', { name: /引用/ })).toBeInTheDocument()
+    it('选中后同位 click（选中序列收尾）不关闭浮条，点击浮条外（pointerdown）才收起', () => {
+      render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} /></FileCitationContainer>)
+      const container = codePreviewContainer()
+      selectInPreview(container, 'line2')
+      expect(screen.getByRole('button', { name: /引用/ })).toBeInTheDocument()
 
-    // 刚选中后的 click 被跳过（justSelected 防抖）
-    fireEvent.click(container)
-    expect(screen.getByRole('button', { name: /引用/ })).toBeInTheDocument()
+      // 选中序列收尾的 click 不携带 pointerdown 前奏 → 容器守卫不触发（事件模型天然防误触）
+      fireEvent.click(container)
+      expect(screen.getByRole('button', { name: /引用/ })).toBeInTheDocument()
 
-    // 第二次点击 → 收起
-    fireEvent.click(container)
-    expect(screen.queryByRole('button', { name: /引用/ })).not.toBeInTheDocument()
-  })
+      // pointerdown 落浮条外 → document capture 守卫收起
+      fireEvent.pointerDown(container)
+      expect(screen.queryByRole('button', { name: /引用/ })).not.toBeInTheDocument()
+    })
 
   it('Esc 关闭浮动按钮', () => {
-    render(<CodeEditor {...pyFile} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} /></FileCitationContainer>)
     selectInPreview(codePreviewContainer(), 'line1')
     expect(screen.getByRole('button', { name: /引用/ })).toBeInTheDocument()
 
@@ -213,18 +221,18 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
   })
 
   it('浮动按钮 × 关闭（代码预览分支）', () => {
-    render(<CodeEditor {...pyFile} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} /></FileCitationContainer>)
     selectInPreview(codePreviewContainer(), 'line1')
     fireEvent.click(screen.getByLabelText('关闭'))
     expect(screen.queryByRole('button', { name: /引用/ })).not.toBeInTheDocument()
   })
 
   it('切换文件时重置浮动按钮', () => {
-    const { rerender } = render(<CodeEditor {...pyFile} onSave={onSaveMock} />)
+    const { rerender } = render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} /></FileCitationContainer>)
     selectInPreview(codePreviewContainer(), 'line1')
     expect(screen.getByRole('button', { name: /引用/ })).toBeInTheDocument()
 
-    rerender(<CodeEditor filePath="src/other.py" content="x\n" onSave={onSaveMock} />)
+    rerender(<FileCitationContainer filePath="src/other.py"><CodeEditor filePath="src/other.py" content="x\n" onSave={onSaveMock} /></FileCitationContainer>)
     expect(screen.queryByRole('button', { name: /引用/ })).not.toBeInTheDocument()
   })
 })
@@ -232,7 +240,7 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
 describe('CodeEditor 选中引用浮动按钮（Markdown 与只读分支）', () => {
   it('Markdown 预览选中 → 浮动按钮 × 关闭', () => {
     const md = { filePath: 'docs/README.md', content: '# 标题\n\n正文段落内容\n' }
-    render(<CodeEditor {...md} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="docs/README.md"><CodeEditor {...md} onSave={onSaveMock} /></FileCitationContainer>)
     const container = screen.getByTestId('md').parentElement as HTMLElement
     selectInPreview(container, '正文段落内容')
     expect(screen.getByRole('button', { name: /引用/ })).toBeInTheDocument()
@@ -242,7 +250,7 @@ describe('CodeEditor 选中引用浮动按钮（Markdown 与只读分支）', ()
   })
 
   it('只读文件选中 → 浮动按钮 × 关闭（只读预览分支）', () => {
-    render(<CodeEditor {...pyFile} onSave={onSaveMock} readOnly />)
+    render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} readOnly /></FileCitationContainer>)
     const container = codePreviewContainer()
     selectInPreview(container, 'line2')
     expect(screen.getByRole('button', { name: /引用/ })).toBeInTheDocument()
@@ -254,13 +262,13 @@ describe('CodeEditor 选中引用浮动按钮（Markdown 与只读分支）', ()
 
 describe('CodeEditor 文件名语言识别边缘', () => {
   it('dotfile：.env 整名作扩展名 → bash（可编辑，语言入工具栏）', () => {
-    render(<CodeEditor filePath="conf/.env" content="k=v" onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="conf/.env"><CodeEditor filePath="conf/.env" content="k=v" onSave={onSaveMock} /></FileCitationContainer>)
     expect(screen.getByText('.env')).toBeInTheDocument()
     expect(screen.getByText('bash')).toBeInTheDocument()
   })
 
   it('无扩展名 Makefile：语言回退 text（不可编辑 → 只读预览，语言在高亮层）', () => {
-    render(<CodeEditor filePath="conf/Makefile" content="k=v" onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="conf/Makefile"><CodeEditor filePath="conf/Makefile" content="k=v" onSave={onSaveMock} /></FileCitationContainer>)
     expect(screen.getByText('（只读预览）')).toBeInTheDocument()
     expect(screen.getByTestId('highlighter').getAttribute('data-language')).toBe('text')
   })
@@ -269,7 +277,7 @@ describe('CodeEditor 文件名语言识别边缘', () => {
 describe('CodeEditor 保存状态边缘', () => {
   it('保存进行中：按钮显示保存中...并禁用（防重复提交）', () => {
     onSaveMock.mockReturnValue(new Promise<boolean>(() => {}))
-    render(<CodeEditor {...pyFile} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} /></FileCitationContainer>)
     fireEvent.click(screen.getByRole('button', { name: /编辑/ }))
     fireEvent.change(screen.getByRole('textbox'), { target: { value: 'draft' } })
     fireEvent.click(screen.getByRole('button', { name: /^保存$/ }))
@@ -278,7 +286,7 @@ describe('CodeEditor 保存状态边缘', () => {
   })
 
   it('非 dirty 时点击保存（禁用态兜底触发）不调用保存回调', () => {
-    render(<CodeEditor {...pyFile} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} /></FileCitationContainer>)
     fireEvent.click(screen.getByRole('button', { name: /编辑/ }))
     const saveBtn = screen.getByRole('button', { name: /^保存$/ })
     expect(saveBtn).toBeDisabled()
@@ -307,7 +315,7 @@ describe('CodeEditor 外部变更与滚动', () => {
   })
 
   it('textarea 滚动同步到语法高亮层 pre', () => {
-    render(<CodeEditor {...pyFile} onSave={onSaveMock} />)
+    render(<FileCitationContainer filePath="src/main.py"><CodeEditor {...pyFile} onSave={onSaveMock} /></FileCitationContainer>)
     fireEvent.click(screen.getByRole('button', { name: /编辑/ }))
     const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
     const pre = document.querySelector('pre[aria-hidden="true"]') as HTMLElement

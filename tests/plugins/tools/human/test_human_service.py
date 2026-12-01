@@ -130,7 +130,7 @@ async def test_short_timeout_wait_raises_promptly_without_hang(human_factory):
     本用例断言等待本身按传入 timeout 结束（<5s），同时状态正确落为 TIMEOUT。
     """
     svc, notifier = human_factory(remind_before_seconds=300)  # 生产默认，验证不悬挂
-    request_id = await svc.create_choice_request(
+    request_id = await svc.create_interaction_request(
         "s1", "t1", "tab1", "审批", timeout_seconds=1
     )
 
@@ -149,7 +149,7 @@ async def test_short_timeout_background_handles_without_early_reminder(human_fac
     timeout 秒内收敛（用户不得收到错误提醒、审批状态不得迟迟不收敛）。
     """
     svc, notifier = human_factory(remind_before_seconds=_REMIND)
-    request_id = await svc.create_choice_request(
+    request_id = await svc.create_interaction_request(
         "s2", "t2", "tab2", "审批", timeout_seconds=_SHORT_TIMEOUT
     )
     # 不调用 wait_for_choice，仅靠后台任务收敛
@@ -177,7 +177,7 @@ async def test_wait_timeout_cancels_background_task_and_no_late_notify(human_fac
     一次超时通知（时序竞争下不得重复通知）。
     """
     svc, notifier = human_factory(remind_before_seconds=_REMIND)
-    request_id = await svc.create_choice_request(
+    request_id = await svc.create_interaction_request(
         "s3", "t3", "tab3", "审批", timeout_seconds=_SHORT_TIMEOUT
     )
 
@@ -207,7 +207,7 @@ async def test_submit_response_cancels_background_task(human_factory):
     请求再发一条超时通知，造成前端状态错乱。
     """
     svc, notifier = human_factory(remind_before_seconds=_REMIND)
-    request_id = await svc.create_choice_request(
+    request_id = await svc.create_interaction_request(
         "s4", "t4", "tab4", "审批", timeout_seconds=5
     )
 
@@ -226,7 +226,7 @@ async def test_cancel_request_cancels_background_task(human_factory):
     为什么重要：请求已取消却再收到超时通知，会误导前端把已取消的请求渲染成超时。
     """
     svc, notifier = human_factory(remind_before_seconds=_REMIND)
-    request_id = await svc.create_choice_request(
+    request_id = await svc.create_interaction_request(
         "s5", "t5", "tab5", "审批", timeout_seconds=5
     )
 
@@ -252,7 +252,7 @@ async def test_notify_timeout_fires_exactly_once_under_concurrent_trigger(human_
     两条重复超时通知。本用例用两个并发 wait_for_choice 复现同一竞态形状。
     """
     svc, notifier = human_factory(remind_before_seconds=_REMIND)
-    request_id = await svc.create_choice_request(
+    request_id = await svc.create_interaction_request(
         "s6", "t6", "tab6", "审批", timeout_seconds=_SHORT_TIMEOUT
     )
 
@@ -285,7 +285,7 @@ async def test_long_timeout_reminder_path_unaffected(human_factory):
     收敛为 TIMEOUT 并通知一次。
     """
     svc, notifier = human_factory(remind_before_seconds=_REMIND)
-    request_id = await svc.create_choice_request(
+    request_id = await svc.create_interaction_request(
         "s7", "t7", "tab7", "审批", timeout_seconds=3
     )
 

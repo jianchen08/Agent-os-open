@@ -1,6 +1,5 @@
 """任务提交工具"""
 
-
 import importlib.util
 import inspect
 import logging
@@ -33,6 +32,11 @@ _SHARED_ROOT = str(Path(__file__).resolve().parents[1])
 sys.path.insert(0, _SHARED_ROOT)
 
 from _libs.paths import canon_path  # noqa: E402 — 路径大小写 canon 单源（_libs 共享件）
+from _libs.verification_tier_gate import (  # noqa: E402 — _libs 共享件（验证分级档位闸）
+    gate_dispatch,
+    is_review_verify_target,
+    resolve_task_tier,
+)
 from _root_api import (  # noqa: E402 — plugins/shared 平铺模块（模式键两级解析）  # noqa: E402
     WORKSPACE_PREPARE_PHASE,
     TaskBirthError,
@@ -50,7 +54,6 @@ logger = logging.getLogger(__name__)
 _LIVE_TASK_STATUSES = frozenset({"running", "pending", "evaluating"})
 
 
-
 def _inherit_topology_hint(ws_meta: dict[str, Any]) -> str:
     """继承坐标的拓扑提示（execution_context.workspace.mode 用）。
 
@@ -58,6 +61,7 @@ def _inherit_topology_hint(ws_meta: dict[str, Any]) -> str:
     worktree 源 → worktree，其余（plain/shared）→ plain。
     """
     return "worktree" if str(ws_meta.get("mode") or "") == "worktree" else "plain"
+
 
 # ── 服务提供者解析 ──
 #
@@ -76,7 +80,6 @@ def _inherit_topology_hint(ws_meta: dict[str, Any]) -> str:
 # 测试可 monkeypatch 模块级 _get_service_provider / set_agent_registry_lookup。
 
 
-
 class _ServiceProviderShim:
     """服务提供者适配：get(key) 返回等价服务或 None（文档化降级）。"""
 
@@ -89,7 +92,6 @@ class _ServiceProviderShim:
         return None
 
 
-
 def _get_service_provider() -> Any:
     """获取 0.2 服务提供者 shim（sidecar 模式下的服务解析入口）。"""
     return _ServiceProviderShim()
@@ -98,7 +100,6 @@ def _get_service_provider() -> Any:
 # ── agent_registry 查询钩子（agent_manager 服务注入，P4 收敛）──
 
 _agent_registry_lookup: Any = None
-
 
 
 def set_agent_registry_lookup(lookup: Any) -> None:
@@ -128,7 +129,6 @@ def set_agent_registry_lookup(lookup: Any) -> None:
 _chat_sender: Any = None
 
 
-
 def set_chat_sender(sender: Any) -> None:
     """注入 chat.send_message 派发器（server.py on_load 调用）。
 
@@ -140,7 +140,6 @@ def set_chat_sender(sender: Any) -> None:
     global _chat_sender  # noqa: PLW0603
     _chat_sender = sender
     logger.info("[TaskSubmit] chat.send_message 派发器已注入")
-
 
 
 def _get_chat_sender() -> Any:
@@ -158,7 +157,6 @@ def _get_chat_sender() -> Any:
 _workspace_preparer: Any = None
 
 
-
 def set_workspace_preparer(preparer: Any) -> None:
     """注入工作空间准备器（server.py on_load 调用）。
 
@@ -169,7 +167,6 @@ def set_workspace_preparer(preparer: Any) -> None:
     global _workspace_preparer  # noqa: PLW0603
     _workspace_preparer = preparer
     logger.info("[TaskSubmit] 工作空间准备器已注入（workspace.prepare_task）")
-
 
 
 async def _prepare_workspace_for_birth(
@@ -196,10 +193,8 @@ async def _prepare_workspace_for_birth(
 _project_service: Any = None
 
 
-
 class ProjectServiceUnavailable(RuntimeError):
     """project.* 服务未注入/调用失败（消费方 fail-closed 信号）。"""
-
 
 
 def set_project_service(caller: Any) -> None:
@@ -214,7 +209,6 @@ def set_project_service(caller: Any) -> None:
     logger.info("[TaskSubmit] project.* 服务调用方已注入（project_manager）")
 
 
-
 async def _project_call(method: str, args: dict[str, Any]) -> dict[str, Any]:
     """project.<method> 统一调用点（未注入/异常/非 dict 信封统一翻译）。"""
     if _project_service is None:
@@ -226,7 +220,6 @@ async def _project_call(method: str, args: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(result, dict):
         raise ProjectServiceUnavailable(f"project.{method} returned non-dict payload")
     return result
-
 
 
 def _project_unavailable_fail(exc: Exception) -> ToolExecutionResult:
@@ -248,7 +241,6 @@ def _project_unavailable_fail(exc: Exception) -> ToolExecutionResult:
 # 候选全空抛带路径清单的 RuntimeError（fail-honest，不静默）。
 
 
-
 def _orchestration_candidate_paths() -> list[Path]:
     """orchestration.py 已知布局候选（去重保序）。"""
     plugin_dir = Path(__file__).resolve().parent
@@ -264,7 +256,6 @@ def _orchestration_candidate_paths() -> list[Path]:
             seen.add(key)
             unique.append(path)
     return unique
-
 
 
 def _load_orchestration_module() -> Any:
@@ -296,13 +287,11 @@ def _load_orchestration_module() -> Any:
     )
 
 
-
 def _short_id(full_id: str) -> str:
     """全 id → 短 id（LLM 展示用，12 位；短 id 原样返回）。"""
     if not full_id:
         return full_id
     return full_id[:12]
-
 
 
 async def _resolve_short_id(rows: list[dict[str, Any]] | None, candidate: str) -> str:
@@ -483,7 +472,7 @@ _TASK_SUBMIT_INPUT_SCHEMA: dict[str, Any] = {
             "description": (
                 "任务书改动授权路径清单（可选）：本次任务被授权改动的文件/目录"
                 "绑定表（相对工作区，/ 分隔，目录前缀匹配），"
-                "如 [\"plugins/shared/task_submit/\"]。"
+                '如 ["plugins/shared/task_submit/"]。'
                 "由评估侧 scope_consistency 指标消费（越界改动检测）；"
                 "缺省=不启用改动范围约束。"
             ),
@@ -519,7 +508,6 @@ _TASK_SUBMIT_INPUT_SCHEMA: dict[str, Any] = {
 }
 
 
-
 def _inherit_source_id(inp: dict[str, Any]) -> str:
     """继承源任务 ID（扁平 inherit_from 优先；旧式嵌套 inherit.from 同口径）。
 
@@ -535,7 +523,6 @@ def _inherit_source_id(inp: dict[str, Any]) -> str:
     return ""
 
 
-
 def _retired_inherit_mode_given(inp: dict[str, Any]) -> bool:
     """inherit_mode 是否被显式传入（该参数已撤下——pipe 是空壳，上下文按
     「重新开始即重新开始」不进该字段）。
@@ -548,7 +535,6 @@ def _retired_inherit_mode_given(inp: dict[str, Any]) -> bool:
         return True
     cfg = inp.get("inherit")
     return isinstance(cfg, dict) and bool(cfg.get("mode"))
-
 
 
 class TaskSubmitTool(BuiltinTool):
@@ -1171,9 +1157,7 @@ class TaskSubmitTool(BuiltinTool):
         返回 (最终 workspace, 失败结果)。
         """
         if _retired_inherit_mode_given(inputs):
-            logger.warning(
-                "[TaskSubmit] inherit_mode 已撤下，忽略（inherit_from 单参数即接续工作空间）"
-            )
+            logger.warning("[TaskSubmit] inherit_mode 已撤下，忽略（inherit_from 单参数即接续工作空间）")
         source_id = _inherit_source_id(inputs)
         if not source_id:
             return workspace, None
@@ -1249,8 +1233,7 @@ class TaskSubmitTool(BuiltinTool):
             (
                 r
                 for r in rows
-                if str(r.get("task.id") or "") == source_id
-                or str(r.get("pipeline_id") or "") == source_id
+                if str(r.get("task.id") or "") == source_id or str(r.get("pipeline_id") or "") == source_id
             ),
             None,
         )
@@ -1519,6 +1502,59 @@ class TaskSubmitTool(BuiltinTool):
             keys.add("lineage.parent_pipeline_id")
         return keys
 
+    async def _gate_verification_tier(
+        self,
+        parent_task_id: str | None,
+        workspace: str,
+        target_id: Any,
+    ) -> ToolExecutionResult | None:
+        """验证分级档位闸（编排链条件步骤的机械落点）：T0/T3 档机械拦截审查/验证派发。
+
+        agent 配置面无步骤结构可条件化——机械拦截落在本派发面：档位由父任务
+        工作空间变更集机械推导，审查/验证目标 + T0/T3 即门口拒绝（不靠提示词
+        自觉）。变更集 = 任务窗口（task.created_at 以来提交）∪ 工作树；不可
+        判定 fail-open 放行——闸只在明确 T0/T3 时拦截。
+        """
+        if not parent_task_id:
+            return None  # 根任务无父工作空间可推（根任务链走全链验证）
+        if not is_review_verify_target(str(target_id or "")):
+            return None  # 非审查/验证目标零开销放行（git 探测不进派发热路径）
+        created_at: str | None = None
+        rows = await self._read_state_rows()
+        if rows is not None:
+            for row in rows:
+                if str(row.get("pipeline_id") or "") == parent_task_id:
+                    raw = row.get("task.created_at")
+                    created_at = str(raw) if raw else None
+                    break
+        if not created_at:
+            return None  # 任务窗口不可知 → 档位不可判定，fail-open（不拿无关脏文件误判档）
+        tier = resolve_task_tier(workspace, created_at=created_at)
+        verdict = gate_dispatch(str(target_id or ""), tier)
+        if verdict is None:
+            return None
+        logger.warning(
+            "[TaskSubmit] 档位闸拦截审查/验证派发 | tier=%s rule=%s | target=%s | parent=%s",
+            verdict["tier"],
+            verdict["rule"],
+            target_id,
+            parent_task_id,
+        )
+        return create_failure_result(
+            error=(
+                f"档位闸拦截：父任务变更集推导为 {verdict['tier']} 档（命中 {verdict['rule']}），"
+                f"审查/验证环节不派发（目标 {target_id} 属审查/验证 agent）。"
+                "T0/T3 验证强度 = 自检+机械手段+收口（入抽样池兜底）；需升档用任务书升档声明（只升不降）。"
+                f"推导依据：{verdict['rationale']}"
+            ),
+            error_code="TIER_GATE_REVIEW_VERIFY_BLOCKED",
+            metadata={
+                "action": "task_submit",
+                "tier": verdict["tier"],
+                "rule": verdict["rule"],
+            },
+        )
+
     async def _gate_orchestration(
         self,
         inputs: dict[str, Any],
@@ -1661,9 +1697,7 @@ class TaskSubmitTool(BuiltinTool):
             return root_gate_fail
 
         workspace = inputs.get("workspace", "")
-        workspace, inherit_fail = await self._resolve_resource_inheritance(
-            inputs, workspace, explicit_workspace_raw
-        )
+        workspace, inherit_fail = await self._resolve_resource_inheritance(inputs, workspace, explicit_workspace_raw)
         if inherit_fail is not None:
             return inherit_fail
 
@@ -1709,6 +1743,11 @@ class TaskSubmitTool(BuiltinTool):
         )
         if gate_fail is not None:
             return gate_fail
+
+        # ── 4.3.5 验证分级档位闸（编排链条件步骤机械落点：T0/T3 禁派审查/验证）──
+        tier_gate_fail = await self._gate_verification_tier(parent_task_id, workspace, inputs.get("target_id"))
+        if tier_gate_fail is not None:
+            return tier_gate_fail
 
         # ── 4.4 plan 态派发白名单闸（ADR 2026-09-17 决策 2：越界派发机械化拦截）──
         plan_gate_fail = await self._gate_project_plan_state(project_id, target_type, target_id)
@@ -2061,16 +2100,14 @@ class TaskSubmitTool(BuiltinTool):
         raw = str(inputs.get("execution_profile") or "").strip()
         if raw and raw not in _EXECUTION_PROFILES:
             return create_failure_result(
-                error=(
-                    f"execution_profile={raw!r} 非法；合法值："
-                    f"{', '.join(_EXECUTION_PROFILES)}。"
-                ),
+                error=(f"execution_profile={raw!r} 非法；合法值：{', '.join(_EXECUTION_PROFILES)}。"),
                 error_code="INVALID_EXECUTION_PROFILE",
             )
         if not raw:
-            raw = await self._inherited_execution_profile(
-                parent_task_id, _inherit_source_id(inputs)
-            ) or _DEFAULT_EXECUTION_PROFILE
+            raw = (
+                await self._inherited_execution_profile(parent_task_id, _inherit_source_id(inputs))
+                or _DEFAULT_EXECUTION_PROFILE
+            )
         if raw == "native-win" and os.name != "nt":
             return create_failure_result(
                 error=(
@@ -2395,6 +2432,7 @@ class TaskSubmitTool(BuiltinTool):
             )
 
         return (True, "", "")
+
 
 # ── 职责域子模块（自本文件按职责拆分；裸名同目录 import）──
 # noqa F401：server/tests 经 tool 模块属性访问这些符号（模块属性兼容面）

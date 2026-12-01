@@ -1,4 +1,4 @@
-version: 1
+version: 2
 plugins:
   llm_service:
     enabled: true
@@ -69,6 +69,8 @@ plugins:
   trigger_setup_tool:
     enabled: true
   pipeline_context_window_guard:
+    enabled: true
+  sync_relay:
     enabled: true
 defaults:
   enabled: true

@@ -5,11 +5,12 @@
   ],
   "name": "Human Interaction Tool",
   "description": "用户交互插件（双角色：LLM 工具 + 交互服务。choice/conversation/notification 三模式）",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "plugin_type": "tool",
   "language": "python",
   "host_type": "sidecar",
   "entry": "python server.py",
+  "invoke_entry": "human_interaction",
   "mcp": {
     "transport": "stdio",
     "request_timeout_secs": 86400
@@ -17,12 +18,22 @@
   "lifecycle": {
     "idle_timeout_secs": 0
   },
+  "state": {
+    "writes": [
+      "approval.inbox_rev",
+      "approval.tickets.*"
+    ],
+    "reads": [
+      "approval.tickets.*",
+      "prompt.dynamic_vars"
+    ]
+  },
   "capabilities": {
     "metrics_class": "tool",
     "tools": [
       {
         "name": "human_interaction",
-        "description": "与用户交互（LLM 工具，双态：带 options=阻塞交互卡（点选/自由回复/进入对话），不带=非阻塞通知）",
+        "description": "与用户交互（LLM 工具，双态：带 options=交互卡（阻塞性按 category 派生：permission 阻塞、decision/generic 非阻塞入队），不带=非阻塞通知）",
         "render": {
           "card": "form",
           "title": "人工交互"
@@ -125,12 +136,19 @@
                   }
                 }
               },
-              "description": "选项列表。必须是 JSON 数组，例如 [\"批准\",\"拒绝\"] 或 [{\"id\":\"1\",\"label\":\"批准\"},{\"id\":\"2\",\"label\":\"拒绝\"}]。禁止包一层对象（如 {\"item\":[...]})。有 options=阻塞交互卡（点选/自由回复/进入对话）；无 options=非阻塞通知"
+              "description": "选项列表。必须是 JSON 数组，例如 [\"批准\",\"拒绝\"] 或 [{\"id\":\"1\",\"label\":\"批准\"},{\"id\":\"2\",\"label\":\"拒绝\"}]。禁止包一层对象（如 {\"item\":[...]})。有 options=交互卡（点选/自由回复/进入对话；阻塞性按 category 派生：permission 阻塞当场作答，decision/generic 提交即返回）；无 options=非阻塞通知"
             },
             "timeout_seconds": {
               "type": "number",
               "default": 86400,
               "description": "超时时间（秒）"
+            },
+            "mode": {
+              "type": "string",
+              "enum": [
+                "async"
+              ],
+              "description": "兼容保留：mode=\"async\" 显式强制非阻塞提交（status=submitted + ticket_id，用户稍后在审批页决定，决定内容下一轮经审批注入面送达）。缺省即按 category 派生（权限类阻塞、决策/generic 类非阻塞），通常无需传此参数"
             },
             "priority": {
               "type": "string",
@@ -239,8 +257,8 @@
         }
       },
       {
-        "name": "interaction.create_choice",
-        "description": "创建选择模式交互请求（服务能力）",
+        "name": "interaction.create",
+        "description": "创建交互请求（统一入口，服务能力）——问题 + 可选 options；阻塞性由服务层按 category 单点派生（permission 阻塞、decision/generic 缺省非阻塞）",
         "input_schema": {
           "type": "object",
           "properties": {
@@ -296,6 +314,20 @@
             "agent_name": {
               "type": "string",
               "description": "发起 Agent 显示名（卡片来源展示，缺省由前端缓存解析）"
+            },
+            "memory_key": {
+              "type": "string",
+              "description": "拒绝记忆作用域键（创建方声明，推荐 工具+指纹 精确键；缺省回退标题）"
+            },
+            "category": {
+              "type": "string",
+              "enum": [
+                "decision",
+                "permission",
+                "generic"
+              ],
+              "default": "generic",
+              "description": "审批分类（decision=决策审批 / permission=权限审批 / generic=其余交互缺省；由发起方显式声明，不由后端按标题猜测，落 ticket 供审批收件箱分栏）"
             }
           },
           "required": [
@@ -334,26 +366,14 @@
             "request_id": {
               "type": "string"
             },
-            "response_type": {
-              "type": "string",
-              "description": "approved/denied/answered/timeout/cancelled"
-            },
-            "selected_option": {
-              "type": "string"
-            },
-            "answers": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "feedback": {
-              "type": "string"
+            "response": {
+              "type": "object",
+              "description": "前端应答载荷原样透传（response_type/selected_option/answers/feedback 契约由本插件自持）"
             }
           },
           "required": [
             "request_id",
-            "response_type"
+            "response"
           ]
         }
       },
@@ -409,7 +429,7 @@
         "namespace": "human-interaction",
         "methods": [
           "send_notification",
-          "create_choice",
+          "create",
           "wait_for_choice",
           "respond",
           "cancel",

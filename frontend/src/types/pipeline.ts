@@ -59,6 +59,9 @@ export interface PipelineViewEntry {
   startedAt: string
   /** 结束时间（ISO8601，未结束为 undefined） */
   endedAt?: string
+  /** 已到任务域终态但无结束时刻真值（仅任务行）：耗时不按进行中累加，按缺失态
+   *  不渲染（取数源 types/taskStatus + pipelineRowLifecycle.taskRowTimeFields） */
+  endedAtUnknown?: boolean
   /** 类型：任务管道 / 会话管道 / 项目分组节点（登记行合成，无管道本体） */
   kind: 'task' | 'session' | 'project'
   /** 展示名称（统一管道标题 state.title——ADR 2026-10-27；无键不再回退

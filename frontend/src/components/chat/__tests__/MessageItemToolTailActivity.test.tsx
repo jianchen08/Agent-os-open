@@ -6,7 +6,8 @@
  * 「执行中」指示；旧契约的「切思考中...」「有可见内容即退场」已作废——它们会让
  * 界面出现「内容还在输出但看起来已完成」。
  * - 任意流式 parts 组合 → 「执行中」
- * - 终态（isGenerating=false）/ 非尾消息 / 审批等待态 → 无指示
+ * - 终态（isGenerating=false）/ 非尾消息 → 无指示；审批等待不再特判
+ *   （2026-12-01 非阻塞裁定：气泡不出现审批字样）
  * - 压缩中 → 「压缩中」
  */
 import { act, screen } from '@testing-library/react'
@@ -120,6 +121,29 @@ describe('工具尾部活性指示（2026-10-19）', () => {
     expect(screen.getByTestId('tool-tail-activity')).toHaveTextContent('执行中')
   })
 
+  // 2026-11-26 回归修复：2ce2ccc5494d 误把「执行中」随任务现场按钮一起迁到气泡
+  // 下方 metaRow，用户裁定执行中指示只在气泡内。位置契约：指示必须位于气泡盒
+  // （data-bubble）内部，且 metaRow 不再重复渲染（无双显）。
+  it('最新 AI 消息流式：执行中指示在气泡盒内部（2026-11-26 回归修复）', () => {
+    renderTail([toolPart('done')])
+    const indicator = screen.getByTestId('tool-tail-activity')
+    let n: Element | null = indicator
+    let inBubble = false
+    while (n) {
+      if (n.getAttribute('data-bubble')) inBubble = true
+      n = n.parentElement
+    }
+    expect(inBubble).toBe(true)
+  })
+
+  it('最新 AI 消息流式：气泡下方行不再出现第二处执行中指示（无双显）', () => {
+    renderTail([toolPart('done')])
+    const indicator = screen.getByTestId('tool-tail-activity')
+    expect(screen.getAllByTestId('tool-tail-activity')).toHaveLength(1)
+    // 指示所在祖先行不含任务现场按钮（状态行元素不与其同行承载执行中）
+    expect(indicator.closest('[data-testid="task-scene-status-row"]')).toBeNull()
+  })
+
   it('非生成态（isGenerating=false）：不显示', () => {
     renderTail([toolPart('done')], { isGenerating: false })
     expect(screen.queryByTestId('tool-tail-activity')).not.toBeInTheDocument()
@@ -130,10 +154,10 @@ describe('工具尾部活性指示（2026-10-19）', () => {
     expect(screen.queryByTestId('tool-tail-activity')).not.toBeInTheDocument()
   })
 
-  it('同会话审批等待态：不显示（等待用户归交互卡，执行中是误报）', () => {
+  it('同会话审批等待态：不再特判，按流式常态显示「执行中」（2026-12-01 非阻塞裁定）', () => {
     pendingInteractions = [{ threadId: 'session-1', status: 'pending' }]
     renderTail([toolPart('calling')])
-    expect(screen.queryByTestId('tool-tail-activity')).not.toBeInTheDocument()
+    expect(screen.getByTestId('tool-tail-activity')).toHaveTextContent('执行中')
   })
 
   it('无工具的纯流式消息：空内容占位显「执行中」，底部行不重复渲染', () => {

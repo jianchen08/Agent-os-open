@@ -18,6 +18,7 @@ import {
   buildRenderContext,
   renderIntentToBlocks,
 } from '@/utils/renderIntent'
+import { expandTruncatedToolResult } from '@/utils/toolResultBackfill'
 import {
   buildTruncatedResultDetailBlock,
   resolveTruncatedToolResultForDisplay,
@@ -111,6 +112,35 @@ export function buildSceneDetailBlocks(
     blocks.unshift(...terminalBlocks)
   }
 
+  // 终端块运行态回填（现场页特有）：render 意图层是纯数据映射拿不到调用状态
+  // （terminalPayload 硬编码 running=false），现场页持有活动状态在此回填——
+  // 块无论来自声明级联还是兜底 unshift，运行中命令的进行中标记不缺位。
+  // 实时输出增量（tool_progress 累积）并入终端块输出区：命令+日志一体呈现
+  // （成熟命令卡范式：VSCode 终端面板 / Codex·Claude Code 命令卡），不再
+  // 二次折叠——展开即见日志，无需再点一层。
+  if (activity.category === 'terminal') {
+    const inflight = activity.state === 'calling' || activity.state === 'streaming'
+    const liveText =
+      activity.partialOutput && activity.partialOutput.length > 0
+        ? activity.partialOutput.join('\n')
+        : undefined
+    for (let i = 0; i < blocks.length; i++) {
+      const block = blocks[i]
+      if (block.contentType === 'terminal' && block.terminal) {
+        blocks[i] = {
+          ...block,
+          terminal: {
+            ...block.terminal,
+            running: inflight,
+            ...(inflight && liveText !== undefined && block.terminal.output === ''
+              ? { output: liveText }
+              : {}),
+          },
+        }
+      }
+    }
+  }
+
   // 设备类正文（桌面 Snapshot 元素树 / 手机 tree / 浏览器快照文本）：
   // 通用 JSON 折叠块只列字段名，看不到正文；现场页要的正是一句话之外的正文，
   // 故按已知结果形状抽文本单独成块（抽不到不加，不造假内容）
@@ -134,8 +164,14 @@ export function buildSceneDetailBlocks(
     }
   }
 
-  // 实时输出增量（tool_progress 累积；终态后作为补充详情）
-  if (activity.partialOutput && activity.partialOutput.length > 0) {
+  // 实时输出增量（tool_progress 累积；终态后作为补充详情）。
+  // terminal 类别不单出此块：实时输出已并入终端块输出区（命令+日志一体，
+  // 见上方运行态回填），再单出一块会渲染两遍同一段日志。
+  if (
+    activity.category !== 'terminal' &&
+    activity.partialOutput &&
+    activity.partialOutput.length > 0
+  ) {
     blocks.push({
       id: 'partial-output',
       label: '实时输出',
@@ -146,10 +182,24 @@ export function buildSceneDetailBlocks(
     })
   }
 
-  // 截断结果：预览 + 展开回取全量（既有契约）
+  // 截断结果：预览 + 展开回取全量（既有契约）。
+  // 现场页显式接线缺省回取（与对话卡「缺省不接线」裁定不同源：现场页 AC
+  // 明确要求命令日志可见——回取全量回填 store 后，重渲染的 terminal 块自然
+  // 带完整 stdout）。标记缺 sequence（历史消息无权威槽位）时无法定位单条 →
+  // 不给假的可回取交互，如实落预览态（调了也只会失败）。
   if (resolved.mark) {
-    const expand = onExpand ?? (async () => false)
-    blocks.push(buildTruncatedResultDetailBlock(resolved.mark, expand))
+    const mark = resolved.mark
+    const seq = mark.sequence
+    const defaultExpand =
+      seq !== undefined
+        ? () =>
+            expandTruncatedToolResult({
+              messageId: activity.messageId,
+              callId: activity.callId,
+              sequence: seq,
+            })
+        : undefined
+    blocks.push(buildTruncatedResultDetailBlock(mark, onExpand ?? defaultExpand))
   }
 
   // 失败信封（错误信息属现场一部分，展示在展开区，不静默）

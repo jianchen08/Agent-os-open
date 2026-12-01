@@ -654,7 +654,10 @@ async fn is_plugin_stale_flags_change_only_after_ttl_window() {
             .expect("首次检测应写入指纹缓存");
         invoker.fingerprints.write().insert(
             "stale_ttl_full".to_string(),
-            (fp, Instant::now() - Duration::from_secs(2)),
+            (
+                fp,
+                Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
+            ),
         );
     };
 
@@ -704,11 +707,14 @@ async fn is_host_stale_solo_detects_change_after_ttl() {
     );
     std::thread::sleep(std::time::Duration::from_secs_f64(1.1));
     std::fs::write(tmp.path().join("server.py"), b"print(2) # changed").unwrap();
-    // 回写 2s 前绕过 TTL 门（不真实等待）
+    // 回写至 TTL 窗外绕过 TTL 门（不真实等待）
     let (fp, _) = *invoker.fingerprints.read().get(&host_key).unwrap();
     invoker.fingerprints.write().insert(
         host_key.clone(),
-        (fp, Instant::now() - Duration::from_secs(2)),
+        (
+            fp,
+            Instant::now() - PLUGIN_FINGERPRINT_TTL - Duration::from_secs(2),
+        ),
     );
     assert!(
         invoker.host_code_stale(&host_key, &manifest).await,

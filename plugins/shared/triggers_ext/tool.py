@@ -535,7 +535,7 @@ class TriggerSetupTool(BuiltinTool):
             + json.dumps(cmd, ensure_ascii=False)
         )
         try:
-            create_res = await hi.call("create_choice", {
+            create_res = await hi.call("create", {
                 "session_id": session_id,
                 "thread_id": session_id,
                 "tab_id": "",
@@ -548,7 +548,7 @@ class TriggerSetupTool(BuiltinTool):
                 "user_id": user_id,
             })
             if not isinstance(create_res, dict) or create_res.get("error"):
-                raise RuntimeError(f"create_choice failed: {create_res}")
+                raise RuntimeError(f"interaction.create failed: {create_res}")
             request_id = str(create_res.get("request_id", ""))
             wait_res = await hi.call(
                 "wait_for_choice",

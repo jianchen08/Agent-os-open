@@ -13,6 +13,8 @@
  *    它是同一区块的补充视角，不另立第二块。
  *
  * 另保留「产物画面」（截图缩略图 + 灯箱）：截图是图像产物，无法归入文件变更行。
+ * 图片产物文件行（file_write 写出的 png/jpg 等）：文件名可直接点击，鉴权取流
+ * 后灯箱看大图（2026-11-29 用户需求「图片点开可直接查看内容而非只有文件名」）。
  *
  * **「未命名」缺陷根因**：上一版把 `file_tree` widget 直接嵌进来却没传
  * `nodeTitleField`，widget 默认取 `title` 字段，而 workspace 懒加载树的节点字段是
@@ -23,11 +25,12 @@
  * `formatFileSize`、`SceneThumbnail`。
  */
 
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, ExternalLink, FolderOpen } from '@/assets/icons'
-import { DetailBlock } from '@/components/chat/ActivityBlockViews'
+import { DetailBlock, ImageLightbox } from '@/components/chat/ActivityBlockViews'
 import { FileTreeWidget } from '@/components/schema/widgets/FileTreeWidget'
 import { cn } from '@/lib/utils'
+import { apiClient } from '@/services/api/client'
 import { describeOpenTarget } from '@/services/fileOpener'
 import { formatFileSize } from '@/utils/format'
 import { getGlobalOpenFileCallback } from '@/utils/toolCardRegistry'
@@ -41,7 +44,7 @@ import {
   summarizeChanges,
 } from './sceneDiff'
 import { baseNameOf, dirNameOf } from './sceneFilePaths'
-import { isScreenshotActivity } from './sceneImageSource'
+import { isScreenshotActivity, workspaceFileUrl } from './sceneImageSource'
 import { channelLabelOfTool } from './sceneInstances'
 import { SceneThumbnail } from './SceneThumbnail'
 import type { SceneActivity } from './sceneActivities'
@@ -55,6 +58,10 @@ export interface TaskSceneArtifactsProps {
   activities: readonly SceneActivity[]
   /** 打开文件回调缺省走全局注册表；测试可注入 */
   onOpenFile?: (path: string) => void
+  /** 消息面还有更早历史未加载（has_more=true）：清单基于不完整数据聚合，
+   *  必须如实告知（尤其空态——不能让用户误读「没有修改」，2026-11-24 任务
+   *  7c32285ce6a3 用户实测「看不到之前的修改」的边界成因） */
+  historyIncomplete?: boolean
 }
 
 /** 产物区截图直接铺开的张数上限（其余计数指向活动历史，不静默丢） */
@@ -65,6 +72,7 @@ export const TaskSceneArtifacts: FC<TaskSceneArtifactsProps> = ({
   taskId,
   activities,
   onOpenFile,
+  historyIncomplete,
 }) => {
   const changes = useMemo(() => buildFileChanges(activities), [activities])
   const summary = useMemo(() => summarizeChanges(changes), [changes])
@@ -86,8 +94,15 @@ export const TaskSceneArtifacts: FC<TaskSceneArtifactsProps> = ({
 
   return (
     <div className="flex min-h-0 flex-col" data-testid="task-scene-artifacts">
-      {/* ── 产物文件（唯一条目）：汇总条 + 变更文件行 + 其它文件树 ── */}
-      <div className="border-border flex flex-shrink-0 flex-col border-b" data-testid="task-scene-files">
+      {/* ── 产物文件（唯一条目）：汇总条 + 变更文件行 + 其它文件树 ──
+          可收缩（min-h-0）：产物区超面板预算时本区收缩，收缩量传导给变更行
+          列表（flex-1 min-h-0）内部滚动泄压。overflow-hidden：极端压缩下汇总条
+          （flex-shrink-0）可能超出本区——裁切自身而非可见溢出压进历史区
+          （R2 审查残留 B 实证的 ≤310px 重叠机制根除；裁剪感知判定不计裁切）。 */}
+      <div
+        className="border-border flex min-h-0 flex-col overflow-hidden border-b"
+        data-testid="task-scene-files"
+      >
         <div
           className="flex flex-shrink-0 flex-wrap items-center gap-2 px-3 py-2"
           data-testid="task-scene-changes-summary"
@@ -102,9 +117,26 @@ export const TaskSceneArtifacts: FC<TaskSceneArtifactsProps> = ({
           <span className="text-status-error text-[11px]" data-testid="task-scene-deleted">
             删除 {summary.deleted}
           </span>
-          <span className="text-muted-foreground/60 text-[11px]" data-testid="task-scene-file-count">
+          {summary.unknown > 0 && (
+            <span className="text-muted-foreground text-[11px]" data-testid="task-scene-unknown">
+              未知 {summary.unknown}
+            </span>
+          )}
+          <span
+            className="text-muted-foreground/60 text-[11px]"
+            data-testid="task-scene-file-count"
+          >
             {changes.length} 个文件
           </span>
+          {historyIncomplete && (
+            <span
+              className="text-warning-foreground bg-warning/10 rounded px-1.5 py-0.5 text-[10px]"
+              data-testid="scene-history-incomplete"
+              title="当前只基于已加载的最近消息统计，更早的写入记录可能未计入"
+            >
+              历史未完整，清单可能缺更早的修改
+            </span>
+          )}
           <button
             type="button"
             onClick={() => setShowTree((prev) => !prev)}
@@ -123,14 +155,22 @@ export const TaskSceneArtifacts: FC<TaskSceneArtifactsProps> = ({
           </button>
         </div>
 
-        {/* 变更文件行（L0 文件行 → 展开 L1/L2）。
-            按内容自然高度：不 flex-1 撑满剩余高度——内容少时会被撑出几百 px
-            空白并把后续区块推到屏底；内容多时随页签整体滚动。 */}
-        <div className="overflow-auto" data-testid="task-scene-changes">
+        {/* 变更文件行（L0 文件行 → 展开 L1/L2）。泄压口：files 区被面板压缩时
+            本列表 min-h-0 flex-1 吃掉收缩量并内部滚动——不外溢、不裁切、不与
+            历史区重叠（可达性门禁断言兜底）。files 区非 flex-1：内容少时本列表
+            无富余空间可 grow，仍按自然高度（死空白不回归）。 */}
+        <div className="min-h-0 flex-1 overflow-auto" data-testid="task-scene-changes">
           {changes.length === 0 ? (
-            <div className="text-muted-foreground p-3 text-center text-[11px]">
-              这个任务还没有写入或删除任何文件
-            </div>
+            historyIncomplete ? (
+              <div className="text-muted-foreground p-3 text-center text-[11px]">
+                已加载的消息里没有文件写入记录；更早的历史消息未加载，之前 agent
+                的修改可能在未加载部分——回到对话里向上翻阅可加载更早历史
+              </div>
+            ) : (
+              <div className="text-muted-foreground p-3 text-center text-[11px]">
+                这个任务还没有写入或删除任何文件
+              </div>
+            )
           ) : (
             changes.map((change) => (
               <ChangeRow
@@ -141,6 +181,7 @@ export const TaskSceneArtifacts: FC<TaskSceneArtifactsProps> = ({
                   setExpandedPath((prev) => (prev === change.path ? null : change.path))
                 }
                 onOpenFile={openFile}
+                containerTaskId={taskId}
               />
             ))
           )}
@@ -184,7 +225,7 @@ export const TaskSceneArtifacts: FC<TaskSceneArtifactsProps> = ({
               >
                 <SceneThumbnail activity={shot} containerTaskId={shot.containerTaskId ?? taskId} />
                 {/* 文案完整显示：容器给足宽度 + 允许折行，不再单行截断成「记...」 */}
-                <span className="text-muted-foreground/70 w-full break-words text-center text-[9px] leading-tight">
+                <span className="text-muted-foreground/70 w-full text-center text-[9px] leading-tight break-words">
                   {shot.summary}
                 </span>
               </span>
@@ -207,7 +248,8 @@ const ChangeRow: FC<{
   expanded: boolean
   onToggle: () => void
   onOpenFile: (path: string) => void
-}> = ({ change, expanded, onToggle, onOpenFile }) => {
+  containerTaskId: string
+}> = ({ change, expanded, onToggle, onOpenFile, containerTaskId }) => {
   const inline = canInlinePreview(change.path)
   const large = change.size !== undefined && change.size > LARGE_FILE_BYTES
   const netStat = expanded ? computeFileNetStat(change) : undefined
@@ -216,10 +258,17 @@ const ChangeRow: FC<{
   /** 打开后会进哪个查看器（提示与测试断言同源，不在 UI 里另判扩展名） */
   const target = describeOpenTarget(change.path)
   const openable = change.status !== 'deleted'
+  // 图片产物（路由真值 = fileViewerRegistry image_viewer）：点文件名/展开行取图，灯箱看内容
+  const isImage = target.viewerId === 'image_viewer'
+  const imagePreview = useSceneImagePreview(
+    change.path,
+    containerTaskId,
+    isImage && openable && expanded,
+  )
 
   return (
     <div className="border-border/60 border-b last:border-b-0" data-testid="scene-change-row">
-      <div className="hover:bg-[var(--hover-overlay)] flex items-center gap-1.5 px-2 py-1">
+      <div className="flex items-center gap-1.5 px-2 py-1 hover:bg-[var(--hover-overlay)]">
         <button
           type="button"
           onClick={onToggle}
@@ -247,14 +296,27 @@ const ChangeRow: FC<{
         >
           {SCENE_CHANGE_LABELS[change.status]}
         </span>
-        {/* 文件名（主位）：真实 basename，不落「未命名」 */}
-        <span
-          className="text-foreground min-w-0 max-w-[45%] truncate font-mono text-[11px]"
-          title={change.path}
-          data-testid="scene-change-name"
-        >
-          {fileName}
-        </span>
+        {/* 文件名（主位）：真实 basename，不落「未命名」。图片产物主位直接可点：
+            点击灯箱看内容（2026-11-29 用户需求「图片点开可直接查看内容而非只有文件名」） */}
+        {isImage && openable ? (
+          <button
+            type="button"
+            onClick={imagePreview.open}
+            title={`点击查看图片: ${change.path}`}
+            className="text-foreground hover:text-primary max-w-[45%] min-w-0 truncate font-mono text-[11px] underline decoration-dotted underline-offset-2"
+            data-testid="scene-change-name"
+          >
+            {fileName}
+          </button>
+        ) : (
+          <span
+            className="text-foreground max-w-[45%] min-w-0 truncate font-mono text-[11px]"
+            title={change.path}
+            data-testid="scene-change-name"
+          >
+            {fileName}
+          </span>
+        )}
         {dirName && (
           <span
             className="text-muted-foreground/70 min-w-0 flex-1 truncate font-mono text-[10px]"
@@ -312,6 +374,11 @@ const ChangeRow: FC<{
         )}
       </div>
 
+      {/* 灯箱挂行级：折叠态点文件名直接弹大图（不依赖展开态） */}
+      {isImage && openable && imagePreview.openRequested && imagePreview.state.url && (
+        <ImageLightbox src={imagePreview.state.url} alt={fileName} onClose={imagePreview.close} />
+      )}
+
       {expanded && (
         <div className="space-y-1.5 px-2 pb-2" data-testid="scene-change-detail">
           <div className="text-muted-foreground/70 flex flex-wrap items-center gap-2 text-[10px]">
@@ -329,7 +396,47 @@ const ChangeRow: FC<{
             <span data-testid="scene-change-viewer">{target.viewerLabel}</span>
           </div>
 
-          {change.status === 'deleted' ? (
+          {isImage && openable ? (
+            // 图片产物：内容是像素不是文本，不造假 diff——取图预览（点缩略图 → 灯箱；
+            // 失败给可见提示 + 「用图片查看器打开」回落，不静默）
+            <div className="space-y-1.5" data-testid="scene-image-preview">
+              {imagePreview.state.failed ? (
+                <div
+                  className="text-muted-foreground bg-muted/30 flex flex-wrap items-center gap-2 rounded px-2 py-1 text-[11px]"
+                  data-testid="scene-image-failed"
+                >
+                  <span>图片加载失败（文件可能已被删除、移动，或不是有效图片）</span>
+                  <button
+                    type="button"
+                    onClick={() => onOpenFile(change.path)}
+                    className="text-primary hover:underline"
+                    data-testid="scene-image-open-viewer"
+                  >
+                    用图片查看器打开
+                  </button>
+                </div>
+              ) : imagePreview.state.url ? (
+                <button
+                  type="button"
+                  onClick={imagePreview.open}
+                  className="block overflow-hidden rounded ring-border/40 hover:ring-1"
+                  title="点击查看原图"
+                >
+                  <img
+                    src={imagePreview.state.url}
+                    alt={fileName}
+                    loading="lazy"
+                    decoding="async"
+                    className="h-24 max-w-full cursor-zoom-in object-contain"
+                  />
+                </button>
+              ) : (
+                <div className="text-muted-foreground bg-muted/30 rounded px-2 py-1 text-[11px]">
+                  图片加载中…
+                </div>
+              )}
+            </div>
+          ) : change.status === 'deleted' ? (
             // 删除只有路径：数据面无 old_content（G6），如实标注不造假 diff
             <div className="text-muted-foreground bg-muted/30 rounded px-2 py-1 text-[11px]">
               已删除（只有路径，没有删除前内容——工具结果不含文件正文，无法展示删除 diff）
@@ -382,3 +489,84 @@ const ChangeRow: FC<{
     </div>
   )
 }
+/**
+ * 产物文件行图片项的鉴权 blob 取流（workspace file-content 二进制面，与
+ * SceneThumbnail / fileOpener 图片分支同源——裸端点 URL 实测 401 必须带认证；
+ * 非图片响应（后端 JSON 错误信封）按失败处理，不渲染破图）。
+ *
+ * 查看意图两个入口任一即取流：点文件名（open）或展开行（extraTrigger）。
+ * 失败回落只发一次：点看流程中取流失败/非图片响应时自动回落全局打开回调
+ * （图片查看器页签，openFile 失败走通知中心）——点击必有下文，不静默。
+ */
+function useSceneImagePreview(
+  path: string,
+  taskId: string,
+  extraTrigger: boolean,
+): {
+  state: SceneImageState
+  /** 点看：就绪直接弹灯箱；取流中到位自动弹；失败回落查看器 */
+  open: () => void
+  close: () => void
+  openRequested: boolean
+} {
+  const [openRequested, setOpenRequested] = useState(false)
+  const [state, setState] = useState<SceneImageState>(SCENE_IMAGE_IDLE)
+  const active = extraTrigger || openRequested
+  const fallbackFiredRef = useRef(false)
+
+  useEffect(() => {
+    if (!active) {
+      setState(SCENE_IMAGE_IDLE)
+      return
+    }
+    let stale = false
+    let objectUrl: string | undefined
+    setState(SCENE_IMAGE_IDLE)
+    const endpoint = workspaceFileUrl(taskId, path)
+    void (async () => {
+      try {
+        const resp = await apiClient.get<Blob>(endpoint, { responseType: 'blob', silent: true })
+        const contentType = String(
+          (resp.headers as Record<string, unknown> | undefined)?.['content-type'] ?? '',
+        )
+        if (contentType && !contentType.startsWith('image/')) {
+          if (!stale) setState({ failed: true })
+          return
+        }
+        objectUrl = URL.createObjectURL(resp.data as Blob)
+        if (!stale) setState({ url: objectUrl, failed: false })
+      } catch {
+        if (!stale) setState({ failed: true })
+      }
+    })()
+    return () => {
+      stale = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [active, path, taskId])
+
+  // 点看流程的失败回落（只发一次）：点击打开后取流失败 → 自动回落图片查看器页签
+  useEffect(() => {
+    if (state.failed && openRequested && !fallbackFiredRef.current) {
+      fallbackFiredRef.current = true
+      setOpenRequested(false)
+      getGlobalOpenFileCallback()(path, taskId)
+    }
+    if (!state.failed) fallbackFiredRef.current = false
+  }, [openRequested, path, state.failed, taskId])
+
+  const open = useCallback((): void => {
+    setOpenRequested(true)
+  }, [])
+  const close = useCallback((): void => setOpenRequested(false), [])
+
+  return { state, open, close, openRequested }
+}
+
+/** 图片取流状态（url = 就绪 objectURL；failed = 取流失败或响应非图片） */
+interface SceneImageState {
+  url?: string
+  failed: boolean
+}
+
+const SCENE_IMAGE_IDLE: SceneImageState = { failed: false }

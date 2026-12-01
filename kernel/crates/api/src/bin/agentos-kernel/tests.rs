@@ -46,6 +46,24 @@ fn log_dir_without_user_root_degrades_to_cwd_relative() {
     assert_eq!(resolve_log_dir(false, None), PathBuf::from("logs"));
 }
 
+/// 目录可写探测（自 venv_provision 平移，随模块退役迁入 bin 启动环境面）：
+/// 真实临时目录可写为真；以文件为父的伪目录（create_dir_all 必败）为假——
+/// 两平台同一代码路径的真实 IO 判据。
+#[test]
+fn is_dir_writable_probes_real_io() {
+    let tmp = tempfile::tempdir().unwrap();
+    assert!(
+        boot_env::is_dir_writable(tmp.path()),
+        "真实可写目录必须判真"
+    );
+    let blocker = tmp.path().join("blocker");
+    std::fs::write(&blocker, b"").unwrap();
+    assert!(
+        !boot_env::is_dir_writable(&blocker.join("sub")),
+        "建目录失败的路径必须判不可写"
+    );
+}
+
 /// 管理员初始口令解析（D1）：AGENTOS_ADMIN_PASSWORD 设置时原样生效；
 /// 未设置时生成随机口令——绝不等于任何硬编码值，且每次生成互不相同
 /// （性质断言）。两个分支串在一个测试内执行：环境变量是进程全局态，

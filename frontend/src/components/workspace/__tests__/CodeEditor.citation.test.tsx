@@ -18,6 +18,7 @@ import { useSessionStore } from '@/stores/sessionStore'
 import { mockSelection } from '@/test/fakeSelection'
 import { renderWithProviders as render } from '@/test/renderWithProviders'
 import { CodeEditor } from '../CodeEditor'
+import { FileCitationContainer } from '../FileCitationContainer'
 
 vi.mock('react-syntax-highlighter/dist/esm/prism-light', () => {
   const MockHighlighter = ({
@@ -59,7 +60,11 @@ beforeEach(() => {
   useSessionStore.setState({ activeSessionId: DRAFT_KEY })
   useAgentTabStore.setState({ activeTabId: null, tabs: [] })
   useChatInputStore.setState({ pendingInsert: null, drafts: {}, citationsByDraftKey: {} })
-  render(<CodeEditor {...pyFile} onSave={vi.fn().mockResolvedValue(true)} />)
+  render(
+    <FileCitationContainer filePath={pyFile.filePath}>
+      <CodeEditor {...pyFile} onSave={vi.fn().mockResolvedValue(true)} />
+    </FileCitationContainer>,
+  )
 })
 
 afterEach(() => {
@@ -134,7 +139,7 @@ describe('CodeEditor 引用/评审入口（R5 卡片化）', () => {
   })
 
   it('输入框统一语义（R7 Bug①）：浮条活跃期 mousedown 落输入框容器 → preventDefault 保选区，浮条不消失', () => {
-    // 文件页签侧同刀统一：浮条消费方是 CodeEditor（absolute 定位实例），
+    // 浮条由外层容器 FileCitationContainer 经 CitationFloatBar（fixed portal）渲染，
     // 保护区行为在共通 CitationFloatBar 内（消息流侧同源断言见 MessageItem.citationFloat）
     const probe = document.createElement('div')
     probe.setAttribute('data-testid', 'chat-input-box')

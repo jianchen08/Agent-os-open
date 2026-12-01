@@ -592,6 +592,8 @@ async fn shutdown_signal(invoker: Option<Arc<dyn agentos_core::traits::PluginInv
 #[cfg(test)]
 mod finalize_visibility_tests;
 #[cfg(test)]
+mod live_write_through_tests;
+#[cfg(test)]
 mod pipeline_version_tests;
 #[cfg(test)]
 mod step_error_aggregation_tests;

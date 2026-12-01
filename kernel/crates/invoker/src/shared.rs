@@ -1,3 +1,4 @@
+// @feature: FP-0.2.一 插件协议(state.reads 切片投喂 / 配置注入共用逻辑) | @ci: rust-test
 //! 三种 host_type 共用的逻辑：config 注入、PluginInput 构造。
 //!
 //! 这些逻辑 sidecar / InProcess 都要用，独立成模块避免在 invoker.rs 里
@@ -10,6 +11,7 @@ use agentos_core::traits::{PluginLoader, PluginManifest};
 use agentos_core::types::PluginError;
 use serde_json::{json, Value};
 use tracing::error;
+use tracing::warn;
 
 /// 全量配置装载（[`injected_config`] 的第一步独立化）：config root 递归扫描 +
 /// 用户层叠加。错误分级语义（PARSE 上抛 / 其余降级空对象）在此单点承载——
@@ -51,6 +53,14 @@ pub async fn injected_config(
     loader: &dyn PluginLoader,
     manifest: &PluginManifest,
 ) -> Result<Value, PluginError> {
+    // 零 config_files 声明短路：注入面恒为空对象（与 build_injected_config 空声明
+    // 路径产出同构），不触发全量配置装载——load_config 每次调用先递归 stat 整棵
+    // config 树做指纹（131 个 yaml × Defender 实扫 ≈1.4s/次，2026-11-30 任务
+    // c0718c8a00b1 热态地板根因），而零声明插件最终只收空对象，整树 stat 纯属
+    // 白做。带声明插件走原路径不变。
+    if manifest.config_files.is_empty() {
+        return Ok(Value::Object(serde_json::Map::new()));
+    }
     let full_config = load_full_config(loader).await?;
     Ok(build_injected_config(&full_config, manifest))
 }
@@ -295,14 +305,24 @@ fn resolve_state_key<'a>(state: &'a Value, key: &str) -> Option<&'a Value> {
 /// 按目标插件 `state.reads` 声明组装投喂 state 切片（sidecar/native 两路共用）。
 ///
 /// 投喂 state = 控制键白名单（恒带，[`STATE_SLICE_CONTROL_KEYS`]）∪ 声明键切片。
-/// 声明条目三形态：
+/// 声明条目四形态：
 /// - 键名（含点键）：按 [`resolve_state_key`] 平键优先取值；state 缺该键 →
 ///   省略不报错（缺省略契约）。
 /// - `messages`：state["messages"] 数组全量。
 /// - `messages_tail:N`：该数组末尾 N 条（投喂键仍为 `messages`；N ≥ 数组长度 =
 ///   全数组；loader 装载期已过滤非法 N，此处解析失败按缺键省略）。
+/// - `前缀.*`：工作态顶层全部以 `前缀.` 开头的平键（动态键族，如
+///   `approval.tickets.<id>`；只认顶层平键，不钻嵌套对象）。段边界精确到点：
+///   `approval.tickets_extra` 不在 `approval.tickets.*` 之下。合法形态 = 字面量
+///   命名空间前缀 + `.*`（判定单源 [`state_reads_wildcard_head`]）；畸形条目不是
+///   通配，按精确键解析（无此键 → 省略）。不截断、不设上限，展开键数越过
+///   [`READS_WILDCARD_WARN_KEYS`] 只告警。单段名的大键（`messages` /
+///   `system_message` / `tool_schemas` / `raw_tool_calls`）不含点，任何通配都拉不
+///   进切片。
 ///
 /// 同键重复声明后者覆盖前者（声明序确定，无歧义）。
+///
+/// [`state_reads_wildcard_head`]: agentos_core::traits::state_reads_wildcard_head
 pub fn assemble_state_slice(full_state: &Value, reads: &[String]) -> Value {
     assemble_state_slice_with_base(full_state, None, reads)
 }
@@ -320,11 +340,79 @@ pub fn assemble_state_slice_with_base(
         }
     }
     for entry in reads {
+        // 合法形态判定（字面量命名空间前缀 + `.*`）单源于 core；畸形条目不是
+        // 通配，按精确键解析（工作态无此键 → 省略）。loader 装载期已对含 `*`
+        // 的畸形条目告警忽略，这里是不依赖装载路径的兜底。
+        if let Some(head) = agentos_core::traits::state_reads_wildcard_head(entry) {
+            expand_wildcard(&mut out, full_state, base, head);
+            continue;
+        }
         if let Some((key, value)) = resolve_read_entry_with_base(full_state, base, entry) {
             out.insert(key, value);
         }
     }
     Value::Object(out)
+}
+
+/// 单条前缀通配展开进切片的键数告警阈值。
+///
+/// 通配不截断、不设上限——截断 = 静默丢键，对审批票就是丢决定。越过阈值只发
+/// 一条 warn（[`READS_WILDCARD_OVERSIZED_MESSAGE`]），不改变投喂内容。键数是
+/// 体积的一阶代理：体积本身不度量（要序列化一遍，热路径不做），「键少而单键
+/// 很大」（声明了过宽的前缀）抓不到，由声明方负责。
+pub(crate) const READS_WILDCARD_WARN_KEYS: usize = 64;
+
+/// 超阈告警文案（契约面，ADR 2026-11-25-own-pipeline-state-via-engine-feed 引用）。
+pub(crate) const READS_WILDCARD_OVERSIZED_MESSAGE: &str =
+    "state.reads 前缀通配展开键数超阈（不截断，照常投喂）：前缀过宽会削弱切片投喂，请核对声明";
+
+/// 展开键数是否越过告警阈值。
+fn wildcard_expansion_oversized(keys: usize) -> bool {
+    keys > READS_WILDCARD_WARN_KEYS
+}
+
+/// 平键是否在前缀通配之下：以 `<前缀头>.` 开头（段边界精确到点）。
+fn under_wildcard_head(key: &str, head: &str) -> bool {
+    key.strip_prefix(head)
+        .is_some_and(|rest| rest.starts_with('.'))
+}
+
+/// 前缀通配展开：基座命中先入、state 命中覆盖（与单键条目「state 命中优先、
+/// 缺失回填基座」同一取值序）；只看顶层平键。
+fn expand_wildcard(
+    out: &mut serde_json::Map<String, Value>,
+    state: &Value,
+    base: Option<&serde_json::Map<String, Value>>,
+    head: &str,
+) {
+    let mut keys = 0usize;
+    if let Some(base) = base {
+        for (key, value) in base {
+            if under_wildcard_head(key, head) {
+                out.insert(key.clone(), value.clone());
+                keys += 1;
+            }
+        }
+    }
+    if let Some(obj) = state.as_object() {
+        for (key, value) in obj {
+            if under_wildcard_head(key, head) {
+                if base.is_none_or(|b| !b.contains_key(key)) {
+                    keys += 1;
+                }
+                out.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    if wildcard_expansion_oversized(keys) {
+        warn!(
+            entry = format!("{head}.*"),
+            keys,
+            threshold = READS_WILDCARD_WARN_KEYS,
+            "{}",
+            READS_WILDCARD_OVERSIZED_MESSAGE
+        );
+    }
 }
 
 /// 平键优先 + 基座回填取值：state 未命中时查迭代共享基座（只读大键）。
@@ -921,6 +1009,414 @@ mod tests {
         assert!(fed3.get("task.status").is_none());
     }
 
+    // ── state.reads 前缀通配（`<前缀>.*`）────────────────────────────
+
+    /// 前缀通配：工作态里全部以 `<前缀>.` 开头的平键进切片（动态键族——
+    /// `approval.tickets.<id>` 与其兄弟标记键 `approval.tickets.<id>.consumed_at`），
+    /// 前缀边界外的键不进；精确键条目与控制键照常。
+    #[test]
+    fn assemble_state_slice_prefix_wildcard_feeds_every_key_under_the_prefix() {
+        let state = json!({
+            "pipeline_id": "pipe-w",
+            "prompt.dynamic_vars": {"content": "本轮上下文"},
+            "approval.tickets.ap-1": {"status": "pending", "title": "合并分支"},
+            "approval.tickets.ap-1.consumed_at": "2026-11-25T00:00:00Z",
+            "approval.tickets.ap-2": {"status": "approved"},
+            "approval.inbox_rev": 7,
+            "approval.tickets_extra": "边界外",
+            "task.status": "running",
+        });
+        let fed = assemble_state_slice(
+            &state,
+            &[
+                "approval.tickets.*".to_string(),
+                "prompt.dynamic_vars".to_string(),
+            ],
+        );
+        assert_eq!(fed["approval.tickets.ap-1"]["title"], "合并分支");
+        assert_eq!(
+            fed["approval.tickets.ap-1.consumed_at"], "2026-11-25T00:00:00Z",
+            "兄弟标记键同在前缀下"
+        );
+        assert_eq!(fed["approval.tickets.ap-2"]["status"], "approved");
+        assert_eq!(
+            fed["prompt.dynamic_vars"]["content"], "本轮上下文",
+            "精确键条目与通配条目共存"
+        );
+        assert_eq!(fed["pipeline_id"], "pipe-w", "控制键恒带");
+        for outside in [
+            "approval.inbox_rev",
+            "approval.tickets_extra",
+            "task.status",
+        ] {
+            assert!(
+                fed.get(outside).is_none(),
+                "前缀边界外的键不得进切片：{outside}"
+            );
+        }
+        assert_eq!(
+            fed,
+            json!({
+                "pipeline_id": "pipe-w",
+                "prompt.dynamic_vars": {"content": "本轮上下文"},
+                "approval.tickets.ap-1": {"status": "pending", "title": "合并分支"},
+                "approval.tickets.ap-1.consumed_at": "2026-11-25T00:00:00Z",
+                "approval.tickets.ap-2": {"status": "approved"},
+            }),
+            "切片恰为控制键 + 精确声明 + 前缀下三键"
+        );
+    }
+
+    /// 无命中零产出：不造通配条目自身的键名、不钻嵌套对象、不报错。
+    #[test]
+    fn assemble_state_slice_prefix_wildcard_without_matches_feeds_nothing() {
+        let state = json!({"pipeline_id": "pipe-e", "approval": {"tickets": {"nested": 1}}});
+        let fed = assemble_state_slice(&state, &["approval.tickets.*".to_string()]);
+        assert_eq!(
+            fed,
+            json!({"pipeline_id": "pipe-e"}),
+            "通配只认顶层平键，无命中时除控制键外零产出"
+        );
+
+        // state 非对象：同样零产出、不 panic。
+        let fed_odd =
+            assemble_state_slice(&json!("not-an-object"), &["approval.tickets.*".to_string()]);
+        assert_eq!(fed_odd, json!({}));
+    }
+
+    /// 畸形条目不是通配：裸 `*`、裸 `.*`、空段 `a..*`、首点 `.a.*`、段内含星
+    /// `a*b.*`、通配不在尾部 `a.*.b` 一律按精确键解析（工作态无此键 → 省略），
+    /// 不得被当成「全部键」；工作态里恰有同名键时按精确键取到（裸 `*` 是名为
+    /// `*` 的键）。
+    #[test]
+    fn assemble_state_slice_malformed_star_entries_are_exact_keys_not_wildcards() {
+        let state = json!({
+            "pipeline_id": "pipe-s",
+            "task.status": "running",
+            "*": "literal",
+            "a..*": "odd-literal",
+        });
+        for entry in [".*", "task.*.status", ".a.*", "a*b.*", "a.*.b"] {
+            let fed = assemble_state_slice(&state, &[entry.to_string()]);
+            assert_eq!(
+                fed,
+                json!({"pipeline_id": "pipe-s"}),
+                "{entry} 按精确键解析（无此键 → 省略）"
+            );
+        }
+        for (entry, literal) in [("*", "literal"), ("a..*", "odd-literal")] {
+            let fed = assemble_state_slice(&state, &[entry.to_string()]);
+            assert_eq!(
+                fed,
+                json!({"pipeline_id": "pipe-s", entry: literal}),
+                "{entry} 是精确键，不展开成全部键"
+            );
+        }
+    }
+
+    /// 结构性保证：单段名的大键（消息队列、系统提示、工具 schema、原始工具
+    /// 调用）不含点——任何通配都拉不进切片，只认顶层平键也不钻它们内部。
+    #[test]
+    fn assemble_state_slice_wildcards_cannot_reach_single_segment_bulk_keys() {
+        let state = json!({
+            "messages": [{"role": "user"}, {"role": "assistant"}],
+            "system_message": {"content": "x".repeat(1024)},
+            "tool_schemas": [{"name": "bash"}],
+            "raw_tool_calls": [{"id": "c1"}],
+            "task.owned.a1.title": "t",
+        });
+        for entry in ["task.owned.*", "task.*", "t.*"] {
+            let fed = assemble_state_slice(&state, &[entry.to_string()]);
+            for bulk in [
+                "messages",
+                "system_message",
+                "tool_schemas",
+                "raw_tool_calls",
+            ] {
+                assert!(fed.get(bulk).is_none(), "{entry} 不得把 {bulk} 拉进切片");
+            }
+        }
+        let fed = assemble_state_slice(&state, &["task.owned.*".to_string()]);
+        assert_eq!(fed, json!({"task.owned.a1.title": "t"}));
+    }
+
+    /// 记录 warn 文案的测试订阅者（线程级 `with_default` 作用域）。
+    #[derive(Clone, Default)]
+    struct WarnLog(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    struct MessageOnly<'a>(&'a mut String);
+
+    impl tracing::field::Visit for MessageOnly<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, "{value:?}");
+            }
+        }
+    }
+
+    impl tracing::Subscriber for WarnLog {
+        fn register_callsite(
+            &self,
+            _metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::Id {
+            tracing::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::Id, _follows: &tracing::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut message = String::new();
+                event.record(&mut MessageOnly(&mut message));
+                self.0.lock().unwrap().push(message);
+            }
+        }
+        fn enter(&self, _span: &tracing::Id) {}
+        fn exit(&self, _span: &tracing::Id) {}
+    }
+
+    /// 超阈不截断 + 告警：前缀下键数越过阈值时全部键照常进切片，同时发一条
+    /// warn（文案即契约常量）；阈值以内零告警。两组区分度输入：恰好阈值
+    /// （不告警）与阈值 + 1（告警）。键的三种来源各验一遍：只在工作态、只在
+    /// 迭代共享基座、两处同键（state 覆盖基座）——同键按去重后的键数判阈。
+    #[test]
+    fn assemble_state_slice_wildcard_over_threshold_warns_but_never_truncates() {
+        let log = WarnLog::default();
+        for source in ["state", "base", "overlap"] {
+            for (count, expect_warn) in [
+                (READS_WILDCARD_WARN_KEYS, false),
+                (READS_WILDCARD_WARN_KEYS + 1, true),
+            ] {
+                let mut family = serde_json::Map::new();
+                for i in 0..count {
+                    family.insert(
+                        format!("approval.tickets.t{i}"),
+                        json!({"status": "pending"}),
+                    );
+                }
+                // overlap：工作态覆盖键族的前一半（同键），去重后仍是 count 个键
+                let mut state = json!({"pipeline_id": "pipe-t"});
+                if source == "overlap" {
+                    let overlapped = family
+                        .iter()
+                        .take(count / 2)
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<serde_json::Map<String, Value>>();
+                    state.as_object_mut().expect("对象").extend(overlapped);
+                }
+                let base = match source {
+                    "state" => {
+                        state.as_object_mut().expect("对象").extend(family);
+                        None
+                    }
+                    _ => Some(family),
+                };
+
+                let warnings = std::sync::Arc::clone(&log.0);
+                let fed = tracing::subscriber::with_default(log.clone(), || {
+                    warnings.lock().unwrap().clear();
+                    assemble_state_slice_with_base(
+                        &state,
+                        base.as_ref(),
+                        &["approval.tickets.*".to_string()],
+                    )
+                });
+
+                assert_eq!(
+                    fed.as_object().map(|o| o.len() - 1),
+                    Some(count),
+                    "{source} 键数 {count}：超阈不截断，全部照常进切片"
+                );
+                let warned = warnings.lock().unwrap().clone();
+                assert_eq!(
+                    warned.len(),
+                    usize::from(expect_warn),
+                    "{source} 键数 {count} 的告警条数（同键去重计）"
+                );
+                if expect_warn {
+                    assert_eq!(
+                        warned,
+                        vec![READS_WILDCARD_OVERSIZED_MESSAGE.to_string()],
+                        "告警文案即契约常量"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 兼容性：只声明既有三形态（精确键 / `messages` / `messages_tail:N`）时，
+    /// 投喂串逐字节等于固定产物——通配形态的引入不改动既有三形态的任何输出。
+    #[test]
+    fn pipeline_state_json_exact_key_declarations_are_byte_identical() {
+        let manifest = manifest_with_reads(vec!["task.status", "messages", "messages_tail:2"]);
+        let full = json!({
+            "pipeline_id": "pipe-c",
+            "task.status": "completed",
+            "messages": [1, 2, 3, 4],
+            "approval.tickets.t1": {"status": "pending"},
+        });
+        assert_eq!(
+            pipeline_state_json(&manifest, &full),
+            r#"{"messages":[3,4],"pipeline_id":"pipe-c","task.status":"completed"}"#,
+            "仅三形态声明的投喂串逐字节不变（通配下的键不进）"
+        );
+    }
+
+    /// 基座回填：迭代 state 缺失的前缀键从共享基座回填，state 命中优先于基座
+    /// （与单键条目同一取值序）。
+    #[test]
+    fn assemble_state_slice_prefix_wildcard_falls_back_to_base_and_state_wins() {
+        let mut base = serde_json::Map::new();
+        base.insert(
+            "approval.tickets.ap-b".to_string(),
+            json!({"status": "pending"}),
+        );
+        base.insert(
+            "approval.tickets.ap-s".to_string(),
+            json!({"status": "pending"}),
+        );
+        base.insert("approval.inbox_rev".to_string(), json!(3));
+        let state = json!({"approval.tickets.ap-s": {"status": "approved"}});
+        let fed = assemble_state_slice_with_base(
+            &state,
+            Some(&base),
+            &["approval.tickets.*".to_string()],
+        );
+        assert_eq!(
+            fed["approval.tickets.ap-b"]["status"], "pending",
+            "基座回填"
+        );
+        assert_eq!(
+            fed["approval.tickets.ap-s"]["status"], "approved",
+            "state 命中优先"
+        );
+        assert!(
+            fed.get("approval.inbox_rev").is_none(),
+            "基座里的边界外键不进切片"
+        );
+    }
+
+    /// 经 manifest 声明的投喂串：通配条目声明的动态键族出现在投喂 JSON 里，
+    /// 未声明键不出现。
+    #[test]
+    fn pipeline_state_json_with_wildcard_read_carries_the_dynamic_key_family() {
+        let manifest = manifest_with_reads(vec!["approval.tickets.*", "prompt.dynamic_vars"]);
+        let full = json!({
+            "pipeline_id": "pipe-j",
+            "prompt.dynamic_vars": {"content": "c"},
+            "approval.tickets.ap-1": {"status": "pending"},
+            "unrelated_secret": "must-be-absent",
+        });
+        let out = pipeline_state_json(&manifest, &full);
+        let parsed: Value = serde_json::from_str(&out).expect("投喂串必为合法 JSON");
+        assert_eq!(parsed["approval.tickets.ap-1"]["status"], "pending");
+        assert_eq!(parsed["prompt.dynamic_vars"]["content"], "c");
+        assert!(
+            !out.contains("unrelated_secret"),
+            "未声明键不得出现在投喂串：{out}"
+        );
+    }
+
+    // ── injected_config 零声明短路：空 config_files 不触发全量配置装载 ──
+
+    /// load_config 调用计数替身（短路正确性的观察面）。
+    struct CountingLoader {
+        load_config_calls: std::sync::atomic::AtomicUsize,
+        config: Value,
+    }
+
+    #[async_trait::async_trait]
+    impl PluginLoader for CountingLoader {
+        async fn discover(&self, _root_paths: &[&str]) -> Result<Vec<PluginManifest>, PluginError> {
+            Ok(Vec::new())
+        }
+        fn validate_manifest(&self, _manifest: &PluginManifest) -> Result<(), PluginError> {
+            Ok(())
+        }
+        async fn load(
+            &self,
+            _plugin_id: &str,
+        ) -> Result<agentos_core::traits::LoadedPlugin, PluginError> {
+            unreachable!("本用例不触发 load")
+        }
+        async fn unload(&self, _plugin_id: &str) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn get_status(&self, _plugin_id: &str) -> agentos_core::traits::PluginStatus {
+            agentos_core::traits::PluginStatus::Discovered
+        }
+        async fn load_config(&self) -> Result<Value, PluginError> {
+            self.load_config_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.config.clone())
+        }
+    }
+
+    /// 零 config_files 声明的插件（如 workspace）短路返回空对象，不触发
+    /// 全量配置装载——load_config 每次调用先递归 stat 整棵 config 树做指纹
+    /// （131 个 yaml × Defender 实扫 ≈1.4s，2026-11-30 任务 c0718c8a00b1
+    /// 热态地板根因），而零声明插件的注入面恒为空对象（build_injected_config
+    /// 空声明路径），扫描纯属白做。带声明的插件不受影响（第二组断言保路径）。
+    #[tokio::test]
+    async fn injected_config_skips_full_config_load_for_empty_declaration() {
+        // full_config 按目录层级嵌套（collect_yaml_dir 真实结构）：
+        // config/models/llm.yaml -> {"models": {"llm": ...}}
+        let config = json!({"models": {"llm": {"default_model": "m"}}});
+        let loader = CountingLoader {
+            load_config_calls: std::sync::atomic::AtomicUsize::new(0),
+            config: config.clone(),
+        };
+
+        // 第一组：零声明 → 零装载、空对象（产出与 build_injected_config
+        // 空声明路径逐字节相同——短路的语义正确性锚）
+        let bare = manifest_with_id("bare_plugin", vec![]);
+        let injected = injected_config(&loader, &bare).await.expect("零声明应成功");
+        assert!(
+            injected.as_object().is_some_and(|o| o.is_empty()),
+            "零声明注入面 = 空对象: {injected}"
+        );
+        assert_eq!(
+            loader
+                .load_config_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "零声明不得触发全量配置装载（每请求整树 stat 是热态地板根因）"
+        );
+
+        // 第二组（防短路误伤）：带声明 → 装载 1 次且命名空间合并语义不变
+        let declared = manifest_with_id(
+            "declared_plugin",
+            vec![ConfigFileMapping {
+                id: "llm".to_string(),
+                path: "config/models/llm.yaml".to_string(),
+                label: "LLM".to_string(),
+                target: None,
+                settings: None,
+                fields: vec![],
+            }],
+        );
+        let injected = injected_config(&loader, &declared)
+            .await
+            .expect("带声明应成功");
+        assert_eq!(
+            loader
+                .load_config_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "带声明仍走全量装载（短路只豁免零声明）"
+        );
+        assert_eq!(
+            injected["llm"]["default_model"], "m",
+            "命名空间合并语义不变"
+        );
+    }
+
     // ── injected_config 的错误分化：PARSE 上抛、非 PARSE 降级空对象 ──
 
     /// load_config 报 PARSE 类错误 → 上抛 CONFIG_PARSE_ERROR（配置语法错不可
@@ -963,7 +1459,19 @@ mod tests {
             }
         }
 
-        let manifest = manifest_with_id("cfg_err", vec![]);
+        // 短路后零声明不再进装载路径，错误分化用带声明 manifest 走真实装载
+        //（短路语义由 injected_config_skips_full_config_load_for_empty_declaration 锁定）。
+        let manifest = manifest_with_id(
+            "cfg_err",
+            vec![ConfigFileMapping {
+                id: "llm".to_string(),
+                path: "config/models/llm.yaml".to_string(),
+                label: "LLM".to_string(),
+                target: None,
+                settings: None,
+                fields: vec![],
+            }],
+        );
 
         // PARSE 类错误：上抛且带 CONFIG_PARSE_ERROR
         let parse_loader = FailingLoader(Some("CONFIG_PARSE".to_string()));
@@ -982,14 +1490,21 @@ mod tests {
         let cfg = injected_config(&io_loader, &manifest)
             .await
             .expect("非 PARSE 错误应降级");
-        assert!(cfg.as_object().is_some_and(|o| o.is_empty()));
-
+        assert_eq!(
+            cfg["llm"],
+            json!({}),
+            "降级不抛错；缺失文件命名空间收 fields 兜底（空 dict）"
+        );
         // 无 code 的错误同样走降级分支（保守：无法判定为解析错就不上抛）
         let uncoded = FailingLoader(None);
         let cfg = injected_config(&uncoded, &manifest)
             .await
             .expect("无错误码应降级");
-        assert!(cfg.as_object().is_some_and(|o| o.is_empty()));
+        assert_eq!(
+            cfg["llm"],
+            json!({}),
+            "降级不抛错；缺失文件命名空间收 fields 兜底（空 dict）"
+        );
     }
 
     // ── config_defaults_from_fields 的字段级跳过 ──

@@ -24,17 +24,13 @@ import { LazyFallback } from '@/router/lazyFallback'
 import apiClient from '@/services/api/client'
 import { WORKSPACE_SERVICE_ENDPOINTS as W } from '@/services/api/endpoints.generated'
 import { reportError, ErrorSeverity, ErrorType } from '@/services/errorReporting'
-import {
-  FILE_OPEN_CHUNK_BYTES,
-  loadMoreFileContent,
-  openPluginViewerTab,
-} from '@/services/fileOpener'
+import { loadMoreFileContent, openFile } from '@/services/fileOpener'
 import { resolveFileViewer } from '@/services/fileViewerRegistry'
 import { safeLoadLayout } from '@/services/layout/resolver'
 import { navigateToPipeline } from '@/services/pipelineNavigator'
 import { widgetRegistry } from '@/services/schema/WidgetRegistry'
 import { openFolderWithFeedback } from '@/services/workspaceFolderOpener'
-import { getFileEditorData, registerFileEditor, removeFileEditorData, updateFileEditorData } from '@/stores/fileEditorRegistry'
+import { getFileEditorData, removeFileEditorData, updateFileEditorData } from '@/stores/fileEditorRegistry'
 import { useLayoutModeStore } from '@/stores/layoutModeStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useUIStore } from '@/stores/uiStore'
@@ -59,6 +55,7 @@ import { WorkspaceHost } from './WorkspaceHost'
 // vendor-lobehub（≈1.1MB）+vendor-syntax（≈116KB）拖进首屏 modulepreload。
 // NoLoaderPreview/HtmlPreviewWidget 零重依赖，留静态。
 import { BacklinksPanel } from '../shared/markdown/BacklinksPanel'
+import { FileCitationContainer } from '../workspace/FileCitationContainer'
 import { NoLoaderPreview } from '../workspace/NoLoaderPreview'
 // 反向链接侧栏（双链 P1）：轻组件（apiClient/fileOpener 均已在装配层依赖链内），
 // 静态导入零额外 bundle 成本；仅 markdown 预览分支挂载
@@ -331,9 +328,22 @@ export function FiveSpaceLayout({
       if (tab.moduleId === '__file_editor__') {
         const editorData = getFileEditorData(tab.id)
         if (!editorData) {
+          // 死页签自愈：数据丢失（持久化跳过大文件/配额溢出）不再是死胡同——
+          // 建签时在 tab.props 留了重开坐标，一键重建
+          const reopenPath = (tab.props?.filePath as string | undefined) ?? ''
+          const reopenCid = (tab.props?.containerTaskId as string | undefined) ?? undefined
           return (
-            <div className="flex h-full flex-col items-center justify-center p-4">
+            <div className="flex h-full flex-col items-center justify-center gap-2 p-4">
               <div className="text-muted-foreground text-sm">文件数据已过期</div>
+              {reopenPath !== '' && (
+                <button
+                  type="button"
+                  onClick={() => void openFile(reopenPath, { containerTaskId: reopenCid })}
+                  className="text-primary hover:underline text-sm"
+                >
+                  重新打开
+                </button>
+              )}
             </div>
           )
         }
@@ -428,22 +438,23 @@ export function FiveSpaceLayout({
         // excel_preview / binary_notice。
         // 新增预览形态只加声明表一条 + FilePreview 一个分支，装配层不改路由逻辑。
         if (viewerWidget === 'markdown_preview') {
-          // md 预览挂反向链接侧栏（双链 P1，用户裁定 2026-11-21 授权最小挂载）：
-          // 侧栏数据来自仓库根 backlinks.json 投影（_local 只读端点），任务工作区
-          // 文件路径不在仓库索引 → 组件内自裁决"无反向链接"空态，装配层不判路径归属
+          // md 预览挂反向链接浮层（双链 P1；用户实测裁定 2026-11-24：md 页必须
+          // 单块渲染——反链入口改浮层定位（absolute），正文不再并排分栏挤压；
+          // 数据来自仓库根 backlinks.json 投影（_local 只读端点），默认收起零请求
           return (
-            <div className="flex h-full min-w-0">
+            <div className="relative h-full min-w-0">
               <Suspense fallback={LazyFallback}>
-                <FilePreview
-                  filePath={editorData.filePath}
-                  content={editorData.content}
-                  size={editorData.size}
-                  containerTaskId={editorData.containerTaskId}
-                  url={editorData.url}
-                  className="min-w-0 flex-1"
-                />
+                <FileCitationContainer filePath={editorData.filePath}>
+                  <FilePreview
+                    filePath={editorData.filePath}
+                    content={editorData.content}
+                    size={editorData.size}
+                    containerTaskId={editorData.containerTaskId}
+                    url={editorData.url}
+                  />
+                </FileCitationContainer>
               </Suspense>
-              <BacklinksPanel filePath={editorData.filePath} className="w-56 shrink-0" />
+              <BacklinksPanel filePath={editorData.filePath} className="absolute right-3 top-12 z-10" />
             </div>
           )
         }
@@ -456,13 +467,15 @@ export function FiveSpaceLayout({
         ) {
           return (
             <Suspense fallback={LazyFallback}>
-              <FilePreview
-                filePath={editorData.filePath}
-                content={editorData.content}
-                size={editorData.size}
-                containerTaskId={editorData.containerTaskId}
-                url={editorData.url}
-              />
+              <FileCitationContainer filePath={editorData.filePath}>
+                <FilePreview
+                  filePath={editorData.filePath}
+                  content={editorData.content}
+                  size={editorData.size}
+                  containerTaskId={editorData.containerTaskId}
+                  url={editorData.url}
+                />
+              </FileCitationContainer>
             </Suspense>
           )
         }
@@ -480,15 +493,17 @@ export function FiveSpaceLayout({
 
         return (
           <Suspense fallback={LazyFallback}>
-            <CodeEditor
-              filePath={editorData.filePath}
-              content={editorData.content}
-              size={editorData.size}
-              loadedBytes={editorData.loadedBytes}
-              onLoadMore={handleLoadMore}
-              onSave={handleSaveFile}
-              tabId={tab.id}
-            />
+            <FileCitationContainer filePath={editorData.filePath}>
+              <CodeEditor
+                filePath={editorData.filePath}
+                content={editorData.content}
+                size={editorData.size}
+                loadedBytes={editorData.loadedBytes}
+                onLoadMore={handleLoadMore}
+                onSave={handleSaveFile}
+                tabId={tab.id}
+              />
+            </FileCitationContainer>
           </Suspense>
         )
       }
@@ -521,65 +536,22 @@ export function FiveSpaceLayout({
         const componentExact = widgetRegistry.get(tab.component)
         const WidgetComponent = componentExact ?? widgetRegistry.findFallback(tab.component)
         if (WidgetComponent) {
-          /** 处理工作空间文件树中的文件点击 加载文件内容并注册为文件编辑器 Tab，在工作区中以 CodeEditor 或 FilePreview 组件展示。 */
-          const handleFileClick = async (filePath: string, fileName: string) => {
+          /** 处理工作空间文件树中的文件点击：统一走 openFile 打开入口。
+           *  插件查看器路由 / 任务空间→_local 回退 / tabId 任务坐标 /
+           *  失败反馈全部单源在 fileOpener（2026-11-22 收敛，本文件不再持
+           *  第二份实现——此前无回退、tabId 形态与统一入口漂移）。 */
+          const handleFileClick = async (filePath: string) => {
             const containerId = tab.dataSource?.replace('workspace://', '') || ''
             if (!containerId) return
 
-            // 声明驱动路由：插件查看器命中 → webview 页签（与 openFile 同路径）
-            const viewerResolved = resolveFileViewer(filePath)
-            if (viewerResolved.source !== 'builtin') {
-              openPluginViewerTab(filePath, viewerResolved, containerId)
-              return
-            }
-
-            const tabId = `file-${containerId}-${filePath.replace(/[/\\]/g, '_')}`
-            const layoutStore = useLayoutModeStore.getState()
-
-            // 如果 Tab 已存在，直接激活
-            const existingTab = layoutStore.workspaceTabs.find(t => t.id === tabId)
-            if (existingTab) {
-              layoutStore.setActiveTab(tabId)
-              return
-            }
-
-            try {
-              const resp = await apiClient.get(
-                W.workspaces_file_content_get.replace('{container_task_id}', containerId),
-                { params: { path: filePath, offset: 0, limit: FILE_OPEN_CHUNK_BYTES } },
-              )
-              if (resp.data?.success) {
-                registerFileEditor(tabId, {
-                  filePath,
-                  fileName,
-                  content: resp.data.content ?? '',
-                  size: resp.data.size,
-                  containerTaskId: containerId,
-                  loadedBytes: resp.data.has_more === false ? undefined : resp.data.loaded,
-                })
-                layoutStore.addWorkspaceTab({
-                  id: tabId,
-                  title: fileName,
-                  icon: '📄',
-                  moduleId: '__file_editor__',
-                  // 会话派生链继承：编辑页签跟随其所在文件树页签的归属会话
-                  // （同一任务的派生链，工作区「只看当前会话」过滤同域）
-                  ownerSessionId: tab.ownerSessionId,
-                  isActive: true,
-                  isPinned: false,
-                })
-              } else {
-                reportError(resp.data?.message || '读取文件失败', {
-                  type: ErrorType.CLIENT,
-                  severity: ErrorSeverity.ERROR,
-                  component: 'FiveSpaceLayout',
-                  action: 'handleFileClick',
-                  source: 'frontend',
-                  filePath,
-                })
-              }
-            } catch (error) {
-              reportError(error instanceof Error ? error.message : '打开文件失败', {
+            const result = await openFile(filePath, {
+              containerTaskId: containerId,
+              // 会话派生链继承：编辑页签跟随其所在文件树页签的归属会话
+              // （同一任务的派生链，工作区「只看当前会话」过滤同域）
+              ...(tab.ownerSessionId ? { ownerSessionId: tab.ownerSessionId } : {}),
+            })
+            if (!result.success) {
+              reportError(result.message || '打开文件失败', {
                 type: ErrorType.CLIENT,
                 severity: ErrorSeverity.ERROR,
                 component: 'FiveSpaceLayout',

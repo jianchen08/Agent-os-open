@@ -806,3 +806,228 @@ async def test_reconcile_plugin_error_alert_kind_in_value_domain(mod) -> None:
                 if kind == "plugin_errors_unrecorded":
                     assert count > 0
                     assert task_status in ("", "running", "pending", "evaluating")
+
+
+# ── 运行期读路径治愈（丢事件对账，runtime_heal_plan / reconcile_runtime_rows）──
+#
+# 盲区界定：事件随写（主路径）与启动对账（兜底）之间的运行期窗口——订阅处理器
+# 能力句柄缺席即丢事件（server._on_domain_event warning-only 跳过）、插件热重载
+# 窗口、总线故障。读路径（task 工具 get/list、前端任务列表）取行后就地治愈，
+# 上级监控收账读取即对账，不等内核重启。
+
+
+class _UpdateOnlyCap:
+    """只带 update 的 state 假件（治愈执行器无 list 依赖；记录完整 params）。"""
+
+    def __init__(self) -> None:
+        self.updates: list[dict[str, Any]] = []
+
+    async def call(self, method: str, params: dict[str, Any]) -> Any:
+        if method != "update":
+            raise KeyError(method)
+        self.updates.append(params)
+        return {"status": "updated"}
+
+
+class _BrokenUpdateCap:
+    """update 恒失败（写面故障注入：治愈降级不抛路径）。"""
+
+    async def call(self, method: str, params: dict[str, Any]) -> Any:
+        raise RuntimeError("state write down")
+
+
+def _row_with_bookkeeping(pid: str, status: str, **book: Any) -> dict[str, Any]:
+    """带 run 簿记镜像键的任务行（state 聚合行全形状——record_run_start/
+    terminal_run_fields 落库后，行内即真最新 run 镜像）。"""
+    row = _task_row(pid, status)
+    row.update(book)
+    return row
+
+
+async def test_runtime_heal_plan_failed_carries_signature_attribution(mod) -> None:
+    """未决投影 × 簿记 failed（llm_fail_loop 署名）→ 补随写 failed + 死因透传
+    （词表内译人话）+ ended_at 取 run 簿记镜像。"""
+    row = _row_with_bookkeeping(
+        "pipe-h1",
+        "running",
+        run_status="failed",
+        run_stop_reason="llm_fail_loop",
+        run_ended_at="2026-11-21T15:56:26+00:00",
+    )
+    plan = mod.reconcile.runtime_heal_plan(row)
+    assert plan is not None
+    assert plan["kind"] == "runtime_failed_healed"
+    assert plan["fields"] == {
+        "task.status": "failed",
+        "task.failure_class": "run_stopped",
+        "task.failure_reason": "运行终止（LLM 连续同类失败循环）",
+        "task.ended_at": "2026-11-21T15:56:26+00:00",
+    }
+
+
+async def test_runtime_heal_plan_failed_unsigned_reports_unrecorded(mod) -> None:
+    """无署名 → run_aborted「未记录原因」如实落盘，不得用具体成因回填
+    （事故 2026-10-17 归因污染红线）。"""
+    row = _row_with_bookkeeping("pipe-h2", "running", run_status="failed")
+    plan = mod.reconcile.runtime_heal_plan(row)
+    assert plan is not None
+    assert plan["fields"]["task.failure_class"] == "run_aborted"
+    assert "未记录原因" in plan["fields"]["task.failure_reason"]
+    assert "task.ended_at" not in plan["fields"], "无 run_ended_at 镜像不硬造终点"
+
+
+@pytest.mark.parametrize(
+    "task_status,run_status,extra,expect_none",
+    [
+        # 在飞（真最新 run = running）不裁——在飞与幽灵无法单行区分
+        ("running", "running", {}, True),
+        # 合法审批停泊（suspended_reason 键缺席，P-23）不得误停
+        ("running", "suspended", {}, True),
+        # completed 证据在案 × 簿记 failed：假完成红线，读路径不推翻
+        ("completed", "failed", {"run_stop_reason": "llm_fail_loop"}, True),
+        # 用户侧可重入终态不在未决集
+        ("stopped", "failed", {"run_stop_reason": "timeout"}, True),
+        # 簿记镜像缺席（run 从未落库）——第五刀是启动期语义
+        ("running", "", {}, True),
+    ],
+)
+async def test_runtime_heal_plan_untouched_domains(
+    mod, task_status, run_status, extra, expect_none
+) -> None:
+    """性质：裁决域封闭——在飞/合法停泊/completed 红线/用户终态/无簿记一律
+    不产治愈计划（≥2 组有区分度输入防拟合）。"""
+    row = _row_with_bookkeeping("pipe-hx", task_status, run_status=run_status, **extra)
+    assert (mod.reconcile.runtime_heal_plan(row) is None) is expect_none
+
+
+async def test_runtime_heal_plan_crash_swept_deferred(mod) -> None:
+    """崩溃清扫行不投影 failed（等 boot 自动恢复拉起），与启动对账同判据。"""
+    row = _row_with_bookkeeping(
+        "pipe-h3", "running", run_status="failed", run_stop_reason="crash_swept"
+    )
+    plan = mod.reconcile.runtime_heal_plan(row)
+    assert plan is not None
+    assert plan["kind"] == "runtime_crash_swept_deferred"
+    assert plan["fields"] == {}
+
+
+async def test_runtime_heal_plan_cancelled_maps_to_stopped(mod) -> None:
+    """未决投影 × 簿记 cancelled → stopped（词汇收敛）+ 终点；不写 failure_class
+    （停止是用户裁决不是失败）。"""
+    row = _row_with_bookkeeping(
+        "pipe-h4",
+        "pending",
+        run_status="cancelled",
+        run_ended_at="2026-11-21T16:32:04+00:00",
+    )
+    plan = mod.reconcile.runtime_heal_plan(row)
+    assert plan is not None
+    assert plan["kind"] == "runtime_user_stop_healed"
+    assert plan["fields"] == {
+        "task.status": "stopped",
+        "task.ended_at": "2026-11-21T16:32:04+00:00",
+    }
+
+
+@pytest.mark.parametrize("reason", ["g8_manual_restart", ""])
+async def test_runtime_heal_plan_drain_suspended_with_reason(mod, reason: str) -> None:
+    """running × suspended ∧ suspended_reason 非 Null（P-23：键在位即本次挂起
+    因 drain 排空）→ 排空刀 stopped，不写 ended_at（排空不是终局）。
+    空串 = 未署名的排空（ADR 2026-11-04 决策 3），仍是排空。"""
+    row = _row_with_bookkeeping(
+        "pipe-h5",
+        "running",
+        run_status="suspended",
+        suspended_reason=reason,
+    )
+    plan = mod.reconcile.runtime_heal_plan(row)
+    assert plan is not None
+    assert plan["kind"] == "runtime_drain_healed"
+    assert plan["fields"] == {"task.status": "stopped"}
+
+
+@pytest.mark.parametrize(
+    "cleared",
+    [
+        pytest.param({"suspended_reason": None}, id="null-tombstone"),
+        pytest.param({}, id="key-absent"),
+    ],
+)
+async def test_runtime_heal_plan_cleared_suspension_reason_is_not_drain(
+    mod, cleared: dict[str, Any]
+) -> None:
+    """恢复路径清键后的合法停泊不得误停（ADR 2026-11-04 决策 2/4）。
+
+    恢复路径（resume / interaction_response）清挂起归因走 Null upsert——表里
+    留 null 墓碑行，内核基线出口把它出口为显式 Null，与键缺席同义（= 无
+    归因）。resume 之后再次挂起（审批等待 / DSL 等待，不写该键）的任务行因此
+    带 ``suspended_reason=None``：不是排空挂起，读路径不得写 stopped。"""
+    row = _row_with_bookkeeping(
+        "pipe-h6", "running", run_status="suspended", **cleared
+    )
+    assert mod.reconcile.runtime_heal_plan(row) is None
+
+
+async def test_runtime_heal_plan_identity_guards(mod) -> None:
+    """身份守卫：会话行（无 task.id 无 lineage）与 owned 记账行不进裁决域。"""
+    session_row = {
+        "pipeline_id": "pipe-session",
+        "task.status": "running",
+        "run_status": "failed",
+        "run_stop_reason": "llm_fail_loop",
+    }
+    assert mod.reconcile.runtime_heal_plan(session_row) is None
+    owned_row = {
+        "pipeline_id": "pipe-owner",
+        "task.owned.pipe-child.title": "容器任务",
+        "run_status": "failed",
+    }
+    assert mod.reconcile.runtime_heal_plan(owned_row) is None
+
+
+async def test_runtime_heal_executor_writes_and_mutates_rows(mod) -> None:
+    """执行器：分歧行落 update 写面 + 行内投影就地回写（本次读取即见真值）；
+    非候选行零调用。"""
+    diverged = _row_with_bookkeeping(
+        "pipe-h6",
+        "running",
+        run_status="failed",
+        run_stop_reason="llm_fail_loop",
+        run_ended_at="2026-11-21T18:33:17+00:00",
+    )
+    inflight = _row_with_bookkeeping("pipe-h7", "running", run_status="running")
+    cap = _UpdateOnlyCap()
+    healed = await mod.reconcile.reconcile_runtime_rows(cap, [diverged, inflight])
+    assert [h["kind"] for h in healed] == ["runtime_failed_healed"]
+    assert healed[0]["followed_write"] is True
+    assert len(cap.updates) == 1
+    assert cap.updates[0]["pipeline_id"] == "pipe-h6"
+    # 行内就地一致：本次读取直接看到治愈后投影
+    assert diverged["task.status"] == "failed"
+    assert diverged["task.failure_class"] == "run_stopped"
+    assert inflight["task.status"] == "running", "在飞行不被触碰"
+
+
+async def test_runtime_heal_executor_write_failure_degrades(mod) -> None:
+    """写面故障 → 不抛、行不回写、followed_write=False（下次读取重试）；
+    对账是读面增益，不阻断读。"""
+    row = _row_with_bookkeeping(
+        "pipe-h8", "running", run_status="failed", run_stop_reason="timeout"
+    )
+    healed = await mod.reconcile.reconcile_runtime_rows(_BrokenUpdateCap(), [row])
+    assert len(healed) == 1
+    assert healed[0]["followed_write"] is False
+    assert row["task.status"] == "running", "写失败不就地回写"
+
+
+async def test_runtime_heal_executor_deferred_records_without_write(mod) -> None:
+    """deferred 行（崩溃清扫）入清单但零写面——等 boot 自动恢复拉起。"""
+    row = _row_with_bookkeeping(
+        "pipe-h9", "running", run_status="failed", run_stop_reason="crash_swept"
+    )
+    cap = _UpdateOnlyCap()
+    healed = await mod.reconcile.reconcile_runtime_rows(cap, [row])
+    assert [h["kind"] for h in healed] == ["runtime_crash_swept_deferred"]
+    assert healed[0]["followed_write"] is False
+    assert cap.updates == []
+    assert row["task.status"] == "running"

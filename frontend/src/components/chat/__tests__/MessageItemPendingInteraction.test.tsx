@@ -2,11 +2,12 @@
 /**
  * MessageItem 剩余缺口补充测试（与既有 MessageItem*.test 互补）：
  * - pendingInteractions 非空时 selector 真实求值：assistant 流式消息 +
- *   同会话 pending 交互 → 「等待用户响应...」（区别于空 store 的「执行中」）；
+ *   同会话 pending 交互 → 不再渲染审批等待文案，按流式常态「执行中」
+ *   （2026-12-01 非阻塞裁定：气泡不出现审批字样）；
  * - 工具卡打开文件链：chat_card 声明 filePathSource → 卡片打开按钮 →
  *   MessageItem onOpenFile 包装 → 全局打开回调收到 (filePath, taskId)。
  */
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { loadChatCardDeclarations, clearChatCardDeclarations } from '@/utils/chatCardInterpreter'
@@ -52,15 +53,16 @@ describe('MessageItem pending 交互等待态', () => {
     pendingInteractions = []
   })
 
-  it('同会话 pending 交互：selector 求值且渲染「等待用户响应...」', () => {
+  it('同会话 pending 交互：不渲染审批等待文案，按流式常态渲染「执行中」', () => {
     pendingInteractions = [{ threadId: 'session-1', status: 'pending' }]
     renderWithProviders(
       <MessageItem message={makeMessage({ role: 'assistant', status: 'streaming' })} />,
     )
-    expect(screen.getByText('等待用户响应...')).toBeInTheDocument()
+    expect(screen.queryByText('等待用户响应...')).not.toBeInTheDocument()
+    expect(screen.getByText('执行中')).toBeInTheDocument()
   })
 
-  it('他线程 pending 交互：不算本消息等待，渲染「执行中」', () => {
+  it('他线程 pending 交互：同样不渲染审批等待文案（pending 不再特判）', () => {
     pendingInteractions = [{ threadId: 'session-other', status: 'pending' }]
     renderWithProviders(
       <MessageItem message={makeMessage({ role: 'assistant', status: 'streaming' })} />,

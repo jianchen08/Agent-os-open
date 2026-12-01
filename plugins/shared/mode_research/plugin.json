@@ -4,7 +4,7 @@
     "packaging"
   ],
   "name": "Mode Research",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "plugin_type": "system",
   "language": "python",
   "host_type": "sidecar",

@@ -10,6 +10,11 @@ agent 不知道「自己在哪执行、这错在该执行面意味着什么、�
    核对（真读配置/密钥/二进制），给出具体值与精确修复步骤；
 3. 落点=SDK 工具分发异常出口单点（一处修，全部 sidecar 工具受益），
    内核零改动。
+
+2026-11-24 修订：诊断必须基于症状——未命中症状表时原错误原样返回，
+不再兜底输出「核对执行面/修复供给位置/熔断上报」环境段。bash 命令正常
+执行但非零退出（grep 无匹配、目录不存在）是命令语义，不是环境供给缺失，
+套环境诊断会把排查方向引向密钥/provider/二进制，浪费排查时间。
 """
 
 from __future__ import annotations
@@ -159,24 +164,6 @@ def _diag_python_env(error_text: str) -> str:
     return "\n".join(lines)
 
 
-def _diag_generic(error_text: str) -> str:
-    in_wsl = _in_wsl()
-    timing = (
-        "内核装载经 /mnt/d(drvfs) 约 5-8 分钟——若为启动后立刻调用，先排除「还没装载完」"
-        if in_wsl
-        else "NTFS 本地装载 ~14s"
-    )
-    return "\n".join(
-        [
-            "DIAGNOSIS: 未命中已知症状表",
-            f"核对: 执行面={'WSL/Linux' if in_wsl else os.name}；装载时序={timing}",
-            "修复: 按执行环境核对供给位置（密钥 user_root/.env、provider 配置 "
-            "config/plugins/llm/llm.yaml、二进制 kernel/target/release/）后重试；"
-            "同点失败 3 次熔断上报（勿原地重试）",
-        ]
-    )
-
-
 # 症状→诊断器（顺序=优先级，首个命中生效）
 _DIAG_HANDLERS: list[tuple[str, Callable[[str], str]]] = [
     (r"缺 api_base|缺 api_key|provider \?|no provider", _diag_provider_missing),
@@ -233,12 +220,14 @@ def fix_hints_for_error(error_text: str) -> list[str]:
 
 
 def enrich_error_message(error_text: str) -> str:
-    """工具失败出口统一包装：单条最相关的详细诊断（根因+核对+精确修复）。
+    """工具失败出口统一包装：命中已知症状 → 原错误 + 单条定向诊断。
 
-    未命中已知症状时输出简短兜底（执行面+供给核对指引+熔断提示），
-    不倒档案全量。
+    未命中症状表 → 原错误原样返回（2026-11-24 裁定：诊断必须基于症状，
+    「未命中」不输出任何环境核对/修复/熔断段——普通命令非零退出（grep
+    无匹配、目录不存在）是命令语义，不是环境供给缺失，套环境诊断会把
+    排查方向引向密钥/provider/二进制，浪费排查时间。
     """
     for pattern, handler in _DIAG_HANDLERS:
         if re.search(pattern, error_text, re.IGNORECASE):
             return f"原错误: {error_text}\n" + handler(error_text)
-    return f"原错误: {error_text}\n" + _diag_generic(error_text)
+    return error_text

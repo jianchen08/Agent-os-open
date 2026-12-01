@@ -148,6 +148,92 @@ async fn test_manifest_cache_slim_failures_when_disk_unreadable() {
     assert!(loader.load("slim_gone").await.is_err());
 }
 
+/// 已加载插件的清单热编辑：首次 `load` 之后磁盘 plugin.json 被改写，下一次
+/// `load` 读到新声明——无需卸载、无需重启内核（与 get_manifest 同一契约）。
+///
+/// 回归锚（装机实证 2026-11-24，r297）：human 插件清单补 invoke_entry 后，
+/// 成员级热重载与 watcher 重注册各两次，管道步骤仍每轮 MISSING_INVOKE_ENTRY
+/// ——修复前 `loaded` 缓存持有首次加载时的 manifest 副本、不随磁盘刷新，
+/// 只有重启内核才清。清单刷新 ≠ 实例重载：加载状态与加载时刻沿用原条目。
+#[tokio::test]
+async fn test_load_rereads_manifest_edited_after_first_load() {
+    let builtin = tempfile::tempdir().unwrap();
+    create_test_plugin_dir(builtin.path(), "hot_edit", "tool");
+
+    let loader = PluginLoaderImpl::new(builtin.path(), None);
+    loader.discover(&[]).await.unwrap();
+
+    let first = loader.load("hot_edit").await.expect("首次 load 应成功");
+    assert_eq!(
+        first.manifest.invoke_entry, None,
+        "tool 型清单初始无 invoke_entry"
+    );
+
+    // 磁盘补 invoke_entry（字节长度随内容变化——文件戳必变）
+    std::fs::write(
+        manifest_path(builtin.path(), "hot_edit"),
+        with_invoke_entry(original_manifest(builtin.path(), "hot_edit"), "hot_edit"),
+    )
+    .unwrap();
+
+    let second = loader.load("hot_edit").await.expect("改写后 load 应成功");
+    assert_eq!(
+        second.manifest.invoke_entry.as_deref(),
+        Some("hot_edit.execute"),
+        "已加载插件的清单编辑须在下一次 load 生效"
+    );
+    assert_eq!(second.status, first.status);
+    assert_eq!(second.loaded_at, first.loaded_at, "清单刷新不是实例重载");
+}
+
+/// 热编辑失败语义：改写后清单不可读 → `load` 显式报 MANIFEST_READ（不静默
+/// 沿用旧副本）；修好后下一次 load 恢复并读到新内容。
+#[tokio::test]
+async fn test_load_fails_closed_on_unreadable_edit_then_recovers() {
+    let builtin = tempfile::tempdir().unwrap();
+    create_test_plugin_dir(builtin.path(), "hot_broken", "tool");
+
+    let loader = PluginLoaderImpl::new(builtin.path(), None);
+    loader.discover(&[]).await.unwrap();
+    loader.load("hot_broken").await.expect("首次 load 应成功");
+
+    let path = manifest_path(builtin.path(), "hot_broken");
+    let original = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, "not a manifest: {{{").unwrap();
+    let err = loader
+        .load("hot_broken")
+        .await
+        .expect_err("损坏清单应显式报错");
+    assert_eq!(err.code.as_deref(), Some("MANIFEST_READ"));
+
+    std::fs::write(&path, with_invoke_entry(original, "hot_broken")).unwrap();
+    let recovered = loader.load("hot_broken").await.expect("修好后 load 应恢复");
+    assert_eq!(
+        recovered.manifest.invoke_entry.as_deref(),
+        Some("hot_broken.execute"),
+        "恢复后须读到修好的新声明"
+    );
+}
+
+fn manifest_path(root: &std::path::Path, id: &str) -> std::path::PathBuf {
+    root.join(id).join("plugin.json")
+}
+
+fn original_manifest(root: &std::path::Path, id: &str) -> String {
+    std::fs::read_to_string(manifest_path(root, id)).unwrap()
+}
+
+/// 清单文本补一行 invoke_entry（`create_test_plugin_dir` 的 tool 型产物无该字段）。
+fn with_invoke_entry(manifest_json: String, id: &str) -> String {
+    let anchor = "\"entry\": \"test_plugin\",";
+    assert!(manifest_json.contains(anchor), "夹具锚点缺失");
+    manifest_json.replacen(
+        anchor,
+        &format!("{anchor}\n    \"invoke_entry\": \"{id}.execute\","),
+        1,
+    )
+}
+
 /// 全开测试订阅者：`register_callsite` 返回 always-interest、`enabled` 恒真，
 /// 事件/span 记录全部 no-op。仅供失败路径测试包裹用——不注入日志输出，
 /// 只让 tracing 宏的 format args 被求值（默认无订阅者时 callsite 以

@@ -489,3 +489,39 @@ describe('actions 确认弹窗', () => {
     expect(screen.queryByRole('dialog', { name: '确认操作' })).not.toBeInTheDocument()
   })
 })
+
+describe('file/image 块任务坐标透传（问题 A 修复面：工具卡片要打开「对应」任务的文件）', () => {
+  it('file 块带 containerTaskId → 点击回调收到 (path, containerTaskId)', () => {
+    renderExpanded(
+      makeActivity({
+        details: [
+          { id: 'f3', label: '产物', contentType: 'file', path: 'src/main.py', containerTaskId: 'task-9' },
+        ],
+      }),
+    )
+    fireEvent.click(screen.getByTitle('点击打开文件: src/main.py'))
+    expect(openFileSpy).toHaveBeenCalledWith('src/main.py', 'task-9')
+  })
+
+  it('file 块不带 containerTaskId → 点击回调只收 path（_local 项目根兜底语义不变）', () => {
+    renderExpanded(
+      makeActivity({
+        details: [{ id: 'f4', label: '产物', contentType: 'file', path: 'src/solo.py' }],
+      }),
+    )
+    fireEvent.click(screen.getByTitle('点击打开文件: src/solo.py'))
+    expect(openFileSpy).toHaveBeenCalledWith('src/solo.py')
+  })
+
+  it('image 块文件系统路径降级文件行后同样透传 containerTaskId', () => {
+    renderExpanded(
+      makeActivity({
+        details: [
+          { id: 'i1', label: '截图', contentType: 'image', path: 'shots/a.png', containerTaskId: 'task-7' },
+        ],
+      }),
+    )
+    fireEvent.click(screen.getByTitle('点击打开文件: shots/a.png'))
+    expect(openFileSpy).toHaveBeenCalledWith('shots/a.png', 'task-7')
+  })
+})
