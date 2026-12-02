@@ -6,8 +6,8 @@
     "multimodal"
   ],
   "name": "Builtin Tools",
-  "description": "7 个高频内置工具（文件读写/搜索/文件管理）MCP 封装。1.3.0：file_write 卡 diff 视图恢复，数据源绑定工具入参（args.old_str/new_str；历史消息回退 result 侧全文）；1.2.0：写入类工具只回执行状态摘要，不回显写入内容（用户裁定 2026-12-01）；1.1.0 增（R20 定稿）：file_read 图像模态原生分辨率网格切分（原图+分块一次注入，multimodal.split_image 消费）",
-  "version": "1.3.0",
+  "description": "7 个高频内置工具（文件读写/搜索/文件管理）MCP 封装",
+  "version": "1.3.1",
   "plugin_type": "tool",
   "language": "python",
   "host_type": "sidecar",
@@ -168,10 +168,10 @@
           "chat_card": {
             "icon": "edit",
             "title": "写入 {{args.path | basename | default:file_write}}",
-            "filePathSource": "output.file || result.file",
+            "filePathSource": "result.file",
             "diffStat": {
-              "addedSource": "output.added || result.added",
-              "removedSource": "output.removed || result.removed"
+              "addedSource": "result.added",
+              "removedSource": "result.removed"
             },
             "blocks": [
               {
@@ -183,8 +183,8 @@
               {
                 "type": "diff",
                 "label": "差异对比",
-                "diffOldSource": "args.old_str || output.old_content || result.old_content",
-                "diffNewSource": "args.new_str || output.new_content || result.new_content",
+                "diffOldSource": "args.old_str",
+                "diffNewSource": "args.new_str",
                 "collapsible": true,
                 "defaultExpanded": true
               },
@@ -195,7 +195,7 @@
                 "source": "args.content",
                 "collapsible": true,
                 "defaultExpanded": false,
-                "unless": "args.old_str || output.old_content || result.old_content"
+                "unless": "args.old_str"
               }
             ],
             "actions": [
@@ -408,10 +408,16 @@
             },
             "truncated": {
               "type": "boolean"
+            },
+            "message": {
+              "type": "string",
+              "description": "截断或超时提示信息"
             }
           },
           "required": [
-            "results"
+            "results",
+            "count",
+            "truncated"
           ]
         }
       },
@@ -502,6 +508,14 @@
               "type": "string",
               "description": "单条复制：目标路径"
             },
+            "success": {
+              "type": "boolean",
+              "description": "单条复制是否成功"
+            },
+            "container": {
+              "type": "string",
+              "description": "容器执行时的容器 ID"
+            },
             "results": {
               "type": "array",
               "description": "批量复制：逐条结果",
@@ -573,6 +587,14 @@
             "destination": {
               "type": "string",
               "description": "单条移动：目标路径"
+            },
+            "success": {
+              "type": "boolean",
+              "description": "单条移动是否成功"
+            },
+            "container": {
+              "type": "string",
+              "description": "容器执行时的容器 ID"
             },
             "results": {
               "type": "array",

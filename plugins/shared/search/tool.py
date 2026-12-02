@@ -25,8 +25,10 @@
   显式失败信封，禁止回落纯扫描（回落 = 禁用插件工具重新漏进结果）。
 - 不依赖向量数据库或外部平台，因此在 sidecar 进程里能完整执行而非空回退。
 
-返回结构：``{<type>_h: [...], <type>_d: [[...]], <type>_c: N,
-message?: str}``，由 ``server.py`` 的 ``tool_result_envelope`` 归一返回。
+返回结构：agent/skill 面 ``{<type>_h: [...], <type>_d: [[...]], <type>_c: N,
+message?: str}``；tool 面为结构化定义键 ``tool_defs`` / ``tool_defs_count`` /
+``tool_defs_errors``（可执行定义是动态面唯一依据），由 ``server.py`` 的
+``tool_result_envelope`` 归一返回。
 """
 
 from __future__ import annotations
@@ -440,12 +442,9 @@ class ResourceSearchTool:
                 if face_name == "agent":
                     names, descs, ids, details, levels, sources = outcome
                 elif face_name == "tool":
-                    names, descs, schemas, tool_defs, def_errors = outcome
+                    names, tool_defs, def_errors = outcome
                     if deny_names:
-                        kept = [i for i, n in enumerate(names) if n not in deny_names]
-                        names = [names[i] for i in kept]
-                        descs = [descs[i] for i in kept]
-                        schemas = [schemas[i] for i in kept]
+                        names = [n for n in names if n not in deny_names]
                         tool_defs = [d for d in tool_defs if str(d.get("name") or "") not in deny_names]
                         def_errors = [
                             e for e in def_errors if str(e.get("name") or "") not in deny_names
@@ -471,14 +470,7 @@ class ResourceSearchTool:
                 results["agent_d"] = rows
                 results["agent_c"] = len(names)
             elif face_name == "tool" and names:
-                if detailed or not any(schemas):
-                    results["tool_h"] = ["tool_name", "tool_description"]
-                    results["tool_d"] = [[names[i], descs[i]] for i in range(len(names))]
-                else:
-                    results["tool_h"] = ["tool_name", "tool_description", "tool_schema"]
-                    results["tool_d"] = [[names[i], descs[i], str(schemas[i] or {})] for i in range(len(names))]
-                results["tool_c"] = len(names)
-                # 结构化键（只增不改表格键）：可执行定义供动态面经 call_tool 调用；
+                # 工具面唯一出口 = 结构化定义族：tool_defs 是动态面唯一依据；
                 # 被 fail-closed 拒收的条目与原因显式回传（模型可自纠，运维可观测）。
                 results["tool_defs"] = tool_defs
                 results["tool_defs_count"] = len(tool_defs)
@@ -738,24 +730,20 @@ class ResourceSearchTool:
         limit: int,
         *,
         detailed: bool,
-    ) -> tuple[list[str], list[str], list[dict], list[dict], list[dict]]:
+    ) -> tuple[list[str], list[dict], list[dict]]:
         """扫描 ``plugins/**/plugin.json`` 匹配工具声明，与内核活注册表对账。
 
-        manifest 扫描保留为行源（描述/tags/空描述兜底文案，匹配语义 T1
+        manifest 扫描保留为匹配语义行源（工具名/tags/描述参与匹配，T1
         契约）；对账键 = 工具名集合交——工具名 ∉ 活注册表（禁用/卸载/
-        未注册）→ 不出现（T4，禁用插件工具不再漏进结果）。描述不取活
-        条目：ToolDescriptor 注册自同一 plugin.json 声明，两端同源零增益。
+        未注册）→ 不出现（T4，禁用插件工具不再漏进结果）。
 
-        返回 ``(names, descriptions, schemas_list, tool_defs, errors)``：
-        ``schemas_list`` 是表格式键 ``tool_schema`` 列的取值（manifest 声明的
-        ``input_schema``，与定义项同源）；``tool_defs`` 是**可执行定义**数组
-        （结构化键，动态面经薄转发壳调用时的唯一依据）；``errors`` 记录被
-        fail-closed 拒收的条目与原因（``name`` / ``reason``）。拒收条目仍保留
-        在表格行里（工具确实活着，模型需要知道它存在），只是拿不到可执行定义。
+        返回 ``(names, tool_defs, errors)``：``tool_defs`` 是**可执行定义**
+        数组（结构化键，动态面经薄转发壳调用时的唯一依据）；``errors`` 记录
+        被 fail-closed 拒收的条目与原因（``name`` / ``reason``）。拒收条目
+        仍计入 ``names``（工具确实活着，模型需要知道它存在），只是拿不到
+        可执行定义。
         """
         names: list[str] = []
-        descriptions: list[str] = []
-        schemas_list: list[dict] = []
         tool_defs: list[dict] = []
         errors: list[dict] = []
 
@@ -784,20 +772,18 @@ class ResourceSearchTool:
             # 导入，见 plugin_watcher.rs `is_dynamic_mcp`）——manifest 里没有
             # capabilities.tools 可扫，工具名与 schema 的真值只在活注册表。
             if _is_external_mcp_manifest(data):
-                for name, desc, schema, defn, reason in await self._external_mcp_items(
+                for name, defn, reason in await self._external_mcp_items(
                     data, live_plugin_ids, query_lower, is_wildcard
                 ):
                     if name in names:
                         continue
                     names.append(name)
-                    descriptions.append(desc)
-                    schemas_list.append(schema)
                     if defn is None:
                         errors.append({"name": name, "reason": reason})
                     else:
                         tool_defs.append(defn)
                     if len(names) >= limit:
-                        return names, descriptions, schemas_list, tool_defs, errors
+                        return names, tool_defs, errors
                 continue
 
             if not tools_decl:
@@ -822,9 +808,6 @@ class ResourceSearchTool:
                     # ``agentos-builtin-tools``），按目录名查插件必然 miss。
                     plugin_id = live_plugin_ids.get(tool_name) or str(data.get("id") or "").strip()
                     names.append(tool_name)
-                    descriptions.append(tool_desc or f"插件工具 {tool_name}（来源 {plugin_id or pj_path.parent.name}）")
-                    schema = tool_decl.get("input_schema")
-                    schemas_list.append(schema if isinstance(schema, dict) else {})
                     # 定义真值 = 本条 manifest 声明（型号只信声明面，模型回传不作真值）
                     defn, reason = self._tool_def_from_decl(tool_decl, plugin_id=plugin_id)
                     if defn is None:
@@ -833,12 +816,12 @@ class ResourceSearchTool:
                         tool_defs.append(defn)
                     matched_any = True
                     if len(names) >= limit:
-                        return names, descriptions, schemas_list, tool_defs, errors
+                        return names, tool_defs, errors
 
             if matched_any and len(names) >= limit:
                 break
 
-        return names, descriptions, schemas_list, tool_defs, errors
+        return names, tool_defs, errors
 
     async def _external_mcp_items(
         self,
@@ -846,8 +829,8 @@ class ResourceSearchTool:
         live_plugin_ids: dict[str, str],
         query_lower: str,
         is_wildcard: bool,
-    ) -> list[tuple[str, str, dict[str, Any], dict[str, Any] | None, str]]:
-        """external MCP 受管目录的工具项 ``[(name, desc, schema, defn, reason)]``。
+    ) -> list[tuple[str, dict[str, Any] | None, str]]:
+        """external MCP 受管目录的工具项 ``[(name, defn, reason)]``。
 
         定义真值 = **活注册表**：零声明 external MCP 由握手 ``tools/list`` 观测导入
         （``plugin_watcher.rs`` 的 ``is_dynamic_mcp`` 分支），``ToolDescriptor``
@@ -872,12 +855,12 @@ class ResourceSearchTool:
         except ToolSchemasUnavailable as exc:
             logger.warning("[resource_search] external MCP 定义取数失败 %s: %s", plugin_id, exc)
             return [
-                (name, f"MCP 工具 {name}（来源 {plugin_id}）", {}, None, "tool_schemas_unavailable")
+                (name, None, "tool_schemas_unavailable")
                 for name in own
                 if is_wildcard or query_lower in name.lower()
             ]
 
-        items: list[tuple[str, str, dict[str, Any], dict[str, Any] | None, str]] = []
+        items: list[tuple[str, dict[str, Any] | None, str]] = []
         for name in own:
             entry = catalog.get(name) or {}
             desc = str(entry.get("description") or "").strip()
@@ -897,10 +880,7 @@ class ResourceSearchTool:
             defn, reason = self._tool_def_from_decl(
                 decl, plugin_id=plugin_id, source=MCP_SOURCE
             )
-            description = str(decl["description"] or "")
-            items.append(
-                (name, description, schema if isinstance(schema, dict) else {}, defn, reason)
-            )
+            items.append((name, defn, reason))
         return items
 
     @staticmethod

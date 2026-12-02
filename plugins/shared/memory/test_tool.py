@@ -60,6 +60,19 @@ def mod() -> Any:
     return _load_module()
 
 
+class TestShortError:
+    def test_first_non_empty_line_kept(self, mod: Any) -> None:
+        """首行为空串时不丢根因：取首个非空行。"""
+        exc = RuntimeError("\n  \nupstream 502 Bad Gateway\nX-Trace: abc")
+        assert mod._short_error(exc) == "upstream 502 Bad Gateway"
+
+    def test_truncation_and_fallback(self, mod: Any) -> None:
+        """超长截断 + 全空白兜底（两组区分度输入）。"""
+        assert mod._short_error(RuntimeError("x" * 300)).endswith("…")
+        assert len(mod._short_error(RuntimeError("x" * 300))) <= 201
+        assert mod._short_error(RuntimeError("  \n\t ")) == "后端不可用"
+
+
 @pytest.fixture
 def backend() -> AsyncMock:
     """注入一个 AsyncMock 作为 IMemoryBackend（duck-type）。"""
@@ -253,6 +266,53 @@ class TestExecuteImport:
         expected = str((Path(workspace) / "docs/guide.md").resolve())
         assert kwargs["file_path"] == expected
         assert result.success is True
+
+    async def test_import_total_failure_returns_error_without_degraded(
+        self, mod: Any, backend: AsyncMock, tool_inst: Any
+    ) -> None:
+        """全失败（error 非空且 chunks_imported=0）→ 失败结果，无 success 面。"""
+        for action, extra in (
+            ("import_text", {"content": "doc", "name": "n"}),
+            ("import_file", {"file_path": "/tmp/a.md", "name": "a"}),
+        ):
+            backend.import_document.return_value = {
+                "chunks_imported": 0,
+                "error": "upstream 502\nX-Debug-Trace: abc\ndevice_id=1",
+            }
+            result = await tool_inst.execute({"action": action, **extra})
+            assert result.success is False, action
+            assert "导入失败" in (result.error or "")
+            assert "upstream 502" in (result.error or ""), "根因首行必须保留"
+            assert "X-Debug-Trace" not in (result.error or ""), "调试细节截断"
+
+    async def test_import_partial_success_marks_degraded(
+        self, mod: Any, backend: AsyncMock, tool_inst: Any
+    ) -> None:
+        """部分成功（chunks_imported>0 且有 error）→ degraded=True + 短句 error。"""
+        backend.import_document.return_value = {
+            "chunks_imported": 2,
+            "name": "doc",
+            "error": "部分分块失败\nstack line 2\nstack line 3",
+        }
+        result = await tool_inst.execute(
+            {"action": "import_text", "content": "doc", "name": "n"}
+        )
+        assert result.success is True
+        assert result.output["degraded"] is True
+        assert result.output["chunks_imported"] == 2
+        assert result.output["error"] == "部分分块失败"
+
+    async def test_import_full_success_has_no_degraded_noise(
+        self, mod: Any, backend: AsyncMock, tool_inst: Any
+    ) -> None:
+        """完全成功 → 不输出 degraded 冗余键。"""
+        backend.import_document.return_value = {"chunks_imported": 3, "name": "doc"}
+        result = await tool_inst.execute(
+            {"action": "import_text", "content": "doc", "name": "n"}
+        )
+        assert result.success is True
+        assert "degraded" not in result.output
+        assert "error" not in result.output
 
 
 # ═══════════════════════════════════════════════════════════
@@ -717,7 +777,7 @@ class TestListNonEmptyQuery:
         self, mod: Any, backend: AsyncMock, tool_inst: Any
     ) -> None:
         """list 不再用空 query 打后端（hindsight 服务端空 query 必 422）——
-        用宽泛查询 + 过滤，返回 count。"""
+        用宽泛查询 + 过滤，行数由 results 数出（count 退役，审计 P2-5）。"""
         result = await tool_inst.execute(
             {"action": "list", "filter": {"memory_type": "semantic"}}
         )
@@ -726,7 +786,7 @@ class TestListNonEmptyQuery:
         kwargs = backend.search.await_args.kwargs
         assert kwargs["query"].strip() != ""
         assert kwargs["memory_type"] == "semantic"
-        assert "count" in result.output
+        assert "count" not in result.output  # 退役（审计 P2-5）
 
 
 class TestStoreAutoDocumentId:

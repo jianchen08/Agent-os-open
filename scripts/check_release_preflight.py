@@ -71,7 +71,7 @@ MOBILE_CACHE_REQUIRED = (
     "proot-loader-arm64",
 )
 JDK_WIN32_REL = Path("jdk21") / "jdk-win32" / "bin" / "java.exe"
-MIRROR_URLS = ("https://ghproxy.net/", "https://github.moeyy.xyz/")
+MIRROR_URLS = ("https://ghfast.top/", "https://ghproxy.net/", "https://github.moeyy.xyz/")
 MIRROR_TIMEOUT_S = 10
 MOUNT_POINT_TAG = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT（junction）
 

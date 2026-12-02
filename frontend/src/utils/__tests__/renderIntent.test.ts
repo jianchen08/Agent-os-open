@@ -235,6 +235,43 @@ describe('tablePayload（表头+二维数组）', () => {
     expect(p?.rows).toEqual([['a.py', 'file', '12'], ['src', 'directory', '0']])
   })
 
+  it('形态 D：tool_defs 结构化定义数组（resource_search tool 模式，列 name/plugin_id/description）', () => {
+    const p = tablePayload(
+      ctx({ resource_type: 'tool' }, {
+        tool_defs: [
+          { name: 'fs_tree', plugin_id: 'workspace', description: '目录树检索', input_schema: { type: 'object' } },
+          { name: 'call_shell', plugin_id: 'agentos-builtin-tools', description: '命令执行', input_schema: { type: 'object' } },
+        ],
+        tool_defs_count: 2,
+        tool_defs_errors: [],
+      }),
+      intent('table'),
+    )
+    expect(p).toEqual({
+      columns: ['name', 'plugin_id', 'description'],
+      rows: [
+        ['fs_tree', 'workspace', '目录树检索'],
+        ['call_shell', 'agentos-builtin-tools', '命令执行'],
+      ],
+    })
+  })
+
+  it('形态 D 回落：tool_defs 空 → tool_defs_errors 拒收对账表（name/reason）', () => {
+    const p = tablePayload(
+      ctx({ resource_type: 'tool' }, {
+        tool_defs: [],
+        tool_defs_count: 0,
+        tool_defs_errors: [{ name: 'bad_tool', reason: 'input_schema_missing' }],
+      }),
+      intent('table'),
+    )
+    expect(p).toEqual({ columns: ['name', 'reason'], rows: [['bad_tool', 'input_schema_missing']] })
+  })
+
+  it('tool_defs 空且无 errors → null（级联通用渲染）', () => {
+    expect(tablePayload(ctx({}, { tool_defs: [], tool_defs_count: 0 }), intent('table'))).toBeNull()
+  })
+
   it('无表格形状 → null', () => {
     expect(tablePayload(ctx({}, { title: 'x' }), intent('table'))).toBeNull()
   })
@@ -303,9 +340,10 @@ describe('inferRenderIntent（数据路由：按形状推断）', () => {
     expect(inferRenderIntent(ctx({}, { file_path: 'out/data.bin' }))?.card).toBe('file')
   })
 
-  it('表格形状（*_h/*_d）→ table；d 二维数组 → table', () => {
+  it('表格形状（*_h/*_d）→ table；d 二维数组 → table；tool_defs 数组 → table', () => {
     expect(inferRenderIntent(ctx({}, { tool_h: ['a'], tool_d: [['1']] }))?.card).toBe('table')
     expect(inferRenderIntent(ctx({}, { d: [['t', 'x']] }))?.card).toBe('table')
+    expect(inferRenderIntent(ctx({}, { tool_defs: [{ name: 'x', plugin_id: 'p', description: 'd' }] }))?.card).toBe('table')
   })
 
   it('无形状特征 → undefined（落通用数据渲染）', () => {
@@ -323,6 +361,21 @@ describe('renderIntentToBlocks：新卡产出块形态', () => {
     const blocks = renderIntentToBlocks({ card: 'table' }, ctx({}, { tool_h: ['ID'], tool_d: [['1']] }))
     expect(blocks[0].contentType).toBe('table')
     expect(blocks[0].table).toEqual({ columns: ['ID'], rows: [['1']] })
+  })
+
+  it('resource_search tool_defs（声明 card=table）→ table 块而非 L0 裸 JSON', () => {
+    const blocks = renderIntentToBlocks(
+      { card: 'table', title: '工具搜索' },
+      ctx({ resource_type: 'tool' }, {
+        tool_defs: [{ name: 'a', plugin_id: 'p', description: 'd' }],
+        tool_defs_count: 1,
+      }),
+    )
+    expect(blocks[0].contentType).toBe('table')
+    expect(blocks[0].table).toEqual({
+      columns: ['name', 'plugin_id', 'description'],
+      rows: [['a', 'p', 'd']],
+    })
   })
 
   it('form 卡 → contentType=form + kvItems/jsonItems（默认展开）', () => {

@@ -125,7 +125,7 @@
             "id": {
               "type": "string",
               "pattern": "^FB-\\d{3,}$",
-              "description": "条目编号（update_status 必填）"
+              "description": "条目编号（update_status 必填；list 可选，按 id 精确过滤）"
             },
             "status": {
               "type": "string",
@@ -164,7 +164,6 @@
           "required": ["success"],
           "properties": {
             "success": { "type": "boolean" },
-            "action": { "type": "string" },
             "entry": { "type": "object", "description": "append/update_status 结果条目" },
             "entries": {
               "type": "array",

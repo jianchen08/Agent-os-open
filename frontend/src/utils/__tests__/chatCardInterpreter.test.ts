@@ -1,3 +1,4 @@
+/** @feature: FP-0.2.四 前端Schema(chat_card 声明解释器) | @vision: V6 可即用 | @ci: frontend-test */
 /**
  * 功能测试：chat_card 声明解释器（TC S3 翻译层 / chat inline 声明驱动）
  *
@@ -158,33 +159,29 @@ describe('功能点：interpretChatCard 把声明翻译成 ActivityDetailBlock[]
     expect(out.details[0].diffNew).toBe('x')
   })
 
-  it('file_write diff 源入参绑定（R2）：args 优先，缺失回退 result 侧全文（历史兼容），双缺无块', () => {
+  it('file_write diff 源入参单源（R3）：仅 args 命中渲染，无 args 如实无块（不回退 result 侧全文）', () => {
     const decl: ChatCardDeclaration = {
       blocks: [
         {
           type: 'diff',
-          diffOldSource: 'args.old_str || output.old_content || result.old_content',
-          diffNewSource: 'args.new_str || output.new_content || result.new_content',
+          diffOldSource: 'args.old_str',
+          diffNewSource: 'args.new_str',
         },
       ],
     }
-    // 新契约 search_replace：仅入参自足（返回体无全文）
+    // search_replace：入参自足（新契约与历史消息的 tool_args 均落库）→ diff 渲染
     const fromArgs = interpretChatCard(decl, {
       args: { old_str: 'a', new_str: 'b' },
       result: { file: '/x', added: 1 },
     })
     expect(fromArgs.details[0].diffOld).toBe('a')
     expect(fromArgs.details[0].diffNew).toBe('b')
-    // 历史数据：args 缺失 → 回退 result 侧全文
-    const fromResult = interpretChatCard(decl, {
+    // 无 args.old_str（write/append 等）→ 无 diff 块：不回退返回体全文、不造假 diff
+    const noArgs = interpretChatCard(decl, {
       args: { path: '/x' },
       result: { old_content: 'old', new_content: 'new' },
     })
-    expect(fromResult.details[0].diffOld).toBe('old')
-    expect(fromResult.details[0].diffNew).toBe('new')
-    // 双缺（新契约 write 无 old 侧）→ 无 diff 块
-    const none = interpretChatCard(decl, { args: { path: '/x' }, result: { added: 1 } })
-    expect(none.details).toHaveLength(0)
+    expect(noArgs.details).toHaveLength(0)
   })
   it('unless 条件（when 的补集）：truthy → 整块不渲染', () => {
     const decl: ChatCardDeclaration = {

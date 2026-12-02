@@ -158,3 +158,6 @@ ws_events:
     # 载荷 {command_id, region, action, params}；前端 commandExecutor 消费执行，
     # 回执走 REST POST /ext/ui_bridge/command_result（不加 inbound 帧型，零内核改动）
     UI_COMMAND: ui_command
+    # 个人助理 direct 日程到点提醒（mode_personal PimDirectNotifier 经 frontend.emit
+    # 出帧，零 LLM 消耗；前端弹应用内通知 + OS 原生系统通知）
+    PIM_REMINDER: pim_reminder

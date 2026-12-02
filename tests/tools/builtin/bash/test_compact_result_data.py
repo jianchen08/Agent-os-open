@@ -3,7 +3,7 @@
 
 验证 result data 字段的保留策略：
 - handle/output/status/exit_code 始终保留
-- summary 仅长输出（>10 行）时保留
+- summary 不透传进返回体（避免与 output/warnings/errors 重复）
 - warnings/errors 仅非空时保留
 """
 
@@ -32,10 +32,8 @@ def test_short_output_no_summary_field():
     assert "summary" not in data, "短输出不应有 summary"
 
 
-def test_long_output_includes_summary_field():
-    """长输出（>SHORT_OUTPUT_CHAR_THRESHOLD 字符）应带 summary 字段。"""
-    # 0.2 阈值改为按字符数（SHORT_OUTPUT_CHAR_THRESHOLD=2000），不再按行数。
-    # 构造一段明确超过阈值的输出以触达"长输出"分支。
+def test_long_output_omits_summary_field():
+    """长输出同样不透传 summary 字段（仅保留 handle/output/status/exit_code 与非空语义提取）。"""
     output = "x" * (BashTool.SHORT_OUTPUT_CHAR_THRESHOLD + 100)
     data = BashTool._compact_result_data(
         handle='bs1.y.5678',
@@ -48,8 +46,8 @@ def test_long_output_includes_summary_field():
         exit_code=0,
     )
 
-    assert "summary" in data
-    assert "[长输出]" in data["summary"]
+    assert "summary" not in data
+    assert data["output"] == output
 
 
 def test_empty_warnings_errors_omitted():

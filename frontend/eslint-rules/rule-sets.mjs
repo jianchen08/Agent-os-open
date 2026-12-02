@@ -15,6 +15,7 @@ export const GLOBAL_IGNORES = [
   'coverage',
   'test-results',
   'playwright-report',
+  'tmp',
   '*.config.js',
   '*.config.ts',
   '**/*.cjs',

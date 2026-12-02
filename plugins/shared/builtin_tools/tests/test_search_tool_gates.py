@@ -156,8 +156,8 @@ class TestWallClockBudget:
             timeout_seconds=-1.0,
         )
         assert result.success is True
-        assert result.metadata.get("truncated") is True
-        assert "超时" in (result.metadata.get("message") or "")
+        assert result.output.get("truncated") is True
+        assert "超时" in (result.output.get("message") or "")
         # 截断前可能已有部分命中，但必须远小于总量（未走完全树）
         assert len(result.output["results"]) < 50
 
@@ -175,7 +175,7 @@ class TestWallClockBudget:
             timeout_seconds=30.0,
         )
         assert result.success is True
-        assert result.metadata.get("truncated") is False
+        assert result.output.get("truncated") is False
         assert len(result.output["results"]) == 5
 
 

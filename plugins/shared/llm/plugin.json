@@ -4,7 +4,7 @@
     "packaging"
   ],
   "name": "LLM Service",
-  "version": "1.0.30",
+  "version": "1.0.31",
   "plugin_type": "system",
   "language": "python",
   "host_type": "sidecar",

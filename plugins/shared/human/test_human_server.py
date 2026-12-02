@@ -450,6 +450,21 @@ async def test_human_interaction_interactive_minimal_response(server: Any, spy: 
     assert result == {"status": "completed", "response_type": "answered"}
 
 
+async def test_nonblocking_submission_returns_ticket_id_only(server: Any, spy: _SpyService) -> None:
+    """非阻塞提交（decision/generic）：submitted + ticket_id，不回显 request_id。"""
+    result = await server.human_interaction(
+        title="方案决策", options=["A", "B"], pipeline_id="p1", category="decision",
+    )
+    assert result == {"status": "submitted", "ticket_id": "rid-v"}
+    assert "request_id" not in result
+
+    generic = await server.human_interaction(
+        title="通用问询", options=["x"], pipeline_id="p1",
+    )
+    assert generic == {"status": "submitted", "ticket_id": "rid-v"}
+    assert "request_id" not in generic
+
+
 async def test_human_interaction_navigate_returns_user_arrived(server: Any, spy: _SpyService) -> None:
     """进入对话跳转（approved 且未选选项）→ user_arrived：agent 结束当前轮、
     等待用户下一条消息（与原对话模式同一契约）。

@@ -163,6 +163,7 @@ const WS_SERVER_EVENT_KEYS = [
   'APPROVAL_TAKEN',
   'ROUTE_ERROR',
   'UI_COMMAND',
+  'PIM_REMINDER',
 ] as const
 
 type WsServerEventKey = (typeof WS_SERVER_EVENT_KEYS)[number]

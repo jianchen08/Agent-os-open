@@ -161,18 +161,6 @@
                 }
               }
             },
-            "query": {
-              "type": "string"
-            },
-            "top_k": {
-              "type": "integer"
-            },
-            "limit": {
-              "type": "integer"
-            },
-            "count": {
-              "type": "integer"
-            },
             "chunks_imported": {
               "type": "integer",
               "description": "import_text/import_file"
@@ -185,7 +173,11 @@
             },
             "degraded": {
               "type": "boolean",
-              "description": "update 专属：true=后端无原生 update，经同锚点 replace 写入完成更新（内容已覆盖，仅为实现路径标记，不影响结果）"
+              "description": "降级标记：import_text/import_file=true=部分分块导入成功但有失败（error 带短句根因）；update=true=后端无原生 update，经同锚点 replace 写入完成更新"
+            },
+            "error": {
+              "type": "string",
+              "description": "degraded 时的失败短句（首个非空行根因）"
             },
             "deleted": {
               "type": "boolean"

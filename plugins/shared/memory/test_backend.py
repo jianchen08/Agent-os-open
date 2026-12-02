@@ -12,12 +12,18 @@ AsyncMock。
 from __future__ import annotations
 
 import json
+import sys
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
 pytestmark = pytest.mark.unit
+
+_PLUGIN_DIR = str(Path(__file__).resolve().parent)
+if _PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, _PLUGIN_DIR)
 
 import backend as backend_mod  # noqa: E402
 from backend import HindsightBackend, get_memory_backend  # noqa: E402

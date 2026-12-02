@@ -19,37 +19,37 @@
 from __future__ import annotations
 
 import asyncio
-import calendar
 import hashlib
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from typing import Any
-from zoneinfo import ZoneInfo
 
 from pim_parse import parse_iso_dt
-from pim_recurrence import next_occurrence
+from pim_recurrence import first_scheduled_slot, next_occurrence
+from pim_runtime import (
+    CapabilityCallerFn,
+    ClockFn,
+    SessionCreatorFn,
+    StateCallerFn,
+    as_aware,
+    find_main_pipeline_route,
+    is_main_pipeline_row,
+    local_zone,
+)
 from pim_store import EVENT_ACTIVE_STATUSES, TODO_ACTIVE_STATUSES, PimStore
-
-from agentos_plugin_sdk import get_settings
 
 logger = logging.getLogger(__name__)
 
 _PIM_SOURCE = "mode_personal"
 _ENTITIES = ("todo", "event")
 
+__all__ = ["PimTriggerSync", "first_scheduled_slot", "trigger_id_for"]
+
 
 def trigger_id_for(entity: str, item_id: str) -> str:
     """确定性触发器 ID（同事项重建覆盖同一 id，不产生副本）。"""
     digest = hashlib.sha1(f"{entity}:{item_id}".encode()).hexdigest()[:12]
     return f"trigger_schedule_{digest}"
-
-
-def _local_zone() -> Any:
-    """APP_TIMEZONE 时区；配置不可用回退系统本地时区（最后 UTC）。"""
-    try:
-        return ZoneInfo(get_settings().timezone)
-    except Exception:  # noqa: BLE001 — 时区是展示/比较辅助，缺失不阻断同步
-        return datetime.now().astimezone().tzinfo or UTC
 
 
 def _fact_message(entity: str, record: dict[str, Any], occurrence: str) -> str:
@@ -66,55 +66,16 @@ def _fact_message(entity: str, record: dict[str, Any], occurrence: str) -> str:
     return "\n".join(lines)
 
 
-def _first_scheduled_slot(repeat: str, base: datetime) -> datetime | None:
-    """repeat 首个 >= base 的默认发生槽（无结构化时刻的到点合成）。
-
-    每日 = 当日 09:00（base 本身）；weekly:N 推进到首个目标周几；monthly:N
-    推进到首个目标日（当月 N 日早于 base 则顺延下月）。非法 repeat = None。
-    """
-    if repeat == "daily":
-        return base
-    if repeat.startswith("weekly:"):
-        try:
-            weekday = int(repeat.split(":", 1)[1])
-        except ValueError:
-            return None
-        if not 0 <= weekday <= 6:
-            return None
-        slot = base
-        while slot.weekday() != weekday:
-            slot += timedelta(days=1)
-        return slot
-    if repeat.startswith("monthly:"):
-        try:
-            day = int(repeat.split(":", 1)[1])
-        except ValueError:
-            return None
-        if not 1 <= day <= 31:
-            return None
-        year, month = base.year, base.month
-        for _ in range(1200):  # 百年量级上界（防呆；正常首个合法月即命中）
-            if day <= calendar.monthrange(year, month)[1]:
-                slot = datetime(year, month, day, base.hour, base.minute)
-                if slot >= base:
-                    return slot
-            month += 1
-            if month > 12:
-                month, year = 1, year + 1
-        return None
-    return None
-
-
 class PimTriggerSync:
     """事项变更 → 触发器注册/注销/迁移；触发完成 → repeat 再武装。"""
 
     def __init__(
         self,
         store: PimStore,
-        capability_caller: Any,
-        clock: Any | None = None,
-        session_creator: Any | None = None,
-        state_caller: Any | None = None,
+        capability_caller: CapabilityCallerFn,
+        clock: ClockFn | None = None,
+        session_creator: SessionCreatorFn | None = None,
+        state_caller: StateCallerFn | None = None,
     ) -> None:
         """session_creator：`session.create` 能力 caller（可选，兜底承载）。
 
@@ -130,18 +91,76 @@ class PimTriggerSync:
         """
         self._store = store
         self._call = capability_caller
-        self._clock = clock or datetime.now
+        self._clock: ClockFn = clock or datetime.now
         self._session_creator = session_creator
         self._state_call = state_caller
         self._latest_pipeline_id = ""
         self._latest_session_id = ""
-        self._dirty: set[tuple[str, str]] = set()
+        self._dirty: dict[tuple[str, str], bool] = {}
         self._pending: set[tuple[str, str]] = set()
         self._flush_task: asyncio.Task[None] | None = None
+        self._startup_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
         self._closed = False
 
+    @property
+    def pending_keys(self) -> frozenset[tuple[str, str]]:
+        """当前挂起等待会话管道的 ``(entity, item_id)`` 只读集合。"""
+        return frozenset(self._pending)
+
+    @property
+    def active_pipeline_id(self) -> str:
+        """当前追踪到的主 agent 管道 ID（无则空串）。"""
+        return self._latest_pipeline_id
+
+    async def wait_startup(self) -> None:
+        """等待启动存量对账任务结束（未启动或已结束则立即返回）。"""
+        task = self._startup_task
+        if task is not None:
+            await task
+
+    def _mark_dirty(
+        self, entity: str, item_id: str, *, allow_session_create: bool
+    ) -> None:
+        key = (entity, item_id)
+        self._dirty[key] = self._dirty.get(key, False) or allow_session_create
+
     # ── store 观察者入口（同步）──
+
+    def start(self) -> None:
+        """启动：异步对账 store 中全部存量事项（幂等，不阻塞 on_load）。"""
+        if self._closed:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._startup_task is None or self._startup_task.done():
+            self._startup_task = loop.create_task(self._startup_reconcile())
+
+    async def _startup_reconcile(self) -> None:
+        try:
+            await self.reconcile_store(allow_session_create=False)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — 启动补扫失败不阻断后续事件对账
+            logger.exception("[pim_trigger_sync] 启动存量对账失败（待会话事件重试）")
+
+    async def reconcile_store(self, *, allow_session_create: bool = False) -> None:
+        """扫描 store 全部 todo/event 并补齐/清理触发器（零标题硬编码依赖）。"""
+        if not self._latest_pipeline_id:
+            discovered = await self._discover_main_pipeline()
+            if discovered and not self._latest_pipeline_id:
+                self._latest_pipeline_id = discovered
+        for entity in _ENTITIES:
+            for record in self._store.list_records(entity):
+                item_id = str(record.get("id") or "")
+                if item_id:
+                    self._mark_dirty(
+                        entity, item_id, allow_session_create=allow_session_create
+                    )
+        if self._dirty:
+            await self._flush()
 
     def on_change(
         self,
@@ -151,21 +170,24 @@ class PimTriggerSync:
         after: dict[str, Any] | None,
     ) -> None:
         """store 变更观察者：入 dirty 并调度异步同步（不阻塞存储主路径）。"""
+        del before, after
         if entity not in _ENTITIES:
             return
-        self._dirty.add((entity, key))
+        self._mark_dirty(entity, key, allow_session_create=True)
         self._schedule_flush()
 
     async def stop(self) -> None:
-        """停机：取消在途 flush（不注销已注册触发器）。"""
+        """停机：取消在途启动/flush 任务（不注销已注册触发器）。"""
         self._closed = True
-        if self._flush_task is not None:
-            self._flush_task.cancel()
-            try:
-                await self._flush_task
-            except asyncio.CancelledError:
-                pass
-            self._flush_task = None
+        for attr in ("_startup_task", "_flush_task"):
+            task = getattr(self, attr)
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+                setattr(self, attr, None)
 
     # ── 域事件入口 ──
 
@@ -235,31 +257,38 @@ class PimTriggerSync:
 
     async def _flush(self) -> None:
         async with self._lock:
-            batch = list(self._dirty)
+            batch = list(self._dirty.items())
             self._dirty.clear()
-            for entity, item_id in batch:
+            for (entity, item_id), allow_create in batch:
                 try:
-                    await self._sync_item(entity, item_id)
+                    await self._sync_item(
+                        entity, item_id, allow_session_create=allow_create
+                    )
                 except Exception:  # noqa: BLE001 — 单事项失败不影响其余事项
                     logger.exception(
                         "[pim_trigger_sync] 同步失败（保留待下次事件重试）| entity=%s id=%s",
                         entity,
                         item_id,
                     )
-                    self._dirty.add((entity, item_id))
+                    self._mark_dirty(
+                        entity, item_id, allow_session_create=allow_create
+                    )
 
     async def _flush_pending(self) -> None:
-        pending = list(self._pending)
-        for entity, item_id in pending:
-            try:
-                await self._sync_item(entity, item_id)
-            except Exception:  # noqa: BLE001
-                logger.exception(
-                    "[pim_trigger_sync] pending 同步失败 | entity=%s id=%s", entity, item_id
-                )
+        async with self._lock:
+            pending = list(self._pending)
+            for entity, item_id in pending:
+                try:
+                    await self._sync_item(entity, item_id, allow_session_create=False)
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "[pim_trigger_sync] pending 同步失败 | entity=%s id=%s",
+                        entity,
+                        item_id,
+                    )
 
     async def _reconcile_all(self) -> None:
-        """会话目标变化后对账全部 pim 触发器（迁移/清理陈旧项）。"""
+        """会话目标变化后双向对账：已有 pim 触发器（迁移/清理）∪ store 存量事项（补武装）。"""
         try:
             res = await self._call("list", {})
         except Exception as exc:  # noqa: BLE001 — 服务面未就绪：等下次事件
@@ -268,30 +297,39 @@ class PimTriggerSync:
             )
             return
         items = res.get("items") if isinstance(res, dict) else None
-        if not isinstance(items, list):
-            return
         seen: set[tuple[str, str]] = set()
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            metadata = item.get("metadata")
-            if not isinstance(metadata, dict) or metadata.get("source") != _PIM_SOURCE:
-                continue
-            entity = str(metadata.get("entity") or "")
-            item_id = str(metadata.get("item_id") or "")
-            if entity not in _ENTITIES or not item_id or (entity, item_id) in seen:
-                continue
-            seen.add((entity, item_id))
-            self._dirty.add((entity, item_id))
+        if isinstance(items, list):
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                metadata = item.get("metadata")
+                if not isinstance(metadata, dict) or metadata.get("source") != _PIM_SOURCE:
+                    continue
+                entity = str(metadata.get("entity") or "")
+                item_id = str(metadata.get("item_id") or "")
+                if entity not in _ENTITIES or not item_id or (entity, item_id) in seen:
+                    continue
+                seen.add((entity, item_id))
+                self._mark_dirty(entity, item_id, allow_session_create=False)
+        # 双向对账：同时纳入 store 全部存量事项，根治触发器注册表为空时的未武装死锁
+        for entity in _ENTITIES:
+            for record in self._store.list_records(entity):
+                item_id = str(record.get("id") or "")
+                if not item_id or (entity, item_id) in seen:
+                    continue
+                seen.add((entity, item_id))
+                self._mark_dirty(entity, item_id, allow_session_create=False)
         if seen:
             await self._flush()
 
-    async def _sync_item(self, entity: str, item_id: str) -> None:
+    async def _sync_item(
+        self, entity: str, item_id: str, *, allow_session_create: bool = True
+    ) -> None:
         record = self._store.get(entity, item_id)
         trigger_id = trigger_id_for(entity, item_id)
         existing = await self._find_trigger(item_id)
         if record is not None and str(record.get("reminder_mode") or "direct") == "direct":
-            # P0④分流：direct（含缺省）到点直接弹卡（今日页轮询面），不经 LLM
+            # P0④分流：direct（含缺省）走独立后台定向通知器 + 今日页确认，不经 LLM
             # 事实消息管道 → 不注册触发器；此前注册过的（改档遗留）注销。
             if existing is not None and existing.get("status") in ("active", "pending"):
                 await self._call("unregister", {"trigger_id": trigger_id})
@@ -303,6 +341,9 @@ class PimTriggerSync:
                 await self._call("unregister", {"trigger_id": trigger_id})
             self._pending.discard((entity, item_id))
             return
+        # 过期 repeat 事项自动滚动到未来最近槽位：避免重启/补扫对陈年重复卡
+        # 瞬间连发 delay=1s 轰炸，同时让今日未到点或次日槽位准点触发。
+        occurrence = self._roll_expired_repeat(entity, item_id, record, occurrence)
         if str(record.get("last_reminded_for") or "") == occurrence:
             self._pending.discard((entity, item_id))
             return
@@ -316,9 +357,9 @@ class PimTriggerSync:
         # 挂载序（ADR 2026-11-03-pim-trigger-anchor）：来源会话（创建事项的
         # 管道，钉住不随活跃面漂移）> 最近活跃主会话（存量无来源行兼容）>
         # session.create 兜底新建承载管道（记回 source_pipeline_id 幂等锚）。
-        # 全不可得 → pending（creator 缺席降级，不抛）。
+        # 全不可得 → pending（creator 缺席或批量对账降级，不抛）。
         pipeline_id = str(record.get("source_pipeline_id") or "") or self._latest_pipeline_id
-        if not pipeline_id and self._session_creator is not None:
+        if not pipeline_id and allow_session_create and self._session_creator is not None:
             try:
                 created = await self._session_creator(
                     f"日程承载：{record.get('title', '')}"
@@ -352,7 +393,7 @@ class PimTriggerSync:
                 finally:
                     # 记回本身会触发 on_change 再入 dirty（store.update 观察者）
                     # ——清掉脏锚，防下一轮 flush 对同一事项重复 register。
-                    self._dirty.discard((entity, item_id))
+                    self._dirty.pop((entity, item_id), None)
                     self._pending.discard((entity, item_id))
         if not pipeline_id:
             self._pending.add((entity, item_id))
@@ -411,10 +452,10 @@ class PimTriggerSync:
         due = parse_iso_dt(occurrence)
         if due is None:
             raise ValueError(f"无法解析到点时刻: {occurrence!r}")
-        zone = _local_zone()
-        due_aware = due.replace(tzinfo=zone) if due.tzinfo is None else due
+        zone = local_zone()
+        due_aware = as_aware(due, zone)
         now = self._clock()
-        now_aware = now.replace(tzinfo=zone) if now.tzinfo is None else now
+        now_aware = as_aware(now, zone)
         base: dict[str, Any] = {
             "trigger_id": trigger_id_for(entity, str(record["id"])),
             "pipeline_id": pipeline_id,
@@ -453,7 +494,7 @@ class PimTriggerSync:
             return ""
         now = self._clock()
         base = now.replace(hour=9, minute=0, second=0, microsecond=0)
-        slot = _first_scheduled_slot(repeat, base)
+        slot = first_scheduled_slot(repeat, base)
         if slot is None:
             return ""
         if slot > now:
@@ -466,6 +507,47 @@ class PimTriggerSync:
         if entity == "todo":
             return str(record.get("status") or "") in TODO_ACTIVE_STATUSES
         return str(record.get("status") or "") in EVENT_ACTIVE_STATUSES
+
+    def _roll_expired_repeat(
+        self,
+        entity: str,
+        item_id: str,
+        record: dict[str, Any],
+        occurrence: str,
+    ) -> str:
+        """过期 repeat 事项追赶推进到 >now 最近槽位并落盘；非 repeat 或未过期原样返回。"""
+        repeat = str(record.get("repeat") or "")
+        if entity != "todo" or not repeat or not str(record.get("due") or ""):
+            return occurrence
+        due = parse_iso_dt(occurrence)
+        if due is None:
+            return occurrence
+        zone = local_zone()
+        due_aware = as_aware(due, zone)
+        now = self._clock()
+        now_aware = as_aware(now, zone)
+        if due_aware > now_aware:
+            return occurrence
+        rolled = next_occurrence(repeat, occurrence, now)
+        if not rolled:
+            return occurrence
+        self._store.advance_repeat_due("todo", item_id, rolled)
+        return rolled
+
+    async def _discover_main_pipeline(self) -> str:
+        """从 pipeline-state.list 发现现有主 agent 管道（启动期无事件前的兜底目标）。"""
+        if self._state_call is None:
+            return ""
+        try:
+            rows = await self._state_call("list", {})
+        except Exception as exc:  # noqa: BLE001 — 发现失败静默等会话事件
+            logger.warning(
+                "[pim_trigger_sync] 启动期 pipeline-state.list 不可用，等待会话事件 | err=%s",
+                exc,
+            )
+            return ""
+        route = find_main_pipeline_route(rows, require_thread_id=False)
+        return route[1] if route is not None else ""
 
     async def _is_main_pipeline(self, pipeline_id: str) -> bool:
         """按管道 state 的 agent.id 判定主 agent 管道（无 state 行的新管道放行）。
@@ -492,6 +574,6 @@ class PimTriggerSync:
             if str(row.get("pipeline_id") or "") != pipeline_id:
                 continue
             matched = True
-            if str(row.get("agent.id") or "") == "agentos":
+            if is_main_pipeline_row(row):
                 return True
         return not matched

@@ -4,7 +4,7 @@
 锁的可观察契约（ADR 2026-11-18-agent-dynamic-tool-deny-list）：
 
 - **resource_search 搜不到**：``_tool_deny``（服务端注入、模型不可伪造）命中的
-  工具名从 tool 表格行、``tool_defs``、``tool_defs_errors`` 全部缺席——认知面
+  工具名从工具面对账结果、``tool_defs``、``tool_defs_errors`` 全部缺席——认知面
   干净，模型不浪费轮次尝试被否决工具。
 - **call_tool 调不动**：目标名命中 deny 即显式失败（``TOOL_DENIED``），即使其
   定义已被引入——防「先搜后否决」竞态与绕过，fail-closed。
@@ -74,18 +74,16 @@ class TestResourceSearchDenyFilter:
     def _stub_registry(monkeypatch: pytest.MonkeyPatch) -> None:
         async def fake_search_tools(*_a: Any, **_k: Any) -> tuple:
             names = ["alpha", "beta", "gamma"]
-            descs = [f"desc-{n}" for n in names]
-            schemas = [{"type": "object"} for _ in names]
             tool_defs = [_def(n) for n in names]
             def_errors = [{"name": "gamma", "reason": "缺 input_schema"}]
-            return names, descs, schemas, tool_defs, def_errors
+            return names, tool_defs, def_errors
 
         monkeypatch.setattr(
             search_tool_mod.ResourceSearchTool, "_search_tools", fake_search_tools
         )
 
     def test_denied_names_absent_everywhere(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """deny 命中：表格行、tool_defs、def_errors 三面全缺席。"""
+        """deny 命中：对账名集、tool_defs、def_errors 三面全缺席。"""
         self._stub_registry(monkeypatch)
         plugin = search_tool_mod.ResourceSearchTool()
         res = _run(
@@ -99,11 +97,10 @@ class TestResourceSearchDenyFilter:
             )
         )
         data = _success_payload(res)
-        row_names = [row[0] for row in data.get("tool_d", [])]
-        assert row_names == ["alpha"], f"deny 后应只剩 alpha，实际: {row_names}"
+        for retired in ("tool_h", "tool_d", "tool_c"):
+            assert retired not in data
         assert [d["name"] for d in data.get("tool_defs", [])] == ["alpha"]
         assert data.get("tool_defs_errors") == [], "被否决工具的拒收条目也不得泄露存在性"
-        assert data.get("tool_c") == 1
         assert data.get("tool_defs_count") == 1
 
     def test_no_deny_key_keeps_full_surface(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -127,7 +124,9 @@ class TestResourceSearchDenyFilter:
             )
         )
         data = _success_payload(res)
-        assert data.get("tool_c") == 3
+        for retired in ("tool_h", "tool_d", "tool_c"):
+            assert retired not in data
+        assert data.get("tool_defs_count") == 3
 
 
 class TestCallToolDenyGate:

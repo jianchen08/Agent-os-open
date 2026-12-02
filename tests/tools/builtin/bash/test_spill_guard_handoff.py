@@ -7,8 +7,8 @@
 
 验证：
 1. test_long_output_returns_full_output —— 长输出不再被 tail_output 截尾
-2. test_compact_keeps_semantic_extraction —— 长输出的 summary/error_lines/
-   latest_message/progress 语义提取保留
+2. test_compact_keeps_semantic_extraction —— 长输出的 error_lines/
+   latest_message/progress 语义提取保留，不透传 summary
 3. test_failure_message_extraction_only —— 失败消息 = 信号 + 提取行，无原始尾部
 4. test_truncation_helpers_removed —— tail_output / clip_read_log_output /
    TAIL_CHARS_ON_FAILURE / READ_LOG_MAX_CHARS 均已删除
@@ -52,7 +52,7 @@ def test_compact_keeps_semantic_extraction():
         },
         exit_code=0,
     )
-    assert data["summary"] == ["[长输出]", "警告: 1, 错误: 2"]
+    assert "summary" not in data
     assert data["error_lines"] == ["error: boom"]
     assert data["latest_message"] == "still running"
     assert data["progress"] == "50%"

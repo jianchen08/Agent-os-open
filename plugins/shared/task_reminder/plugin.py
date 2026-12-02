@@ -689,6 +689,10 @@ class TaskReminder(IOutputPlugin):
         任务终态；主管道不该有 task.* 自身字段）。
         """
         state_updates: dict[str, Any] = {"_has_new_llm_input": False}
+        if state.get("llm_repetition_detected"):
+            # 已完成任务不被本轮退化署名推翻为 run.failed
+            state_updates["router.stop_reason"] = ""
+            state_updates["should_stop"] = False
         if (
             task_id
             and str(state.get("task.status") or "") != "completed"
@@ -896,13 +900,20 @@ class TaskReminder(IOutputPlugin):
         """
         state_updates: dict[str, Any] = {}
         if task_id and not (self._has_completion_evidence(state) or db_completed):
-            state_updates["task.status"] = "failed"
-            state_updates["task.ended_at"] = datetime.now(UTC).isoformat()
-            state_updates["task.failure_class"] = "llm_degeneration"
-            state_updates["task.failure_reason"] = (
+            reason = (
                 "LLM 输出退化循环（流式守卫已截断，本轮无有效进展；"
                 "请调整任务指令后重新提交）"
             )
+            state_updates["task.status"] = "failed"
+            state_updates["task.ended_at"] = datetime.now(UTC).isoformat()
+            state_updates["task.failure_class"] = "llm_degeneration"
+            state_updates["task.failure_reason"] = reason
+            # 随写 task.error 供 tasks/events.py → TriggerManager._auto_notify_parent
+            # 在上级失败通知正文中携带明确死因（不缺席为空）。
+            state_updates["task.error"] = reason
+            # 同步署名停机词，使引擎折算 run_status=failed → 广播 run.failed，
+            # 管道失败与任务失败严格同构并驱动上级通知链。
+            state_updates["router.stop_reason"] = "llm_degeneration"
             logger.warning(
                 "TaskReminder[iter=%s][task=%s]: llm repetition detected, "
                 "task.status -> failed",
@@ -910,6 +921,10 @@ class TaskReminder(IOutputPlugin):
                 task_id,
             )
         else:
+            if task_id:
+                # 完成证据在场：清除 llm_core 预置的退化失败署名，保护 completed 终态
+                state_updates["router.stop_reason"] = ""
+                state_updates["should_stop"] = False
             logger.info(
                 "TaskReminder[iter=%s][task=%s]: llm repetition detected, "
                 "completion evidence present or session pipeline, closing round",

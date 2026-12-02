@@ -176,12 +176,14 @@ async def enhanced_search(
         timeout_seconds,
     )
 
-    return ToolResult.success_result(
-        {"results": results},
-        count=len(results),
-        truncated=len(results) >= max_results or bool(truncated_reason),
-        message=truncated_reason or None,
-    )
+    # count/truncated 必须在 output 内声明（放 metadata 会被内核归一层丢弃，
+    # 调用方收不到）
+    return ToolResult.success_result({
+        "results": results,
+        "count": len(results),
+        "truncated": len(results) >= max_results or bool(truncated_reason),
+        **({"message": truncated_reason} if truncated_reason else {}),
+    })
 
 
 def _scan_tree_sync(
@@ -250,10 +252,9 @@ def _scan_tree_sync(
                 file_path = Path(root) / fname
                 if _sensitive_file_reason(file_path.resolve()) is not None:
                     continue
-                # 二进制闸（git 同款 NUL 探测）：二进制不展开内容——此前
-                # errors="replace" 把二进制吞成替换字符垃圾随命中行回传，
-                # 单个文件即可撑出 MB 级结果。命中只报路径与体量，细节由
-                # agent 决定是否 file_read（2026-09-14 用户裁定）。
+                # 二进制闸（git 同款 NUL 探测）：二进制不展开内容——errors=
+                # "replace" 会把二进制吞成替换字符垃圾随命中行回传。命中只报
+                # 路径与体量，细节由 agent 决定是否 file_read。
                 try:
                     with file_path.open("rb") as fh:
                         is_binary = b"\x00" in fh.read(_BINARY_SNIFF_BYTES)

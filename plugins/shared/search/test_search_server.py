@@ -261,8 +261,8 @@ class TestCohostEndToEnd:
         impl.set_tool_surface_caller(_stub_live)
         result = asyncio.run(handler(resource_type="tool", query="download"))
         assert "error" not in result, result
-        assert result["tool_c"] == 1
-        assert result["tool_d"][0][0] == "download"
+        # 表格退役（P1-6）：在位性经 tool_defs_errors 具名对账
+        assert [e["name"] for e in result["tool_defs_errors"]] == ["download"]
         # 静息态槽位终属邻成员（宿主恢复语义），不因本插件 call-time exec 翻转
         assert sys.modules["constants"].CostControl.WARNING_THRESHOLD == 0.8
 
@@ -415,9 +415,10 @@ class TestToolSurfaceWiring:
         tool = server._load_resource_search_tool()()
         out = asyncio.run(tool.execute({"resource_type": "tool"}))
         # 行源 = manifest 扫描（描述取 plugin.json 而非活条目），对账键 = 工具名
-        assert out.output["tool_h"] == ["tool_name", "tool_description"]
-        assert out.output["tool_d"] == [["download_file", "download remote files"]]
-        assert out.output["tool_c"] == 1
+        # 表格三键退役（审计 P1-6）：对账走 tool_defs_errors（见下方断言）
+        assert "tool_h" not in out.output
+        assert "tool_d" not in out.output
+        assert "tool_c" not in out.output
         # 结构化定义键同批出口（mini 仓未声明 input_schema → 拒收 + 错误项）
         assert out.output["tool_defs"] == []
         assert out.output["tool_defs_errors"] == [{"name": "download_file", "reason": "input_schema_missing"}]

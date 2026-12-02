@@ -14,6 +14,9 @@ dependencies = [
     "psutil",              # monitoring — 系统指标采集
     "pyyaml",              # eval_harness
     "websockets>=12.0",    # eval_harness — ws 评估通道
+    "websocket-client>=1.6,<2", # mcp-bridge — CDP 直连投屏（browser_runtime
+                                 # create_connection(suppress_origin=True) 须 >=1.6；
+                                 # import 名 websocket 与 websockets 是两个不同包）
     "pillow",              # review — 图片审查
     "av",                  # review — 音视频审查
     "sqlalchemy>=2",       # rollback — 快照元数据
@@ -30,19 +33,15 @@ dependencies = [
     "reportlab>=4.0",      # doc_tools — PDF 写出（含可选 C 加速扩展，成员侧
                            # 函数级懒加载 + to_thread 隔离，崩溃面见收编台账）
     "docker>=7.0",         # isolation_service / pipeline_isolation_guard —
-                           # 容器隔离底座（此前带外实装不在 lock，uv sync
-                           # 修剪后实装门禁红；按门禁指令补声明归一）
+                           # 容器隔离底座
     "simurg>=1.0.4,<2",    # 共享根 _llm_streaming.py（流式退化检测，经
                            # llm_provider.* 成员 import）— ADR
                            # 2026-11-12-degen-detector-simurg-adoption
     "sherpa-onnx>=2.0.1",  # multimodal_service — 本地 ASR（SenseVoiceSmall
                            # int8 ONNX，纯 CPU；成员内函数级懒 import）
     "paramiko>=3.4",       # sync_agent — 远端文件面 SFTP 传输
-                           # （/ext/sync_agent/fs/**）；此前带外实装不在 lock，
-                           # uv sync 修剪后实装门禁红，按门禁指令补声明归一
-    "authlib>=1.6,<2",     # oauth_broker — OAuth 协议引擎（PKCE/token 兑换/刷新；
-                           # 2026-11-19 CA-P0 自研退役换 authlib 时漏并集——装机
-                           # 合宿加载 ModuleNotFoundError 实证 2026-11-22）
+                           # （/ext/sync_agent/fs/**）
+    "authlib>=1.6,<2",     # oauth_broker — OAuth 协议引擎（PKCE/token 兑换/刷新）
     "requests>=2.31",      # oauth_broker — authlib requests_client 集成运行依赖
                            # （authlib 1.9 起无 [requests] extra，显式声明）
 ]

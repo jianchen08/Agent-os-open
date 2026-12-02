@@ -144,3 +144,50 @@ async def test_tool_success_result_unmodified() -> None:
     payload = json.loads(result.content[0].text)
     assert payload["success"] is True
     assert "DIAGNOSIS:" not in result.content[0].text
+
+
+def test_enrich_plain_file_not_found_not_misdiagnosed() -> None:
+    """普通文件不存在/记忆不存在（无 /mnt 路径）不再误诊沙箱遮蔽。"""
+    msg = enrich_error_message("File not found: some_missing_file.txt")
+    assert msg == "File not found: some_missing_file.txt", "未命中症状表必须原文返回"
+    assert "tmpfs" not in msg
+
+
+# ═══════════════ 沙箱遮蔽诊断双条件闸 ═══════════════
+
+
+@pytest.mark.parametrize(
+    ("error_text", "diagnosed"),
+    [
+        # 反例：普通文件不存在（无 /mnt）→ 不诊断
+        ("File not found: some_missing_file.txt", False),
+        # 反例：记忆 404（无 /mnt）→ 不诊断
+        ("delete failed: memory mem-123 not found", False),
+        # 反例：仅含 /mnt/ 的 PermissionError（无不可达症状）→ 不诊断
+        ("PermissionError: [Errno 13] /mnt/d/agentos denied", False),
+        # 正例：症状在前、/mnt 路径在后
+        ("No such file or directory: /mnt/d/agentos-r297-main/resources/config", True),
+        # 正例：/mnt 路径在前、症状在后（反序兼容）
+        ("/mnt/d/x: cannot access: permission layer", True),
+        # 正例：not found 症状 + /mnt 反斜杠形态（Windows 混写）
+        ("stat /mnt\\d\\env: not found", True),
+    ],
+)
+def test_sandbox_masked_requires_both_symptom_and_mnt_path(
+    error_text: str, diagnosed: bool
+) -> None:
+    """沙箱遮蔽诊断须同时命中不可达症状与 /mnt 路径（两序兼容）。"""
+    hints = fix_hints_for_error(error_text)
+    if diagnosed:
+        assert hints, f"正例必须命中: {error_text}"
+        assert "tmpfs" in hints[0] or "遮蔽" in hints[0]
+    else:
+        assert hints == [] or "遮蔽" not in hints[0], f"反例不得误诊: {error_text}"
+
+
+def test_enrich_sandbox_masked_keeps_original_error_prefix() -> None:
+    """命中沙箱遮蔽诊断时原文保留（原文前缀 + 诊断附加）。"""
+    original = "No such file or directory: /mnt/d/agentos-r297-main"
+    msg = enrich_error_message(original)
+    assert msg.startswith("原错误: " + original), "原文保留性质"
+    assert "tmpfs" in msg

@@ -253,7 +253,7 @@ class TestFileWriteStatusOnlyOutput:
         out = await self._status_only(result)
         assert out["delta_bytes"] == f.stat().st_size - before
         assert out["delta_bytes"] > 0
-        assert out["added"] == 2
+        assert out["added"] == 1  # 尾随换行不计虚行（审计 P1-1）
 
     @pytest.mark.asyncio
     async def test_search_replace_status_only(self, tmp_path: Path) -> None:
@@ -615,8 +615,9 @@ class TestEnhancedSearch:
         (tmp_path / "a.py").write_text("def hello():\n    pass\n")
         result = await enhanced_search("hello", path=str(tmp_path), workspace=str(tmp_path))
         assert result.success
-        # count 在 metadata（ToolResult 设计：output=数据载荷, metadata=附加信息）
-        assert result.metadata["count"] >= 1
+        # count/truncated 在 output（metadata 会被内核归一层丢弃，审计 P0-5）
+        assert result.output["count"] >= 1
+        assert result.output["truncated"] is False
         assert len(result.output["results"]) >= 1
 
     @pytest.mark.asyncio
@@ -624,7 +625,8 @@ class TestEnhancedSearch:
         (tmp_path / "test_find.py").write_text("x")
         result = await enhanced_search("test_find", path=str(tmp_path), search_type="filename", workspace=str(tmp_path))
         assert result.success
-        assert result.metadata["count"] >= 1
+        assert result.output["count"] >= 1
+        assert result.output["truncated"] is False
         assert len(result.output["results"]) >= 1
 
     @pytest.mark.asyncio

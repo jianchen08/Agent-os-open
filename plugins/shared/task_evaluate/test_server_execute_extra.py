@@ -640,10 +640,48 @@ class TestExecuteExtraPaths:
         ex = _RecordingExecutor(_factory)
         tool, _ = _inject_tool(mod, monkeypatch, service)
         tool._executor = ex
-        result = await tool.execute({"action": "evaluate_single", "metric_id": "ghost", "task_id": task.id})
+        result = await tool.execute({"action": "evaluate_single", "metric_id": "m1", "task_id": task.id})
         assert result.success is False
         assert result.error_code == "METRIC_NOT_FOUND"
         assert "未找到" in result.error
+
+    @pytest.mark.asyncio
+    async def test_evaluate_single_metric_not_declared_and_prefix(
+        self, mod: Any, service: Any, monkeypatch: Any
+    ) -> None:
+        task = await _new_task(
+            service,
+            metadata={"evaluation_metric_ids": ["file_check::readme", "code_quality::a", "code_quality::b"]},
+        )
+        seen_metric_ids: list[list[str]] = []
+
+        def _factory(kwargs: dict[str, Any]) -> Any:
+            seen_metric_ids.append(list(kwargs["metric_ids"]))
+            mid = kwargs["metric_ids"][0]
+            return _eval_result(task.id, [_metric(mid, False, message="需改进")], summary="")
+
+        ex = _RecordingExecutor(_factory)
+        tool, _ = _inject_tool(mod, monkeypatch, service)
+        tool._executor = ex
+
+        for undeclared in ("ghost", "file_check::other"):
+            res = await tool.execute(
+                {"action": "evaluate_single", "metric_id": undeclared, "task_id": task.id}
+            )
+            assert res.success is False
+            assert res.error_code == "METRIC_NOT_DECLARED"
+
+        ambiguous = await tool.execute(
+            {"action": "evaluate_single", "metric_id": "code_quality", "task_id": task.id}
+        )
+        assert ambiguous.success is False
+        assert ambiguous.error_code == "METRIC_AMBIGUOUS"
+
+        normalized = await tool.execute(
+            {"action": "evaluate_single", "metric_id": "file_check", "task_id": task.id}
+        )
+        assert normalized.success is True
+        assert seen_metric_ids == [["file_check::readme"]]
 
     @pytest.mark.asyncio
     async def test_evaluate_single_failed_returns_retry(self, mod: Any, service: Any, monkeypatch: Any) -> None:

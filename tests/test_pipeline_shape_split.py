@@ -120,7 +120,7 @@ class TestPostRouteOrder:
         suspend_idx = next(
             i
             for i, r in enumerate(routes)
-            if r.get("when") == "conversation_mode == True and raw_tool_calls == []"
+            if r.get("when") == "task.id == none and conversation_mode == True and raw_tool_calls == []"
         )
         assert tool_tail_idx < suspend_idx, "工具收尾回环必须先于对话挂起路由"
 
@@ -158,10 +158,13 @@ class TestPostRouteOrder:
         suspend = next(
             r
             for r in routes
-            if r.get("when") == "conversation_mode == True and raw_tool_calls == []"
+            if r.get("when") == "task.id == none and conversation_mode == True and raw_tool_calls == []"
         )
         assert suspend["set"]["core_type"] == "llm_call"
         assert suspend["set"]["suspended"] is True
+        assert "task.id == none" in suspend["when"], (
+            "挂起路由必须带 task.id==none 守卫（任务管道不停摆，ADR 2026-12-02）"
+        )
 
     def test_task_terminal_end_route_gated_by_task_id(self):
         """task.status 终态收束路由必须带 task.id 守卫（任务管道判别键）。

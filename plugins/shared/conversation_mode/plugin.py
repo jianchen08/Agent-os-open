@@ -11,6 +11,12 @@ state.suspended 表达，引擎见 suspended 即停轮）。
 - conversation_mode == True 且 LLM 产生工具调用 → set 清除 conversation_mode，
   按工具调用路由继续原任务
 
+任务管道门控（ADR 2026-12-02-task-pipeline-conversation-suspend-decouple，
+用户裁定 2026-12-02：前端用户行为不得改变后端执行状态）：
+- task.id 非空（任务管道）→ 忽略激活信号，不写 conversation_mode/suspended，
+  任务继续执行不挂起；游标照常推进防重扫
+- task.id 空/缺失（主会话聊天管道）→ 原语义不变：激活 + 挂起等下一条消息
+
 对话是否结束完全由 AI 的行为决定：
 - AI 回复纯文本 → wait → 等待用户下一条消息
 - AI 调用工具 → 对话自然结束 → 继续原任务
@@ -102,6 +108,23 @@ class ConversationModeDetector(IOutputPlugin):
                 break
 
         if activated:
+            # 任务管道门控（ADR 2026-12-02-task-pipeline-conversation-suspend-decouple，
+            # 用户裁定 2026-12-02：前端用户行为不得改变后端执行状态）：
+            # task.id 非空 = 任务管道，对话激活信号按「卡片作废、任务继续」处理
+            # ——不写 conversation_mode/suspended（插件侧写入点被门控），游标照常
+            # 推进（与未命中分支同款防重扫语义）。task.id 是引擎注入权威值，
+            # 读取面经 manifest state.reads 声明（["tool_results", "task.id"]）。
+            task_id = ctx.state.get(StateKeys.TASK_ID, "")
+            if isinstance(task_id, str) and task_id:
+                logger.info(
+                    "[%s] task pipeline ignores conversation_mode signal (task_id=%s), "
+                    "run continues without suspend",
+                    self.name,
+                    task_id,
+                )
+                # activated=True 蕴含本轮有新结果（len(tool_results) > seen_len），
+                # 游标恒推进防后续轮重扫同一信号
+                return OutputResult(state_updates={seen_key: len(tool_results)})
             logger.info(
                 "[%s] Detected conversation_mode=True in new tool_results (%d new), "
                 "activating conversation mode",

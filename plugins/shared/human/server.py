@@ -197,7 +197,7 @@ async def _on_load(params: dict[str, Any]) -> None:
     _service.set_notifier(_EventBusNotifier(plugin))
 
     # 审批非阻塞 M1：装配 ticket 持久写面——经 pipeline-state.update 单一路径
-    # 落 approval.tickets.*（审计铁律：所有 state 变更经 update 留痕）。
+    # 落 approval.tickets.*（所有 state 变更经 update 留痕）。
     # 能力缺席（测试装载/内核未注入）跳过装配：writer=None 时 service 侧
     # 本就 best-effort 不写，插件本体行为不变。
     try:
@@ -584,7 +584,8 @@ async def _do_conversation(
     # derive_blocking 的派生结果）——本函数不重复判 category（防第二站点漂移）。
     record = await _service.get_request(rid) or {}
     if not bool((record.get("message_data") or {}).get("blocking", False)):
-        return {"status": "submitted", "ticket_id": rid, "request_id": rid}
+        # ticket_id 即唯一交互标识，非阻塞提交不回显 request_id
+        return {"status": "submitted", "ticket_id": rid}
     response = await _await_choice_or_run_stop(rid, timeout, pipeline_id)
     resp_type = response.get("response_type", "")
     # 进入对话跳转，或在管道里直接发消息解除挂起（approved 且未选任何选项）

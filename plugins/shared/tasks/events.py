@@ -324,6 +324,7 @@ _SIGNATURE_REASONS: dict[str, str] = {
     "task_failed": "任务判定失败",
     "model_unavailable": "模型不可用（配置面缺失/未命中，拒绝静默回落）",
     "llm_fail_loop": "LLM 连续同类失败循环",
+    "llm_degeneration": "LLM 输出退化循环（已截断终止）",
 }
 
 

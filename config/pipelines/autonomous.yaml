@@ -134,6 +134,10 @@ loop_bodies:
       when: tool_results != [] and tool_results != None
   - id: post
     next:
+    # 显式停机短路（含 llm_degeneration / duplicate_check 熔断）：post 步已跑完
+    # 收束，直接结束本轮，防止对话模式分支误挂起（suspended 会覆盖失败署名）。
+    - then: end
+      when: should_stop == True
     # 任务自身终态收束（仅任务管道）：task.id 是任务管道判别键（血缘键存在时
     # 由 agent_config_load 写入，与 task_reminder/stop_check 的门同源）——会话
     # 管道的裸 task.status 是跨 run 残留（如用户侧取消误写），不带此守卫时本
@@ -155,11 +159,14 @@ loop_bodies:
       when: core_type == 'tool_execute'
     # 对话模式纯文本轮挂起等待下一条输入；显式写 llm_call 保证恢复后续 run
     # 首迭代形态确定（core_type 非 VOLATILE 残留场景兜底）。
+      # task.id == none 守卫（ADR 2026-12-02-task-pipeline-conversation-suspend-decouple）：
+      # 主防线在 conversation_mode 插件（任务管道不产激活态），本守卫防插件门控
+      # 回归——任务管道不得经此路由停摆（前端行为不改后端执行状态）。
     - set:
         core_type: llm_call
         suspended: true
       then: loop
-      when: conversation_mode == True and raw_tool_calls == []
+      when: task.id == none and conversation_mode == True and raw_tool_calls == []
     # 对话模式带调用：清标志 + 转工具形态回环（保持「先清 conversation_mode
     # 再回环」原语义，core_type 随写）。
     - set:

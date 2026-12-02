@@ -17,7 +17,7 @@ from typing import Any
 
 from agentos_plugin_sdk import AgentOSPlugin
 from agentos_plugin_sdk.bootstrap import bootstrap_plugin
-from agentos_plugin_sdk.capability import bind_capability_caller
+from agentos_plugin_sdk.capability import FrontendEmitter, bind_capability_caller
 from agentos_plugin_sdk.diagnostics_settings import user_root
 
 bootstrap_plugin(__file__)  # 插件目录 + plugins/shared 根（http_json）入 sys.path
@@ -30,8 +30,8 @@ from _root_api import (  # noqa: E402
     json_response as _json_response,
     ok as _ok,
 )
+from pim_direct_notifier import PimDirectNotifier  # noqa: E402
 from pim_focus_timer import PimFocusTimer  # noqa: E402
-from pim_governance import govern  # noqa: E402
 from pim_store import PimStore  # noqa: E402
 from pim_tool import handle_pim  # noqa: E402
 from pim_trigger_sync import PimTriggerSync  # noqa: E402
@@ -43,6 +43,7 @@ _PACKAGE_DATA_DIR = Path(__file__).resolve().parent / "data"
 _store: PimStore | None = None
 _trigger_sync: PimTriggerSync | None = None
 _focus_timer: PimFocusTimer | None = None
+_direct_notifier: PimDirectNotifier | None = None
 
 # 「今日」webview 页（contributes.pages pim_today 的 htmlPath 落点；形态照抄
 # mode_roleplay 面板页先例：包内 HTML 文件 → text/html HttpHandleResponse）
@@ -287,37 +288,25 @@ def _on_config_changed(config: dict[str, Any]) -> None:
         _store.set_focus_default_minutes(_focus_default_minutes(config))
 
 
-def _run_startup_governance(store: Any) -> dict[str, Any]:
-    """启动期幂等数据治理（9 卡补 due + 遗留卡清理）；有动作才记日志。"""
-    governance = govern(store)
-    if governance["due_filled"] or governance["legacy_removed"]:
-        logger.info(
-            "[mode_personal] 启动数据治理 | due_filled=%d legacy_removed=%d",
-            len(governance["due_filled"]),
-            len(governance["legacy_removed"]),
-        )
-    return governance
-
-
 @plugin.on_load
 async def _on_load(_params: dict[str, Any]) -> None:
-    """sidecar 启动：数据治理（幂等）+ 事项变更观察者 + 到点触发器同步层 + 番茄计时上线。"""
-    global _trigger_sync, _focus_timer
+    """sidecar 启动：先挂变更观察者，再启动触发器同步层、direct 提醒器与番茄计时器。"""
+    global _trigger_sync, _focus_timer, _direct_notifier
     store = get_store()
     store.set_focus_default_minutes(_focus_default_minutes())
-    try:
-        _run_startup_governance(store)
-    except Exception:
-        # M2：治理失败不得打断启动（触发器同步层/番茄计时器仍要上线）；
-        # 治理幂等，下轮 on_load/重启自动重试，此处留痕即可。
-        logger.exception("[mode_personal] 启动数据治理失败（不阻断启动）")
+    state_caller = _pipeline_state_caller()
     sync = PimTriggerSync(
         store,
         _trigger_control_caller(),
         session_creator=_session_creator(),
-        state_caller=_pipeline_state_caller(),
+        state_caller=state_caller,
     )
     focus = PimFocusTimer(store)
+    direct = PimDirectNotifier(
+        store,
+        FrontendEmitter.from_plugin(plugin),
+        state_caller=state_caller,
+    )
 
     def _on_change(
         entity: str,
@@ -327,35 +316,45 @@ async def _on_load(_params: dict[str, Any]) -> None:
     ) -> None:
         sync.on_change(entity, key, before, after)
         focus.on_change(entity, key, before, after)
+        direct.on_change(entity, key, before, after)
 
     store.set_on_change(_on_change)
+    sync.start()
     focus.start()
+    direct.start()
     _trigger_sync = sync
     _focus_timer = focus
-    logger.info("[mode_personal] 到点触发器同步层 + 番茄计时器已启动")
+    _direct_notifier = direct
+    logger.info("[mode_personal] 到点触发器同步层 + direct 提醒器 + 番茄计时器已启动")
 
 
 @plugin.on_unload
 async def _on_unload(_params: dict[str, Any]) -> None:
-    """sidecar 卸载：停止同步/计时并摘除 store 观察者（干净停止）。"""
-    global _trigger_sync, _focus_timer
+    """sidecar 卸载：停止同步/提醒/计时并摘除 store 观察者（干净停止）。"""
+    global _trigger_sync, _focus_timer, _direct_notifier
     store = get_store()
     store.set_on_change(None)
     if _trigger_sync is not None:
         await _trigger_sync.stop()
         _trigger_sync = None
+    if _direct_notifier is not None:
+        await _direct_notifier.stop()
+        _direct_notifier = None
     if _focus_timer is not None:
         await _focus_timer.stop()
         _focus_timer = None
-    logger.info("[mode_personal] 到点触发器同步层 + 番茄计时器已停止")
+    logger.info("[mode_personal] 到点触发器同步层 + direct 提醒器 + 番茄计时器已停止")
 
 
 @plugin.on_domain_event
 async def _on_domain_event(params: dict[str, Any]) -> None:
-    """域事件入口：会话目标跟随 / 触发完成再武装。"""
+    """域事件入口：会话目标跟随 / 触发完成再武装 / direct 待投递补发。"""
     sync = _trigger_sync
     if sync is not None:
         await sync.on_domain_event(params)
+    direct = _direct_notifier
+    if direct is not None:
+        await direct.on_domain_event(params)
 
 
 if __name__ == "__main__":

@@ -565,27 +565,23 @@ class _StreamOutbound:
     def _publish_repetition_notice(self) -> None:
         """退化循环截断的用户可见信号 + 截断现场留证（每次调用至多一条）。
 
-        零产出轮（正文与工具调用双空）**不叠提醒**：这种轮由 llm_core 抛错终止，
-        引擎侧 `plugin_step_failed` 已转成一条失败通知，再发「已自动截断」就是
-        同一事故两条通知。有半截内容的截断轮照常提醒——那才是「继续跑但被截断」
-        的信号（2026-11-10 用户裁定：修声明闸的同时去重）。
+        无论有半截正文还是零产出退化轮，均落留证日志并发出一次
+        ``LLM_STREAM_REPETITION``：llm_core 走结构化终态收束
+        （``should_stop=True`` + ``router.stop_reason=llm_degeneration``），
+        不触发引擎 ``plugin_step_failed``，此处为唯一前端截断提醒面。
         """
         if self._repetition_notice_sent:
             return
         self._repetition_notice_sent = True
         self._log_repetition_evidence()
-        snapshot = self._accumulator.build_snapshot()
-        if not (snapshot.get("text") or "").strip() and not snapshot.get("tool_calls"):
-            logger.info("[llm] 零产出退化轮：不叠截断提醒（失败通知由引擎侧发出）")
-            return
         if self._publisher is None:
             return
         self._publisher.emit_plugin_error(
             {
                 "code": "LLM_STREAM_REPETITION",
-                "message": "模型输出检测到退化循环，已自动截断本次生成",
+                "message": "模型输出检测到退化循环，已自动截断并终止本次生成",
                 "source": "llm",
-                "retryable": True,
+                "retryable": False,
             },
             "llm_service",
         )
@@ -640,11 +636,12 @@ class _StreamOutbound:
         self._publisher.emit_plugin_error(error, "llm_service")
 
     def finalize(self, reason: str, usage: dict[str, Any] | None = None) -> None:
-        """收尾（含断流兜底）：闭块 → usage → finish；finish 幂等保证异常路径
-        补发的 finish{reason:error} 不会与正常路径重复。"""
+        """收尾（含断流兜底）：闭块 → usage → finish；finish 终判补拦时同步落证与通知。"""
         for event in self._translator.finish(reason, usage=usage):
             if self._publisher is not None:
                 self._publisher.put(event.event, event.payload)
+        if self._translator.stopped:
+            self._publish_repetition_notice()
 
 
 async def _run_cancelled_at_start(poll_handle: Any, run_id: str) -> bool:

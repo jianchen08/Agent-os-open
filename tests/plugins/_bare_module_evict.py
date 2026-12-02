@@ -68,6 +68,7 @@ _COLLIDING_NAMES = frozenset(
         # mcp-bridge 网关的 policy.py 与其他平铺目录同名（security_check 测试
         # 置前 sys.path 后 from policy import 命中错误缓存）
         "policy",
+        "service",
     }
 )
 

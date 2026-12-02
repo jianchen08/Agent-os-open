@@ -68,12 +68,6 @@
             "elapsed": {
               "type": "number"
             },
-            "summary": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
             "message": {
               "type": "string"
             },
@@ -138,12 +132,6 @@
             "elapsed": {
               "type": "number"
             },
-            "summary": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
             "terminated_by": {
               "type": "string"
             },
@@ -198,12 +186,6 @@
             },
             "message": {
               "type": "string"
-            },
-            "summary": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
             }
           },
           "required": [
@@ -245,12 +227,6 @@
             },
             "message": {
               "type": "string"
-            },
-            "summary": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
             }
           },
           "required": [

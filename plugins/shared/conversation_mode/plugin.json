@@ -26,7 +26,8 @@
       "conversation_mode"
     ],
     "reads": [
-      "tool_results"
+      "tool_results",
+      "task.id"
     ]
   }
 }

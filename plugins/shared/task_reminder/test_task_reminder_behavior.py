@@ -500,7 +500,7 @@ class TestMaxRemindersExhausted:
 
 class TestRepetitionDetected:
     def test_repetition_fails_task_without_reminder(self) -> None:
-        """流式守卫判停 → 任务直接 failed（llm_degeneration），不注入提醒。"""
+        """流式守卫判停 → 任务直接 failed + 随写 task.error 与 router.stop_reason（驱动 run.failed 与上级通知）。"""
         import asyncio
 
         result = asyncio.run(
@@ -510,11 +510,13 @@ class TestRepetitionDetected:
         assert result.state_updates["task.status"] == "failed"
         assert result.state_updates["task.failure_class"] == "llm_degeneration"
         assert "退化循环" in result.state_updates["task.failure_reason"]
+        assert "退化循环" in result.state_updates["task.error"]
+        assert result.state_updates["router.stop_reason"] == "llm_degeneration"
         assert result.state_updates["_has_new_llm_input"] is False
         assert "messages" not in result.state_updates  # 不注入提醒
 
     def test_repetition_does_not_override_completed(self) -> None:
-        """完成证据在场不覆盖：已完成任务保持 completed，只收束本轮。"""
+        """完成证据在场不覆盖：已完成任务保持 completed，清除退化停机署名防误判 run.failed。"""
         import asyncio
 
         result = asyncio.run(
@@ -529,6 +531,22 @@ class TestRepetitionDetected:
         assert result.state_updates.get("ended") is True
         assert "task.status" not in result.state_updates
         assert "task.failure_class" not in result.state_updates
+        assert result.state_updates["router.stop_reason"] == ""
+        assert result.state_updates["should_stop"] is False
+
+    def test_repetition_with_eval_evidence_clears_stop_reason(self) -> None:
+        """评估已完成证据在场 + 退化标记经公共入口执行 → 不覆盖 completed 并清停机署名。"""
+        import asyncio
+
+        state = _base_task_state(
+            llm_repetition_detected=True,
+            **{"evaluation.detected_result": {"passed": True}},
+        )
+        result = asyncio.run(TaskReminder().execute(_ctx(state)))
+        assert result.state_updates.get("ended") is True
+        assert "task.status" not in result.state_updates
+        assert result.state_updates["router.stop_reason"] == ""
+        assert result.state_updates["should_stop"] is False
 
     def test_repetition_session_pipeline_closes_without_task_status(self) -> None:
         """会话管道（无 task.id）只结束本轮，不落任务终态。"""
@@ -539,6 +557,7 @@ class TestRepetitionDetected:
         result = asyncio.run(TaskReminder().execute(_ctx(state)))
         assert result.state_updates.get("ended") is True
         assert "task.status" not in result.state_updates
+        assert "router.stop_reason" not in result.state_updates
         assert result.state_updates["_has_new_llm_input"] is False
 
 

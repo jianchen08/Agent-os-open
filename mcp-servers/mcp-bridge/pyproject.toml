@@ -14,7 +14,7 @@ dev = [
 # 持久浏览器运行时（bridge.yaml browser 段启用时需要；仅投屏面依赖
 # websocket-client，MCP 代理面零额外依赖）。
 browser = [
-    "websocket-client>=1.6",
+    "websocket-client>=1.6,<2",
 ]
 
 [tool.pytest.ini_options]

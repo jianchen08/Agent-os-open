@@ -1,5 +1,4 @@
 // @feature: FP-0.2.三 宿主接入 | @ci: frontend-test
-// @ci: frontend-test
 /**
  * app:// 内核启动加载态页（协议内路由 /__loading.html）。
  *
@@ -88,6 +87,27 @@ describe("app:// 内核启动加载态页", () => {
     expect(body).toContain("正在启动");
     // 无脚本承诺：任何 CSP 口径下都可用
     expect(body).not.toContain("<script");
+  });
+
+  it("加载态页与主页面共用壳层契约：40px 顶带拖拽区 + 应用名 + 深浅色变量", async () => {
+    const handler = await install();
+    const resp = await handler(new Request(APP_LOADING_URL));
+    const body = await resp.text();
+    // 壳层顶带为拖拽区，确保内核启动阶段窗口可拖动
+    expect(body).toContain('class="titlebar app-drag-region"');
+    expect(body).toContain("height:40px");
+    expect(body).toContain("-webkit-app-region:drag");
+    // 无脚本页不承载窗口控制按钮，控制簇归 React 壳层
+    expect(body).not.toContain("app-no-drag");
+    // 顶带展示应用名（与主页面壳层顶带同构）
+    expect(body).toContain("灵汐助手");
+    // 颜色通过 :root 自定义属性定义并适配系统深色模式
+    expect(body).toContain(":root{");
+    expect(body).toContain("@media (prefers-color-scheme: dark)");
+    expect(body).toContain("var(--bg)");
+    expect(body).toContain("var(--bar-bg)");
+    expect(body).toContain("var(--bar-border)");
+    expect(body).toContain("var(--fg-muted)");
   });
 
   it("非精确 path 不走加载态路由：深层路径回落 SPA，文件命中按文件", async () => {

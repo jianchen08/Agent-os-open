@@ -358,8 +358,8 @@ class DuplicateCheckPlugin(IOutputPlugin):
         Returns:
             重复检查结果字典
         """
-        # 管道已结束时跳过：post-end 阶段不应判定重复
-        if ctx.state.get(StateKeys.ENDED, False):
+        # 管道已结束或已在收尾停机时跳过：post-end 阶段不应判定重复
+        if ctx.state.get(StateKeys.ENDED, False) or ctx.state.get(StateKeys.SHOULD_STOP, False):
             return {}
 
         # 失败熔断（ADR 2026-09-09）：本轮刚产出 tool_results（for-each collect
@@ -615,9 +615,24 @@ class DuplicateCheckPlugin(IOutputPlugin):
         cursor = ctx.state.get("router.llm_error_cursor")
         same_cursor = isinstance(cursor, dict) and str(cursor.get("run_id") or "") == run_id
         seen_total = int(cursor.get("count") or 0) if same_cursor else 0
-        seen_stable = int(cursor.get("stable_count") or 0) if same_cursor else 0
+        raw_seen_counts = cursor.get("stable_counts") if same_cursor else None
+        seen_counts: dict[str, int] = (
+            {str(k): int(v) for k, v in raw_seen_counts.items()}
+            if isinstance(raw_seen_counts, dict)
+            else {}
+        )
 
-        total = sum(int(err.get("count") or 0) for err in errors)
+        # 按稳定文本指纹聚合本 run 累计失败数（覆盖 request_id 等易变字段：
+        # 2026-10-23 教训——按全文指纹会把同一次 429 判成异文，连击永不触发）。
+        current_counts: dict[str, int] = {}
+        total = 0
+        for err in errors:
+            c = int(err.get("count") or 0)
+            total += c
+            fp = hashlib.sha1(
+                _stable_error_text(str(err.get("message") or "")).encode("utf-8", "replace")
+            ).hexdigest()[:12]  # noqa: S324
+            current_counts[fp] = current_counts.get(fp, 0) + c
 
         streak = ctx.state.get("router.llm_fail_streak")
         same_run = isinstance(streak, dict) and str(streak.get("run_id") or "") == run_id
@@ -625,16 +640,15 @@ class DuplicateCheckPlugin(IOutputPlugin):
         count = int(streak.get("count") or 0) if same_run else 0
 
         if not errors or total <= seen_total:
-            # 本轮无新增 LLM 错误（成功轮）→ 连击清零（自愈不误伤）。
-            # 无历史连击时零状态更新——不碰无关 state 键。
+            # 本轮无新增 LLM 错误（成功轮）→ 连击清零（自愈不误伤）；
+            # 保留 stable_counts 游标，防后续孤立失败跨成功轮累加（2026-12-02 实证）。
             if count <= 0:
                 return {}, False
             return {
                 "router.llm_error_cursor": {
                     "run_id": run_id,
                     "count": total,
-                    "stable_fingerprint": "",
-                    "stable_count": 0,
+                    "stable_counts": current_counts,
                 },
                 "router.llm_fail_streak": {"run_id": run_id, "fingerprint": "", "count": 0},
             }, False
@@ -650,15 +664,9 @@ class DuplicateCheckPlugin(IOutputPlugin):
         message = str(latest.get("message") or "")
         stable = _stable_error_text(message)
         current_fp = hashlib.sha1(stable.encode("utf-8", "replace")).hexdigest()[:12]  # noqa: S324
-        # 同一稳定文本的累计失败数（覆盖 request_id 等易变字段：
-        # 2026-10-23 教训——按全文指纹会把同一次 429 判成异文，连击永不触发）。
-        stable_total = sum(
-            int(err.get("count") or 0)
-            for err in errors
-            if _stable_error_text(str(err.get("message") or "")) == stable
-        )
-        # 本轮新增的同文失败数（游标跨 run/换文归零）。
-        run = max(0, stable_total - seen_stable)
+        stable_total = current_counts.get(current_fp, 0)
+        # 本轮新增的同文失败数（按该指纹已见基准扣减，跨成功轮不误累加）。
+        run = max(0, stable_total - seen_counts.get(current_fp, 0))
         new_total = total - seen_total
         # 本段是否全为同文失败：否则只计尾段同文数（异文交替不累加）。
         segment_uniform = run == new_total
@@ -667,8 +675,7 @@ class DuplicateCheckPlugin(IOutputPlugin):
             "router.llm_error_cursor": {
                 "run_id": run_id,
                 "count": total,
-                "stable_fingerprint": current_fp,
-                "stable_count": stable_total,
+                "stable_counts": current_counts,
             },
             "router.llm_fail_streak": {
                 "run_id": run_id,

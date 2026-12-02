@@ -424,15 +424,15 @@ class BashTool(WorkspaceAwareMixin):
         - 短输出（<=SHORT_OUTPUT_CHAR_THRESHOLD 字符）：信息量小、噪音少，直接
           全量返回原始 output，不走提取——提取反而可能切坏（如半行被截）。
         - 长输出（>阈值）：**完整 output 原样返回**（大输出兜底由 pipeline 的
-          spill_guard 统一负责：原文存档 + 头尾提取 + 定位符，task_spill_guard
-          任务 2 已删除工具内截断），额外附 summary/error_lines/latest_message/
-          progress（LogCompressor 已筛掉刷屏噪音的高价值信息）。
+          spill_guard 统一负责：原文存档 + 头尾提取 + 定位符），额外附
+          error_lines/latest_message/progress（LogCompressor 已筛掉刷屏噪音的
+          高价值信息）。
 
         保留字段：
         - handle/output/status：始终保留（exit_code 仅 completed 时有）
         - terminated_by_signal：信号终止时附加（如实暴露原始信号，不编造归因）
         - errors/warnings/error_lines：非空时保留（LogCompressor 过滤后的错误，去重）
-        - summary/latest_message/progress：仅长输出时保留（统计摘要 + 最新输出行）
+        - latest_message/progress：仅长输出时保留（最新输出行 + 进度）
         """
         output_len = len(output or "")
         is_short = output_len <= BashTool.SHORT_OUTPUT_CHAR_THRESHOLD
@@ -468,16 +468,12 @@ class BashTool(WorkspaceAwareMixin):
         if error_lines:
             data["error_lines"] = error_lines
 
-        # 短输出到此为止：信息已全量在 output 里，summary（[N行]/类型/进度等
-        # 统计性描述）对短输出是冗余噪音，跳过。
+        # 短输出直接返回：信息已全量在 output 里。
         if is_short:
             return data
 
-        # 长输出：output 保持完整原文（spill_guard 统一兜底），附 summary/
+        # 长输出：output 保持完整原文（spill_guard 统一兜底），附
         # latest_message/progress（LogCompressor 已筛掉刷屏噪音）。
-        summary_lines = summary_obj.get("summary", [])
-        if summary_lines:
-            data["summary"] = summary_lines
         latest = summary_obj.get("latest_message") or ""
         if latest:
             data["latest_message"] = latest
@@ -1006,7 +1002,6 @@ class BashTool(WorkspaceAwareMixin):
                     "handle": handle,
                     "command": proc_info.command,
                     "output": self.process_manager.get_output(ref),
-                    "summary": summary.get("summary", []) if summary else [],
                     "warnings": summary.get("warnings", 0) if summary else 0,
                     "errors": summary.get("errors", 0) if summary else 0,
                 }
@@ -1157,7 +1152,6 @@ class BashTool(WorkspaceAwareMixin):
             "status": "completed",
             "handle": handle,
             "output": file_data["output"],
-            "summary": file_data["summary"],
             "exit_code": file_data.get("exit_code") or 0,  # 磁盘日志可能无 exit_code
         }
         command = file_data.get("command")
@@ -1199,13 +1193,6 @@ class BashTool(WorkspaceAwareMixin):
         if forbidden:
             return forbidden
 
-        # 获取当前状态。
-        # ⚠️ 顺序说明（WSL 竞态）：send_input 后 ~ms 窗口内若读取该进程日志文件，
-        # Windows WSL2 的 stdio relay 会丢失进程退出前的最后一批输出（预存在
-        # 环境问题）。因此摘要在**发送前**取（发送前/后语义等价，都是"输入已
-        # 发送"时刻的状态快照），发送后不再落盘任何读操作，避开竞态窗口。
-        summary = self.process_manager.get_summary(ref)
-
         # 发送输入
         success, error = await self.process_manager.send_input(ref, text)
 
@@ -1220,7 +1207,6 @@ class BashTool(WorkspaceAwareMixin):
                 "status": "running",
                 "handle": handle,
                 "message": "输入已发送",
-                "summary": summary.get("summary", []) if summary else [],
             },
             metadata={"tool": "input"},
         )
@@ -1264,14 +1250,11 @@ class BashTool(WorkspaceAwareMixin):
                 error_code="TERMINATE_FAILED",
             )
 
-        summary = self.process_manager.get_summary(ref)
-
         return create_success_result(
             data={
                 "status": "terminated",
                 "handle": handle,
                 "message": "进程已终止",
-                "summary": summary.get("summary", []) if summary else [],
             },
             metadata={"tool": "kill"},
         )

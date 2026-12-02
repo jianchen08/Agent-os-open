@@ -525,6 +525,29 @@ GATES: list[Gate] = [
         paths=("plugins/shared/", "scripts/check_pipeline_step_io.py"),
     ),
     Gate(
+        # 无意义回退链机械闸（种子 CI 首例；规则真值 =
+        # docs/working/统一判断与验证体系_设计草案_20261201.md §3.5）：
+        # 跨数据域多源回退（args.x || result.y）违反编码纪律「兼容性一刀切」；
+        # 字面量/外部域操作数放行（默认值/外部依赖降级合法）；豁免标记
+        # `no-fallback-exempt: 理由` 写代码注释（空理由 fail-closed）；
+        # 声明面（plugin.json 无注释载体）无豁免通道。基线棘轮只减不增。
+        # 不进 fast 档（本地挂载盘全树扫描分钟级、CI 原生盘秒级）；挂恒跑 job：
+        # 违规面跨声明+多语言代码面，声明面变更不点亮任何单域 paths，
+        # 只有恒跑无盲区。
+        id="fallback-chain",
+        label="无意义回退链守卫（跨数据域多源回退 + 豁免标记 fail-closed + 基线棘轮）",
+        domain="cross",
+        command=(sys.executable, "scripts/check_fallback_chain.py"),
+        paths=(
+            "plugins/",
+            "scripts/",
+            ".github/check_fallback_chain_baseline.txt",
+            "frontend/src/",
+            "electron/",
+            "kernel/crates/",
+        ),
+    ),
+    Gate(
         # 关键链 venv 健康闸（2026-10-23 用户令「打包 CI 之前必须保证所有插件
         # 关键链路完整、能够运行、至少一轮 LLM」）：「.venv 目录存在」≠「可用」
         # ——llm_core 陈旧 editable 实证（在场 spawn 即 ModuleNotFoundError，

@@ -1,3 +1,4 @@
+// @feature: FP-0.2.三 管道引擎(路由条件安全求值) | @ci: rust-test
 //! 安全条件表达式解析器（插件侧 triggers_ext/triggers/condition_parser.py 为其 Python 回移实现）。
 //!
 //! 替换 eval() 用于路由条件的求值。支持比较操作、布尔逻辑和 state 字段访问，
@@ -1188,6 +1189,25 @@ mod tests {
         // missing → None；None == None → true
         let state = json!({});
         assert!(eval_condition("missing == None", &state));
+    }
+
+    #[test]
+    fn test_conversation_suspend_guard_task_id_semantics() {
+        // 对话挂起路由守卫契约（ADR 2026-12-02-task-pipeline-conversation-suspend-decouple）：
+        // 平铺 task.id 键缺失 → Null → == none 为真（会话管道命中挂起路由）；
+        // 非空 → 为假（任务管道被守卫排除）。DSL 点链平键前缀命中优先，
+        // 与插件 ctx.state.get("task.id") 平键直读同面（平键形态为生产唯一形态）。
+        let guard = "task.id == none and conversation_mode == True and raw_tool_calls == []";
+        let chat = json!({ "conversation_mode": true, "raw_tool_calls": [] });
+        assert!(
+            eval_condition(guard, &chat),
+            "会话管道（无 task.id）挂起路由必须命中"
+        );
+        let task = json!({ "task.id": "t-1", "conversation_mode": true, "raw_tool_calls": [] });
+        assert!(
+            !eval_condition(guard, &task),
+            "任务管道必须被 task.id==none 守卫排除"
+        );
     }
 
     #[test]

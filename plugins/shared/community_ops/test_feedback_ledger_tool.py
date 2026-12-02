@@ -244,3 +244,25 @@ def test_parent_is_file_reports_error(tmp_path: Path) -> None:
     result = _append(tool, path)
     assert result.success is False
     assert result.error_code == "LEDGER_ERROR"
+
+
+def test_list_filter_by_id_and_no_action_field(tmp_path: Path) -> None:
+    path = tmp_path / "ledger.json"
+    tool = FeedbackLedgerTool()
+    first = _append(tool, path, summary="alpha")
+    second = _append(tool, path, summary="beta")
+    assert "action" not in first.output
+    target_id = second.output["entry"]["id"]
+
+    hit = _run(tool.execute({"action": "list", "id": target_id, "ledger_path": str(path)}))
+    assert hit.success is True
+    assert "action" not in hit.output
+    assert hit.output["total"] == 1
+    assert [e["id"] for e in hit.output["entries"]] == [target_id]
+
+    miss = _run(tool.execute({"action": "list", "id": "FB-999", "ledger_path": str(path)}))
+    assert miss.success is True
+    assert "action" not in miss.output
+    assert miss.output["total"] == 0
+    assert miss.output["entries"] == []
+

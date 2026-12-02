@@ -1,5 +1,5 @@
 /**
- * app:// 自定义协议：打包件前端加载链（BUG-9 修复）。
+ * app:// 自定义协议：打包件前端加载链。
  *
  * 打包件不再用 file:// 加载 frontend/dist——file:// 下两类硬性阻断：
  *  1. vite 产物 index.html 的绝对路径引用（/assets/*）解析到盘根 → 资源 404；
@@ -94,18 +94,26 @@ export const APP_LOADING_PATHNAME = "/__loading.html";
 /** 加载态页完整 URL（main.ts 生产首屏加载用） */
 export const APP_LOADING_URL = `${APP_BASE_URL}${APP_LOADING_PATHNAME}`;
 
-/** 加载态页内容（纯静态 HTML+CSS，无脚本；CSP 由静态安全头统一携带） */
+/** 加载态页内容（纯静态 HTML+CSS，无脚本；CSP 由静态安全头统一携带）。
+ *  壳层契约：与主页面同款 40px 顶带拖拽区（.titlebar.app-drag-region，确保内核
+ *  启动阶段窗口可拖动）+ 应用名；窗口控制按钮归 React 壳层 TitleBar（加载态结束
+ *  导航到前端后接管）。颜色通过 :root 变量集中声明，并随 prefers-color-scheme
+ *  自适应深浅色。 */
 const LOADING_PAGE_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head><meta charset="utf-8"><title>灵汐助手</title>
 <style>
-  html,body{height:100%;margin:0;background:#f5f6fa;font-family:"Microsoft YaHei",system-ui,sans-serif}
-  .box{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;color:#4b5563}
-  .spin{width:36px;height:36px;border:4px solid #d1d5db;border-top-color:#4f6ef7;border-radius:50%;animation:r 1s linear infinite}
+  :root{--bg:#f5f6fa;--bar-bg:#eef0f6;--bar-border:#dfe3ee;--fg:#4b5563;--fg-muted:#6b7280;--spin-track:#d1d5db;--spin-accent:#4f6ef7}
+  @media (prefers-color-scheme: dark){:root{--bg:#12141a;--bar-bg:#1a1d26;--bar-border:#2a2f3d;--fg:#d1d5db;--fg-muted:#9ca3af;--spin-track:#374151;--spin-accent:#6c8cff}}
+  html,body{height:100%;margin:0;background:var(--bg);font-family:"Microsoft YaHei",system-ui,sans-serif}
+  .titlebar{height:40px;display:flex;align-items:center;padding:0 12px;box-sizing:border-box;background:var(--bar-bg);border-bottom:1px solid var(--bar-border);-webkit-app-region:drag;user-select:none}
+  .titlebar span{font-size:13px;color:var(--fg-muted)}
+  .box{height:calc(100% - 40px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;color:var(--fg)}
+  .spin{width:36px;height:36px;border:4px solid var(--spin-track);border-top-color:var(--spin-accent);border-radius:50%;animation:r 1s linear infinite}
   p{margin:0;font-size:14px}
   @keyframes r{to{transform:rotate(360deg)}}
 </style></head>
-<body><div class="box"><div class="spin"></div><p>正在启动灵汐助手内核，首次启动可能需要数十秒…</p></div></body>
+<body><div class="titlebar app-drag-region"><span>灵汐助手</span></div><div class="box"><div class="spin"></div><p>正在启动灵汐助手内核，首次启动可能需要数十秒…</p></div></body>
 </html>`;
 
 /**

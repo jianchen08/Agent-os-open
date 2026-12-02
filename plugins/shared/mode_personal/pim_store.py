@@ -36,7 +36,7 @@ from pim_parse import (
     WEEKDAY_MIN,
     parse_iso_dt,
 )
-from pim_recurrence import last_occurrence
+from pim_recurrence import align_now_to_base, last_occurrence
 
 logger = logging.getLogger(__name__)
 
@@ -313,6 +313,20 @@ class PimStore:
             return
         self._put(entity, {**current, "last_reminded_for": occurrence})
 
+    def advance_repeat_due(self, entity: str, key: str, next_due: str) -> None:
+        """系统推进：过期 repeat 事项滚动到下一个未来槽位（不记 op、不触发观察者）。
+
+        用于启动/对账发现 repeat 事项 due 已早于当前时间时的无痛追赶，避免
+        重入观察者死循环或污染用户 undo 历史。
+        """
+        current = self._records[entity].get(key)
+        if current is None:
+            return
+        field = "due" if entity == "todo" else "at"
+        if str(current.get(field) or "") == next_due:
+            return
+        self._put(entity, {**current, field: next_due})
+
     def effective_occurrence(self, record: dict[str, Any]) -> dict[str, Any]:
         """弹卡判定坐标（计算字段不落盘）：到点坐标 = <=now 最近一次发生——
         repeat 折叠（last_occurrence）；非 repeat 透传 due/at 但须已到点；
@@ -324,7 +338,7 @@ class PimStore:
             if repeat:
                 now = self._clock()  # 合成分支自取时钟（原 early return 位于 now 赋值前）
                 # GAP-2：无 due/at 的 repeat 卡（direct 缺省分流后不注册触发器），
-                # 弹卡路径补到点合成——与 trigger_sync._first_scheduled_slot 同源：
+                # 弹卡路径补到点合成——与 pim_recurrence.first_scheduled_slot 同源：
                 # 以当日 09:00 为合成起点，折叠 <=now 最近一次发生；非法 repeat 返空。
                 base = now.replace(hour=9, minute=0, second=0, microsecond=0)
                 synth = last_occurrence(repeat, base.strftime("%Y-%m-%d %H:%M"), now)
@@ -335,7 +349,11 @@ class PimStore:
             effective = last_occurrence(repeat, value, now) or ""
         else:
             moment = parse_iso_dt(value)
-            effective = value if moment is not None and moment <= now else ""
+            effective = (
+                value
+                if moment is not None and moment <= align_now_to_base(moment, now)
+                else ""
+            )
         return {**record, "_occurrence_effective": effective}
 
     def ack_reminder(self, entity: str, key: str) -> dict[str, Any]:

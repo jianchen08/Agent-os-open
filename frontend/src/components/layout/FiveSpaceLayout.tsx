@@ -73,6 +73,13 @@ const DocumentViewer = lazy(() =>
   import('../workspace/docViewer/DocumentViewer').then((m) => ({ default: m.DocumentViewer })),
 )
 
+/** 顶带挂载/卸载通知：稳定引用，避免组件重渲染时反复触发 ref 回调 */
+function notifyTopBandRef(el: HTMLDivElement | null): void {
+  window.dispatchEvent(
+    new CustomEvent('chat-top-band-mounted', { detail: { mounted: el !== null } }),
+  )
+}
+
 /** Props for the FiveSpaceLayout component */
 export interface FiveSpaceLayoutProps {
   /** Chat panel content (the existing chat interface) */
@@ -785,9 +792,7 @@ export function FiveSpaceLayout({
                 BAND_GAP_CLASS,
               )}
               data-testid="chat-top-band"
-              ref={(el) => {
-                if (el) window.dispatchEvent(new Event('chat-top-band-mounted'))
-              }}
+              ref={notifyTopBandRef}
             >
               <div
                 className={cn(

@@ -45,6 +45,19 @@ from agentos_plugin_sdk.workspace_aware import WorkspaceAwareMixin
 logger = logging.getLogger(__name__)
 
 
+def _short_error(exc: Exception, limit: int = 200) -> str:
+    """后端异常短句化：取首个非空行作根因，截断 HTTP 头/多行调试细节。
+
+    hindsight 降级异常的 str(e) 常近 600 字符（CIMultiDictProxy 响应头 +
+    upstream 502 全文 + chunk 计数）；首个非空行已含状态码根因，细节在
+    sidecar 日志。
+    """
+    first = next((ln.strip() for ln in str(exc).splitlines() if ln.strip()), "")
+    if len(first) > limit:
+        first = first[:limit] + "…"
+    return first or "后端不可用"
+
+
 # ═══════════════════════════════════════════════════════════
 # MemoryTool
 # ═══════════════════════════════════════════════════════════
@@ -387,7 +400,7 @@ class MemoryTool(WorkspaceAwareMixin):
             )
         except Exception as e:
             logger.warning("[MemoryTool] 存储失败 | error=%s", e)
-            return create_failure_result(f"存储失败: {str(e)}")
+            return create_failure_result(f"存储失败: {_short_error(e)}")
 
     async def _retrieve(self, inputs: dict[str, Any]) -> ToolExecutionResult:
         """检索记忆。
@@ -418,18 +431,10 @@ class MemoryTool(WorkspaceAwareMixin):
                 session_id=filter_.get("session_id") or None,
                 knowledge_name=filter_.get("knowledge_name") or None,
             )
-            return create_success_result(
-                {
-                    "success": True,
-                    "query": query,
-                    "top_k": top_k,
-                    "filter": filter_,
-                    "results": results or [],
-                }
-            )
+            return create_success_result({"success": True, "results": results or []})
         except Exception as e:
             logger.warning("[MemoryTool] 检索失败 | error=%s", e)
-            return create_failure_result(f"检索失败: {str(e)}")
+            return create_failure_result(f"检索失败: {_short_error(e)}")
 
     async def _import_text(self, inputs: dict[str, Any]) -> ToolExecutionResult:
         """导入文本知识（name 作为知识标签）。"""
@@ -451,10 +456,27 @@ class MemoryTool(WorkspaceAwareMixin):
                 text=content,
                 name=name,
             )
-            return create_success_result({"success": True, **result})
+            return self._import_result_payload(result, fallback="导入失败")
         except Exception as e:
             logger.warning("[MemoryTool] 导入文本失败 | error=%s", e)
-            return create_failure_result(f"导入文本失败: {str(e)}")
+            return create_failure_result(f"导入文本失败: {_short_error(e)}")
+
+    @staticmethod
+    def _import_result_payload(result: dict[str, Any], *, fallback: str) -> ToolExecutionResult:
+        """导入结果归一：全失败 → 失败结果；部分成功 → degraded 降级标注；成功 → 原样透出。"""
+        error_text = result.get("error")
+        imported = result.get("chunks_imported", 0)
+        if error_text and imported == 0:
+            return create_failure_result(f"{fallback}: {_short_error(RuntimeError(str(error_text)))}")
+        if error_text:
+            payload = {k: v for k, v in result.items() if k != "error"}
+            payload["success"] = True
+            payload["degraded"] = True
+            payload["error"] = _short_error(RuntimeError(str(error_text)))
+            return create_success_result(payload)
+        payload = dict(result)
+        payload["success"] = True
+        return create_success_result(payload)
 
     async def _import_file(self, inputs: dict[str, Any]) -> ToolExecutionResult:
         """导入文件知识（name 缺省取文件名）。
@@ -492,10 +514,10 @@ class MemoryTool(WorkspaceAwareMixin):
                 file_path=str(file_path),
                 name=name,
             )
-            return create_success_result({"success": True, **result})
+            return self._import_result_payload(result, fallback="导入失败")
         except Exception as e:
             logger.warning("[MemoryTool] 导入文件失败 | error=%s", e)
-            return create_failure_result(f"导入文件失败: {str(e)}")
+            return create_failure_result(f"导入文件失败: {_short_error(e)}")
 
     async def _update(self, inputs: dict[str, Any]) -> ToolExecutionResult:
         """更新记忆；后端不支持 update 时降级为带锚点的 add，永不崩溃。
@@ -560,7 +582,7 @@ class MemoryTool(WorkspaceAwareMixin):
             )
         except Exception as e:
             logger.warning("[MemoryTool] 更新失败 | error=%s", e)
-            return create_failure_result(f"更新失败: {str(e)}")
+            return create_failure_result(f"更新失败: {_short_error(e)}")
 
     async def _delete(self, inputs: dict[str, Any]) -> ToolExecutionResult:
         """删除记忆。
@@ -586,7 +608,7 @@ class MemoryTool(WorkspaceAwareMixin):
             deleted = await backend.delete(user_id=user_id, memory_id=memory_id)
         except Exception as e:
             logger.warning("[MemoryTool] 删除失败 | error=%s", e)
-            return create_failure_result(f"删除失败: {str(e)}")
+            return create_failure_result(f"删除失败: {_short_error(e)}")
         if not deleted:
             return create_failure_result(
                 f"删除失败: 记忆 {memory_id} 不存在或后端拒绝删除"
@@ -610,16 +632,10 @@ class MemoryTool(WorkspaceAwareMixin):
                 user_id=user_id,
                 top_k=top_k,
             )
-            return create_success_result(
-                {
-                    "success": True,
-                    "top_k": top_k,
-                    "results": results or [],
-                }
-            )
+            return create_success_result({"success": True, "results": results or []})
         except Exception as e:
             logger.warning("[MemoryTool] 获取上下文失败 | error=%s", e)
-            return create_failure_result(f"获取上下文失败: {str(e)}")
+            return create_failure_result(f"获取上下文失败: {_short_error(e)}")
 
     async def _list(self, inputs: dict[str, Any]) -> ToolExecutionResult:
         """列举记忆。
@@ -648,14 +664,7 @@ class MemoryTool(WorkspaceAwareMixin):
                 tags_match=filter_.get("tags_match") or "any",
                 session_id=filter_.get("session_id") or None,
             )
-            return create_success_result(
-                {
-                    "success": True,
-                    "limit": limit,
-                    "results": results or [],
-                    "count": len(results or []),
-                }
-            )
+            return create_success_result({"success": True, "results": results or []})
         except Exception as e:
             logger.warning("[MemoryTool] 列举失败 | error=%s", e)
-            return create_failure_result(f"列举失败: {str(e)}")
+            return create_failure_result(f"列举失败: {_short_error(e)}")

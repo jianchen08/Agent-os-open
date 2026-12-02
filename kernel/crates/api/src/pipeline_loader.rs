@@ -1,3 +1,4 @@
+// @feature: FP-0.2.三 管道引擎(管道配置加载与路由验证) | @ci: rust-test
 //! # 管道配置加载器 + 重名检测
 //!
 //! 启动期加载 0.2 引擎所需的配置：
@@ -1503,75 +1504,80 @@ loop_bodies:
             .iter()
             .find(|s| s.id == "post")
             .expect("post step");
-        assert_eq!(post.routes.len(), 10, "post next 十条");
+        assert_eq!(post.routes.len(), 11, "post next 十一条");
         // 任务终态当轮收束置顶（用户裁定 2026-08-29：成功/失败/取消立即 end；
         // task.id != none 限定任务管道——会话聊天管道无 task.id 不终态收束；
         // 2026-10-21 960ec2a36 并入 task_evaluation_completed 投影键——评估
         // 通过的工具轮当轮 end，不回 LLM 空转一轮）
-        assert_eq!(post.routes[0].then.next, RouteNext::End);
+        assert_eq!(post.routes[1].then.next, RouteNext::End);
         assert_eq!(
-            post.routes[0].when,
+            post.routes[1].when,
             "task.id != none and (task.status == 'completed' or task.status == 'failed' or task.status == 'cancelled' or task_evaluation_completed == True)"
         );
         // 工具迭代收尾：无条件回 LLM（执行完或缓存命中都回）并显式写回
         // core_type=llm_call。必须居对话路由之前——工具迭代 post 时刻
         // raw_tool_calls 可能已被缓存命中清空，对话挂起路由若先判会在 LLM
         // 消费结果之前抢跑挂起（形态拆分 2026-10-10 新增路由）
-        assert_eq!(post.routes[1].then.next, RouteNext::Loop);
-        assert_eq!(post.routes[1].when, "core_type == 'tool_execute'");
+        assert_eq!(post.routes[2].then.next, RouteNext::Loop);
+        assert_eq!(post.routes[2].when, "core_type == 'tool_execute'");
         assert_eq!(
-            post.routes[1].then.set.get("core_type"),
+            post.routes[2].then.set.get("core_type"),
             Some(&serde_json::json!("llm_call"))
         );
-        // 对话模式分支（2026-08-27 接线 conversation_mode）
-        assert_eq!(post.routes[2].then.next, RouteNext::Loop);
+        // 对话模式分支（2026-08-27 接线；2026-12-02 840a4b0f3 挂起路由增
+        // task.id == none 守卫——任务管道不得经此路由停摆）。按 when 语义
+        // 定位，防后续插路由/改序致固定索引漂移
+        let suspend_route = post
+            .routes
+            .iter()
+            .find(|r| {
+                r.when == "task.id == none and conversation_mode == True and raw_tool_calls == []"
+            })
+            .expect("对话挂起路由必须存在且带 task.id==none 守卫");
+        assert_eq!(suspend_route.then.next, RouteNext::Loop);
         assert_eq!(
-            post.routes[2].when,
-            "conversation_mode == True and raw_tool_calls == []"
-        );
-        assert_eq!(
-            post.routes[2].then.set.get("suspended"),
+            suspend_route.then.set.get("suspended"),
             Some(&serde_json::json!(true)),
             "对话挂起经 set suspended=true 表达"
         );
         assert_eq!(
-            post.routes[3].when,
+            post.routes[4].when,
             "conversation_mode == True and raw_tool_calls != []"
         );
         // 工具调用回环（下一迭代 tool_exec 消费；居对话清除路由之后，
         // roleplay.yaml 同款）
-        assert_eq!(post.routes[4].then.next, RouteNext::Loop);
+        assert_eq!(post.routes[5].then.next, RouteNext::Loop);
         assert_eq!(
-            post.routes[4].when,
+            post.routes[5].when,
             "raw_tool_calls != [] and raw_tool_calls != None"
         );
         // 新输入回 LLM（result_format 置位 _has_new_llm_input）
-        assert_eq!(post.routes[5].when, "_has_new_llm_input == true");
+        assert_eq!(post.routes[6].when, "_has_new_llm_input == true");
         // duplicate_check 二级拦截回 LLM（控制状态键契约 ADR 2026-08-30）
-        assert_eq!(post.routes[6].then.next, RouteNext::Loop);
-        assert_eq!(post.routes[6].when, "router.duplicate_back_llm == True");
+        assert_eq!(post.routes[7].then.next, RouteNext::Loop);
+        assert_eq!(post.routes[7].when, "router.duplicate_back_llm == True");
         assert_eq!(
-            post.routes[6].then.set.get("router.duplicate_back_llm"),
+            post.routes[7].then.set.get("router.duplicate_back_llm"),
             Some(&serde_json::json!(false)),
             "回 LLM 分支自清路由键防残留"
         );
         // LLM 失败轮回环（R13）：失败轮（无工具调用）回 LLM 重试至 duplicate_check
         // 熔断（llm_fail_loop / model_unavailable 署名 → run Failed）——兜底 end
         // 不再吞失败轮（TB 终跑 887b8135f4c5 失败轮折算 completed 实证根修）
-        assert_eq!(post.routes[7].then.next, RouteNext::Loop);
-        assert_eq!(post.routes[7].when, "router.llm_fail_streak.count > 0");
+        assert_eq!(post.routes[8].then.next, RouteNext::Loop);
+        assert_eq!(post.routes[8].when, "router.llm_fail_streak.count > 0");
         assert_eq!(
-            post.routes[7].then.set.get("core_type"),
+            post.routes[8].then.set.get("core_type"),
             Some(&serde_json::json!("llm_call"))
         );
         // 任务管道纯文本轮不终局（D2 一次性终局修复 221a776d6，兜底 end 前置轮回规则）
-        assert_eq!(post.routes[8].then.next, RouteNext::Loop);
+        assert_eq!(post.routes[9].then.next, RouteNext::Loop);
         assert_eq!(
-            post.routes[8].when,
+            post.routes[9].when,
             "task.id != none and conversation_mode != True and task.status != 'completed' and task.status != 'failed' and task.status != 'cancelled'"
         );
-        assert_eq!(post.routes[9].then.next, RouteNext::End);
-        assert_eq!(post.routes[9].when, "True", "缺省 when 归一为 True");
+        assert_eq!(post.routes[10].then.next, RouteNext::End);
+        assert_eq!(post.routes[10].when, "True", "缺省 when 归一为 True");
         // core 步骤静态化：动态 core_plugin 项退役，只余工具缓存命中的门控直出；
         // 工具执行核移至 tool_exec 并行 for-each（单调用契约，内容移植自
         // sync/open-main-20261008 9101f86a9）
