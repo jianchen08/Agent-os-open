@@ -1033,7 +1033,7 @@ jobs:
         # AST 值流连通注入链，豁免字段可判定，基线双向棘轮。恒跑落点：步骤经
         # config/pipelines 接进每轮路径时插件目录可能零改动（check_ci_gate.
         # ALWAYS_FILTERS 同源）。纯 stdlib + 复用既有检查器模块。
-        run: pip install -q pyyaml && python scripts/run_gates.py --filter traceability-gate,doc-baseline-sync,doc-paths,doc-frontmatter,working-index-fresh,dev-artifacts,kernel-port-sync,openapi-drift,file-length-baseline,async-blocking,render-card-sync,shell-config-sync,frontend-plugin-pages-sync,shared-root-imports,service-declaration,observability-config,gate-protected,plugin-tiers,plugin-uv-lock,taskid-dynamic-vars,electron-boundary,graph-check,pipeline-step-io,ref-closure
+        run: pip install -q pyyaml && python scripts/run_gates.py --filter traceability-gate,doc-baseline-sync,doc-paths,doc-frontmatter,working-index-fresh,dev-artifacts,kernel-port-sync,openapi-drift,file-length-baseline,async-blocking,render-card-sync,shell-config-sync,frontend-plugin-pages-sync,shared-root-imports,service-declaration,observability-config,gate-protected,plugin-tiers,plugin-uv-lock,taskid-dynamic-vars,electron-boundary,graph-check,pipeline-step-io,ref-closure,fallback-chain
 
   # ── All Checks Passed（汇总门禁，分支保护唯一入口）───────────────────────
   # Phase 1（2026-08-23）：分支保护规则只挂本 job 一个名字。

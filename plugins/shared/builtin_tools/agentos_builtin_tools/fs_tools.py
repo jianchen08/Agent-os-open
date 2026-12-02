@@ -812,10 +812,9 @@ async def file_read(
         end_line = start_line + max(int(limit), 0) - 1
 
     # 容器路由（R11）：绑定会话读收养容器内文件（cat，行范围/尾部客户端切片）。
-    # R14：读取走原始字节面 + 模态分流（对齐宿主分支同款契约）——图片魔数命中
+    # 读取走原始字节面 + 模态分流（对齐宿主分支同款契约）：图片魔数命中
     # → base64_data+mime_type（tool_core 按 state.llm_supports_vision 注图或
-    # 文本引导）；此前 PNG 按 utf-8 replace 解码成一屏乱码文本直吐模型（终跑
-    # 887b8135f4c5 实证），图片注入双重断裂的第二断点。
+    # 文本引导）。
     if _container_id:
         target = _container_target(path, _container_workdir)
         rc, raw, rerr = await _container_exec_raw(
@@ -1058,6 +1057,18 @@ def _snippet_head(text: str, limit: int = 120) -> str:
     return head
 
 
+def _read_text_exact(path: Path) -> str:
+    """按 UTF-8 原样读取文本，保留原始换行符（CRLF/LF 不做转换）。"""
+    with path.open("r", encoding="utf-8", newline="") as fh:
+        return fh.read()
+
+
+def _write_text_exact(path: Path, text: str) -> None:
+    """按 UTF-8 原样写入文本，保留原始换行符（CRLF/LF 不做转换）。"""
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+
+
 async def file_write(
     path: str,
     action: str = "write",
@@ -1134,11 +1145,16 @@ async def file_write(
         )
         if rc != 0:
             return ToolResult.failure_result(f"Write error: {werr.strip() or f'exit {rc}'}")
+        added_lines = (
+            content.count(newline) + 1
+            if action == "insert"
+            else content.count(newline) + (1 if content and not content.endswith(newline) else 0)
+        )
         return await _write_status(
             Path(target),
             action,
             len(existing.encode("utf-8")) if existed else None,
-            added=content.count(newline) + 1 if content else 0,
+            added=added_lines,
             removed=removed,
             backup="",
             container=_container_id,
@@ -1164,12 +1180,12 @@ async def file_write(
             existed = await asyncio.to_thread(file_path.exists)
             size_before = await asyncio.to_thread(_disk_size, file_path) if existed else None
             backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
-            await asyncio.to_thread(file_path.write_text, content, "utf-8")
+            await asyncio.to_thread(_write_text_exact, file_path, content)
             return await _write_status(
                 file_path,
                 action,
                 size_before,
-                added=content.count("\n") + 1 if content else 0,
+                added=content.count("\n") + (1 if content and not content.endswith("\n") else 0),
                 backup=backup,
             )
 
@@ -1177,13 +1193,13 @@ async def file_write(
             existed = await asyncio.to_thread(file_path.exists)
             size_before = await asyncio.to_thread(_disk_size, file_path) if existed else None
             backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
-            existing = await asyncio.to_thread(file_path.read_text, "utf-8") if existed else ""
-            await asyncio.to_thread(file_path.write_text, existing + content, "utf-8")
+            existing = await asyncio.to_thread(_read_text_exact, file_path) if existed else ""
+            await asyncio.to_thread(_write_text_exact, file_path, existing + content)
             return await _write_status(
                 file_path,
                 action,
                 size_before,
-                added=content.count("\n") + 1 if content else 0,
+                added=content.count("\n") + (1 if content and not content.endswith("\n") else 0),
                 backup=backup,
             )
 
@@ -1194,7 +1210,7 @@ async def file_write(
                 return ToolResult.failure_result(f"File not found: {path}")
             size_before = await asyncio.to_thread(_disk_size, file_path)
             backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
-            existing = await asyncio.to_thread(file_path.read_text, "utf-8")
+            existing = await asyncio.to_thread(_read_text_exact, file_path)
             replacement = new_str if new_str is not None else ""
             count_replace = existing.count(old_str)
             if count_replace == 0:
@@ -1204,7 +1220,7 @@ async def file_write(
                     backup=backup or "",
                 )
             new_content = existing.replace(old_str, replacement)
-            await asyncio.to_thread(file_path.write_text, new_content, "utf-8")
+            await asyncio.to_thread(_write_text_exact, file_path, new_content)
             return await _write_status(
                 file_path,
                 action,
@@ -1219,16 +1235,16 @@ async def file_write(
             existed = await asyncio.to_thread(file_path.exists)
             size_before = await asyncio.to_thread(_disk_size, file_path) if existed else None
             backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
-            existing = await asyncio.to_thread(file_path.read_text, "utf-8") if existed else ""
+            existing = await asyncio.to_thread(_read_text_exact, file_path) if existed else ""
             lines = existing.split("\n")
             insert_idx = min(max(line, 0), len(lines))
             lines.insert(insert_idx, content)
-            await asyncio.to_thread(file_path.write_text, "\n".join(lines), "utf-8")
+            await asyncio.to_thread(_write_text_exact, file_path, "\n".join(lines))
             return await _write_status(
                 file_path,
                 action,
                 size_before,
-                added=content.count("\n") + 1 if content else 0,
+                added=content.count("\n") + 1,
                 backup=backup,
             )
 
@@ -1239,11 +1255,11 @@ async def file_write(
                 return ToolResult.failure_result(f"File not found: {path}")
             size_before = await asyncio.to_thread(_disk_size, file_path)
             backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
-            existing = await asyncio.to_thread(file_path.read_text, "utf-8")
+            existing = await asyncio.to_thread(_read_text_exact, file_path)
             lines = existing.split("\n")
             end = end_line if end_line is not None else len(lines)
             del lines[start_line - 1 : end]
-            await asyncio.to_thread(file_path.write_text, "\n".join(lines), "utf-8")
+            await asyncio.to_thread(_write_text_exact, file_path, "\n".join(lines))
             return await _write_status(
                 file_path,
                 action,
@@ -1394,7 +1410,7 @@ async def copy_file(
         if rc != 0:
             return ToolResult.failure_result(f"Copy error: {err.strip() or f'exit {rc}'}")
         return ToolResult.success_result(
-            {"source": src_t, "destination": dst_t, "container": _container_id}
+            {"source": source, "destination": destination, "success": True, "container": _container_id}
         )
     if copies:
         results: list[dict[str, Any]] = []
@@ -1443,7 +1459,10 @@ async def copy_file(
     except OSError as e:
         return ToolResult.failure_result(f"Copy error: {e}")
 
-    return ToolResult.success_result({"source": source, "destination": destination})
+    # success 与批量模式（results[] 内逐条 success）同族对齐：调用方无需拆分支判断
+    return ToolResult.success_result(
+        {"source": source, "destination": destination, "success": True}
+    )
 
 
 # ═════════════════════════════════════════════════════════════
@@ -1522,26 +1541,26 @@ async def move_file(
         if rc != 0:
             return ToolResult.failure_result(f"Move error: {err.strip() or f'exit {rc}'}")
         return ToolResult.success_result(
-            {"source": src_t, "destination": dst_t, "container": _container_id}
+            {"source": source, "destination": destination, "success": True, "container": _container_id}
         )
     # 工作空间约束：move 同时改动源（移出）与目标（写入），两端都校验；
-    # 相对路径以根锚定后执行（校验的路径 = 实际操作的路径）
+    # 相对路径以根锚定后执行，返回体保留入参原值。
+    src_checked: str | None = None
+    dst_checked: str | None = None
     if source:
         allowed, reason, resolved = await _check_workspace_path(
             source, workspace, project_root, operation="move"
         )
         if not allowed:
             return ToolResult.failure_result(reason)
-        if resolved is not None:
-            source = resolved
+        src_checked = resolved if resolved is not None else source
     if destination:
         allowed, reason, resolved = await _check_workspace_path(
             destination, workspace, project_root, operation="move"
         )
         if not allowed:
             return ToolResult.failure_result(reason)
-        if resolved is not None:
-            destination = resolved
+        dst_checked = resolved if resolved is not None else destination
 
     if moves:
         results: list[dict[str, Any]] = []
@@ -1562,8 +1581,9 @@ async def move_file(
     if not source or not destination:
         return ToolResult.failure_result("source and destination are required (or use moves)")
 
-    src = Path(source)
-    dst = Path(destination)
+    # 执行面用校验解析后的路径；返回体保持入参同形态（相对路径不升级）
+    src = Path(src_checked if src_checked is not None else source)
+    dst = Path(dst_checked if dst_checked is not None else destination)
     if not await asyncio.to_thread(src.exists):
         return ToolResult.failure_result(f"Source not found: {source}")
     if await asyncio.to_thread(dst.exists) and not overwrite:
@@ -1587,7 +1607,10 @@ async def move_file(
     except OSError as e:
         return ToolResult.failure_result(f"Move error: {e}")
 
-    return ToolResult.success_result({"source": source, "destination": destination})
+    # success 与批量模式（results[] 内逐条 success）同族对齐；路径保持入参同形态
+    return ToolResult.success_result(
+        {"source": source, "destination": destination, "success": True}
+    )
 
 
 # ═════════════════════════════════════════════════════════════
@@ -1643,12 +1666,16 @@ async def delete_file(
             )
         failed = [r for r in container_results if not r["success"]]
         if failed:
-            deleted_ok = [r["path"] for r in container_results if r["success"]]
-            return ToolResult.failure_result(
-                f"Delete error: {failed[0]['error']}",
-                deleted=deleted_ok,
+            # 失败信封只保留 error 文本，逐条详情拼进 error 以达调用方
+            detail = "; ".join(
+                f"{r['path']}: {r.get('error') or 'unknown'}" for r in failed
             )
-        return ToolResult.success_result({"deleted": [r["path"] for r in container_results]})
+            return ToolResult.failure_result(
+                f"部分删除失败（{len(failed)}/{len(container_results)}）: {detail}"
+            )
+        return ToolResult.success_result(
+            {"results": [{"path": r["path"], "deleted": True} for r in container_results]}
+        )
 
     target_paths = paths if paths else [path] if path else []
     if not target_paths:
@@ -1692,8 +1719,11 @@ async def delete_file(
 
     if all_success:
         return ToolResult.success_result({"results": results})
+    # 失败信封在归一层只保留 error 文本，逐条失败详情拼进 error 以达调用方
+    failed = [r for r in results if not r.get("deleted")]
+    failed_detail = "; ".join(f"{r['path']}: {r.get('error') or 'unknown'}" for r in failed)
     return ToolResult(
         success=False,
         output={"results": results},
-        error="some deletions failed",
+        error=f"部分删除失败（{len(failed)}/{len(results)}）: {failed_detail}",
     )

@@ -280,6 +280,48 @@ export function useRealtimeEvents(): void {
       })
     }
 
+    /**
+     * 个人助理 direct 日程到点提醒：mode_personal PimDirectNotifier 经
+     * frontend.emit 出帧（零 LLM 消耗），应用内通知 + OS 原生系统通知双路触达。
+     */
+    const handlePimReminder = (eventData: { data?: Record<string, unknown> }) => {
+      const data = eventData?.data || {}
+      const entity =
+        typeof data.entity === 'string' && data.entity.trim() ? data.entity.trim() : 'todo'
+      const itemId = typeof data.item_id === 'string' ? data.item_id.trim() : ''
+      const title = typeof data.title === 'string' ? data.title.trim() : ''
+      const occurrence = typeof data.occurrence === 'string' ? data.occurrence.trim() : ''
+      if (!itemId || !title) return
+      // 幂等键仅在带 occurrence 时成立（同一条目到点时刻唯一）；无 occurrence 的
+      // 帧不含稳定时刻，固定字面量键会永久占死同条目后续提醒，故不传键
+      // （通知中心走短窗指纹兜底，系统通知按 notifyPipelineMessage 缺省不去重）
+      const dedupeId = occurrence ? `pim-reminder-${entity}-${itemId}-${occurrence}` : undefined
+      const message = occurrence ? `${title}（到点：${occurrence}）` : title
+      const threadId =
+        typeof data.thread_id === 'string' && data.thread_id
+          ? data.thread_id
+          : typeof data._threadId === 'string' && data._threadId
+            ? data._threadId
+            : undefined
+      useNotificationStore.getState().addNotification({
+        ...(dedupeId ? { id: dedupeId } : {}),
+        title: '日程提醒',
+        message,
+        priority: 'high',
+        category: 'info',
+        isBlocking: false,
+        autoDismissMs: 0,
+        sourceLabel: '日程提醒',
+      })
+      void notifyPipelineMessage({
+        notifyWorthy: true,
+        title: '日程提醒',
+        body: message,
+        threadId,
+        ...(dedupeId ? { dedupeKey: dedupeId } : {}),
+      })
+    }
+
     // Subscribe to all events
 
     // WebSocket lifecycle（仅重连时补漏，首次连接由 setActiveSession 负责加载）
@@ -327,6 +369,7 @@ export function useRealtimeEvents(): void {
     globalWS.subscribe(WS_SERVER_EVENTS.TASK_CANCELLED, handleTaskTerminalNotice)
     globalWS.subscribe(WS_SERVER_EVENTS.TASK_FAILED, handleTaskTerminalNotice)
     globalWS.subscribe(WS_SERVER_EVENTS.TRIGGER_FIRED, handleTriggerFired)
+    globalWS.subscribe(WS_SERVER_EVENTS.PIM_REMINDER, handlePimReminder)
 
     /**
      * 发送失败透传（任何错误都必须让用户看见）：
@@ -761,6 +804,7 @@ export function useRealtimeEvents(): void {
       globalWS.unsubscribe(WS_SERVER_EVENTS.TASK_CANCELLED, handleTaskTerminalNotice)
       globalWS.unsubscribe(WS_SERVER_EVENTS.TASK_FAILED, handleTaskTerminalNotice)
       globalWS.unsubscribe(WS_SERVER_EVENTS.TRIGGER_FIRED, handleTriggerFired)
+      globalWS.unsubscribe(WS_SERVER_EVENTS.PIM_REMINDER, handlePimReminder)
       globalWS.unsubscribe(WS_LOCAL_EVENTS.USER_INPUT_SEND_TIMEOUT, handleUserInputSendTimeout)
       globalWS.unsubscribe(WS_SERVER_EVENTS.NOTIFY_FLUSH, handleNotifyFlush)
       globalWS.unsubscribe(WS_SERVER_EVENTS.ROUTE_ERROR, handleRouteError)

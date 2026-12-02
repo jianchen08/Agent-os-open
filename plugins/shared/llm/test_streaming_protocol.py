@@ -741,11 +741,8 @@ def test_degeneration_guard_exempts_thinking_sketch_enum_flood() -> None:
     """思考通道逐项核对式长思考（枚举坐标/文件条目）不被 sketch 累计计数误杀。
 
     现场形态（2026-11-16 dev ev15/ev16 与装机 74835 同族）：5 万字级系统性
-    枚举、无逐字环，sketch 的 Count-Min 计数器在长流上把融合分推过杀线
-    （同前缀合成流修复前 kill@14360，reasons 仅 'repetition rate=0.70
-    maxcount=20'，无任何硬复读佐证）。修复后 sketch(+软信号) 判杀必须带
-    尾部压缩比佐证（≥0.25）才落刀；枚举型内容压缩比健康 → 全程放行，
-    只留 suspect 标记（exempted 留痕）。
+    枚举、无逐字环，CMS 滑窗轮换（_ENGINE_ROTATE_CHARS=4000）消除哈希桶
+    饱和后全程不触发截断，流正常收尾。
     """
     import random  # noqa: PLC0415
 
@@ -770,13 +767,9 @@ def test_degeneration_guard_exempts_thinking_sketch_enum_flood() -> None:
     t = StreamTranslator()
     _feed_stream(t, text)
 
-    assert t.stopped is False  # 修复前同前缀在 14360 字符处被杀
+    assert t.stopped is False  # CMS 轮换防饱和：全程不杀
     finish_events = [e.event for e in t.finish("stop")]
     assert finish_events[-1] == "finish"  # 正常收尾（含闭 thinking 块）
-    suspects = t.suspect_channels
-    assert "thinking" in suspects
-    assert suspects["thinking"].exempted is True
-    assert suspects["thinking"].tail_zlib >= 0.25
 
 
 def test_degeneration_guard_keeps_normal_long_text() -> None:
@@ -851,31 +844,28 @@ def test_degeneration_guard_delays_kill_on_single_moderate_signal() -> None:
 
 @pytest.mark.whitebox
 def test_simurg_run_exclude_covers_box_drawing_only() -> None:
-    """白盒：装饰字符补丁覆盖 Box Drawing 全块，且不外溢到字母/中文/emoji/数字。"""
+    """白盒：装饰字符补丁覆盖 Box Drawing 全块与 diff 统计条 `+`，不外溢到字母/中文/emoji/数字。"""
     import _llm_streaming  # noqa: PLC0415 —— 白盒直探内部实现（共享根裸模块）
     from simurg import features as simurg_features  # noqa: PLC0415
 
-    for ch in "═║╔╗╚╝╠╣╦╩╬─│├└┌┐┏┓┗┛":
+    for ch in "═║╔╗╚╝╠╣╦╩╬─│├└┌┐┏┓┗┛+":
         assert ch in simurg_features._RUN_EXCLUDE
     for ch in ("a", "中", "😀", "1"):
         assert ch not in simurg_features._RUN_EXCLUDE
     assert "═" in _llm_streaming._RUN_DECOR_CHARS
+    assert "+" in _llm_streaming._RUN_DECOR_CHARS
 
 
 @pytest.mark.whitebox
 def test_engine_kill_line_keeps_only_corroborated_or_hard_signals() -> None:
-    """白盒：杀线 0.80 的取值不变量（单一中等信号不杀，佐证/硬线仍杀）。
-
-    单信号上限 0.75（structural artifacts）< 杀线 < 双路佐证 0.70+0.12 < rules
-    硬线 0.85；校准件其余参数（learned_weight）不被覆盖。
-    """
+    """白盒：杀线 0.85 的取值不变量（弱单信号与 0.70+0.12 弱双路均不杀，强佐证/硬线仍杀）。"""
     import _llm_streaming  # noqa: PLC0415 —— 白盒直探内部实现（共享根裸模块）
 
     engine = _llm_streaming._make_engine()
 
-    assert engine.fusion.corrupt_at == _llm_streaming._CORRUPT_AT == 0.80
+    assert engine.fusion.corrupt_at == _llm_streaming._CORRUPT_AT == 0.85
     assert engine.fusion.suspect_at < engine.fusion.corrupt_at
-    assert 0.75 < _llm_streaming._CORRUPT_AT < 0.70 + 0.12 < 0.85
+    assert 0.75 < 0.70 + 0.12 < _llm_streaming._CORRUPT_AT <= 0.85
     assert engine.fusion.learned_weight == 0.75  # 校准件其余参数不动
 
 
@@ -889,8 +879,128 @@ def test_apply_kill_line_lowers_inverted_suspect_band() -> None:
     fusion = SimpleNamespace(corrupt_at=0.5, suspect_at=0.9)
     _llm_streaming._apply_kill_line(fusion)
 
-    assert fusion.corrupt_at == 0.80
-    assert fusion.suspect_at == 0.75
+    assert fusion.corrupt_at == 0.85
+    assert fusion.suspect_at == pytest.approx(0.80)
+
+
+def test_degeneration_guard_keeps_git_stat_plus_bar_in_thinking() -> None:
+    """thinking 引用 `git show --stat` 的 `+++++` 条不触发 long same-char run 误杀（2026-12-02 7fb38fe89e82）。"""
+    guard = DegenerationDetector()
+    text = (
+        "核实结果清楚了：先核对两个 commit 的变更清单，排查为什么 stat 与 name-only 对不上。\n"
+        "```\n"
+        'docs/working/3181c9fe3dd6_窗口壳统一与自适应报告.md | 88 ++++++++++++++++++++++\n'
+        "frontend/src/components/layout/TitleBar.tsx          |  4 ++++\n"
+        "2 files changed, 92 insertions(+)\n"
+        "```\n"
+        + "".join(
+            f"第{i}条核实要点：检查模块 mod_{i} 的提交归属、测试结果与文档路径一致性，确认结论可靠后继续整理汇报。\n"
+            for i in range(1, 35)
+        )
+    )
+    trips = [guard.feed("thinking", text[i : i + 20]) for i in range(0, len(text), 20)]
+
+    assert not any(trips)
+    assert guard.finish("thinking") is False
+
+
+def test_degeneration_guard_allows_three_rounds_and_kills_sustained_loop() -> None:
+    """2~3 轮内相似块放行，持续循环 6+ 轮确认截断（2026-12-02 用户裁定）。"""
+    block = (
+        "让我梳理当前状态：\n\n时间：2026-11-10 16:{i:02d}:{i:02d} 周二下午。\n\n"
+        "收到系统通知：插件改造任务又失败——环境类失败，上下文二成。\n\n"
+        "本轮动态变量注入了派发纪律和任务清单，变更只写有变化的单行。\n\n"
+        "清单未完成项：视频脚本等待批准；管家模式插件改造验收待交卷。\n\n"
+        "处置分析：环境类失败按原地续跑处置，上下文很轻，恢复合理。\n\n"
+        "本轮动作：调用续跑，然后输出极简状态说明。\n"
+    )
+    # 3 轮内相似叙述后恢复正常推进：不误杀
+    short_guard = DegenerationDetector()
+    three_rounds = "".join(block.format(i=i) for i in range(3)) + "".join(
+        f"随后转向具体排查项 {j}：核对配置键 key_{j} 与测试断言 assertion_{j}。\n" for j in range(15)
+    )
+    assert not any(short_guard.feed("thinking", three_rounds[i : i + 20]) for i in range(0, len(three_rounds), 20))
+    assert short_guard.finish("thinking") is False
+
+    # 持续循环 12 轮：在流中确认截断（不拖到末尾）
+    long_guard = DegenerationDetector()
+    twelve_rounds = "".join(block.format(i=i) for i in range(12))
+    trips = [long_guard.feed("thinking", twelve_rounds[i : i + 20]) for i in range(0, len(twelve_rounds), 20)]
+    assert any(trips) is True
+    assert trips.index(True) * 20 < len(twelve_rounds) - 200
+
+
+def test_degeneration_guard_long_unique_thinking_with_old_new_code_pair_not_killed() -> None:
+    """4 万字长思考 + 尾部 old/new 代码编辑对不因 CMS 桶饱和误杀（2026-12-02 2162ba501692）。"""
+    import random  # noqa: PLC0415
+
+    rng = random.Random(42)
+    syl = [
+        "ba", "ce", "di", "fo", "gu", "ha", "ji", "ko", "lu", "me",
+        "ni", "po", "qu", "ra", "se", "tu", "va", "wo", "xi", "ya",
+        "ze", "al", "en", "or", "in", "un", "ar", "er",
+    ]
+    vocab = list({"".join(rng.choice(syl) for _ in range(3)) for _ in range(6000)})
+    long_prefix = " ".join(rng.choice(vocab) for _ in range(5200))
+    code_edit_tail = (
+        "\nEdit memory/tool.py:\nold:\n```python\n"
+        'return create_success_result({"success": True, "limit": limit, "results": results or [], "count": len(results or [])})\n'
+        "```\nnew:\n```python\n"
+        'return create_success_result({"success": True, "results": results or [], "count": len(results or [])})\n'
+        "```\nHmm — should I keep count? Next inspect delete_file host failure branch.\n"
+    )
+    text = long_prefix + code_edit_tail
+    guard = DegenerationDetector()
+    trips = [guard.feed("thinking", text[i : i + 200]) for i in range(0, len(text), 200)]
+
+    assert not any(trips)
+    assert guard.finish("thinking") is False
+
+
+@pytest.mark.whitebox
+def test_arbitrate_finish_exempt_and_confirm_reset_branches() -> None:
+    """白盒：验证宽窗有效压缩比、finish 未确认复读豁免及恢复 clean 后确认计数复位。"""
+    import random  # noqa: PLC0415
+    from types import SimpleNamespace  # noqa: PLC0415
+
+    import _llm_streaming  # noqa: PLC0415
+
+    # 短文本有效压缩比为 0，超 600 字符正常文本有效压缩比 > 0.23
+    assert _llm_streaming._effective_tail_zlib("short") == 0.0
+    rng = random.Random(99)
+    words = ["模块", "契约", "校验", "路径", "回调", "超时", "状态", "缓存", "边界", "测试", "配置", "异常"]
+    varied_long = "".join(
+        f"{i}:{rng.choice(words)}-{rng.choice(words)}({rng.randint(10, 999)}) " for i in range(120)
+    )
+    assert _llm_streaming._effective_tail_zlib(varied_long) > 0.23
+
+    # finish 终判：压缩比落在 0.15..0.23（越过 entropy_exempt 线但未达 finish 硬拦线）且未确认 → 豁免
+    medium_repeat = "".join(
+        f"条目{i}: 参数 param_{i} 对应数值 val_{i * 17}。\n" for i in range(80)
+    )
+    ratio = _llm_streaming._effective_tail_zlib(medium_repeat)
+    assert 0.15 <= ratio < 0.23
+    guard = DegenerationDetector()
+    guard._buffers["thinking"] = medium_repeat
+    guard._seen["thinking"] = len(medium_repeat)
+    fake_corrupt = SimpleNamespace(
+        state="corrupt",
+        p_corrupt=0.86,
+        reasons=["repetition loop rate=0.60 zlib=0.20"],
+        onset_char=100,
+    )
+    assert guard._arbitrate("thinking", fake_corrupt, from_finish=True) is False
+    assert guard.suspect_channels()["thinking"].exempted is True
+
+    # 确认态中途回到 clean 检查点（p_corrupt > 0）→ 确认计数归零
+    guard._confirm_strikes["thinking"] = 1
+    fake_clean = SimpleNamespace(state="clean", p_corrupt=0.2, reasons=[], onset_char=None)
+    assert guard._arbitrate("thinking", fake_clean, from_finish=False) is False
+    assert guard._confirm_strikes["thinking"] == 0
+
+    # _preseed_engine 空重叠字符串走默认构造
+    empty_seeded = _llm_streaming._preseed_engine("")
+    assert empty_seeded.f.total_len == 0
 
 
 @pytest.mark.whitebox

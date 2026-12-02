@@ -217,7 +217,7 @@ class TestLlmFailFast:
         assert "messages" not in updates, "失败轮不得注入重复输出提示"
 
     def test_success_round_resets_streak(self) -> None:
-        """成功轮（无新增错误）→ 连击清零；后续再失败从 1 起计。"""
+        """成功轮（无新增错误）→ 连击清零；后续再失败从 1 起计（不跨成功轮误累加）。"""
         plugin = DuplicateCheckPlugin()
         state = _state([_llm_error(_MODEL_UNAVAILABLE_MSG)] * 2, agent_level="L1")
         first = _exec_updates(plugin, state)
@@ -229,6 +229,38 @@ class TestLlmFailFast:
         state["router.llm_error_cursor"] = first["router.llm_error_cursor"]
         second = _exec_updates(plugin, state)
         assert second["router.llm_fail_streak"]["count"] == 0
+
+        # 后续又孤立失败 1 次同文错误：引擎聚合 count=3，但游标记住已见 2 次 → 必须从 1 起计
+        state = _state([_llm_error(_MODEL_UNAVAILABLE_MSG)] * 3, agent_level="L1")
+        state["router.llm_fail_streak"] = second["router.llm_fail_streak"]
+        state["router.llm_error_cursor"] = second["router.llm_error_cursor"]
+        third = _exec_updates(plugin, state)
+        assert third["router.llm_fail_streak"]["count"] == 1
+        assert third.get("should_stop") is not True
+
+    @pytest.mark.parametrize(
+        ("should_stop", "expect_skipped"),
+        [
+            (True, True),
+            (False, False),
+        ],
+    )
+    def test_should_stop_skips_duplicate_check(
+        self, should_stop: bool, expect_skipped: bool
+    ) -> None:
+        """前置步骤已置 should_stop=True（如 llm_degeneration 收束）→ 直接跳过不覆盖；False 则照常计数。"""
+        plugin = DuplicateCheckPlugin()
+        state = _state(
+            [_llm_error(_TRANSIENT_MSG)] * 5,
+            agent_level="L1",
+            should_stop=should_stop,
+        )
+        updates = _exec_updates(plugin, state)
+        if expect_skipped:
+            assert updates == {}
+        else:
+            assert updates["router.llm_fail_streak"]["count"] == 5
+            assert updates.get("should_stop") is True
 
     def test_new_run_resets_cursor(self) -> None:
         """跨 run：run_id 变化 → 错误游标与连击计数归零（新 run 从头计）。"""

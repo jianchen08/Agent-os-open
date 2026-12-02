@@ -420,8 +420,10 @@ export function filePayload(
 
 /**
  * file_card 卡 payload（R174 文件产物卡）：路径 + 写后大小 + 增删行 +
- * 写前/写后全文。路径必填（无路径/URL → null 级联）；写前/写后全文缺失
- * （在途调用）不由本函数截断，由 blocks 层级联回后续声明分支。
+ * diff 文本对。路径必填（无路径/URL → null 级联）；diff 源 = 工具入参单源
+ * args.old_str/new_str（与 ui.chat_card 声明 diffOldSource/diffNewSource 同源；
+ * 返回体为执行状态摘要，不回显全文）；入参无 diff 源（write 类动作）不由
+ * 本函数截断，由 blocks 层级联回后续声明分支。
  */
 export function fileCardPayload(
   ctx: RenderContext,
@@ -429,8 +431,8 @@ export function fileCardPayload(
 ): Record<string, unknown> | null {
   const path = str(pickField('path', PATH_FIELDS, ctx, intent))
   if (!path || /^https?:\/\//i.test(path)) return null
-  const oldText = pickField('oldText', ['result.old_content', 'result.oldText'], ctx, intent)
-  const newText = pickField('newText', ['result.new_content', 'result.newText'], ctx, intent)
+  const oldText = pickField('oldText', ['args.old_str'], ctx, intent)
+  const newText = pickField('newText', ['args.new_str'], ctx, intent)
   return {
     path,
     size: num(pickField('size', ['result.size'], ctx, intent)),
@@ -470,7 +472,10 @@ function rowsToStrings(rows: unknown): string[][] | null {
  * table 卡 payload（表头数组 + 二维数组）：
  * - 形态 A：result 里 `*_h`（string[] 表头）+ `*_d`（string[][] 行）配对（resource_search 表格）；
  * - 形态 B：result.d 二维数组（task_manage 列表，无表头 → 列1..N）；
- * - 形态 C：result.items 对象数组（list_directory，列名 = 对象 key 并集）。
+ * - 形态 C：result.items 对象数组（list_directory，列名 = 对象 key 并集）；
+ * - 形态 D：result.tool_defs 结构化定义数组（resource_search tool 模式，列取
+ *   name/plugin_id/description）；无有效定义时回落 tool_defs_errors（name/reason
+ *   拒收对账表）。
  */
 export function tablePayload(
   ctx: RenderContext,
@@ -487,6 +492,27 @@ export function tablePayload(
           const rows = rowsToStrings(value)
           if (rows) return { columns: header as string[], rows }
         }
+      }
+    }
+    // 形态 D：tool_defs 结构化定义数组（tool 表格键已退役，动态面唯一依据 =
+    // tool_defs 族）——列提取 name/plugin_id/description 摘要，input_schema 等
+    // 大体量字段不进表格；无有效定义时回落 tool_defs_errors 拒收对账表
+    const toolDefs = pickField('toolDefs', ['result.tool_defs'], ctx, intent)
+    if (Array.isArray(toolDefs) && toolDefs.length > 0) {
+      const rows = toolDefs
+        .filter((d): d is Record<string, unknown> => typeof d === 'object' && d !== null)
+        .map((d) => [str(d.name) ?? '', str(d.plugin_id) ?? '', str(d.description) ?? ''])
+      if (rows.length > 0) {
+        return { columns: ['name', 'plugin_id', 'description'], rows }
+      }
+    }
+    const defErrors = pickField('toolDefsErrors', ['result.tool_defs_errors'], ctx, intent)
+    if (Array.isArray(defErrors) && defErrors.length > 0) {
+      const rows = defErrors
+        .filter((e): e is Record<string, unknown> => typeof e === 'object' && e !== null)
+        .map((e) => [str(e.name) ?? '', str(e.reason) ?? ''])
+      if (rows.length > 0) {
+        return { columns: ['name', 'reason'], rows }
       }
     }
     // 形态 C：items 对象数组（列名 = 首行 key 序）
@@ -889,9 +915,9 @@ export function renderIntentToBlocks(
       ]
     }
     case 'file_card': {
-      // 展开形态二分（对齐成熟 AI 编码产品的文件卡）：修改已有文件 → 改前/
-      // 改后 diff；新建文件（old_content 空串）→ 全新增 diff（绿色新增行，
-      // 与 chat_card 声明路径同口径）。在途调用（无写后全文）产不出块 →
+      // 展开形态二分（对齐成熟 AI 编码产品的文件卡）：改前/改后两侧齐备
+      // → diff；仅 new 侧 → 全新增预览（code 块，与 chat_card 声明路径
+      // args 单源同口径）。入参无 diff 源（write 类动作）产不出块 →
       // 空数组级联回后续声明分支。
       const newText = typeof payload.newText === 'string' ? payload.newText : null
       const oldText = typeof payload.oldText === 'string' ? payload.oldText : null

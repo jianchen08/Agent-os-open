@@ -185,7 +185,11 @@
           "properties": {
             "status": {
               "type": "string",
-              "description": "sent/completed/user_arrived/denied"
+              "description": "sent/submitted/completed/user_arrived/denied"
+            },
+            "ticket_id": {
+              "type": "string",
+              "description": "submitted 分支入队后的审批工单 ID"
             },
             "request_id": {
               "type": "string",

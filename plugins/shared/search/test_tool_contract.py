@@ -222,6 +222,11 @@ def agents(rs: Any) -> list[tuple[str, dict[str, Any]]]:
 
 
 def _names(result: dict[str, Any], kind: str) -> list[str]:
+    if kind == "tool":
+        # 在位 = 可执行定义 + 具名拒收条目
+        names = [d["name"] for d in result.get("tool_defs", [])]
+        names += [e["name"] for e in result.get("tool_defs_errors", [])]
+        return names
     key = f"{kind}_d"
     return [row[0] for row in result.get(key, [])]
 
@@ -306,14 +311,14 @@ class TestResourceTypeRouting:
 
     def test_tool_only_keys(self, rs: Any, repo: Path) -> None:
         out = _run(rs, resource_type="tool")
-        # 表格式键不变 + 结构化定义键同批出口（tool_defs 族，动态面唯一依据）
+        # 工具面唯一出口 = 结构化定义键 tool_defs 族（动态面唯一依据）
         assert set(out) == {
-            "tool_h", "tool_d", "tool_c",
             "tool_defs", "tool_defs_count", "tool_defs_errors",
         }
-        assert out["tool_c"] == 3  # system 型/空 tools/坏 json 不出现
+        # 表格退役后 valid 工具计数走定义族对账
+        assert len(_names(out, "tool")) == 3
         # mini 仓 manifest 未声明 input_schema → 定义全数 fail-closed 拒收，
-        # 表格式行仍保留（工具确实活着），错误项逐条可查
+        # 工具在位性改由 tool_defs_errors 具名对账
         assert out["tool_defs"] == []
         assert out["tool_defs_count"] == 0
         assert {e["reason"] for e in out["tool_defs_errors"]} == {"input_schema_missing"}
@@ -325,7 +330,7 @@ class TestResourceTypeRouting:
 
     def test_all_types(self, rs: Any, repo: Path, agents: list, skills: list) -> None:
         out = _run(rs, resource_type="all")
-        assert {"agent_c", "tool_c", "skill_c"} <= set(out)
+        assert {"agent_c", "tool_defs_count", "skill_c"} <= set(out)
 
     def test_no_match_keys_absent(self, rs: Any, repo: Path, agents: list, skills: list) -> None:
         assert _run(rs, resource_type="all", query="zzz_nothing") == {}
@@ -351,26 +356,25 @@ class TestLimit:
     def test_default_capped_at_20(self, rs: Any, repo: Path) -> None:
         self._plant_many_tools(repo, 25)
         out = _run(rs, resource_type="tool")
-        assert out["tool_c"] == LIMIT_CAP
-        assert len(out["tool_d"]) == out["tool_c"]
+        assert len(_names(out, "tool")) == LIMIT_CAP
 
     @pytest.mark.parametrize("raw", [100, 0, -5, "abc", None])
     def test_fallback_inputs_all_cap(self, rs: Any, repo: Path, raw: Any) -> None:
         self._plant_many_tools(repo, 25)
         out = _run(rs, resource_type="tool", limit=raw)
-        assert out["tool_c"] == LIMIT_CAP
+        assert len(_names(out, "tool")) == LIMIT_CAP
 
     def test_small_limit_honored(self, rs: Any, repo: Path) -> None:
         self._plant_many_tools(repo, 25)
         out = _run(rs, resource_type="tool", limit=5)
-        assert out["tool_c"] == 5
+        assert len(_names(out, "tool")) == 5
 
 
 class TestWildcardAndMatch:
     @pytest.mark.parametrize("query", ["", "*", "all", "所有", "全部", "any"])
     def test_wildcards_return_everything(self, rs: Any, repo: Path, query: str) -> None:
         out = _run(rs, resource_type="tool", query=query)
-        assert out["tool_c"] == 3
+        assert len(_names(out, "tool")) == 3
 
     def test_case_insensitive_substring(self, rs: Any, repo: Path) -> None:
         assert "download_file" in _names(_run(rs, resource_type="tool", query="DOWNLOAD"), "tool")
@@ -573,10 +577,13 @@ class TestRobustness:
         names = _names(_run(rs, resource_type="skill"), "skill")
         assert {"One Skill", "Two Skill"} <= set(names)
 
-    def test_tool_simple_two_columns_without_schema(self, rs: Any, repo: Path) -> None:
+    def test_tool_table_keys_retired(self, rs: Any, repo: Path) -> None:
+        """表格三键退役（审计 P1-6）：动态面唯一依据 = tool_defs 族。"""
         out = _run(rs, resource_type="tool")
-        assert out["tool_h"] == ["tool_name", "tool_description"]
-        assert all(len(r) == 2 for r in out["tool_d"])
+        assert "tool_h" not in out
+        assert "tool_d" not in out
+        assert "tool_c" not in out
+        assert "tool_defs" in out
 
 
 class TestAgentServiceContract:
@@ -680,7 +687,7 @@ class TestToolSurfaceReconciliation:
         _install_tool_surface([_live_item(n) for n in MINI_REPO_TOOLS])
         out = _run(rs, resource_type="tool")
         assert set(_names(out, "tool")) == set(MINI_REPO_TOOLS)
-        assert out["tool_c"] == len(MINI_REPO_TOOLS)
+        assert len(_names(out, "tool")) == len(MINI_REPO_TOOLS)
 
     def test_live_only_tool_not_listed(self, rs: Any, repo: Path) -> None:
         """活列表有+扫描无（行源=扫描）→ 不出现。"""
@@ -690,18 +697,42 @@ class TestToolSurfaceReconciliation:
         ])
         assert "ghost_tool" not in _names(_run(rs, resource_type="tool"), "tool")
 
-    def test_row_description_from_manifest_not_live(self, rs: Any, repo: Path) -> None:
-        """行源裁定锁：活条目描述与 manifest 不一致时，行取 manifest 扫描值。"""
-        _install_tool_surface([_live_item("download_file", description="LIVE DESC")])
-        out = _run(rs, resource_type="tool", query="download")
-        assert out["tool_d"][0] == ["download_file", "download remote files"]
+    def test_schemaless_tool_lands_in_def_errors(self, rs: Any, repo: Path) -> None:
+        """无 input_schema 声明的工具：不进 tool_defs，具名落 tool_defs_errors。"""
+        _install_tool_surface([_live_item("bash_execute")])
+        out = _run(rs, resource_type="tool", query="bash")
+        assert out["tool_defs"] == []
+        assert out["tool_defs_errors"] == [
+            {"name": "bash_execute", "reason": "input_schema_missing"}
+        ]
+
+    def test_schemaed_tool_def_takes_manifest_description(self, rs: Any, repo: Path) -> None:
+        """有 input_schema 声明的工具：定义描述取 manifest 声明值，不取活条目。"""
+        _install_tool_surface([_live_item("bash_execute", description="LIVE DESC")])
+        (repo / "plugins" / "tool_b" / "plugin.json").write_text(json.dumps({
+            "plugin_type": "tool",
+            "capabilities": {"tools": [
+                {
+                    "name": "bash_execute",
+                    "description": "run shell commands",
+                    "tags": ["shell"],
+                    "input_schema": {"type": "object", "properties": {}},
+                },
+            ]},
+        }), encoding="utf-8")
+        out = _run(rs, resource_type="tool", query="bash")
+        assert [d["name"] for d in out["tool_defs"]] == ["bash_execute"]
+        assert out["tool_defs"][0]["description"] == "run shell commands", (
+            "定义描述 = manifest 声明面，与活注册表条目描述无关"
+        )
+        assert out["tool_defs_errors"] == []
 
     def test_disabled_plugin_tools_absent(self, rs: Any, repo: Path) -> None:
         """禁用模拟 = tool_b 全员从活列表剔除 → bash_execute 消失，其余照常。"""
         _install_tool_surface([_live_item("download_file"), _live_item("upload_file")])
         out = _run(rs, resource_type="tool", query="*")
         assert _names(out, "tool") == ["download_file", "upload_file"]
-        assert out["tool_c"] == 2
+        assert len(_names(out, "tool")) == 2
 
     def test_empty_live_registry_empty_result(self, rs: Any, repo: Path) -> None:
         """活注册表空（registry 未装配装配态）= 空结果键缺席，不是失败。"""
@@ -1038,7 +1069,7 @@ class TestConcurrentFaces:
         impl.set_tool_surface_caller(tool_stub)
         impl.set_skill_service_caller(skill_stub)
         out = _run(rs, resource_type="all")
-        assert {"agent_c", "tool_c", "skill_c"} <= set(out)
+        assert {"agent_c", "tool_defs_count", "skill_c"} <= set(out)
 
     def test_skill_body_fallback_concurrent_window(self, rs: Any) -> None:
         """正文兜底取数并发窗 > 1（串行实现恒为 1）；命中集与串行语义一致。"""

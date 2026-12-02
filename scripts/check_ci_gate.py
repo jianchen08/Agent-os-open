@@ -317,7 +317,8 @@ ALWAYS_FILTERS = (
     "working-index-fresh,kernel-port-sync,openapi-drift,file-length-baseline,"
     "render-card-sync,shell-config-sync,frontend-plugin-pages-sync,"
     "shared-root-imports,service-declaration,observability-config,gate-protected,"
-    "plugin-tiers,plugin-uv-lock,taskid-dynamic-vars,graph-check,pipeline-step-io"
+    "plugin-tiers,plugin-uv-lock,taskid-dynamic-vars,graph-check,pipeline-step-io,"
+    "fallback-chain"
 )
 #: 显式全量档（仅 --full-mode 传入；缺省任何路径都不跑全量）
 FULL_MODE = "--mode ci"

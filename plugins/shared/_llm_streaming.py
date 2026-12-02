@@ -46,8 +46,12 @@ from simurg.core import REGISTRY
 # reasons="long same-char run"`，原文为 `├═══ S0 产品层 ═══...`。
 # 排除语义与上游对 ─/│ 的处理同构：装饰线游程不是退化证据；真退化仍由
 # repeat_rate+zlib 硬复读线与其余四检测器兜底，emoji/字母/数字游程不受影响。
-_RUN_DECOR_CHARS = frozenset(chr(cp) for cp in range(0x2500, 0x2580))
-"""Unicode Box Drawing 全块（U+2500–U+257F）：装饰性线条，不计退化游程。"""
+_RUN_DECOR_CHARS = frozenset(chr(cp) for cp in range(0x2500, 0x2580)) | frozenset("+")
+"""Unicode Box Drawing 全块（U+2500–U+257F）与 diff 统计条 `+`：装饰性线条，不计退化游程。
+
+`simurg._RUN_EXCLUDE` 已含 `-`/`=`/`─`/`│`，漏 `+` 导致 `git diff --stat` 的
+`+++++`（≥20 连发）永久锁死 `max_char_run` 并在收尾误杀（2026-12-02 装机
+7fb38fe89e82 seq=4427 现场）。"""
 
 
 def _extend_simurg_run_exclude() -> None:
@@ -113,18 +117,39 @@ _HOLD_CHARS = 350
 350 字符处做首检并冻结干净前缀基线。"""
 _CHECK_EVERY_CHARS = 400
 """检查点间隔（引擎默认，字符）：检测延迟上界。"""
-_CORRUPT_AT = 0.80
-"""融合杀线覆盖（校准件原值 0.600001；2026-11-24 用户裁定：误判率优先）。
+_CORRUPT_AT = 0.85
+"""融合杀线覆盖值（覆盖校准件默认 0.600001）。
 
 融合 p = 最强单检测器分 + 双路独立佐证 0.12（simurg ``ConformalEnsemble.fuse``）。
-0.80 的取值语义：**单一中等信号只标 suspect、不杀；两路独立佐证或 rules 硬线
-（≥0.85）才杀**。依据：rules 非硬分支上限 0.75（structural artifacts），单飞
-0.70~0.75（数字倾倒/长游程/词表崩塌/结构伪迹）恰是误判高发带；佐证带
-0.70+0.12=0.82 与硬线 0.85 均在线上，强判据零延迟。代价（用户已接受）：只停在
-0.70~0.79 的真退化要靠后续累积升级（repeat_rate/zlib/entropy 随重复加深自会
-涨过线）——「多跑几轮再杀」，不再首检即杀。校准件 learned_weight 等其余参数
-不动（Simurg 构造后改 fusion 属性生效；构造参数会被校准件覆盖，见 ADR
-2026-11-12-degen-detector-simurg-adoption）。"""
+0.85 的取值语义：**单一中等信号（≤0.75）与弱双路（0.70+0.12=0.82）只标 suspect、
+不杀；强佐证（≥0.73+0.12=0.85）或 rules 硬线（≥0.85）才进仲裁**。校准件
+learned_weight 等其余参数保持默认（Simurg 构造后改 fusion 属性生效；构造参数会被
+校准件覆盖）。"""
+_ENGINE_ROTATE_CHARS = 4000
+"""单引擎实例最大喂入字符数（防 CMS 哈希桶饱和）：simurg ``CountMinSketch`` 宽
+2048、无滑窗无衰减，38K~50K 字符长思考上纯唯一文本碰撞率也会把 ``repeat_rate``
+推到 0.56~0.66。每 4,000 字符（≈1,000 shingle，桶碰撞率 <5%）带重叠尾窗平滑轮换，
+既清历史碰撞又防干净前缀稀释中段爆发的真循环。"""
+_ENGINE_ROTATE_OVERLAP = 1200
+"""轮换与持续确认预热的重叠尾窗长度（字符）：保留近期 1,200 字符使跨界循环无缝
+承接，且下个检查点落在 +400 新字符处。"""
+_WIDE_ZLIB_WINDOW_CHARS = 1800
+"""宽尾窗压缩比窗口（字符）：600 字符窗装不下 200+ 字符长块的 5~6 轮重复；双窗
+取 min(600, 1800) 使 2~3 轮正常相似（≥0.24）与 5~6+ 轮真退化（≤0.20）清晰分离。"""
+_REPEAT_ZLIB_KILL_BAR = 0.23
+"""复读类判杀的实时双窗压缩比上限（允许 2~3 轮内合理相似，5~6 轮以上确定退化）。
+分离契约：2~3 轮块/模板/代码对比落在 0.248~0.650；5~6+ 轮真退化环落在 0.013~0.227。
+实时计算同时绕开 simurg `_zlib_ratio` 每 200 字符才刷新的滞后缓存。"""
+_REPEAT_ZLIB_INSTANT_BAR = 0.10
+"""极低熵立判门槛：尾部压缩比 <0.10（emoji 刷屏 0.017 / 13 字短语 0.058 /
+短应答 60 轮 0.053）单窗已坐实十余轮以上死循环，无需等待二次确认。"""
+_REPEAT_ZLIB_FINISH_BAR = 0.15
+"""流收尾 ``finish()`` 终判的未确认复读门槛：流已自然结束、无后续字符可复验，
+仅极低熵退化（如短应答重复×60）补拦，不误杀正常完成回复。"""
+_CONFIRM_STRIKES = 2
+"""流中复读持续确认次数（压缩比落在 0.10~0.23 区间时）：首次命中降级 suspect
+并带 1,200 字符重叠续跑 +400 新字符，连续第二次仍命中才确认截断；若新内容推进
+回到 clean 则计数归零。"""
 
 # ── 结构豁免仲裁（旧守卫唯一保留资产）───────────────────────────────
 # simurg 无结构内容豁免：schema/代码模板倾倒（合法重复）会被拦（调研文档 §D，
@@ -191,8 +216,8 @@ _VETO_NEIGHBORHOOD_CHARS = 480
 保证窗口装得下两个完整周期做对齐）。"""
 _REPETITION_EVIDENCE_CHARS = 2000
 """判定退化时留证落日志的原文尾部长度（字符）。"""
-_STREAM_BUFFER_CHARS = 2000
-"""每通道滚动缓冲长度（留证尾部 + 豁免邻域共用）。"""
+_STREAM_BUFFER_CHARS = 4000
+"""每通道滚动缓冲长度（宽尾窗压缩比 1800 / 重叠预热 1200 / 留证尾部 2000 共用）。"""
 
 
 def _structural_ratio(text: str) -> float:
@@ -273,17 +298,30 @@ def _thinking_stat_soft_verdict(reasons: list[str]) -> bool:
     return True
 
 
-def _tail_compress_ratio(buffer: str) -> float:
+def _tail_compress_ratio(buffer: str, window: int = _TAIL_ZLIB_WINDOW_CHARS) -> float:
     """尾部压缩比（zlib level 6；窗宽与最小长度见常量）。
 
     低熵逐字环的尾部高度可压缩（<0.2），枚举/推敲型长思考的信息密度健康
     （>0.3）——两者在该度量上天然分离，是区分「真退化」与「正常长思考」
     的主判据（rules 硬复读线同款思路：repeat_rate 佐证 zlib < 0.32）。
     """
-    raw = buffer[-_TAIL_ZLIB_WINDOW_CHARS:].encode("utf-8", "ignore")
+    raw = buffer[-window:].encode("utf-8", "ignore")
     if len(raw) < _TAIL_ZLIB_MIN_CHARS:
         return 0.0
     return len(zlib.compress(raw, 6)) / max(1, len(raw))
+
+
+def _effective_tail_zlib(buffer: str) -> float:
+    """实时双窗尾部压缩比 ``min(600 窗, 1800 窗)``。
+
+    600 字符窗快速捕捉短周期高频复读，1800 字符窗覆盖 200+ 字符长块的 5~6+ 轮
+    重复；取较小值既保留短周期灵敏度，又让 2~3 轮局部相似与 5~6+ 轮真退化分离。
+    """
+    short = _tail_compress_ratio(buffer, _TAIL_ZLIB_WINDOW_CHARS)
+    if short == 0.0 or len(buffer) <= _TAIL_ZLIB_WINDOW_CHARS:
+        return short
+    wide = _tail_compress_ratio(buffer, _WIDE_ZLIB_WINDOW_CHARS)
+    return min(short, wide) if wide > 0.0 else short
 
 
 def _apply_kill_line(fusion: Any) -> None:
@@ -306,6 +344,22 @@ def _make_engine() -> Simurg:
         detectors=REGISTRY.build(list(_SIMURG_DETECTORS)),
     )
     _apply_kill_line(engine.fusion)
+    return engine
+
+
+def _preseed_engine(overlap: str) -> Simurg:
+    """构造带重叠尾窗预热的引擎（CMS 轮换与持续确认复用）：不触发重叠区首检，
+    下一次检查点落在后续 ``_CHECK_EVERY_CHARS`` 新字符处。"""
+    engine = _make_engine()
+    if overlap:
+        engine.f.feed(overlap)
+        engine.f.freeze_baseline()
+        # 显性技术债（simurg 1.0.4）：
+        # (1) 妥协：直接写私有属性 _released / _next_check 实现带重叠尾窗预热；
+        # (2) 升级触发：simurg 上游提供公共 preseed/warm-start 接口或升级至 1.1+/2.x 时替换；
+        # (3) 复核期限：下次升级 simurg 依赖时同步复核（由单元测试锁两属性在位）。
+        engine._released = True  # noqa: SLF001
+        engine._next_check = engine.f.total_len + _CHECK_EVERY_CHARS  # noqa: SLF001
     return engine
 
 
@@ -374,6 +428,7 @@ class DegenerationDetector:
         self._seen: dict[str, int] = {}
         self._verdicts: dict[str, _ChannelVerdict] = {}
         self._suspects: dict[str, _ChannelVerdict] = {}
+        self._confirm_strikes: dict[str, int] = {}
 
     # ── 判定入口 ──────────────────────────────────────────
 
@@ -385,11 +440,12 @@ class DegenerationDetector:
             text: 本次增量（可为空串，空串不参与判定）。
 
         Returns:
-            True = 该通道 corrupt 判定未被结构豁免，调用方应停止生成。
+            True = 该通道 corrupt 判定未被豁免且通过持续确认，调用方应停止生成。
         """
         if not text:
             return False
-        self._buffers[channel] = (self._buffers.get(channel, "") + text)[-_STREAM_BUFFER_CHARS:]
+        prev_buf = self._buffers.get(channel, "")
+        self._buffers[channel] = (prev_buf + text)[-_STREAM_BUFFER_CHARS:]
         seen = self._seen.get(channel, 0) + len(text)
         self._seen[channel] = seen
         engine = self._engines.get(channel)
@@ -397,7 +453,15 @@ class DegenerationDetector:
             engine = _make_engine()
             self._engines[channel] = engine
             self._rebase[channel] = seen - len(text)
-        return self._arbitrate(channel, engine.feed(text))
+        elif (
+            engine.f.total_len >= _ENGINE_ROTATE_CHARS
+            and self._confirm_strikes.get(channel, 0) == 0
+        ):
+            overlap = prev_buf[-_ENGINE_ROTATE_OVERLAP:]
+            engine = _preseed_engine(overlap)
+            self._engines[channel] = engine
+            self._rebase[channel] = max(0, seen - len(text) - len(overlap))
+        return self._arbitrate(channel, engine.feed(text), from_finish=False)
 
     def finish(self, channel: str) -> bool:
         """流收尾终判：返回该通道是否判退化（corrupt 且未豁免）。
@@ -409,12 +473,22 @@ class DegenerationDetector:
         engine = self._engines.get(channel)
         if engine is None:
             return False
-        return self._arbitrate(channel, engine.finish())
+        return self._arbitrate(channel, engine.finish(), from_finish=True)
 
     # ── 仲裁 ──────────────────────────────────────────────
 
-    def _arbitrate(self, channel: str, verdict: Any) -> bool:
-        """引擎判定 → 结构豁免仲裁 → 三态落账。返回是否应杀（corrupt 未豁免）。"""
+    def _reset_engine(self, channel: str, *, with_overlap: bool) -> None:
+        """重建通道引擎：结构/软豁免清空上下文；低熵观望/持续确认带重叠尾窗续跑。"""
+        if with_overlap:
+            overlap = self._buffers.get(channel, "")[-_ENGINE_ROTATE_OVERLAP:]
+            self._engines[channel] = _preseed_engine(overlap)
+            self._rebase[channel] = max(0, self._seen.get(channel, 0) - len(overlap))
+        else:
+            self._engines[channel] = _make_engine()
+            self._rebase[channel] = self._seen.get(channel, 0)
+
+    def _arbitrate(self, channel: str, verdict: Any, *, from_finish: bool = False) -> bool:
+        """引擎判定 → 豁免与持续确认仲裁 → 三态落账。返回是否应杀。"""
         reasons = [str(r) for r in (verdict.reasons or [])]
         state = str(verdict.state)
         if state != CORRUPT:
@@ -427,30 +501,53 @@ class DegenerationDetector:
             self._verdicts[channel] = info
             if state == SUSPECT:
                 self._suspects[channel] = info
+            elif verdict.p_corrupt > 0:
+                self._confirm_strikes[channel] = 0
             return False
 
-        # corrupt：结构豁免仲裁（重复单元级，onset 邻域）
-        unit, period, unit_agree = _repetition_unit(
-            self._buffers.get(channel, "")[-_VETO_NEIGHBORHOOD_CHARS:]
-        )
+        buf = self._buffers.get(channel, "")
+        unit, period, _unit_agree = _repetition_unit(buf[-_VETO_NEIGHBORHOOD_CHARS:])
         unit_ratio = _structural_ratio(unit) if unit is not None else None
         repetition_driven = any("repetition" in r for r in reasons)
         soft_thinking = channel == "thinking" and _thinking_soft_verdict(reasons)
-        tail_ratio = _tail_compress_ratio(self._buffers.get(channel, ""))
+        tail_ratio = _effective_tail_zlib(buf)
         stat_soft_thinking = (
             channel == "thinking"
             and _thinking_stat_soft_verdict(reasons)
             and tail_ratio >= _THINKING_SKETCH_ZLIB_BAR
         )
+        struct_exempt = bool(
+            repetition_driven
+            and unit is not None
+            and unit_ratio is not None
+            and unit_ratio >= _VETO_THRESHOLD
+        )
+        entropy_exempt = bool(repetition_driven and tail_ratio >= _REPEAT_ZLIB_KILL_BAR)
+        finish_exempt = bool(
+            from_finish
+            and repetition_driven
+            and self._confirm_strikes.get(channel, 0) < _CONFIRM_STRIKES - 1
+            and tail_ratio >= _REPEAT_ZLIB_FINISH_BAR
+        )
+        # 持续确认：0.10..0.23 区间复读需流中连续两次命中（跨 +400 新字符仍重复）才确认。
+        pending_confirm = False
+        if (
+            not (struct_exempt or soft_thinking or stat_soft_thinking or entropy_exempt or finish_exempt)
+            and not from_finish
+            and repetition_driven
+            and tail_ratio >= _REPEAT_ZLIB_INSTANT_BAR
+        ):
+            strikes = self._confirm_strikes.get(channel, 0) + 1
+            self._confirm_strikes[channel] = strikes
+            pending_confirm = strikes < _CONFIRM_STRIKES
+
         exempted = bool(
-            (
-                repetition_driven
-                and unit is not None
-                and unit_ratio is not None
-                and unit_ratio >= _VETO_THRESHOLD
-            )
+            struct_exempt
             or soft_thinking
             or stat_soft_thinking
+            or entropy_exempt
+            or finish_exempt
+            or pending_confirm
         )
         info = _ChannelVerdict(
             state=SUSPECT if exempted else CORRUPT,
@@ -466,8 +563,12 @@ class DegenerationDetector:
         if exempted:
             # 降级 suspect 放行 + 豁免留痕；旧引擎 corrupt 终态不可逆，换新续跑
             self._suspects[channel] = info
-            self._engines[channel] = _make_engine()
-            self._rebase[channel] = self._seen.get(channel, 0)
+            if not pending_confirm:
+                self._confirm_strikes[channel] = 0
+            self._reset_engine(
+                channel,
+                with_overlap=bool(entropy_exempt or pending_confirm),
+            )
             return False
         return True
 

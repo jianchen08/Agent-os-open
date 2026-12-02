@@ -1624,10 +1624,11 @@ async def test_thinking_strength_params_merged_into_call() -> None:
 
 
 async def test_execute_terminates_on_repetition_with_no_output() -> None:
-    """退化循环截断且正文/工具双空 → 终止并写明死因。
+    """退化循环截断且正文/工具双空 → 结构化署名失败停机。
 
-    事故形态：思考通道原地刷同一 emoji，正文为空、无工具调用。截断后若当正常
-    轮继续，下一轮只会再退化一次（本用例锁死"零产出退化轮必须终止"）。
+    思考通道原地刷屏、正文为空且无工具调用时，结构化返回
+    llm_repetition_detected + should_stop + router.stop_reason=llm_degeneration，
+    不抛错（避免引擎 error_policy unified 放行重试）、不追加空消息、不走空回复重试。
     """
     caller = _FakeCaller(
         {
@@ -1642,13 +1643,19 @@ async def test_execute_terminates_on_repetition_with_no_output() -> None:
     )
     plugin = _make_plugin(caller)
 
-    with pytest.raises(RuntimeError, match="退化循环"):
-        await plugin.execute(_make_ctx(_base_state()))
+    result = await plugin.execute(_make_ctx(_base_state()))
+
+    assert result["llm_repetition_detected"] is True
+    assert result["should_stop"] is True
+    assert result["router.stop_reason"] == "llm_degeneration"
+    assert result["_has_new_llm_input"] is False
+    assert "退化循环" in str(result["raw_error"])
+    assert "messages" not in result
 
 
 async def test_execute_keeps_truncated_output_when_content_present() -> None:
-    """有正文的截断轮保留半截内容，但打 llm_repetition_detected 交任务域
-    收束（任务管道 failed，不自动重试；会话管道保留内容结束本轮）。"""
+    """有正文的截断轮保留半截内容，同时置 llm_repetition_detected + should_stop +
+    router.stop_reason=llm_degeneration（任务管道失败并通知上级；会话管道同停）。"""
     caller = _FakeCaller(
         {
             "success": True,
@@ -1665,6 +1672,21 @@ async def test_execute_keeps_truncated_output_when_content_present() -> None:
 
     assert result["raw_result"] == "已完成部分排查，剩余项如下"
     assert result["llm_repetition_detected"] is True
+    assert result["should_stop"] is True
+    assert result["router.stop_reason"] == "llm_degeneration"
+    assert result["_has_new_llm_input"] is False
+    assert "退化循环" in str(result["raw_error"])
+
+
+def test_llm_core_manifest_declares_llm_degeneration_stop_reason() -> None:
+    """llm_core manifest 必须声明 llm_degeneration 停机词，使引擎折算 RunStatus::Failed。"""
+    import json  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    manifest = json.loads(
+        (Path(__file__).resolve().parent / "plugin.json").read_text(encoding="utf-8")
+    )
+    assert "llm_degeneration" in manifest["capabilities"]["stop_reasons"]
 
 
 async def test_execute_no_repetition_flag_streams_normally() -> None:

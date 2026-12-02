@@ -86,7 +86,7 @@
         },
         "output_schema": {
           "type": "object",
-          "description": "三类资源（agent/tool/skill）表格式结果 + 工具结构化定义族（tool_defs/tool_defs_count/tool_defs_errors）；全部键条件出现（无命中即缺席）",
+          "description": "三类资源（agent/tool/skill）结果：agent/skill 表格式，tool 结构化定义族 tool_defs/tool_defs_count/tool_defs_errors；全部键条件出现，无命中即缺席",
           "properties": {
             "agent_h": {
               "type": "array",
@@ -105,21 +105,6 @@
             "agent_c": {
               "type": "integer"
             },
-            "tool_h": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "tool_d": {
-              "type": "array",
-              "items": {
-                "type": "array"
-              }
-            },
-            "tool_c": {
-              "type": "integer"
-            },
             "tool_defs": {
               "type": "array",
               "items": {
@@ -129,7 +114,7 @@
             },
             "tool_defs_count": {
               "type": "integer",
-              "description": "与 tool_c 对称的定义项计数"
+              "description": "可执行定义项计数（对账名集 = tool_defs 与 tool_defs_errors 具名条目之和）"
             },
             "tool_defs_errors": {
               "type": "array",

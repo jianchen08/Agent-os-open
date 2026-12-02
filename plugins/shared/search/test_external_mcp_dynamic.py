@@ -246,7 +246,7 @@ class TestExternalMcpDefinitions:
 
         out = _run(rs, resource_type="tool", query="mcp_", mode="detailed")
 
-        assert out["tool_c"] == 2, "工具确实活着，行必须列出"
+        assert len(out["tool_defs_errors"]) == 2, "工具确实活着，拒收条目具名列出"
         assert out["tool_defs"] == []
         reasons = {e["name"]: e["reason"] for e in out["tool_defs_errors"]}
         assert reasons == {
@@ -414,7 +414,7 @@ class TestPluginScanRoots:
         """受管 external MCP 目录在用户根：工具行与 tool_defs 都必须检索得到。
 
         这就是缺口本体：内置根没有任何 mcp_* 目录时，运行时已注册的外部 MCP
-        工具此前整类缺席（``tool_c`` 不含、``tool_defs`` 不含）。
+        工具此前整类缺席（``tool_defs`` 不含）。
         """
         self._two_roots(
             tmp_path,
@@ -445,7 +445,7 @@ class TestPluginScanRoots:
 
         out = _run(tool, resource_type="tool", query="mcp_", mode="detailed")
 
-        assert out["tool_c"] == 2
+        assert out["tool_defs_count"] == 2
         defs = {d["name"]: d for d in out["tool_defs"]}
         assert set(defs) == {"mcp_fetch", "mcp_query"}
         assert defs["mcp_fetch"]["plugin_id"] == "mcp_demo"

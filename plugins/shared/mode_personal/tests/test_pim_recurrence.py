@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
-from datetime import datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +23,8 @@ def _load(name: str, mod_name: str) -> Any:
             sys.path.insert(0, str(d))
     path = _PKG / f"{name}.py"
     spec = importlib.util.spec_from_file_location(mod_name, path)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
@@ -112,3 +113,80 @@ class TestLastOccurrence:
 
     def test_invalid_value_returns_none(self) -> None:
         assert recurrence.last_occurrence("daily", "not-a-time", self.NOW) is None
+
+
+class TestTimezoneAwareIso:
+    """S-3：带 +08:00 等时区偏移 ISO 与 naive/aware now 混用不抛 TypeError。"""
+
+    TZ_PLUS8 = timezone(timedelta(hours=8))
+
+    def test_next_occurrence_offset_iso_with_naive_and_aware_now(self) -> None:
+        # naive now 与 +08:00 ISO
+        assert (
+            recurrence.next_occurrence(
+                "daily", "2026-10-12T09:00+08:00", datetime(2026, 10, 12, 10, 0)
+            )
+            == "2026-10-13 09:00"
+        )
+        assert (
+            recurrence.next_occurrence(
+                "weekly:0", "2026-10-12T09:00+08:00", datetime(2026, 10, 12, 10, 0)
+            )
+            == "2026-10-19 09:00"
+        )
+        assert (
+            recurrence.next_occurrence(
+                "monthly:15", "2026-10-15T09:00+08:00", datetime(2026, 10, 15, 10, 0)
+            )
+            == "2026-11-15 09:00"
+        )
+        # UTC aware now (02:00 UTC == 10:00+08:00) 与 +08:00 ISO
+        assert (
+            recurrence.next_occurrence(
+                "daily",
+                "2026-10-12T09:00+08:00",
+                datetime(2026, 10, 12, 2, 0, tzinfo=UTC),
+            )
+            == "2026-10-13 09:00"
+        )
+        # naive ISO 与 aware now
+        assert (
+            recurrence.next_occurrence(
+                "daily",
+                "2026-10-12 09:00",
+                datetime(2026, 10, 12, 10, 0, tzinfo=self.TZ_PLUS8),
+            )
+            == "2026-10-13 09:00"
+        )
+
+    def test_last_occurrence_offset_iso_with_naive_and_aware_now(self) -> None:
+        assert (
+            recurrence.last_occurrence(
+                "daily", "2026-10-12T09:00+08:00", datetime(2026, 10, 13, 10, 0)
+            )
+            == "2026-10-13 09:00"
+        )
+        assert (
+            recurrence.last_occurrence(
+                "monthly:12",
+                "2026-09-12T09:00+08:00",
+                datetime(2026, 10, 12, 2, 0, tzinfo=UTC),
+            )
+            == "2026-10-12 09:00"
+        )
+        # 00:30 UTC == 08:30+08:00，早于 base 09:00+08:00 → None
+        assert (
+            recurrence.last_occurrence(
+                "daily",
+                "2026-10-12T09:00+08:00",
+                datetime(2026, 10, 12, 0, 30, tzinfo=UTC),
+            )
+            is None
+        )
+
+    def test_first_scheduled_slot_preserves_tzinfo(self) -> None:
+        base = datetime(2026, 10, 20, 9, 0, tzinfo=self.TZ_PLUS8)
+        slot = recurrence.first_scheduled_slot("monthly:5", base)
+        assert slot is not None
+        assert slot.tzinfo == self.TZ_PLUS8
+        assert slot > base

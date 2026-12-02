@@ -202,10 +202,12 @@ async def test_write_io_error_is_clean_failure(tmp_path: Path, monkeypatch: pyte
     target = ws / "f.txt"
     target.write_text("old", encoding="utf-8")
 
-    def boom(self: Path, *args: object, **kwargs: object) -> int:
+    from agentos_builtin_tools import fs_tools as _fs_mod
+
+    def boom(*args: object, **kwargs: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(Path, "write_text", boom)
+    monkeypatch.setattr(_fs_mod, "_write_text_exact", boom)
     result = await file_write(path=str(target), action="write", content="new", workspace=str(ws))
 
     assert result.success is False

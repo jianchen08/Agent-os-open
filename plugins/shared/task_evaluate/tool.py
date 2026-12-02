@@ -812,7 +812,25 @@ class TaskEvaluateTool(BuiltinTool):
                 error_code="METRIC_ID_REQUIRED",
             )
 
+        await self._ensure_criteria_from_state(task)
         metric_ids = self._metrics_by_tier(task)
+        if metric_id not in metric_ids:
+            prefix_matches = [mid for mid in metric_ids if mid.split("::", 1)[0] == metric_id]
+            if len(prefix_matches) == 1:
+                metric_id = prefix_matches[0]
+            elif len(prefix_matches) > 1:
+                return create_failure_result(
+                    error=(
+                        f"指标 {metric_id} 匹配到多个声明实例（{prefix_matches}），"
+                        "请指定完整 metric_id"
+                    ),
+                    error_code="METRIC_AMBIGUOUS",
+                )
+            else:
+                return create_failure_result(
+                    error=f"指标 {metric_id} 未在本任务声明的指标集内（声明集: {metric_ids}），拒绝静默改评其他指标",
+                    error_code="METRIC_NOT_DECLARED",
+                )
         if len(metric_ids) == 1:
             logger.info(
                 "[TaskEvaluate] 单指标任务自动转为完全评估 | task_id=%s | metric_count=%d",

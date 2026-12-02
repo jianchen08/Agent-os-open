@@ -443,12 +443,9 @@ def test_outbound_returns_stop_on_repetition_with_content_and_notifies_once() ->
     assert len(publisher.errors) == 1
 
 
-def test_outbound_zero_output_repetition_skips_notice() -> None:
-    """零产出退化轮不发截断提醒：llm_core 会抛错终止，引擎侧已发失败通知。
-
-    同一事故只留一条通知（2026-11-10 用户裁定）——思考通道命中且正文/工具调用
-    双空时，adapter 仍要拿到 "stop"，但不再叠加「已自动截断」。
-    """
+def test_outbound_zero_output_repetition_also_emits_notice() -> None:
+    """零产出退化轮同样发一条截断提醒：llm_core 走结构化终态收束，
+    此处是唯一前端截断提醒面（无重复、无静默）。"""
     mod = _load_server()
     publisher = _PublisherStub()
     outbound = mod._StreamOutbound(publisher=publisher, cancel_event=asyncio.Event())
@@ -458,7 +455,49 @@ def test_outbound_zero_output_repetition_skips_notice() -> None:
     ]
 
     assert results[-1] == "stop"
+    assert len(publisher.errors) == 1
+    error, source = publisher.errors[0]
+    assert error["code"] == "LLM_STREAM_REPETITION"
+    assert error["retryable"] is False
+    assert source == "llm_service"
+
+
+@pytest.mark.parametrize(
+    ("text", "expect_degen"),
+    [
+        ("重复" * 60, True),
+        ("正常短回复：本次检查通过，未发现异常，可继续下一步操作。", False),
+    ],
+)
+def test_outbound_finalize_logs_and_notifies_on_finish_degeneration(
+    caplog: pytest.LogCaptureFixture,
+    text: str,
+    expect_degen: bool,
+) -> None:
+    """短应答在 finalize() 终判时：真退化落留证日志并幂等发一次截断通知，正常短文零通知。"""
+    mod = _load_server()
+    publisher = _PublisherStub()
+    outbound = mod._StreamOutbound(publisher=publisher, cancel_event=asyncio.Event())
+
+    # 短于首检 350 字符：流中不触发，交由 finalize 终判
+    assert outbound.on_chunk({"type": "text", "content": text}) is None
     assert publisher.errors == []
+
+    with caplog.at_level(logging.WARNING):
+        outbound.finalize("stop")
+        # 幂等性质：重复 finalize 不得产生二次通知
+        outbound.finalize("stop")
+
+    assert outbound.degeneration_flagged is expect_degen
+    if expect_degen:
+        assert len(publisher.errors) == 1
+        assert publisher.errors[0][0]["code"] == "LLM_STREAM_REPETITION"
+        evidence = [r.getMessage() for r in caplog.records if "退化循环截断留证" in r.getMessage()]
+        assert len(evidence) == 1
+        assert "channel=text" in evidence[0]
+    else:
+        assert publisher.errors == []
+        assert not [r for r in caplog.records if "退化循环截断留证" in r.getMessage()]
 
 
 def test_outbound_normal_stream_never_returns_stop() -> None:

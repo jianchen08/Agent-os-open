@@ -1,18 +1,22 @@
+/** @feature: FP-0.2.四 前端Schema(file_write 工具卡 diff 单源渲染) | @vision: V6 可即用 | @ci: frontend-test */
 /**
- * file_write 工具卡片 diff 渲染验证
+ * file_write 工具卡片 diff 渲染验证（chat_card 声明路径，无渲染依赖）
  *
- * 验证修复闭环：流式场景下 result 为截断预览字符串、resultData 为完整结构化 dict，
- * enhanceActivityWithToolConfig 仍能正确生成 diffStat（+X -Y 徽标）。
+ * 现状契约（声明面禁多源回退链，内部代码不留兼容层）：
+ * - diff 源只认入参单源 args.old_str / args.new_str——search_replace 入参
+ *   自足完整 diff；历史落库消息（返回体带全文、无 args.old_str）→ 如实不
+ *   渲染 diff 不崩（行数徽标 + 写入内容块）。
+ * - 徽标/打开文件单源 result.added / result.removed / result.file：
+ *   resultData = ToolResult.data 扁平形态（热路径 tool_core result_data=r.data、
+ *   冷路径 session_routes toolResultData=envelope.data 同源实证）；
+ *   resultData 缺失时 ctx 以 `??` 回退 result（单源不受声明链影响）。
  *
- * 根因背景（修复前）：后端流式 tool_result 事件 result=str(data)[:200] 截断，
- * mergeStreamingParts 保留本地丢弃权威 parts → 前端拿不到 added/removed → diff 不生效。
- * 修复方案：后端补 result_data 结构化字段，前端 toolHandler 存为 resultData，
- * registry 的 extractWriteDiff 优先读 resultData。
- *
- * 声明来源：file_write 的卡片表单声明由插件侧提供（plugins/shared/
- * builtin_tools/plugin.json 的 capabilities.tools[].ui.chat_card，前端经
- * /api/v1/schema 装载）——本测试模拟 schema 装载后走真实 enhance 级联。
+ * 声明来源：直读 plugins/shared/builtin_tools/plugin.json 的 ui.chat_card
+ * （与生产 /api/v1/schema 同源），防止测试 fixture 与插件声明镜像漂移。
  */
+import { readFileSync } from 'node:fs'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { loadChatCardDeclarations, clearChatCardDeclarations } from '@/utils/chatCardInterpreter'
 import { enhanceActivityWithToolConfig } from '@/utils/toolCardRegistry'
@@ -20,39 +24,18 @@ import type { ActivityData } from '@/types/activity'
 import type { MessageToolCall } from '@/types/models'
 import type { ChatCardDeclaration } from '@/utils/chatCardInterpreter'
 
-/** file_write 卡片声明（与插件 plugin.json 的 ui.chat_card 保持一致的镜像）。 */
-const FILE_WRITE_DECL: ChatCardDeclaration = {
-  icon: 'edit',
-  title: '写入 {{args.path | basename | default:file_write}}',
-  filePathSource: 'output.file || result.file',
-  diffStat: {
-    addedSource: 'output.added || result.added',
-    removedSource: 'output.removed || result.removed',
-  },
-  blocks: [
-    { type: 'code', label: '文件路径', source: 'args.path', collapsible: false },
-    {
-      type: 'diff',
-      label: '差异对比',
-      diffOldSource: 'args.old_str || output.old_content || result.old_content',
-      diffNewSource: 'args.new_str || output.new_content || result.new_content',
-      collapsible: true,
-      defaultExpanded: true,
-    },
-    {
-      type: 'code',
-      id: 'content',
-      label: '写入内容',
-      source: 'args.content',
-      unless: 'args.old_str || output.old_content || result.old_content',
-      collapsible: true,
-      defaultExpanded: false,
-    },
-  ],
+// ── 声明装载：直读真实 plugin.json（生产 /api/v1/schema 的源头）──
+const PLUGIN_JSON_PATH = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  '../../../../plugins/shared/builtin_tools/plugin.json',
+)
+const builtinTools = JSON.parse(readFileSync(PLUGIN_JSON_PATH, 'utf-8')) as {
+  capabilities: { tools: Array<{ name?: string; ui?: { chat_card?: ChatCardDeclaration } }> }
 }
+const fileWriteDecl = builtinTools.capabilities.tools.find((t) => t.name === 'file_write')!
 
 beforeEach(() => {
-  loadChatCardDeclarations([{ name: 'file_write', ui: { chat_card: FILE_WRITE_DECL } }])
+  loadChatCardDeclarations([fileWriteDecl])
 })
 afterEach(() => clearChatCardDeclarations())
 
@@ -68,23 +51,16 @@ function makeBaseActivity(toolName: string): ActivityData {
   }
 }
 
-describe('file_write 工具卡片 diff（流式 resultData 路径）', () => {
-  it('resultData 携带完整 diff 数据 → 生成 diffStat', () => {
-    // 流式场景：result 是截断预览字符串，resultData 是完整结构化数据
+describe('file_write 徽标（resultData 扁平形态 = 生产真值）', () => {
+  it('流式 resultData（扁平 ToolResult.data）→ 生成 diffStat', () => {
+    // 流式场景：result 是截断预览字符串，resultData 是扁平结构化数据
     const toolCall: MessageToolCall = {
       call_id: 'call_1',
       tool_name: 'file_write',
       tool_args: { action: 'write', path: '/app/x.py', content: 'a\nB\nc\nd' },
       status: 'completed',
-      result: "{'file': '/app/x.py', 'lines': 4, 'added': 2, 'rem",  // 截断预览
-      resultData: {
-        file: '/app/x.py',
-        lines: 4,
-        added: 2,
-        removed: 1,
-        old_content: 'a\nb\nc',
-        new_content: 'a\nB\nc\nd',
-      },
+      result: "{'file': '/app/x.py', 'lines': 4, 'added': 2, 'rem", // 截断预览
+      resultData: { file: '/app/x.py', lines: 4, added: 2, removed: 1 },
     }
 
     const enhanced = enhanceActivityWithToolConfig(makeBaseActivity('file_write'), toolCall)
@@ -92,7 +68,7 @@ describe('file_write 工具卡片 diff（流式 resultData 路径）', () => {
     expect(enhanced.diffStat).toEqual({ added: 2, removed: 1 })
   })
 
-  it('resultData 缺失时回退读 result（历史 API 路径，result 为完整 dict）', () => {
+  it('resultData 缺失时 ctx 回退 result dict（单源 result.added 仍命中）', () => {
     const toolCall: MessageToolCall = {
       call_id: 'call_2',
       tool_name: 'file_write',
@@ -106,31 +82,7 @@ describe('file_write 工具卡片 diff（流式 resultData 路径）', () => {
     expect(enhanced.diffStat).toEqual({ added: 1, removed: 1 })
   })
 
-  it('diff 详情块在有 old/new 正文时生成 contentType=diff', () => {
-    const toolCall: MessageToolCall = {
-      call_id: 'call_3',
-      tool_name: 'file_write',
-      tool_args: { action: 'write', path: '/app/z.py', content: 'new' },
-      status: 'completed',
-      resultData: {
-        file: '/app/z.py',
-        added: 1,
-        removed: 0,
-        old_content: '',
-        new_content: 'new',
-      },
-    }
-
-    const enhanced = enhanceActivityWithToolConfig(makeBaseActivity('file_write'), toolCall)
-    const diffBlock = enhanced.details?.find((d) => d.contentType === 'diff')
-
-    expect(diffBlock).toBeDefined()
-    expect(diffBlock?.diffOld).toBe('')
-    expect(diffBlock?.diffNew).toBe('new')
-    expect(diffBlock?.collapsible).toBe(true)
-  })
-
-  it('无 diff 数据（如未完成）→ 不生成 diffStat，不生成 diff 详情块', () => {
+  it('无结果数据（running）→ diffStat 如实缺省，无 diff 块', () => {
     const toolCall: MessageToolCall = {
       call_id: 'call_4',
       tool_name: 'file_write',
@@ -146,80 +98,8 @@ describe('file_write 工具卡片 diff（流式 resultData 路径）', () => {
   })
 })
 
-/**
- * 真实后端结构验证：to_dict() 把工具 data 包装在 output 子层下。
- * 后端 tool_core 流式 result_data 实际形态（slim=False）：
- *   { status, success, output: { added, removed, old_content, new_content, ... } }
- * 这组测试确保展开后的「差异对比」详情块能正确携带 old/new 正文，
- * 否则 TextDiffView 拿不到内容、展开后空白。
- */
-describe('file_write diff（后端真实 output 包装结构）', () => {
-  it('resultData 为 output 包装结构 → 生成 diffStat + diff 详情块（含 old/new 正文）', () => {
-    const toolCall: MessageToolCall = {
-      call_id: 'call_real',
-      tool_name: 'file_write',
-      tool_args: { action: 'write', path: '/app/real.py', content: 'new\n' },
-      status: 'completed',
-      resultData: {
-        status: 'completed',
-        success: true,
-        output: {
-          file: '/app/real.py',
-          lines: 2,
-          added: 2,
-          removed: 1,
-          old_content: 'old line 1\nold line 2\n',
-          new_content: 'old line 1\nNEW line\nextra\n',
-        },
-      },
-    }
-
-    const enhanced = enhanceActivityWithToolConfig(makeBaseActivity('file_write'), toolCall)
-
-    // 徽标统计正确
-    expect(enhanced.diffStat).toEqual({ added: 2, removed: 1 })
-
-    // 展开后的差异对比块存在，且携带 old/new 正文
-    const diffBlock = enhanced.details?.find((d) => d.contentType === 'diff')
-    expect(diffBlock).toBeDefined()
-    expect(diffBlock?.diffOld).toBe('old line 1\nold line 2\n')
-    expect(diffBlock?.diffNew).toBe('old line 1\nNEW line\nextra\n')
-  })
-
-  it('output 包装但缺少 old/new 正文（如 append 已存在文件路径）→ 退回写入内容块', () => {
-    const toolCall: MessageToolCall = {
-      call_id: 'call_append',
-      tool_name: 'file_write',
-      tool_args: { action: 'append', path: '/app/log.txt', content: 'appended\n' },
-      status: 'completed',
-      resultData: {
-        status: 'completed',
-        success: true,
-        output: {
-          file: '/app/log.txt',
-          lines: 1,
-          added: 1,
-          removed: 0,
-          diff_omitted: true,
-        },
-      },
-    }
-
-    const enhanced = enhanceActivityWithToolConfig(makeBaseActivity('file_write'), toolCall)
-
-    // 徽标仍有统计
-    expect(enhanced.diffStat).toEqual({ added: 1, removed: 0 })
-    // 没有 diff 块（缺正文），退回显示写入内容
-    const diffBlock = enhanced.details?.find((d) => d.contentType === 'diff')
-    expect(diffBlock).toBeUndefined()
-    const contentBlock = enhanced.details?.find((d) => d.id === 'content')
-    expect(contentBlock).toBeDefined()
-    expect(contentBlock?.content).toBe('appended\n')
-  })
-})
-
-describe('file_write diff 入参绑定（回显瘦身 R2 契约，2026-12-01）', () => {
-  it('search_replace 仅凭 args 生成 diff 块（新契约返回体无全文）', () => {
+describe('file_write diff 入参单源（args.old_str/new_str）', () => {
+  it('search_replace 仅凭 args 生成 diff 块（返回体无全文）', () => {
     const toolCall: MessageToolCall = {
       call_id: 'call_args',
       tool_name: 'file_write',
@@ -242,11 +122,13 @@ describe('file_write diff 入参绑定（回显瘦身 R2 契约，2026-12-01）'
     expect(diffBlock).toBeDefined()
     expect(diffBlock?.diffOld).toBe('world')
     expect(diffBlock?.diffNew).toBe('Rust')
+    // unless=args.old_str 命中 → 写入内容块不重复渲染
+    expect(enhanced.details?.find((d) => d.id === 'content')).toBeUndefined()
   })
 
-  it('unless 恢复（双源链）：有 old 侧（历史全文）→ 写入内容块隐藏（diff 已覆盖）', () => {
+  it('历史落库全文（resultData 带 old_content、无 args.old_str）→ 不渲染 diff 不崩；写入内容块保留', () => {
     const toolCall: MessageToolCall = {
-      call_id: 'call_unless',
+      call_id: 'call_hist',
       tool_name: 'file_write',
       tool_args: { action: 'write', path: '/app/h.txt', content: 'new text' },
       status: 'completed',
@@ -261,8 +143,10 @@ describe('file_write diff 入参绑定（回显瘦身 R2 契约，2026-12-01）'
 
     const enhanced = enhanceActivityWithToolConfig(makeBaseActivity('file_write'), toolCall)
 
-    expect(enhanced.details?.find((d) => d.contentType === 'diff')).toBeDefined()
-    expect(enhanced.details?.find((d) => d.id === 'content')).toBeUndefined()
+    // 返回体全文字段（old_content/new_content）不参与 diff 求值 → 如实无 diff 块
+    expect(enhanced.details?.find((d) => d.contentType === 'diff')).toBeUndefined()
+    expect(enhanced.details?.find((d) => d.id === 'content')?.content).toBe('new text')
+    expect(enhanced.diffStat).toEqual({ added: 1, removed: 0 })
   })
 
   it('新契约 write（无 old 侧）→ 无 diff 块；写入内容块保留，diffStat 照常', () => {

@@ -164,13 +164,19 @@ def _diag_python_env(error_text: str) -> str:
     return "\n".join(lines)
 
 
-# 症状→诊断器（顺序=优先级，首个命中生效）
+# 症状→诊断器（顺序=优先级，首个命中生效）。沙箱遮蔽条目要求同时命中
+# 路径不可达症状与 /mnt 路径——单独的 "No such file|not found"（普通文件
+# 不存在）或单独的 /mnt 引用（路径提示文案）不触发误诊。
 _DIAG_HANDLERS: list[tuple[str, Callable[[str], str]]] = [
     (r"缺 api_base|缺 api_key|provider \?|no provider", _diag_provider_missing),
     (r"agentos-kernel\.exe|Exec format error", _diag_platform_mismatch),
     (r"9101|Max retries|connection refused|Failed to establish", _diag_wsl_nat),
     (r"No module named|venv", _diag_python_env),
-    (r"No such file|cannot access|not found", _diag_sandbox_masked),
+    (
+        r"(?:no such file|cannot access|not found).*/mnt[/\\]"
+        r"|/mnt[/\\].*(?:no such file|cannot access|not found)",
+        _diag_sandbox_masked,
+    ),
 ]
 
 

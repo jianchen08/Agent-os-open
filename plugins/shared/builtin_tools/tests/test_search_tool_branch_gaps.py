@@ -109,7 +109,7 @@ class TestSingleFilePath:
 
         assert result.success
         assert result.output["results"] == []
-        assert result.metadata.get("count") == 0
+        assert result.output.get("count") == 0
 
 
 class TestPathNotFound:
@@ -198,7 +198,7 @@ class TestFilenameMode:
 
         assert result.success
         assert len(result.output["results"]) == 2
-        assert result.metadata.get("truncated") is True
+        assert result.output.get("truncated") is True
 
     async def test_underscore_matched_literally(self, ws: Path) -> None:
         """性质：filename 模式对 ``*`` 通配的 file_pattern 全收，命中数等于文件数。"""
@@ -257,7 +257,7 @@ class TestTextMode:
 
         assert result.success
         assert len(result.output["results"]) == 3
-        assert result.metadata.get("truncated") is True
+        assert result.output.get("truncated") is True
 
     async def test_multi_file_truncation_stops_walk(self, ws: Path) -> None:
         """文件级早停：第一文件即达上限时后续文件不再进入（性质：条目数=上限）。"""
@@ -281,7 +281,7 @@ class TestTextMode:
 
         assert result.success
         assert result.output["results"] == []
-        assert result.metadata.get("truncated") is True
+        assert result.output.get("truncated") is True
 
 
 # ══════════════════ 二进制闸分支 ══════════════════
@@ -312,7 +312,7 @@ class TestBinaryBranches:
 
         assert result.success
         assert len(result.output["results"]) == 1
-        assert result.metadata.get("truncated") is True
+        assert result.output.get("truncated") is True
 
     async def test_binary_contains_budget_and_bytes(self, tmp_path: Path) -> None:
         """``_binary_contains`` 纯函数契约：字节命中 True / 未命中 False。"""
@@ -415,8 +415,8 @@ class TestWallClockBudget:
         )
 
         assert result.success
-        assert result.metadata.get("truncated") is True
-        assert "遍历超时" in (result.metadata.get("message") or "")
+        assert result.output.get("truncated") is True
+        assert "遍历超时" in (result.output.get("message") or "")
 
     async def test_generous_budget_returns_full_results(self, ws: Path) -> None:
         """性质：预算充足时不标注截断（与耗尽态相反）。"""
@@ -427,8 +427,8 @@ class TestWallClockBudget:
         )
 
         assert result.success
-        assert result.metadata.get("truncated") is False
-        assert not result.metadata.get("message")
+        assert result.output.get("truncated") is False
+        assert not result.output.get("message")
 
 
 # ══════════════════ os_walk_depth 深度限制 ══════════════════

@@ -14,10 +14,9 @@ for _p in (str(_PKG), str(_PKG.parent)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from pim_governance import govern  # noqa: E402
-from pim_recurrence import last_occurrence, next_occurrence  # noqa: E402
+from pim_recurrence import first_scheduled_slot, last_occurrence, next_occurrence  # noqa: E402
 from pim_store import PimStore  # noqa: E402
-from pim_trigger_sync import PimTriggerSync, _first_scheduled_slot  # noqa: E402
+from pim_trigger_sync import PimTriggerSync  # noqa: E402
 
 _NOW = datetime(2026, 10, 13, 10, 0)
 
@@ -56,12 +55,12 @@ def test_invalid_monthly_returns_none():
 
 def test_slot_monthly_advances_and_invalid_none():
     base = datetime(2026, 10, 20, 9, 0)
-    slot = _first_scheduled_slot("monthly:5", base)
+    slot = first_scheduled_slot("monthly:5", base)
     assert slot is not None
     assert slot.day == 5
     assert slot > base
-    assert _first_scheduled_slot("weekly:9", base) is None
-    assert _first_scheduled_slot("monthly:0", base) is None
+    assert first_scheduled_slot("weekly:9", base) is None
+    assert first_scheduled_slot("monthly:0", base) is None
 
 
 def test_store_rejects_invalid_repeat(tmp_path):
@@ -143,15 +142,6 @@ def test_none_mode_normalized_and_patch_null_rejected(tmp_path):
     assert s.get("todo", r["id"])["reminder_mode"] == "direct"
 
 
-def test_startup_governance_runs(tmp_path):
-    import server as server_mod
-
-    s = PimStore(tmp_path, clock=FakeClock("2026-10-13T10:00"))
-    gov = server_mod._run_startup_governance(s)
-    assert "due_filled" in gov
-    assert "legacy_removed" in gov
-
-
 # ── 第2轮审查修复（R2/R4/R6/R7 + diff-coverage 缺口）──
 
 
@@ -206,22 +196,8 @@ def test_doing_card_active_and_remindable(tmp_path):
     assert PimTriggerSync._is_active("todo", s.get("todo", r["id"])) is True
 
 
-def test_govern_survives_invalid_repeat_card(tmp_path):
-    """R7：非法存量 repeat 卡不中断启动治理（逐卡容错，表内其余卡照补）。"""
-    d = tmp_path / "pim"
-    d.mkdir()
-    (d / "todos.jsonl").write_text(
-        '{"id": "bad00001", "title": "运动", "status": "backlog", "repeat": "weekly:99", "created": "2026-10-01T08:00"}\n'
-        '{"id": "good0001", "title": "保健品", "status": "backlog", "created": "2026-10-01T08:00"}\n',
-        encoding="utf-8",
-    )
-    s = PimStore(d, clock=FakeClock("2026-10-13T10:00"))
-    gov = govern(s)
-    assert [x["id"] for x in gov["due_filled"]] == ["good0001"]
-
-
-def test_on_load_wires_governance_focus_sync(tmp_path):
-    """R3 覆盖缺口：_on_load 接线（get_store/set_focus_default_minutes/govern）。"""
+def test_on_load_wires_sync_direct_and_focus(tmp_path):
+    """_on_load 接线：先挂观察者，再启动同步层/direct 提醒器/番茄计时器（无标题硬编码治理）。"""
     import server as server_mod
 
     s = PimStore(tmp_path, clock=FakeClock("2026-10-13T10:00"))
@@ -229,6 +205,9 @@ def test_on_load_wires_governance_focus_sync(tmp_path):
     try:
         asyncio.run(server_mod._on_load({}))
         assert s._focus_default_minutes == 25
+        assert server_mod._trigger_sync is not None
+        assert server_mod._direct_notifier is not None
+        assert server_mod._focus_timer is not None
         assert "reminders" in s.today()
     finally:
         asyncio.run(server_mod._on_unload({}))
@@ -252,47 +231,6 @@ def test_effective_occurrence_empty_time_fields(tmp_path):
     assert s.effective_occurrence(rec)["_occurrence_effective"] == ""
 
 
-def test_on_load_survives_governance_failure(tmp_path, monkeypatch):
-    """M2（终审）：治理抛非 ValueError 异常不得打断 on_load——同步层/计时器仍启动。"""
-    import server as server_mod
-
-    s = PimStore(tmp_path, clock=FakeClock("2026-10-13T10:00"))
-    server_mod.set_store(s)
-
-    def _boom(store):
-        raise RuntimeError("模拟治理期 IO 故障")
-
-    monkeypatch.setattr(server_mod, "_run_startup_governance", _boom)
-    try:
-        asyncio.run(server_mod._on_load({}))
-        assert server_mod._trigger_sync is not None
-        assert server_mod._focus_timer is not None
-    finally:
-        asyncio.run(server_mod._on_unload({}))
-        server_mod.set_store(None)
-
-
-def test_governance_title_normalized_match(tmp_path):
-    """GAP-1（验证报告实测）：真实卡标题带 emoji 前缀/空格/长描述，治理表精确匹配命中 0/3
-    → 归一化（去 emoji 等符号前缀 + 去空白）后子串匹配应全命中。"""
-    d = tmp_path / "pim"
-    d.mkdir()
-    (d / "todos.jsonl").write_text(
-        '{"id": "real00001", "title": "💼 本职工作：今日任务盘点与处理（固定日程细节待补充）", "status": "backlog", "repeat": "daily", "created": "2026-10-01T08:00"}\n'
-        '{"id": "real00002", "title": "🌙 作息：23:50 前入睡", "status": "backlog", "repeat": "daily", "created": "2026-10-01T08:00"}\n'
-        '{"id": "real00003", "title": ".contact Boss打招呼", "status": "backlog", "repeat": "daily", "created": "2026-10-01T08:00"}\n'
-        '{"id": "real00004", "title": "临时杂事（不在表内）", "status": "backlog", "repeat": "daily", "created": "2026-10-01T08:00"}\n',
-        encoding="utf-8",
-    )
-    s = PimStore(d, clock=FakeClock("2026-10-13T09:00"))
-    gov = govern(s)
-    dues = {x["id"]: x["due"] for x in gov["due_filled"]}
-    assert dues.get("real00001") == "2026-10-14 08:30"  # 本职工作 08:30 已过(09:00) → 次日（AC-4 已过取次日）
-    assert dues.get("real00002") == "2026-10-13 23:50"
-    assert dues.get("real00003") == "2026-10-13 10:00"  # Boss打招呼 10:00 未到 → 当日
-    assert "real00004" not in dues  # 表外不越界
-
-
 def test_direct_repeat_without_due_still_reminds(tmp_path):
     """GAP-2（验证报告实测）：direct repeat 无 due 卡两条提醒路径均不触达（永不提醒）
     → 弹卡路径补到点合成：无 due/at 的 repeat 卡按合成起点（当日 09:00）折叠到
@@ -311,7 +249,7 @@ def test_direct_repeat_without_due_still_reminds(tmp_path):
     s2 = PimStore(tmp_path / "w", clock=FakeClock("2026-10-13T10:00"))
     r2, _ = s2.create("todo", {"title": "周会", "repeat": "weekly:2"})
     rec2 = s2.get("todo", r2["id"])
-    first_slot = _first_scheduled_slot("weekly:2", datetime(2026, 10, 13, 9, 0))
+    first_slot = first_scheduled_slot("weekly:2", datetime(2026, 10, 13, 9, 0))
     assert first_slot is not None
     assert s2.effective_occurrence(rec2)["_occurrence_effective"] == ""  # 未到点不弹
     s2._clock.now = first_slot.replace(hour=9, minute=1)

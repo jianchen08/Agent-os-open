@@ -416,7 +416,7 @@ class FeedbackLedgerTool(BuiltinTool):
                     "id": {
                         "type": "string",
                         "pattern": "^FB-\\d{3,}$",
-                        "description": "条目编号（update_status 必填）",
+                        "description": "条目编号（update_status 必填；list 可选，按 id 精确过滤）",
                     },
                     "status": {
                         "type": "string",
@@ -448,7 +448,6 @@ class FeedbackLedgerTool(BuiltinTool):
                 "required": ["success"],
                 "properties": {
                     "success": {"type": "boolean"},
-                    "action": {"type": "string"},
                     "entry": {"type": "object", "description": "append/update_status 结果条目"},
                     "entries": {
                         "type": "array",
@@ -541,7 +540,7 @@ class FeedbackLedgerTool(BuiltinTool):
         }
         data["entries"].append(entry)
         self._save(path, data)
-        return create_success_result(data={"action": "append", "entry": entry})
+        return create_success_result(data={"entry": entry})
 
     def _update_status(self, path: Path, inputs: dict[str, Any]) -> ToolExecutionResult:
         entry_id = inputs.get("id")
@@ -559,7 +558,7 @@ class FeedbackLedgerTool(BuiltinTool):
                     entry["note"] = str(inputs["note"])
                 self._save(path, data)
                 return create_success_result(
-                    data={"action": "update_status", "entry": entry}
+                    data={"entry": entry}
                 )
         return create_failure_result(
             error=f"条目不存在: {entry_id}",
@@ -569,15 +568,18 @@ class FeedbackLedgerTool(BuiltinTool):
     def _list(self, path: Path, inputs: dict[str, Any]) -> ToolExecutionResult:
         data = self._load(path)
         filter_status = inputs.get("filter_status")
+        filter_id = inputs.get("id")
+        # id 过滤未命中 = 空集如实返回
         entries = [
             entry
             for entry in data["entries"]
-            if not filter_status or entry.get("status") == filter_status
+            if (not filter_status or entry.get("status") == filter_status)
+            and (not filter_id or entry.get("id") == filter_id)
         ]
         limit = inputs.get("limit")
         total = len(entries)
         if limit is not None:
             entries = entries[: int(limit)]
         return create_success_result(
-            data={"action": "list", "entries": entries, "total": total}
+            data={"entries": entries, "total": total}
         )

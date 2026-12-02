@@ -1,16 +1,17 @@
 /** @feature FP-T12 前端适配 | @ci: frontend-test */
-/** @ci: frontend-test */
 /**
  * TitleBar — Electron 主窗口自定义标题栏
  *
  * 断行为不断实现：按钮点击 → windowControls 出站调用；最大化状态
- * （初始查询 + 推送订阅）→ 按钮图标语义；占位类随挂载/卸载增删。
- * 环境判定三分支（Web 无 API / 子浮窗 / 主窗口）经 isDesktopMainWindow 观测。
+ * （初始查询 + 推送订阅）→ 按钮图标语义；占位类随挂载/卸载增删；
+ * 顶带槽位挂载与卸载时在 portal 形态与全宽拖拽条之间动态切换。
+ * 环境判定分支（Web 无 API / 子浮窗 / 主窗口 / 缺 controls）经 isDesktopMainWindow 观测。
  */
 
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { isDesktopMainWindow, TitleBar } from '../TitleBar'
+import { isDesktopMainWindow } from '../desktopMainWindow'
+import { TitleBar } from '../TitleBar'
 import type { ElectronAPI, ElectronWindowControlsAPI } from '@/types/electron'
 
 type ControlsMock = ElectronWindowControlsAPI & { unsubscribe: ReturnType<typeof vi.fn> }
@@ -44,7 +45,7 @@ afterEach(() => {
   delete (window as { electronAPI?: unknown }).electronAPI
 })
 
-describe('isDesktopMainWindow — 环境判定三分支', () => {
+describe('isDesktopMainWindow — 环境判定分支', () => {
   it('Web 环境（无 electronAPI）→ false', () => {
     expect(isDesktopMainWindow()).toBe(false)
   })
@@ -59,7 +60,7 @@ describe('isDesktopMainWindow — 环境判定三分支', () => {
     expect(isDesktopMainWindow()).toBe(true)
   })
 
-  it('electronAPI 无 windowControls（旧 preload）→ false', () => {
+  it('electronAPI 无 windowControls → false', () => {
     stubElectronApi({ withControls: false })
     expect(isDesktopMainWindow()).toBe(false)
   })
@@ -144,5 +145,67 @@ describe('TitleBar — 最大化状态与图标语义', () => {
     unmount()
     expect(controls.unsubscribe).toHaveBeenCalledTimes(1)
     expect(document.documentElement.classList.contains('has-custom-titlebar')).toBe(false)
+  })
+})
+
+describe('TitleBar — 壳层拖拽收拢（无顶带路由与槽位切换）', () => {
+  it('无顶带槽位（登录等路由）：壳层渲染全宽拖拽条，控制簇为带右边距的 no-drag 洞', () => {
+    stubElectronApi()
+    render(<TitleBar />)
+    const bar = screen.getByTestId('custom-titlebar')
+    expect(bar.className).toContain('app-drag-region')
+    expect(bar.className).toContain('left-0')
+    expect(bar.className).toContain('right-0')
+    const clusterWrap = bar.querySelector('.app-no-drag')
+    expect(clusterWrap).not.toBeNull()
+    expect(clusterWrap?.className).toContain('pr-2')
+    expect(clusterWrap?.querySelector('button[aria-label="关闭"]')).not.toBeNull()
+    expect(bar.textContent).toContain('灵汐助手')
+  })
+
+  it('有顶带槽位：控制簇迁入槽位（拖拽由布局顶带承载），不渲染独立壳条', () => {
+    stubElectronApi()
+    const slot = document.createElement('div')
+    slot.id = 'chat-top-band-cluster'
+    slot.className = 'app-no-drag'
+    document.body.appendChild(slot)
+    try {
+      render(<TitleBar />)
+      const bars = screen.getAllByTestId('custom-titlebar')
+      expect(bars).toHaveLength(1)
+      expect(slot.contains(bars[0])).toBe(true)
+    } finally {
+      slot.remove()
+    }
+  })
+
+  it('有顶带槽位 → 槽位卸载移除 → 自动回落为全宽拖拽条且控制按钮保持可用', () => {
+    const controls = stubElectronApi()
+    const slot = document.createElement('div')
+    slot.id = 'chat-top-band-cluster'
+    slot.className = 'app-no-drag'
+    document.body.appendChild(slot)
+    try {
+      render(<TitleBar />)
+      expect(slot.contains(screen.getByTestId('custom-titlebar'))).toBe(true)
+
+      // 模拟 FiveSpaceLayout 卸载：ref(null) 在 DOM 摘除前派发 mounted=false，随后移除槽位
+      act(() => {
+        window.dispatchEvent(new CustomEvent('chat-top-band-mounted', { detail: { mounted: false } }))
+      })
+      slot.remove()
+
+      const fallbackBar = screen.getByTestId('custom-titlebar')
+      expect(document.body.contains(fallbackBar)).toBe(true)
+      expect(fallbackBar.className).toContain('app-drag-region')
+      expect(fallbackBar.className).toContain('left-0')
+      expect(fallbackBar.className).toContain('right-0')
+      expect(fallbackBar.textContent).toContain('灵汐助手')
+
+      fireEvent.click(screen.getByRole('button', { name: '关闭' }))
+      expect(controls.close).toHaveBeenCalledTimes(1)
+    } finally {
+      slot.remove()
+    }
   })
 })

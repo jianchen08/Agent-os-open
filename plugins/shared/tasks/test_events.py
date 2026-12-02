@@ -1518,3 +1518,29 @@ def test_run_started_write_failure_reports_false_without_raising():
         events.handle_run_started_event({"pipeline_id": "pipe_t1"}, cap)
     )
     assert reset is False
+
+
+def test_run_failed_llm_degeneration_derives_task_failed_and_attribution() -> None:
+    """退化截断 run.failed（run_stop_reason=llm_degeneration）→ 派生 task_failed 并带父锚点与中文归因。"""
+    fc, fr = events.failure_attribution("llm_degeneration")
+    assert fc == "run_stopped"
+    assert "退化循环" in fr
+
+    row = _task_row(
+        "running",
+        **{
+            "run_stop_reason": "llm_degeneration",
+            "run_ended_at": "2026-12-02T12:00:00Z",
+            "task.error": "LLM 输出退化循环（流式守卫已截断，本轮无有效进展；请调整任务指令后重新提交）",
+        },
+    )
+    derived = events.derive_task_terminal_events("run.failed", row)
+    assert len(derived) == 1
+    ev_name, tags = derived[0]
+    assert ev_name == "task_failed"
+    assert tags["parent_pipeline_id"] == "pipe_parent"
+    assert "退化循环" in tags["error"]
+    plan = events.terminal_follow_write_plan(ev_name, tags, row)
+    assert len(plan) == 1
+    assert plan[0]["fields"]["task.status"] == "failed"
+    assert "退化循环" in plan[0]["fields"]["task.failure_reason"]

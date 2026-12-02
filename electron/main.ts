@@ -281,20 +281,29 @@ function createMainWindow(
   loadContent: (win: BrowserWindow) => void = loadInitialContent,
 ): BrowserWindow {
   // 窗口状态恢复：跨启动记忆位置/尺寸/最大化（存档点见 persistMainWindowState）；
-  // 无有效存档（首启/档案损坏/显示器校验不过）回落默认 1200×800 居中
+  // 无有效存档（首启/档案损坏/显示器校验不过）回落 1200×800——携带主显示器
+  // 工作区做屏幕自适应：超屏钳制 + 显式居中留边（Electron 链尾居中在多显示
+  // 器下落点不确定，改为主进程算好 x/y）
+  const MAIN_WINDOW_MIN_WIDTH = 800;
+  const MAIN_WINDOW_MIN_HEIGHT = 600;
   const restored = restoredWindowOptions(
     loadWindowState(app.getPath("userData")),
     screen.getAllDisplays().map((d) => d.workArea),
-    { width: 1200, height: 800 },
+    {
+      width: 1200,
+      height: 800,
+      minWidth: MAIN_WINDOW_MIN_WIDTH,
+      minHeight: MAIN_WINDOW_MIN_HEIGHT,
+      workArea: screen.getPrimaryDisplay().workArea,
+    },
   );
   const win = new BrowserWindow({
     width: restored.width,
     height: restored.height,
-    ...(restored.x !== undefined && restored.y !== undefined
-      ? { x: restored.x, y: restored.y }
-      : {}),
-    minWidth: 800,
-    minHeight: 600,
+    x: restored.x,
+    y: restored.y,
+    minWidth: MAIN_WINDOW_MIN_WIDTH,
+    minHeight: MAIN_WINDOW_MIN_HEIGHT,
     // 自定义标题栏：Windows/macOS 隐藏原生标题栏（保留系统边框/缩放/Snap），
     // Linux 不支持 titleBarStyle 用整体无边框；窗口控制（最小化/最大化/关闭）
     // 由前端 TitleBar 组件经 window:self:* IPC 承担

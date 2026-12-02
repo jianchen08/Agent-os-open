@@ -426,8 +426,8 @@ class ToolArgsInjectPlugin(IInputPlugin):
             args["timestamp"] = datetime.now(UTC).isoformat()
 
         if not args.get("task_id"):
-            # 任务身份权威键是 task.id（点号键，内核 chat_send_handler
-            # 创建管道时注入，值 = pipeline_id，引擎注入不可伪造）。
+            # 任务身份权威键是 task.id（点号键，agent_config_load 输入插件按
+            # 血缘扁平键投影写入，值 = 引擎管道 id；内核对血缘零知识（ADR 2026-08-28）。
             task_id = ctx.state.get(StateKeys.TASK_ID, "")
             if task_id:
                 args["task_id"] = task_id

@@ -544,6 +544,13 @@ class TestCheckGraph:
             # （本 parametrize 共用 _meta 的 docs/x.md 路径，不在此重测归属）。
             ("adr", "deprecated", False),  # ADR 退出语义 = superseded/archived
             ("design", "deprecated", True),
+            # 2026-12-02 draft 立型（ADR 2026-12-02-draft-doc-type）：四态合法，
+            # deprecated 拒收（退出语义 = superseded 被采纳件取代 / archived 归档）
+            ("draft", "draft", True),
+            ("draft", "active", True),
+            ("draft", "archived", True),
+            ("draft", "superseded", True),
+            ("draft", "deprecated", False),
         ],
     )
     def test_type_status_matrix(self, type_, status, ok, tmp_path):
@@ -576,8 +583,15 @@ class TestCheckGraph:
         findings = graph_check.check_graph({"nodes": [], "edges": []}, [meta], [])
         assert any("deprecated" in f for f in findings), findings
 
-    def test_superseded_requires_supersedes_link(self, tmp_path):
-        meta = _meta("20261028-old", "plan", "superseded")
+    def test_draft_deprecated_rejected(self):
+        """draft 不得用 deprecated：退出语义 = superseded（被采纳后的正式件取代）/ archived（废弃归档）。"""
+        meta = _meta("20261202-draft-doc", "draft", "deprecated")
+        findings = graph_check.check_graph({"nodes": [], "edges": []}, [meta], [])
+        assert any("deprecated" in f for f in findings), findings
+
+    @pytest.mark.parametrize("doc_type", ["plan", "draft"])
+    def test_superseded_requires_supersedes_link(self, tmp_path, doc_type):
+        meta = _meta("20261028-old", doc_type, "superseded")
         findings = graph_check.check_graph({"nodes": [], "edges": []}, [meta], [])
         assert any("取代" in f for f in findings)
 

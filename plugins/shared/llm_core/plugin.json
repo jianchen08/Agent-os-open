@@ -2,7 +2,7 @@
   "id": "pipeline_llm_core",
   "host_group": "llm",
   "name": "LLM Core",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "plugin_type": "pipeline",
   "language": "python",
   "host_type": "sidecar",
@@ -69,6 +69,9 @@
       }
     ],
     "route_signals": [],
+    "stop_reasons": [
+      "llm_degeneration"
+    ],
     "lifecycle_hooks": [
       "on_load",
       "on_unload"

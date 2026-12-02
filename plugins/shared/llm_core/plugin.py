@@ -842,32 +842,42 @@ class LLMCore(ICorePlugin):
             tool_calls = response.tool_calls
             thinking_text = response.thinking_text
 
-            # 退化循环处置：守卫判定原地重复并截断。
-            # - 正文与工具调用双空 = 本轮零有效产出 → 直接终止（2026-11-07
-            #   事故：思考通道刷同一 emoji 13 分钟，截断后若当正常轮继续，
-            #   下一轮只会再退化一次）。
-            # - 有正文但无工具调用 → 标记 llm_repetition_detected，交任务域
-            #   收束（task_reminder 裁决 failed，不自动重试；会话管道保留
-            #   半截内容、本轮结束）。有工具调用的轮不标记——调用可能是
-            #   有效进展，交工具执行面与 duplicate_check 兜底。
+            # 退化循环处置：流式守卫判定持续退化并截断，且本轮无工具调用时，
+            # 通过结构化终态收束（不抛异常，避免引擎 error_policy unified 放行重试）：
+            # 置 llm_repetition_detected + should_stop + router.stop_reason=
+            # llm_degeneration（由 manifest capabilities.stop_reasons 声明进入
+            # Failed 词表），交本轮 post 组 task_reminder 落任务终态（已完成不覆盖），
+            # 引擎折算 run.failed → task_service 派生 task_failed → 通知上级。
+            # 有工具调用的轮不标记——调用可能是有效进展，交工具执行面兜底。
             repetition_detected = bool(response.stream_repetition and not tool_calls)
-            if repetition_detected and not (result_text or "").strip():
-                raise RuntimeError(
-                    "LLM 输出退化循环：生成内容在原地重复，已自动截断本次输出"
-                    "（正文与工具调用均为空，本轮无有效进展）；"
-                    "如需继续请调整任务指令后重新提交"
-                )
+            repetition_error = (
+                "LLM 输出退化循环：生成内容在原地重复，已自动截断并终止本次运行；"
+                "如需继续请调整任务指令后重新提交"
+                if repetition_detected
+                else None
+            )
 
             # 空转熔断（无进展自动掐停）：连续 _LOOP_STREAK_LIMIT 轮相同正文
-            # 且无工具调用 → 上抛（任务失败面带明确原因）。校验须在组装/落库
-            # 之前——熔断轮不必留痕（正文与上一轮逐字节相同）。
-            loop_streak, loop_fp = self._check_loop_guard(ctx, result_text or "", tool_calls)
-            if loop_streak >= _LOOP_STREAK_LIMIT:
-                raise RuntimeError(
-                    f"LLM 空转熔断：连续 {loop_streak + 1} 轮输出相同正文且无工具调用"
-                    f"（无进展自动停止，阈值 {_LOOP_STREAK_LIMIT} 轮）；"
-                    f"如需继续请调整任务指令后重新提交"
+            # 且无工具调用 → 上抛（任务失败面带明确原因）。退化轮已直接收束，跳过。
+            if repetition_detected:
+                loop_streak, loop_fp = 0, ""
+                logger.warning(
+                    "[%s] LLM 输出退化循环，截断并置终态停机 "
+                    "(pipeline=%s, has_text=%s, stop_reason=llm_degeneration)",
+                    self.name,
+                    getattr(ctx, "pipeline_id", None) or "?",
+                    bool((result_text or "").strip()),
                 )
+            else:
+                loop_streak, loop_fp = self._check_loop_guard(
+                    ctx, result_text or "", tool_calls
+                )
+                if loop_streak >= _LOOP_STREAK_LIMIT:
+                    raise RuntimeError(
+                        f"LLM 空转熔断：连续 {loop_streak + 1} 轮输出相同正文且无工具调用"
+                        f"（无进展自动停止，阈值 {_LOOP_STREAK_LIMIT} 轮）；"
+                        f"如需继续请调整任务指令后重新提交"
+                    )
 
             output_truncated = response.finish_reason == "length"
 
@@ -889,7 +899,7 @@ class LLMCore(ICorePlugin):
             )
             result: dict[str, Any] = {
                 StateKeys.RAW_RESULT: result_text,
-                StateKeys.RAW_ERROR: None,
+                StateKeys.RAW_ERROR: repetition_error,
                 StateKeys.RAW_TOOL_CALLS: tool_calls,
                 StateKeys.RAW_THINKING: thinking_text,
                 "llm_usage": llm_usage or {},
@@ -917,7 +927,7 @@ class LLMCore(ICorePlugin):
                 "llm_vision_max_pixels": identity.vision_max_pixels,
                 "output_truncated": output_truncated,
                 # 退化循环本轮标记（每轮覆盖写，防上轮 True 残留）：任务域
-                # 收束判据（task_reminder → task.status=failed，不自动重试）。
+                # 收束判据（task_reminder → task.status=failed + 通知上级）。
                 "llm_repetition_detected": repetition_detected,
                 # 空转计度持久键：随 result 落 state，下一轮 execute 读回续计
                 _LOOP_STREAK_KEY: loop_streak,
@@ -931,9 +941,16 @@ class LLMCore(ICorePlugin):
                 result[_MODEL_BINDING_KEY] = pending_binding
             if migration is not None:
                 result[_MIGRATION_KEY] = migration
-            self._apply_empty_retry_policy(
-                ctx, result, result_text, tool_calls, max_empty_retries
-            )
+            if repetition_detected:
+                # 退化截断直接署名失败停机：不走空回复重试（避免 _has_new_llm_input
+                # 置 True 把零产出退化轮误路由回 LLM 重试）。
+                result[StateKeys.SHOULD_STOP] = True
+                result["router.stop_reason"] = "llm_degeneration"
+                result["_has_new_llm_input"] = False
+            else:
+                self._apply_empty_retry_policy(
+                    ctx, result, result_text, tool_calls, max_empty_retries
+                )
             # 输出收敛早信号（任务 ffdb6d087487）：会话纯文本轮（有实际文本产出）
             # 完成即发 generation_settled（早于 post 链）——前端生成观感先行消除
             # （≤1s），run 级终态照旧随后回填（值不变无闪烁）。工具轮不发（须保持
@@ -941,7 +958,12 @@ class LLMCore(ICorePlugin):
             # 会让重试期间执行中被误灭）；任务管道不发（纯文本轮回 loop 续跑，轮间
             # 闪烁由 run 终态收口，读点 task.id 已在 manifest state.reads 声明）。
             # 观测出口：服务未注入/发射失败留痕跳过，不阻断本轮结果返回。
-            if not tool_calls and result_text and not ctx.state.get("task.id"):
+            if (
+                not repetition_detected
+                and not tool_calls
+                and result_text
+                and not ctx.state.get("task.id")
+            ):
                 # _resolve_service 同款最小替身兼容：ctx 无服务面（单测
                 # SimpleNamespace）→ None；已注册但未注入（KeyError）→ debug 留痕。
                 getter = getattr(ctx, "get_service", None)
