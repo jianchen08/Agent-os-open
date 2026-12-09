@@ -19,7 +19,8 @@ bash 工具（旁路轮询，整树杀前台子进程）。**human 工具此前�
 ## 读面与写面同源
 
 状态来源 = 内核既有只读能力 `service-registry.pipeline-runs.list_by_pipeline`
-（兜底 `pipeline-state.list`），数据源是 `pipeline_state` 表的 run 簿记键
+（兜底 `pipeline-state.get` 按 id 单行点查，只取 `run_status` 一键），数据源是
+`pipeline_state` 表的 run 簿记键
 （`kernel/crates/engine/src/store.rs::load_run_projection`）——与
 `dispatch_stop`/`suspend_for_force` 写 `run_status=suspended` 的
 `upsert_state_fields` 是同一张表同一键，不存在第二真值。
@@ -49,11 +50,16 @@ logger = logging.getLogger(__name__)
 ENV_POLL_SECS = "AGENTOS_RUN_ABORT_POLL_SECS"
 DEFAULT_POLL_SECS = 2.0
 
-# 状态读能力：主路径按管道读 run 簿记投影，兜底读 state 聚合行的 run_status。
+# 状态读能力：主路径按管道读 run 簿记投影，兜底按 id 单行点查 state 行的 run_status
+# （2026-12-09 起兜底臂由 pipeline-state.list 全量聚合改为 get 单行点查——
+# pipeline-step-io 闸「改点查」要求，与 ADR 2026-11-26-cross-pipeline-state-read-by-id
+# 同款形态；全量 list 后过滤退役）。
 PRIMARY_CAPABILITY = "service-registry"
 PRIMARY_METHOD = "pipeline-runs.list_by_pipeline"
 FALLBACK_CAPABILITY = "pipeline-state"
-FALLBACK_METHOD = "list"
+FALLBACK_METHOD = "get"
+# 兜底臂点查键：内核 STATE_BASELINE_KEYS 成员（run 簿记随表行如实出口）。
+STATE_ROW_KEY = "run_status"
 
 # 单次读状态调用超时（秒）：读面卡住不许拖住看门狗自身。
 READ_TIMEOUT_SECS = 5.0
@@ -170,23 +176,38 @@ class RunStopWatcher:
 
 
 def build_status_reader(plugin: Any, pipeline_id: str) -> StatusReader | None:
-    """从插件能力句柄构建状态读器；能力全缺席 → None（看门狗关闭）。"""
-    for capability_name, method in (
-        (PRIMARY_CAPABILITY, PRIMARY_METHOD),
-        (FALLBACK_CAPABILITY, FALLBACK_METHOD),
-    ):
-        try:
-            handle = plugin.get_capability(capability_name)
-        except Exception:  # noqa: BLE001 —— 能力未注入 = 看门狗关闭
-            continue
-        if handle is None:
-            continue
+    """从插件能力句柄构建状态读器；能力全缺席 → None（看门狗关闭）。
 
-        async def _read(handle: Any = handle, method: str = method) -> str | None:
-            rows = await handle.call(method, {"pipeline_id": pipeline_id}, READ_TIMEOUT_SECS)
+    两条读取臂都按 ``pipeline_id`` 点查：主路读运行投影，兜底 ``get`` 单行
+    只取 ``run_status`` 一键（无该键 = 不可判定，看门狗继续等待）。
+    """
+    try:
+        primary = plugin.get_capability(PRIMARY_CAPABILITY)
+    except Exception:  # noqa: BLE001 —— 能力未注入 = 看门狗关闭
+        primary = None
+    if primary is not None:
+
+        async def _read_primary(handle: Any = primary) -> str | None:
+            rows = await handle.call(PRIMARY_METHOD, {"pipeline_id": pipeline_id}, READ_TIMEOUT_SECS)
             return pick_row_status(rows, pipeline_id)
 
-        return _read
+        return _read_primary
+
+    try:
+        fallback = plugin.get_capability(FALLBACK_CAPABILITY)
+    except Exception:  # noqa: BLE001 —— 能力未注入 = 看门狗关闭
+        fallback = None
+    if fallback is not None:
+
+        async def _read_state(handle: Any = fallback) -> str | None:
+            rows = await handle.call(
+                FALLBACK_METHOD,
+                {"pipeline_id": pipeline_id, "keys": [STATE_ROW_KEY]},
+                READ_TIMEOUT_SECS,
+            )
+            return pick_row_status(rows, pipeline_id)
+
+        return _read_state
     return None
 
 

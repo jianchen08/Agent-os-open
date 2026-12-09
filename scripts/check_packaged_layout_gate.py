@@ -68,36 +68,32 @@ def check_one_root(root: Path) -> int:
 
     will_relocate 显式 True：打包位产物将被 NSIS 挪位安装，editable 绝对路径行
     （含指向打包位自身的第四犯形态）必须拦下——不得随默认值漂移。
+    HOST_VENV_MISSING 自 2026-12-08 落位迁移起为检查器 info 级（venv 本体落
+    用户空间 plugin-venvs active 位，包内无 venv 属设计），无需豁免分支；
+    P0 防线 JUNCTION_IN_PACKAGE 红线不变。
     """
     findings = cpl.check_resources(root, will_relocate=True)
-    # 载荷阶段豁免：HOST_VENV_MISSING 属现役设计（resources 排除 venv，装后由
-    # 维护轮 junction 步骤/boot autoprovision 供给——配方 §4⑥），不阻断出包；
-    # P0 防线是 JUNCTION_IN_PACKAGE（junction 打进包），与「venv 应缺席」是两回事。
-    # 装机阶段检查（对已安装 resources 实跑）不受本豁免影响。
-    errors = [f for f in findings if f.level == "error" and f.code != "HOST_VENV_MISSING"]
-    waived = [f for f in findings if f.level == "error" and f.code == "HOST_VENV_MISSING"]
+    errors = [f for f in findings if f.level == "error"]
     warns = [f for f in findings if f.level == "warn"]
     infos = [f for f in findings if f.level == "info"]
     mxc_errors = _check_mxc_runtime(root)
     print(f"[门禁] 产物根 {root}")
     if not findings:
-        print("  结构合格：_host 共享 venv 在位，无 junction/symlink 形态 .venv")
+        print("  结构合格：无 junction/symlink 形态 .venv（venv 本体落用户空间登记处）")
     for f in errors:
         print(f"  [ERROR] {f.code}: {f.path}")
         print(f"          {f.detail}")
     for problem in mxc_errors:
         print(f"  [ERROR] {problem}")
-    for f in waived:
-        print(f"  [豁免 ] {f.code}: {f.path}（载荷阶段现役设计缺席，装后 junction 供给）")
     for f in warns:
         print(f"  [WARN ] {f.code}: {f.path}")
         print(f"          {f.detail}")
     if infos:
-        print(f"  [info ] {len(infos)} 条（合法形态备案，不阻断）")
+        print(f"  [info ] {len(infos)} 条（现役设计缺席/合法形态备案，不阻断）")
     error_count = len(errors) + len(mxc_errors)
     print(
         f"  结论：{'不合格' if error_count else '合格'}"
-        f"（error={error_count} 豁免={len(waived)} warn={len(warns)} info={len(infos)}）"
+        f"（error={error_count} warn={len(warns)} info={len(infos)}）"
     )
     return error_count
 

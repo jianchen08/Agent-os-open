@@ -1,3 +1,4 @@
+// @feature: FP-0.2.〇 管道引擎 | @ci: rust-test
 use super::*;
 use agentos_core::types::PendingInputSource;
 
@@ -263,57 +264,56 @@ async fn test_pending_inputs_update_delete_clear() {
     );
 }
 
-/// save_checkpoint / load_latest_checkpoint 往返 + 取最新。
+/// save_checkpoint（表行同源快照）/ load_checkpoint_before_seq（回退专用读法，
+/// i64::MAX = 取最新）往返 + 取最新。
 #[tokio::test]
 async fn test_save_and_load_checkpoint() {
     let store = SqliteStore::open_memory().unwrap();
     let pid = "pipe_ckpt_test";
     store
-        .save_checkpoint(pid, "default", 5, &json!({"messages": [], "step": 5}))
+        .upsert_state_field(pid, "default", "step", &json!(5))
         .unwrap();
+    store.save_checkpoint(pid, "default", 5).unwrap();
     store
-        .save_checkpoint(
-            pid,
-            "default",
-            10,
-            &json!({"messages": [{"role":"user","content":"hi"}], "step": 10}),
-        )
+        .upsert_state_field(pid, "default", "step", &json!(10))
         .unwrap();
+    store.save_checkpoint(pid, "default", 10).unwrap();
 
-    let latest = store.load_latest_checkpoint(pid, "default").unwrap();
+    let latest = store
+        .load_checkpoint_before_seq(pid, "default", i64::MAX)
+        .unwrap();
     assert!(latest.is_some());
     let (step_no, state) = latest.unwrap();
     assert_eq!(step_no, 10, "应取 step_no 最大的 checkpoint");
-    assert_eq!(state["step"], json!(10));
+    assert_eq!(state["step"], json!(10), "快照 = 拍点时表行内容");
 }
 
 #[tokio::test]
 async fn checkpoint_strips_control_state_keys_including_should_stop() {
     // 控制状态键契约：should_stop/ended/suspended/router.stop_reason 同属
     // per-run 控制键（署名与终止请求同写同消），checkpoint 瘦身剥离——
-    // 冷恢复不得复活上一 run 的终止请求与署名。本测试裸 store（未注入
+    // 恢复合并不得复活上一 run 的终止请求与署名。本测试裸 store（未注入
     // 声明键）只验内核自有键；插件语义 per-run 键
     // （conversation_mode/core_type/core_plugin 等）由 manifest
     // state.volatile_keys 声明、经 set_declared_volatile_keys 注入后与
     // 内核自有键在同一剥离点剥离
     // （见 pipeline_loop::tests::run_end_checkpoint_strips_declared_volatile_keys）。
+    // 快照源 = 表行：fixture 先把控制键落行（生产由恢复合并剥离，测试直落行
+    // 验证落档点剥离仍在位），再拍快照。
     let store = SqliteStore::open_memory().unwrap();
+    let ctrl_row = json!({
+        "task.status": "running",
+        "should_stop": true,
+        "ended": true,
+        "suspended": true,
+        "router.stop_reason": "budget_exhausted"
+    });
     store
-        .save_checkpoint(
-            "pipe_ctrl",
-            "default",
-            3,
-            &json!({
-                "task.status": "running",
-                "should_stop": true,
-                "ended": true,
-                "suspended": true,
-                "router.stop_reason": "budget_exhausted"
-            }),
-        )
+        .upsert_state_fields("pipe_ctrl", "default", ctrl_row.as_object().unwrap())
         .unwrap();
+    store.save_checkpoint("pipe_ctrl", "default", 3).unwrap();
     let (_, state) = store
-        .load_latest_checkpoint("pipe_ctrl", "default")
+        .load_checkpoint_before_seq("pipe_ctrl", "default", i64::MAX)
         .unwrap()
         .unwrap();
     for key in ["should_stop", "ended", "suspended", "router.stop_reason"] {

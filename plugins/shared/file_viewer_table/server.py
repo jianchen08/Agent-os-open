@@ -36,8 +36,8 @@ _HTTP_HANDLE_SCHEMA: dict = {
         "method": {"type": "string"},
         "plugin_id": {"type": "string"},
         "raw_body": {"type": "string"},
-        "headers": {"type": "object"},
-        "query": {"type": "object"},
+        "headers": {"type": "object", "additionalProperties": {"type": "string"}},
+        "query": {"type": "object", "additionalProperties": {"type": "string"}},
     },
 }
 

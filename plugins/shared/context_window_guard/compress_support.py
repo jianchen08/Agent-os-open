@@ -5,6 +5,8 @@ plugin.py 经 re-import 保持原符号面（测试与生产引用不变）。""
 
 from __future__ import annotations
 
+import json
+import re
 import time as _time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -494,3 +496,330 @@ def converge_snapshot_singleton(
     prior_system_msgs[:] = [
         m for m in prior_system_msgs if not _is_snapshot_block(m)
     ]
+
+
+def converge_legacy_snapshots(
+    messages: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """读面状态单件回填：序列并存多份快照块时只保留 seq 最大的一份。
+
+    写面收敛（converge_snapshot_singleton）只在新快照产出时执行——收敛上线前
+    压出的存量快照，以及压缩持续失败的管道里的过期快照，由守卫每次执行时的
+    读面回填淘汰。过期快照块是派生物：淘汰不冻结段（同 clean_if_window_changed）。
+
+    Args:
+        messages: 回填前的消息列表（入参及其中的 dict 不被修改）
+
+    Returns:
+        (回填后的消息列表, 被淘汰的快照块)；快照不足两份时返回入参与空表。
+    """
+    snapshots = [m for m in messages if _is_snapshot_block(m)]
+    if len(snapshots) < 2:
+        return messages, []
+    kept = max(snapshots, key=lambda m: m["seq"] if isinstance(m.get("seq"), int) else -1)
+    stale = [m for m in snapshots if m is not kept]
+    return [m for m in messages if not (_is_snapshot_block(m) and m is not kept)], stale
+
+
+def removed_message_tokens(
+    before: list[dict[str, Any]],
+    after: list[dict[str, Any]],
+) -> int:
+    """before 相对 after 被删消息的估算 token 和（prev_input 基线扣减用）。
+
+    删除集按 seq 差集判定（同 _deleted_seq_list 口径）。
+
+    Args:
+        before: 读面裁剪前的消息列表
+        after: 读面裁剪后的消息列表
+
+    Returns:
+        被删消息的估算 token 和；无删除返回 0。
+    """
+    after_seqs = {m.get("seq") for m in after if isinstance(m.get("seq"), int)}
+    return sum(
+        estimate_message_tokens(m)
+        for m in before
+        if isinstance(m.get("seq"), int) and m["seq"] not in after_seqs
+    )
+
+
+# ═══════════════════════════════════════════════════════════
+# 压缩输出解析：按标签分块，逐块独立解析
+# ═══════════════════════════════════════════════════════════
+# 压缩模型把五段产物各放在一个同名标签里（<l1>…</l1> 等），段内是 JSON。
+# 块边界由标签给出，不依赖段内 JSON 是否合法：一块的毛病不拖垮其它块。
+
+COMPRESSION_BLOCK_TAGS: tuple[str, ...] = (
+    "l1",
+    "l2",
+    "keywords",
+    "state_snapshot",
+    "memory_items",
+)
+"""压缩输出的块标签（与 compress_all 结果字典的键同名）。"""
+
+COMPRESSION_REQUIRED_BLOCKS: tuple[str, ...] = ("l1", "state_snapshot")
+"""必需块：过程块与快照块——缺失 / 截断 / 解析失败即本批压缩失败。"""
+
+_BLOCK_LABELS = {
+    "l1": "过程块",
+    "l2": "L2 概括块",
+    "keywords": "关键词块",
+    "state_snapshot": "快照块",
+    "memory_items": "长期记忆块",
+}
+_BLOCK_SHAPES: dict[str, type] = {
+    "l1": dict,
+    "l2": dict,
+    "keywords": list,
+    "state_snapshot": dict,
+    "memory_items": dict,
+}
+_THINK_BLOCK = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL)
+_MEMBER_LINE = re.compile(r'^(\s*[{,]?\s*"[^"\\]*"\s*:\s*)"((?:(?!":).)*)"(,?\s*}?\s*)$')
+_ERROR_OFFSET = re.compile(r"\(char (\d+)\)")
+_EXCERPT_RADIUS = 120
+"""出错位置附近进日志留证的原文半径（字符）。"""
+
+
+class CompressionOutputError(ValueError):
+    """压缩输出不可用。
+
+    ``str(exc)`` 是面向用户的失败原因（进前端报错）；``excerpt`` 是出错位置
+    附近的块原文，只进日志。
+    """
+
+    def __init__(self, reason: str, excerpt: str = "") -> None:
+        super().__init__(reason)
+        self.excerpt: str = excerpt
+
+
+def extract_tagged_blocks(text: str) -> tuple[dict[str, str], list[str]]:
+    """按标签把压缩输出切块（<think> 思考块内的不算）。
+
+    同一标签出现多次（退化复读）取第一个闭合块；有开标签没有闭标签说明
+    输出在这一块中途被截断，归入未闭合列表。
+
+    Args:
+        text: 压缩模型的完整输出
+
+    Returns:
+        ({标签: 首个闭合块的内文}, 未闭合的标签列表)
+    """
+    body = _THINK_BLOCK.sub("", text)
+    blocks: dict[str, str] = {}
+    unclosed: list[str] = []
+    for tag in COMPRESSION_BLOCK_TAGS:
+        opening = body.find(f"<{tag}>")
+        if opening < 0:
+            continue
+        start = opening + len(tag) + 2
+        closing = body.find(f"</{tag}>", start)
+        if closing < 0:
+            unclosed.append(tag)
+            continue
+        blocks.setdefault(tag, body[start:closing])
+    return blocks, unclosed
+
+
+def parse_json_block(text: str) -> tuple[Any, str]:
+    """解析单个标签块的内文。
+
+    只做无损修复（一个字符都不丢）：剥外层代码围栏与 JSON 首尾的说明文字、
+    容忍字符串内的裸换行、补转义字符串内未转义的英文双引号、去结构位上的
+    尾逗号。被截断的块不修补——半截内容不可作压缩摘要。
+
+    Args:
+        text: 标签块内文
+
+    Returns:
+        成功：(解析值, 空串)；失败：(None, 解码器给出的原因)。
+    """
+    source = _strip_wrappers(text)
+    candidates = (
+        source,
+        _repair_json_text(source, escape_inner_quotes=False),
+        _escape_inner_quotes_by_line(source),
+        _repair_json_text(source, escape_inner_quotes=True),
+    )
+    error = ""
+    for candidate in candidates:
+        try:
+            return json.loads(candidate, strict=False), ""
+        except ValueError as exc:
+            error = error or str(exc)
+    return None, error
+
+
+def parse_compression_output(text: str) -> tuple[dict[str, Any], dict[str, str]]:
+    """解析一次压缩输出：按标签切块后逐块独立解析。
+
+    Args:
+        text: 压缩模型的完整输出
+
+    Returns:
+        (各块的解析值, 被丢弃的附加产物 {标签: 原因})。必需块必在解析值里；
+        模型没输出的附加产物块不算丢弃。
+
+    Raises:
+        CompressionOutputError: 必需块缺失 / 截断 / 解析失败 / 形态不对。
+    """
+    blocks, unclosed = extract_tagged_blocks(text)
+    if not blocks and not unclosed:
+        raise CompressionOutputError("压缩模型输出里没有任何块标签（<l1> 等）")
+    parsed: dict[str, Any] = {}
+    dropped: dict[str, str] = {}
+    for tag in COMPRESSION_BLOCK_TAGS:
+        absent = tag not in blocks and tag not in unclosed
+        if absent and tag not in COMPRESSION_REQUIRED_BLOCKS:
+            continue  # 模型没输出的附加产物块：按空产物处理，不算丢弃
+        value, failure, excerpt = _parse_block(tag, blocks, unclosed, len(text))
+        if not failure:
+            parsed[tag] = value
+        elif tag in COMPRESSION_REQUIRED_BLOCKS:
+            raise CompressionOutputError(
+                f"{_BLOCK_LABELS[tag]} <{tag}> {failure}", excerpt
+            )
+        else:
+            dropped[tag] = f"{_BLOCK_LABELS[tag]} <{tag}> {failure}"
+    return parsed, dropped
+
+
+def _parse_block(
+    tag: str,
+    blocks: dict[str, str],
+    unclosed: list[str],
+    total_chars: int,
+) -> tuple[Any, str, str]:
+    """解析一块。
+
+    Returns:
+        (解析值, 失败说明, 出错位置附近原文)；成功时后两者为空串。
+    """
+    if tag not in blocks:
+        truncated = tag in unclosed
+        return (
+            None,
+            f"输出被截断（没有闭合标签，共收到 {total_chars} 字符）"
+            if truncated
+            else "缺失",
+            "",
+        )
+    value, error = parse_json_block(blocks[tag])
+    if error:
+        return None, f"不是合法 JSON：{error}", _excerpt_around(blocks[tag], error)
+    shape = _BLOCK_SHAPES[tag]
+    if not isinstance(value, shape):
+        return None, f"不是 JSON {'数组' if shape is list else '对象'}", ""
+    if not value and tag == "l1":
+        return None, "内容为空", ""
+    return value, "", ""
+
+
+def _strip_wrappers(text: str) -> str:
+    """去掉块内文外层的代码围栏与 JSON 首尾的说明文字。"""
+    body = text.strip()
+    if body.startswith("```"):
+        newline = body.find("\n")
+        body = (body[newline + 1 :] if newline >= 0 else "").strip()
+        if body.endswith("```"):
+            body = body[:-3].strip()
+    if body[:1] not in "{[":
+        start = min((i for i in (body.find("{"), body.find("[")) if i >= 0), default=-1)
+        if start >= 0:
+            body = body[start:]
+    end = max(body.rfind("}"), body.rfind("]"))
+    return body[: end + 1] if end >= 0 else body
+
+
+def _repair_json_text(source: str, *, escape_inner_quotes: bool) -> str:
+    """扫描一遍做无损修复：删结构位上的尾逗号；escape_inner_quotes 时把
+    字符串内未转义的英文双引号补成 \\"。
+
+    字符串收尾判定：引号后面（跳过空格与制表）紧跟结构符 , } ] : 、换行或
+    文本结束才算收尾引号，否则是字符串内部的引号。
+    """
+    out: list[str] = []
+    in_string = False
+    i = 0
+    size = len(source)
+    while i < size:
+        ch = source[i]
+        if in_string:
+            if ch == "\\" and i + 1 < size:
+                out.append(source[i : i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                j = i + 1
+                while j < size and source[j] in " \t":
+                    j += 1
+                if j >= size or source[j] in ',}]:\r\n':
+                    in_string = False
+                    out.append(ch)
+                elif escape_inner_quotes:
+                    out.append('\\"')
+                else:
+                    out.append(ch)
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < size and source[j].isspace():
+                j += 1
+            if j < size and source[j] in "}]":
+                i += 1  # 尾逗号：丢弃
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _escape_inner_quotes_by_line(source: str) -> str:
+    """逐行修复「"键": "值"」成员行：值内部未转义的英文双引号补成 \\"。
+
+    行内值以行尾的引号收尾，所以值里紧跟逗号的内部引号也认得出来（扫描法
+    在这一形态上会把它当成收尾引号）。一行只认一个成员：值区里再出现 ":
+    说明这一行挤了多个成员（整块没换行），整行不动，免得把成员间的结构
+    引号也转义掉。
+    """
+    lines: list[str] = []
+    for line in source.split("\n"):
+        match = _MEMBER_LINE.match(line)
+        if match and '"' in match.group(2):
+            lines.append(
+                f'{match.group(1)}"{_escape_quotes_in(match.group(2))}"{match.group(3)}'
+            )
+        else:
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def _escape_quotes_in(inner: str) -> str:
+    """把字符串值内部的英文双引号补成 \\"；已转义的 \\" 原样保留。"""
+    out: list[str] = []
+    i = 0
+    while i < len(inner):
+        if inner[i] == "\\" and i + 1 < len(inner):
+            out.append(inner[i : i + 2])
+            i += 2
+        else:
+            out.append('\\"' if inner[i] == '"' else inner[i])
+            i += 1
+    return "".join(out)
+
+
+def _excerpt_around(block: str, error: str) -> str:
+    """出错位置附近的块原文（偏移取自解码器消息的 char 位置），只进日志。"""
+    match = _ERROR_OFFSET.search(error)
+    pos = int(match.group(1)) if match else 0
+    return block[max(0, pos - _EXCERPT_RADIUS) : pos + _EXCERPT_RADIUS].strip()

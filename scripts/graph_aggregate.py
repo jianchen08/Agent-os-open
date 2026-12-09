@@ -100,9 +100,7 @@ def discover_files(root: Path) -> list[str]:
     files.update(_glob("config/steps/*.yaml"))
     files.update(_rglob("docs/**/*.md"))
     return sorted(
-        rel
-        for rel in files
-        if not rel.startswith(_EXCLUDED_SOURCE_PREFIXES) and _TEMPLATE_DOC_MARKER not in rel
+        rel for rel in files if not rel.startswith(_EXCLUDED_SOURCE_PREFIXES) and _TEMPLATE_DOC_MARKER not in rel
     )
 
 

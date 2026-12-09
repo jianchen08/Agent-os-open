@@ -330,7 +330,9 @@ class SourceIndex:
             if "language" not in manifest:
                 # V-D-04：归不了类就拒判——缺 language 的步骤提供方既不能进 AST 扫描面
                 # 也不能当 native 披露，静默放行 = 退出码 0 的漏判。
-                self.errors.add(f"E7 {dir_path}/plugin.json: 步骤提供方 manifest 缺 language（无法判定扫描面，fail-closed）")
+                self.errors.add(
+                    f"E7 {dir_path}/plugin.json: 步骤提供方 manifest 缺 language（无法判定扫描面，fail-closed）"
+                )
                 continue
             if manifest.get("language") == "python":
                 self.scan_dirs.append(dir_path)

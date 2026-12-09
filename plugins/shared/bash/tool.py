@@ -1007,6 +1007,10 @@ class BashTool(WorkspaceAwareMixin):
                 }
                 if proc_info.exit_code is not None:
                     data["exit_code"] = proc_info.exit_code
+                # 终止语义与磁盘读面同源（terminate_process 落值；进程表仍在
+                # 活跃表时 memory 读面不再丢 terminated_by，2026-12-04 CI 实证）。
+                if getattr(proc_info, "terminated_by", None):
+                    data["terminated_by"] = proc_info.terminated_by
                 self._append_image_hint(data, proc_info.command, working_dir)
                 return create_success_result(
                     data=data,

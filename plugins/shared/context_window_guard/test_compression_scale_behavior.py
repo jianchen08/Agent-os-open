@@ -63,36 +63,44 @@ class _RecordingLlm:
 
 
 def _valid_compress_json() -> str:
-    """合法的 5 部分 JSON 压缩响应（l1 非空，供压缩主链路使用）。"""
-    return """{
-  "l1": {
-    "session_title": "测试会话",
-    "workflow": "完成了 X 任务",
-    "errors_and_corrections": null,
-    "decisions": null,
-    "key_results": null
-  },
-  "l2": {
-    "intent": "做 X",
-    "process": "步骤 A 然后 B",
-    "results": "产出 X | 待办 Y"
-  },
-  "keywords": ["关键词1"],
-  "state_snapshot": {
-    "current_state": "进行中",
-    "task_specification": "测试任务",
-    "pending": "收尾",
-    "key_entities": "entity_a",
-    "domain_knowledge": "约束 Z",
-    "user_feedback": "",
-    "attention_hints": "注意 Q"
-  },
-  "memory_items": {
-    "user_profile_updates": null,
-    "project_knowledge_updates": null,
-    "experience_updates": null
-  }
-}"""
+    """合法的标签分块压缩响应（五段各在一个同名标签里，l1 非空）。"""
+    return """<l1>
+{
+  "session_title": "测试会话",
+  "workflow": "完成了 X 任务",
+  "errors_and_corrections": null,
+  "decisions": null,
+  "key_results": null
+}
+</l1>
+<l2>
+{
+  "intent": "做 X",
+  "process": "步骤 A 然后 B",
+  "results": "产出 X | 待办 Y"
+}
+</l2>
+<keywords>
+["关键词1"]
+</keywords>
+<state_snapshot>
+{
+  "current_state": "进行中",
+  "task_specification": "测试任务",
+  "pending": "收尾",
+  "key_entities": "entity_a",
+  "domain_knowledge": "约束 Z",
+  "user_feedback": "",
+  "attention_hints": "注意 Q"
+}
+</state_snapshot>
+<memory_items>
+{
+  "user_profile_updates": null,
+  "project_knowledge_updates": null,
+  "experience_updates": null
+}
+</memory_items>"""
 
 
 def _g2_shape_sequence(rounds: int = 120) -> list[dict[str, Any]]:

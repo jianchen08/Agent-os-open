@@ -14,8 +14,10 @@ import { deriveIsGenerating } from '@/lib/generationState'
 import {
   handleGenerationSettled,
   handlePipelineRoundFinished,
+  handleStreamStart,
 } from '@/services/websocket/streaming/handlers/streamHandler'
 import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
+import { ComposerSendButton } from '../ComposerSendButton'
 import { ToolTailActivity } from '../ToolTailActivity'
 import type { ReactNode } from 'react'
 
@@ -110,5 +112,88 @@ describe('generation_settled → 执行中指示 DOM 切换', () => {
     act(() => handleGenerationSettled(settledEvent))
     act(() => usePipelineMessageStore.getState().setRoundQueueDepth(PID, 2))
     expect(screen.getByText('执行中')).toBeTruthy()
+  })
+})
+
+/** 发送键三态探针：与 ChatContainer 同款合成（stoppingLive 短路 → 单点判定），
+ *  断言用户所见——「执行中=红色停止键」「空闲=灰色发送键」。 */
+function ComposerProbe(): ReactNode {
+  const { data } = usePipelineRunsQuery()
+  const settled = usePipelineMessageStore((s) => s.settledByPipeline?.[PID] ?? false)
+  const queueDepth = usePipelineMessageStore((s) => s.roundQueueDepthByPipeline?.[PID] ?? 0)
+  const stoppingActive = usePipelineMessageStore((s) => s.stoppingByPipeline?.[PID] ?? false)
+  const runStatus = data?.[PID]?.status
+  const stoppingLive =
+    stoppingActive && runStatus !== 'completed' && runStatus !== 'failed' && runStatus !== 'cancelled'
+  const isExecuting = stoppingLive
+    ? false
+    : deriveIsGenerating({ runStatus, settled, roundQueueDepth: queueDepth })
+  return (
+    <ComposerSendButton
+      sendInFlight={false}
+      isExecuting={isExecuting}
+      hasInputContent={false}
+      canSend={false}
+      onStopGenerate={() => {}}
+      onSend={() => {}}
+    />
+  )
+}
+
+const streamStartOf = (messageId: string, roundIndex?: number) => ({
+  type: 'stream_start',
+  data: { pipeline_id: PID, _threadId: 'thread-x', message_id: messageId, round_index: roundIndex },
+})
+
+describe('发送键三态 × stream_start.round_index（2026-12-08 装机两缺陷）', () => {
+  beforeEach(() => {
+    act(() => {
+      runs.record[PID] = { ...runs.record[PID], status: 'running' }
+      usePipelineMessageStore.getState().setGenerationSettled(PID, false)
+      usePipelineMessageStore.getState().setRoundQueueDepth(PID, 0)
+      usePipelineMessageStore.getState().setStopping(PID, false)
+    })
+  })
+
+  it('输出收敛后同一 run 又开新轮 → 发送键回到停止态（不再停在灰色发送键出字）', () => {
+    render(<ComposerProbe />)
+    expect(screen.getByTestId('chat-stop-button')).toBeTruthy()
+
+    act(() => handleGenerationSettled(settledEvent))
+    expect(screen.getByTestId('chat-send-button')).toBeTruthy()
+    expect((screen.getByTestId('chat-send-button') as HTMLButtonElement).disabled).toBe(true)
+
+    act(() => handleStreamStart(streamStartOf('a_round2', 2)))
+
+    expect(screen.getByTestId('chat-stop-button')).toBeTruthy()
+    expect(screen.queryByTestId('chat-send-button')).toBeNull()
+  })
+
+  it('点停后的同 run 补跑轮（停止尾轮）→ 不复活停止键/执行中，终态事件后回到发送键', () => {
+    render(<ComposerProbe />)
+    act(() => usePipelineMessageStore.getState().setStopping(PID, true))
+    expect(screen.getByTestId('chat-send-button')).toBeTruthy()
+
+    act(() => handleStreamStart(streamStartOf('a_tail', 2)))
+    expect(screen.queryByTestId('chat-stop-button')).toBeNull()
+    expect(screen.getByTestId('chat-send-button')).toBeTruthy()
+
+    act(() =>
+      handlePipelineRoundFinished({
+        type: 'pipeline_round_finished',
+        data: { pipeline_id: PID, cancelled: true },
+      }),
+    )
+    expect(screen.getByTestId('chat-send-button')).toBeTruthy()
+  })
+
+  it('点停后新 run 首轮（round_index=1）→ 照常回到停止态（停止+排队续跑不受尾轮判定误伤）', () => {
+    render(<ComposerProbe />)
+    act(() => usePipelineMessageStore.getState().setStopping(PID, true))
+    expect(screen.getByTestId('chat-send-button')).toBeTruthy()
+
+    act(() => handleStreamStart(streamStartOf('a_new_run', 1)))
+
+    expect(screen.getByTestId('chat-stop-button')).toBeTruthy()
   })
 })

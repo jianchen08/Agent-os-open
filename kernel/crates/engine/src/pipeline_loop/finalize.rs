@@ -281,8 +281,9 @@ impl PipelineExecutor {
 
     /// 每个配置 step 完成后推进一步：自增步数计数器，达 interval 则落档。
     ///
-    /// checkpoint = 把当前完整 state 复制到 pipeline_checkpoints（留档快照）。
-    /// 冷启动重建优先取最近 checkpoint（O(1) 基线）+ 回放其后 traces 增量。
+    /// checkpoint = pipeline_state 表当前内容的同源快照（store 内同事务读行
+    /// 落档；ADR 2026-12-04-state-single-truth-checkpoint-demote）——不取内存
+    /// state，快照与表行恒同源。用途 = 回退/分支基线。
     /// interval_steps 从 PipelineConfig.checkpoint 读，引擎可配（默认 1000）。0/负数=禁用。
     ///
     /// 计数单位 = 实际执行的**配置 step**（组级 when 跳过的 step 不执行、不进
@@ -309,7 +310,7 @@ impl PipelineExecutor {
             let tenant_id = self.default_tenant.tenant_id.clone();
             if let Err(e) = self
                 .store
-                .save_checkpoint(pipeline_id, &tenant_id, step_no, state)
+                .save_checkpoint(pipeline_id, &tenant_id, step_no)
                 .await
             {
                 warn!(pipeline_id = %pipeline_id, error = %e, "save_checkpoint 失败（继续执行）");

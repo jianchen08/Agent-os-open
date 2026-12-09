@@ -91,7 +91,9 @@ def _docker_ok() -> bool:
     try:
         proc = subprocess.run(
             ["docker", "info", "--format", "{{.ServerVersion}}"],
-            capture_output=True, timeout=20, check=False,
+            capture_output=True,
+            timeout=20,
+            check=False,
         )
         return proc.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -114,9 +116,7 @@ E2E_SKIP_reason = (
     f"{'ok' if KERNEL_OK else 'missing'}（环境限制显式声明，见台账）"
 )
 
-pytestmark.append(
-    pytest.mark.skipif(not (DOCKER_OK and KERNEL_OK), reason=E2E_SKIP_reason)
-)
+pytestmark.append(pytest.mark.skipif(not (DOCKER_OK and KERNEL_OK), reason=E2E_SKIP_reason))
 
 
 class DockerExecEnv:
@@ -152,9 +152,15 @@ def task_container() -> Any:
     _docker(["docker", "rm", "-f", name], timeout=30)
     proc = _docker(
         [
-            "docker", "run", "-d", "--name", name, _IMAGE, "sh", "-c",
-            "mkdir -p /srv/task && echo known-e2e-anchor > /srv/task/known.txt"
-            " && tail -f /dev/null",
+            "docker",
+            "run",
+            "-d",
+            "--name",
+            name,
+            _IMAGE,
+            "sh",
+            "-c",
+            "mkdir -p /srv/task && echo known-e2e-anchor > /srv/task/known.txt && tail -f /dev/null",
         ]
     )
     assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
@@ -197,8 +203,7 @@ def scratch_kernel(tmp_path_factory: pytest.TempPathFactory) -> Any:
         "api_base": stub.api_base,
         "type": "openai",
         "keys": [
-            {"api_key": "stub-key-tb-e2e", "id": "stub_main",
-             "max_concurrent": 8, "rpm": 600, "token_quota": 0},
+            {"api_key": "stub-key-tb-e2e", "id": "stub_main", "max_concurrent": 8, "rpm": 600, "token_quota": 0},
         ],
     }
     defaults = data.setdefault("defaults", {})
@@ -241,16 +246,16 @@ def scratch_kernel(tmp_path_factory: pytest.TempPathFactory) -> Any:
 
     # 3. spawn 内核（user_root/data 隔离到 tmp，不碰 dev 用户空间）
     record = spawn_test_kernel.spawn(
-        _REPO_ROOT, config_root=str(config_root), timeout_s=240.0,
+        _REPO_ROOT,
+        config_root=str(config_root),
+        timeout_s=240.0,
         scratch_root=str(base_dir / ".test_kernel"),
         user_root=str(base_dir / "user"),
         env_extra={"AGENTOS_DATA_DIR": str(base_dir / "data")},
     )
     yield {"record": record, "stub": stub}
     try:
-        spawn_test_kernel.stop(
-            base_dir / ".test_kernel", str(record.get("run_id", "") or None)
-        )
+        spawn_test_kernel.stop(base_dir / ".test_kernel", str(record.get("run_id", "") or None))
     except Exception as exc:  # noqa: BLE001 — teardown 尽力而为
         print(f"[tb-e2e] 内核停止失败（忽略）: {exc}")
     stub.stop()
@@ -299,12 +304,9 @@ def test_full_chain_adapter_session_pipeline_container(
     # ── 判据 1b（R17 门②）：task.id 在场——任务管道 state 实证 ──
     client = _kernel_client(record)
     rows = client.list_pipeline_states()
-    task_row = next(
-        (r for r in rows if r.get("pipeline_id") == meta["task_id"]), None
-    )
+    task_row = next((r for r in rows if r.get("pipeline_id") == meta["task_id"]), None)
     assert task_row is not None, (
-        f"pipelines/state 应有任务管道行 task={meta['task_id']}，"
-        f"实有 {[r.get('pipeline_id') for r in rows]}"
+        f"pipelines/state 应有任务管道行 task={meta['task_id']}，实有 {[r.get('pipeline_id') for r in rows]}"
     )
     task_state = task_row.get("state") or {}
     assert str(task_state.get("task.id") or "") == meta["task_id"], (
@@ -314,12 +316,8 @@ def test_full_chain_adapter_session_pipeline_container(
 
     # ── 判据 2：容器内副作用（bash 工具真打进任务容器）──
     cat = _docker(["docker", "exec", task_container, "cat", "/workspace/proof.txt"])
-    assert cat.returncode == 0, (
-        f"proof 读取失败: rc={cat.returncode} out={cat.stdout!r} err={cat.stderr!r}"
-    )
-    assert _PROOF in cat.stdout.decode(), (
-        f"proof 内容不符: out={cat.stdout!r} err={cat.stderr!r}"
-    )
+    assert cat.returncode == 0, f"proof 读取失败: rc={cat.returncode} out={cat.stdout!r} err={cat.stderr!r}"
+    assert _PROOF in cat.stdout.decode(), f"proof 内容不符: out={cat.stdout!r} err={cat.stderr!r}"
 
     # ── 判据 2b（R11 双门②）：fs 族容器路由——file_write 绝对路径直通 ──
     fs_cat = _docker(["docker", "exec", task_container, "cat", "/app/output/config.json"])
@@ -334,20 +332,14 @@ def test_full_chain_adapter_session_pipeline_container(
     # ── 判据 2c（R11 双门②）：file_write 相对路径锚绑定 workdir（/workspace）──
     rel_cat = _docker(["docker", "exec", task_container, "cat", f"/workspace/{_FS_REL_TARGET}"])
     assert rel_cat.returncode == 0, (
-        f"file_write 相对路径未锚 workdir: rc={rel_cat.returncode} "
-        f"out={rel_cat.stdout!r} err={rel_cat.stderr!r}"
+        f"file_write 相对路径未锚 workdir: rc={rel_cat.returncode} out={rel_cat.stdout!r} err={rel_cat.stderr!r}"
     )
-    assert rel_cat.stdout.decode() == _FS_REL_PROOF, (
-        f"相对路径写入内容不符: {rel_cat.stdout!r} != {_FS_REL_PROOF!r}"
-    )
+    assert rel_cat.stdout.decode() == _FS_REL_PROOF, f"相对路径写入内容不符: {rel_cat.stdout!r} != {_FS_REL_PROOF!r}"
 
     # ── 判据 2d（R11 双门②）：file_read 读容器内已有文件返回正确内容 ──
     # 证据 1：stub LLM 消息面出现 role=tool 且含文件内容（LLM 可见面）。
     fr_hits = [c for c in _tool_message_contents(stub) if "known-e2e-anchor" in c]
-    assert fr_hits, (
-        "file_read 内容未出现在 LLM 消息面"
-        f"（样例: {_tool_message_contents(stub)[:3]!r}）"
-    )
+    assert fr_hits, f"file_read 内容未出现在 LLM 消息面（样例: {_tool_message_contents(stub)[:3]!r}）"
     # 证据 2：内核 blob 库的 tool_result 信封携带收养容器名 + 正确内容
     # （容器侧读取的服务端可证面；LLM 线格式不透传容器字段）。
     import sqlite3
@@ -355,11 +347,7 @@ def test_full_chain_adapter_session_pipeline_container(
     con = sqlite3.connect(f"file:{record['db']}?mode=ro", uri=True)
     blob_rows = con.execute("SELECT data FROM blobs WHERE data LIKE '%file_read%'").fetchall()
     con.close()
-    envelope_hits = [
-        str(r[0])
-        for r in blob_rows
-        if task_container in str(r[0]) and "known-e2e-anchor" in str(r[0])
-    ]
+    envelope_hits = [str(r[0]) for r in blob_rows if task_container in str(r[0]) and "known-e2e-anchor" in str(r[0])]
     assert envelope_hits, (
         f"file_read 结果信封未携带收养容器名（blob 样例: {[str(r[0])[:200] for r in blob_rows[:3]]!r}）"
     )
@@ -380,9 +368,7 @@ def test_full_chain_adapter_session_pipeline_container(
     user_msgs = _captured_user_messages(stub)
     assert user_msgs, "LLM 请求消息面未出现 user 消息"
     first_user = user_msgs[0]
-    assert instruction in first_user, (
-        f"原题必须逐字嵌入任务描述（kickoff 头 300 字: {first_user[:300]!r}）"
-    )
+    assert instruction in first_user, f"原题必须逐字嵌入任务描述（kickoff 头 300 字: {first_user[:300]!r}）"
     assert "Time budget: you have about 30 minutes in total for this task." in first_user, (
         f"时间预算注记缺失或分钟数不符（user 消息尾 400 字: {first_user[-400:]!r}）"
     )
@@ -430,16 +416,12 @@ def test_llm_fail_rounds_retry_loop_and_budget_cap(
     agent = AgentOSHarborAgent(logs_dir=logs_dir)
     # 预算封顶：任务通道轮询 task.status 30s 后返回快照（熔断内核侧不署名时
     # 任务恒 running，适配器不得陪跑挂死——trial 面预算即护栏）
-    agent.options = adapter_mod.AgentOSAgentOptions(
-        dispatch_mode="task", poll_timeout_s=30.0
-    )
+    agent.options = adapter_mod.AgentOSAgentOptions(dispatch_mode="task", poll_timeout_s=30.0)
     env = DockerExecEnv(task_container)
     _run(agent.setup(env))
 
     context = AgentContext()
-    instruction = (
-        f"[{_LLM_FAIL_MARKER}] 请分析任务（本场景 LLM 上游恒 500，管道应重试）。"
-    )
+    instruction = f"[{_LLM_FAIL_MARKER}] 请分析任务（本场景 LLM 上游恒 500，管道应重试）。"
     # 适配器契约：非 completed 快照 → RuntimeError（trial 判失败）
     with pytest.raises(RuntimeError, match="任务未正常收敛"):
         _run(agent.run(instruction, env, context))
@@ -453,9 +435,7 @@ def test_llm_fail_rounds_retry_loop_and_budget_cap(
     # 判据 2：失败轮真实回环重试（stub 被打 ≥ 3 次；回环路由丢失即退化为
     # 首失败收官 completed 假绿——R13 修的正是这个）
     hits = stub.request_count("tb_e2e_llm_fail")
-    assert hits >= 3, (
-        f"失败轮未回环重试（stub 请求 {hits} 次；回环路由丢失即首失败收官）"
-    )
+    assert hits >= 3, f"失败轮未回环重试（stub 请求 {hits} 次；回环路由丢失即首失败收官）"
 
     # 清理：解绑定（真 REST，幂等）
     agent._bridge.unbind_external_container(workspace=str(agent._workspace))
@@ -511,10 +491,7 @@ def test_text_only_turn_pulled_back_by_task_reminder(
     _run(agent.setup(env))
 
     context = AgentContext()
-    instruction = (
-        f"[{_TEXT_ONLY_MARKER}] 请完成验收任务：把标记写入容器内 "
-        f"/workspace/proof_textonly.txt。"
-    )
+    instruction = f"[{_TEXT_ONLY_MARKER}] 请完成验收任务：把标记写入容器内 /workspace/proof_textonly.txt。"
     _run(agent.run(instruction, env, context))
 
     meta = context.metadata["agentos"]
@@ -526,21 +503,12 @@ def test_text_only_turn_pulled_back_by_task_reminder(
     # 判据 2：纯文本轮之后管道继续（stub 被打 ≥ 3 轮：text → bash →
     # evaluate；修前形态在第 1 轮即 end，后续轮不存在）
     hits = stub.request_count("tb_e2e_textonly")
-    assert hits >= 3, (
-        f"纯文本轮未拉回（stub 仅 {hits} 轮；task_reminder 未注入即退化为"
-        f"首轮收官）"
-    )
+    assert hits >= 3, f"纯文本轮未拉回（stub 仅 {hits} 轮；task_reminder 未注入即退化为首轮收官）"
 
     # 判据 3：提醒真实注入——后续 LLM 请求消息面含 task_reminder 文案
     # （executor 提醒头「【系统提醒」——模型可见的拉回指令）。
-    reminder_hits = [
-        body
-        for body in stub.requests("tb_e2e_textonly")
-        if "【系统提醒" in str(body.get("messages", ""))
-    ]
-    assert reminder_hits, (
-        "task_reminder 提醒未出现在 LLM 请求消息面（提醒机制未参与）"
-    )
+    reminder_hits = [body for body in stub.requests("tb_e2e_textonly") if "【系统提醒" in str(body.get("messages", ""))]
+    assert reminder_hits, "task_reminder 提醒未出现在 LLM 请求消息面（提醒机制未参与）"
 
     # 判据 4：任务域证据——state.task.id 在场 + evaluate_reminder_count ≥ 1
     # （提醒额度记账；该键在 state 出口属诊断性，缺省时提醒参与已由判据 3
@@ -555,15 +523,11 @@ def test_text_only_turn_pulled_back_by_task_reminder(
     assert str(task_state.get("task.id") or "") == task_id, "state.task.id 必须在场"
     reminder_count = task_state.get("evaluate_reminder_count")
     if reminder_count is not None:
-        assert int(reminder_count) >= 1, (
-            f"evaluate_reminder_count 应 ≥ 1（提醒记账），实际 {reminder_count!r}"
-        )
+        assert int(reminder_count) >= 1, f"evaluate_reminder_count 应 ≥ 1（提醒记账），实际 {reminder_count!r}"
 
     # 判据 5：拉回后工具真实执行——容器内 proof 文件在位
     cat = _docker(["docker", "exec", task_container, "cat", "/workspace/proof_textonly.txt"])
-    assert cat.returncode == 0, (
-        f"proof 读取失败: rc={cat.returncode} out={cat.stdout!r} err={cat.stderr!r}"
-    )
+    assert cat.returncode == 0, f"proof 读取失败: rc={cat.returncode} out={cat.stdout!r} err={cat.stderr!r}"
     assert _TEXT_ONLY_PROOF in cat.stdout.decode()
 
     # 清理：解绑定（真 REST，幂等）
@@ -710,10 +674,7 @@ def test_poll_budget_note_sourced_from_task_toml(
     _run(agent.setup(env))
 
     context = AgentContext()
-    instruction = (
-        f"[{_R19_MARKER}] 请完成验收任务：把标记写入容器内 "
-        f"/workspace/proof_tasktoml.txt。"
-    )
+    instruction = f"[{_R19_MARKER}] 请完成验收任务：把标记写入容器内 /workspace/proof_tasktoml.txt。"
     _run(agent.run(instruction, env, context))
 
     meta = context.metadata["agentos"]
@@ -732,24 +693,14 @@ def test_poll_budget_note_sourced_from_task_toml(
     ]
     assert user_msgs, "LLM 请求消息面未出现 user 消息"
     first_user = user_msgs[0]
-    assert instruction in first_user, (
-        f"原题逐字缺失（头 300 字: {first_user[:300]!r}）"
-    )
-    assert (
-        "Time budget: you have about 480 minutes in total for this task."
-        in first_user
-    ), (
-        f"注记分钟数非 480（task.toml 第一优先源未生效；尾 400 字: "
-        f"{first_user[-400:]!r}）"
+    assert instruction in first_user, f"原题逐字缺失（头 300 字: {first_user[:300]!r}）"
+    assert "Time budget: you have about 480 minutes in total for this task." in first_user, (
+        f"注记分钟数非 480（task.toml 第一优先源未生效；尾 400 字: {first_user[-400:]!r}）"
     )
 
     # 链路活性旁证：proof 真实进任务容器
-    cat = _docker(
-        ["docker", "exec", task_container, "cat", "/workspace/proof_tasktoml.txt"]
-    )
-    assert cat.returncode == 0, (
-        f"proof 读取失败: rc={cat.returncode} out={cat.stdout!r} err={cat.stderr!r}"
-    )
+    cat = _docker(["docker", "exec", task_container, "cat", "/workspace/proof_tasktoml.txt"])
+    assert cat.returncode == 0, f"proof 读取失败: rc={cat.returncode} out={cat.stdout!r} err={cat.stderr!r}"
     assert _R19_PROOF in cat.stdout.decode(), f"proof 内容不符: {cat.stdout!r}"
 
     # 清理：解绑定（真 REST，幂等）

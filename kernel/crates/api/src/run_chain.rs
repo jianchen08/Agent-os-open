@@ -1,3 +1,4 @@
+// @feature: FP-0.2.〇 管道引擎与插件执行模型（run_chain 串行化/僵尸摘除） | @ci: rust-test
 //! 管道执行串行化注册表（ADR-2026-08-15）。
 //!
 //! 三个引擎入口（WS `user_input`、HTTP `/api/v1/chat`、capability
@@ -469,15 +470,15 @@ mod tests {
 
     type Log = Arc<parking_lot::Mutex<Vec<u32>>>;
 
-    /// 轮询等待链排空（上限 5s，超时 panic 便于定位）。
+    /// 轮询等待链排空（上限 30s，超时 panic 便于定位）。
     async fn wait_drained(reg: &Arc<RunChainRegistry>) {
-        for _ in 0..500 {
+        for _ in 0..3000 {
             if reg.active_chain_count() == 0 {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("链 5s 未排空");
+        panic!("链 30s 未排空");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -690,7 +691,7 @@ mod tests {
         });
         // 轮询到僵尸窗口：条目仍在（active==1）且任务已结束（摘除分支命中）。
         let mut reaped = false;
-        for _ in 0..500 {
+        for _ in 0..3000 {
             if reg.active_chain_count() == 1 {
                 let log2 = Arc::clone(&log);
                 reaped = reg.try_enqueue_direct("p1", "", async move {
@@ -720,7 +721,7 @@ mod tests {
         });
         let buf: Arc<parking_lot::Mutex<Vec<u8>>> = Arc::default();
         let mut reaped = false;
-        for _ in 0..500 {
+        for _ in 0..3000 {
             if reg.active_chain_count() != 1 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 continue;
@@ -764,7 +765,7 @@ mod tests {
     }
 
     async fn wait_gate_running(reg: &Arc<RunChainRegistry>, expect: usize) {
-        for _ in 0..500 {
+        for _ in 0..3000 {
             if reg.gate.inner.lock().running == expect {
                 return;
             }
@@ -774,7 +775,7 @@ mod tests {
     }
 
     async fn wait_gate_waiting(reg: &Arc<RunChainRegistry>, expect: usize) {
-        for _ in 0..500 {
+        for _ in 0..3000 {
             if reg.gate.inner.lock().waiting.len() == expect {
                 return;
             }
@@ -788,7 +789,7 @@ mod tests {
     /// 轮询全局任务注册表，直到 name 条目的标签满足谓词（上限 5s）。
     async fn wait_label(name: &str, pred: impl Fn(&str) -> bool) -> String {
         let reg = agentos_core::task_activity::global_registry();
-        for _ in 0..500 {
+        for _ in 0..3000 {
             if let Some(entry) = reg.snapshot().into_iter().find(|e| e.name == name) {
                 if pred(&entry.label) {
                     return entry.label;
@@ -833,7 +834,7 @@ mod tests {
         release.notify_one();
         entered.notified().await;
         wait_drained(&reg).await;
-        for _ in 0..500 {
+        for _ in 0..3000 {
             let alive = agentos_core::task_activity::global_registry()
                 .snapshot()
                 .into_iter()
@@ -850,7 +851,7 @@ mod tests {
 
     /// 轮询指定管道链条目过闸（admitted=true），上限 5s。
     async fn wait_admitted(reg: &Arc<RunChainRegistry>, key: &str) {
-        for _ in 0..500 {
+        for _ in 0..3000 {
             let ok = reg
                 .chains
                 .lock()

@@ -42,7 +42,12 @@ def _wsl(script: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
 @pytest.fixture(scope="module")
 def sandbox_path() -> str:
     """把仓内包装脚本装进发行版临时目录，返回发行版侧路径。"""
-    probe = _wsl("echo ok")
+    try:
+        probe = _wsl("echo ok")
+    except FileNotFoundError:
+        # 非 Windows 宿主无 wsl.exe（本文件=本地车道，设计上缺依赖即 skip；
+        # 守卫自身不得炸成 ERROR——CI Linux 全量跑曾因此 9 ERROR 假红）。
+        pytest.skip(f"wsl.exe 不存在（非 Windows 宿主），WSL 发行版 {DISTRO} 不可用")
     if probe.returncode != 0 or "ok" not in (probe.stdout or ""):
         pytest.skip(f"WSL 发行版 {DISTRO} 不可用")
     if not WRAPPER.is_file():

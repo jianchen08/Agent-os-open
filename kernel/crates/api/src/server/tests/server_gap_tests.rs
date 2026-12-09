@@ -45,10 +45,11 @@ impl ProbeStore {
 
 #[async_trait::async_trait]
 impl agentos_core::traits::StorageBackend for ProbeStore {
-    async fn load_latest_checkpoint(
+    async fn load_checkpoint_before_seq(
         &self,
         pipeline_id: &str,
         tenant_id: &str,
+        seq_exclusive: i64,
     ) -> Result<Option<(i64, serde_json::Value)>, agentos_core::types::StorageError> {
         if self
             .fail_checkpoint
@@ -56,10 +57,11 @@ impl agentos_core::traits::StorageBackend for ProbeStore {
         {
             return Err(self.err("checkpoint"));
         }
-        agentos_core::traits::StorageBackend::load_latest_checkpoint(
+        agentos_core::traits::StorageBackend::load_checkpoint_before_seq(
             self.inner.as_ref(),
             pipeline_id,
             tenant_id,
+            seq_exclusive,
         )
         .await
     }

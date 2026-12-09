@@ -198,9 +198,7 @@ class TestSpawnGateRetry:
 
         await mgr.shutdown_all(force=True)
 
-    async def test_no_retry_after_pid_line_received(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_no_retry_after_pid_line_received(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """收到首行 = 命令已启动：即使立刻非零退出也不探测、不重试。"""
         proc = _StubProcess(3001)
         proc.emit(b"777\n")

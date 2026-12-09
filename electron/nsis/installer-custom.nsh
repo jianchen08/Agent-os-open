@@ -79,6 +79,39 @@ Var /GLOBAL AgentOsWslChecked
 !endif
 
 !macro customInit
+  ; ── 更新语义修复（2026-12-08 用户裁定：更新≠卸载）──
+  ;
+  ; 模板升级路径默认行为：install Section 内 uninstallOldVersion（app-builder-lib
+  ; 26.15.3 include/installUtil.nsh:142）读 ${UNINSTALL_REGISTRY_KEY} 的
+  ; UninstallString，非空即 ExecWait 旧卸载器 /S _?=<旧安装目录> 整树删除旧版
+  ; （实测 ~230s 删几十万小文件，占升级总时长 331s 的 70%）。该语义错误：全删
+  ; 只属于真卸载；更新=原地覆盖包内文件（模板 installApplicationFiles 自带覆盖
+  ; 写）+ 机器本地产物（venv 等，已迁 <USER_ROOT>\plugin-venvs）更新路径零接触。
+  ; 模板无官方跳过开关（installSection.nsh:52 调用无 ifdef 守卫；NsisOptions 无
+  ; 相关选项；customUnInstallCheck 系钩子只在执行后的结果处理阶段），唯一拦截
+  ; 面=在读取发生前清键。本处 customInit（.onInit）先于 uninstallOldVersion
+  ; （install Section）执行（installer.nsi 时序：initMultiUser → customInit →
+  ; Section → uninstallOldVersion），清键后 uninstallOldVersion 判空早退
+  ; （installUtil.nsh:156-164：空串 → ClearErrors + Return，$R0=0 →
+  ; handleUninstallResult 两判定干净通过，流程无感续行）。安装成功后
+  ; registryAddInstallInfo（include/installer.nsh:122-123）无条件重写两值，
+  ; ARP 条目无感。真卸载零影响：卸载器编译走 BUILD_UNINSTALLER 分支不展开
+  ; customInit，运行时用 DeleteRegKey 删整键（uninstaller.nsh:250-254），
+  ; 不依赖值存在。失败窗口（.onInit 至 registryAddInstallInfo 之间取消/失败）：
+  ; ARP 缺 UninstallString 但旧版文件完好未删，重跑安装器即自愈（旧语义同窗口
+  ; =文件已全删，新语义严格更优）。initMultiUser 只读 INSTALL_REGISTRY_KEY
+  ; InstallLocation，清 UninstallString 不影响覆盖装目录检测。
+  DeleteRegValue SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
+  DeleteRegValue SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY}" "QuietUninstallString"
+  ; 本仓 appId 无反斜杠 → UNINSTALL_REGISTRY_KEY_2 未定义（NsisTarget.js 仅在
+  ; uninstallAppKey !== guid 时定义）；ifdef 兜底防未来 appId 形态变化。HKCU
+  ; 显式兜底：per-user 模式 SHELL_CONTEXT==HKCU，双删无害，防上下文语义回潮。
+  !ifdef UNINSTALL_REGISTRY_KEY_2
+  DeleteRegValue SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY_2}" "UninstallString"
+  DeleteRegValue SHELL_CONTEXT "${UNINSTALL_REGISTRY_KEY_2}" "QuietUninstallString"
+  !endif
+  DeleteRegValue HKEY_CURRENT_USER "${UNINSTALL_REGISTRY_KEY}" "UninstallString"
+  DeleteRegValue HKEY_CURRENT_USER "${UNINSTALL_REGISTRY_KEY}" "QuietUninstallString"
   SetDetailsView show
   ; 免管理员安装（用户裁定 2026-11-12）：initMultiUser 在检测到既有
   ; per-machine 安装（旧包 HKLM 注册项）时默认 setInstallModePerAllUsers

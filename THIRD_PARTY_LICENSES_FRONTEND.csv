@@ -27,7 +27,6 @@
 "@dnd-kit/modifiers@9.0.0","MIT","https://github.com/clauderic/dnd-kit"
 "@dnd-kit/sortable@10.0.0","MIT","https://github.com/clauderic/dnd-kit"
 "@dnd-kit/utilities@3.2.2","MIT","https://github.com/clauderic/dnd-kit"
-"@e965/xlsx@0.20.3","Apache-2.0（SheetJS 社区镜像发布源，非官方 npm「xlsx」包）","https://github.com/e965/sheetjs-npm-publisher"
 "@emoji-mart/data@1.2.1","MIT","https://github.com/missive/emoji-mart"
 "@emoji-mart/react@1.1.1","MIT","https://github.com/missive/emoji-mart"
 "@emotion/babel-plugin@11.13.5","MIT","https://github.com/emotion-js/emotion/tree/main/packages/babel-plugin"

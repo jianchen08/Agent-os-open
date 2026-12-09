@@ -50,6 +50,43 @@ impl PipelineExecutor {
                 self.metrics.inc_persist_failure();
             }
 
+            // 身份锚随 run 起步落表行（state 真值面统一，ADR
+            // 2026-12-04-state-single-truth-checkpoint-demote）：pipeline_id /
+            // session_id / user_id 是 resume 恢复与任务面板归属链的身份键——
+            // 出生键（B7）只覆盖任务域出生面，会话管道与老管道的表行此前无
+            // 身份键写面（checkpoint-only）。每 run 幂等覆写（同值不产生漂移），
+            // 空值键跳过（不造空身份）。
+            let session_id = state
+                .get("session_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let user_id = state.get("user_id").and_then(|v| v.as_str()).unwrap_or("");
+            let mut identity = serde_json::Map::new();
+            identity.insert(
+                "pipeline_id".to_string(),
+                serde_json::Value::String(pipeline_id.clone()),
+            );
+            if !session_id.is_empty() {
+                identity.insert(
+                    "session_id".to_string(),
+                    serde_json::Value::String(session_id.to_string()),
+                );
+            }
+            if !user_id.is_empty() {
+                identity.insert(
+                    "user_id".to_string(),
+                    serde_json::Value::String(user_id.to_string()),
+                );
+            }
+            if let Err(e) = self
+                .store
+                .upsert_state_fields(&pipeline_id, &tenant_id, &identity)
+                .await
+            {
+                warn!(run_id = %self.run_id, error = %e, "身份锚落表行失败（继续执行）");
+                self.metrics.inc_persist_failure();
+            }
+
             // 插件级失败常驻镜像 run 起点清零（[`RUN_PLUGIN_ERRORS_KEY`] 契约）：
             // 镜像只在 run 终态非空时覆写（api stage_exec），从不主动清——上一
             // run 的失败会跨 run 残留，挂起/长跑 run 的面板详情卡把它冒充成当前
@@ -125,9 +162,11 @@ impl PipelineExecutor {
     /// 分层持久化：投影是"merge state_updates 时同步落库"，不延迟到 run 结束。
     pub(crate) async fn persist_run_end(&self, final_state: &serde_json::Value) {
         let tenant_id = self.default_tenant.tenant_id.clone();
-        // 收尾 checkpoint：run 结束时无条件落一份最终态快照（最终态是重建的最佳基线）。
-        // 这样重建时能直接从本 run 最终 state 接着跑，不必回放整轮 traces。
-        // checkpoint_id 用 step_no 锚点，同 step 重放幂等。
+        // 收尾 checkpoint：run 结束时无条件落一份快照。单一真值（ADR
+        // 2026-12-04-state-single-truth-checkpoint-demote）：快照源 = 表行当前
+        // 内容（store 内同事务读行落档），本函数只传坐标不传 state——内存
+        // final_state 与表行的漂移不再可能进快照。checkpoint 用途 = 回退/分支
+        // 基线（resume/DR 常规恢复走表行 + message_slots + traces）。
         let pipeline_id = final_state
             .get("pipeline_id")
             .and_then(|v| v.as_str())
@@ -135,13 +174,13 @@ impl PipelineExecutor {
         if !pipeline_id.is_empty() {
             let step_no = self.total_step_no.load(Ordering::SeqCst);
             // B5：收尾快照走 retry_persist（对齐 append_trace 同一标准）——
-            // 最终态缺席 = 重建退化为整轮 traces 回放，重试耗尽 error 强观测。
+            // 最终态缺席 = 回退基线缺失，重试耗尽 error 强观测。
             if let Err(e) = self
                 .retry_persist("save_checkpoint", || {
                     let tenant_id = tenant_id.clone();
                     async move {
                         self.store
-                            .save_checkpoint(pipeline_id, &tenant_id, step_no, final_state)
+                            .save_checkpoint(pipeline_id, &tenant_id, step_no)
                             .await
                     }
                 })

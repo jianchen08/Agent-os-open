@@ -15,9 +15,16 @@
 
 use std::time::Duration;
 
-/// 阻塞线程空闲保活默认值（秒）。线程不是永久常驻：空闲即退休，退休潮由
-/// 后台 `mi_collect` + `page_reclaim_on_free` 结算，避免页库存长期悬空。
-pub const DEFAULT_THREAD_KEEP_ALIVE_SECS: u64 = 300;
+/// 阻塞线程空闲保活默认值（秒）。线程不是永久常驻：空闲到期即退休，退出
+/// 时 mimalloc 做一次完整结算（空页归还、余块页转 abandoned 交
+/// `page_reclaim_on_free` 认领）。存活期间不结算：空页要等属主线程 collect
+/// 若干次、被别的线程释放的块要等属主结算，而空闲阻塞线程只 park 不
+/// collect——页库存跟着线程活多久占多久。tokio 按先来先起复用空闲线程，
+/// 保活窗一旦长过周期负载的复用间隔，线程就永生、池子高水位永久占着
+/// （2026-12-09 装机普查：保活 300s 下 26 只空闲阻塞线程活数据≈0 却各持
+/// ~4MB 提交量）。30s 让池子在每次突发后回落到周期负载的稳态规模
+/// （ADR 2026-12-09-blocking-thread-keep-alive-idle-retention）。
+pub const DEFAULT_THREAD_KEEP_ALIVE_SECS: u64 = 30;
 
 /// 后台清理周期默认值（秒）：采样 mimalloc 统计并 `mi_collect(true)`。
 pub const DEFAULT_MEM_COLLECT_SECS: u64 = 60;
@@ -190,7 +197,7 @@ mod tests {
         clear_env();
         let base = BlockingPoolConfig::resolve(PoolTier::Desktop, 16);
         assert_eq!(base.max_threads, 64);
-        assert_eq!(base.keep_alive, Duration::from_secs(300));
+        assert_eq!(base.keep_alive, Duration::from_secs(30));
         assert_eq!(base.stack_size, 2 * 1024 * 1024);
         assert_eq!(base.collect_interval, Duration::from_secs(60));
         assert_eq!(base.max_inflight_tools, 32);

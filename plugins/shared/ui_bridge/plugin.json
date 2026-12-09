@@ -1,5 +1,6 @@
 {
   "id": "ui_bridge",
+  "host_group": "light",
   "name": "UI Bridge",
   "description": "侧边栏 UI 对象桥：前端快照按 client_id 缓存（freshness=收到时刻 30s），ui_describe 工具读缓存返回机器可读界面对象，ui_act 工具命令闭环（词表封闭 fail-closed → ui_command 广播 → 前端执行 → command_result 回执，短等 2s）；/ext/ui_bridge/state 与 /ext/ui_bridge/command_result 端点供前端上报/回执与调试回读",
   "version": "1.0.2",

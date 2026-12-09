@@ -146,8 +146,12 @@ def editable_violations(site_packages: Path, allowed_roots: list[Path]) -> list[
             continue
         for target in parse_pth_targets(text):
             # 相对路径行（relocate 后形态）按 .pth 所在 site-packages 解析——
-            # site.addpackage 同义；按 CWD 解析会对包内合法指向误报越界
-            resolved_target = target if Path(target).is_absolute() else str(site_packages / target)
+            # site.addpackage 同义；按 CWD 解析会对包内合法指向误报越界。
+            # Windows 盘符路径（"D:\..."）在 POSIX 宿主上 PurePosixPath 判
+            # 「非绝对」会被错当相对路径接进 site-packages 内 → 越界漏报；
+            # 盘符/反斜杠形态按 Windows 语义判绝对（宿主无关越界判定）。
+            target_is_absolute = Path(target).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", target) is not None
+            resolved_target = target if target_is_absolute else str(site_packages / target)
             if not _under(resolved_target, allowed_roots):
                 violations.append(f"editable 越界 {pth.name} → {target}")
     for finder in sorted(site_packages.glob("__editable__*finder*.py")):

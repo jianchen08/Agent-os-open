@@ -334,9 +334,7 @@ async def _start_one_per_owner(mgr: ProcessManager, stubs: _Rig) -> list[tuple[P
     return started
 
 
-def _assert_rule_path_is_exact(
-    reader: ProcessManager, started: list[tuple[ProcessRef, str | None, str, int]]
-) -> None:
+def _assert_rule_path_is_exact(reader: ProcessManager, started: list[tuple[ProcessRef, str | None, str, int]]) -> None:
     markers = tuple(marker for _ref, _owner, marker, _code in started)
     for ref, owner, marker, code in started:
         _assert_own_log(reader.read_log(ref, owner=owner), marker, code, tuple(m for m in markers if m != marker))

@@ -1,10 +1,12 @@
+/** @feature FP-0.2.四 前端Schema 触发器声明契约 @vision V6 可即用 @ci frontend-test */
 /**
- * triggers 触发器声明契约测试（B1：TriggersPage 声明化替代）
+ * triggers 触发器声明契约测试（B1：TriggersPage 声明化替代 → 2026-12-04 卡片化改造）
  *
  * 读 trigger_setup_tool plugin.json（生产声明，channel_api 退役后随域迁入）
- * → 装载 → 渲染 widget_stage space=triggers：断言 table 行操作
- * （trigger/enable/disable when 分支/delete）+ 创建 form 的字段/提交，
- * 全部走声明链路。
+ * → 装载 → 断言声明契约（triggers_table 行操作/watch + triggers_create 表单
+ * 字段契约 + 页面承载者）。列表/行操作渲染行为已随卡片化改造迁至
+ * TriggersCardList.test.tsx（生产承载件），本文件保留声明契约与创建表单流
+ * （经生产承载件 TriggersCardList 的创建子页面驱动）。
  *
  * 契约与后端锁步（http_api.py）：行字段 trigger_id/status（非 id/enabled）；
  * 创建表单字段 = trigger_setup 工具入参（trigger_type/message/pipeline_id…），
@@ -15,7 +17,7 @@ import path from 'node:path'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import React from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { WidgetStage } from '@/components/schema/widgets/WidgetStage'
+import { TriggersCardList } from '@/components/schema/widgets/TriggersCardList'
 import { contributionRegistry } from '@/services/schema/ContributionRegistry'
 import { initializeWidgets } from '@/services/schema/registerWidgets'
 import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
@@ -86,8 +88,15 @@ beforeEach(() => {
   })
 })
 
-describe('trigger_setup_tool 触发器声明（B1）', () => {
-  it('声明存在：triggers_table（列+rowActions+watch）与 triggers_create（form 契约字段）', () => {
+/** 打开创建子页面（卡片化后创建表单收进独立子页，列表下方零内嵌表单） */
+async function openCreateOverlay(): Promise<void> {
+  render(<TriggersCardList space="triggers" />)
+  fireEvent.click(await screen.findByTestId('trigger-create-btn'))
+  await screen.findByLabelText('触发消息')
+}
+
+describe('trigger_setup_tool 触发器声明（B1 + 卡片化）', () => {
+  it('声明存在：triggers_table（列+rowActions+watch）与 triggers_create（form 契约字段）；页面承载者 = triggers_card_list', () => {
     const widgets = contributionRegistry.getAllWidgets()
     const table = widgets.find((w) => w.id === 'triggers_table')
     expect(table?.type).toBe('table')
@@ -105,7 +114,7 @@ describe('trigger_setup_tool 触发器声明（B1）', () => {
     expect(enable?.when).toEqual({ key: 'status', equals: 'pending' })
     const disable = tableProps?.rowActions?.find((a) => a.key === 'disable')
     expect(disable?.when).toEqual({ key: 'status', equals: 'active' })
-    // 创建成功 → 表格重拉（G3 声明联动）
+    // 创建成功 → 卡片列表重拉（G3 声明联动，卡片承载件消费同一 watch 契约）
     expect(tableProps?.watch).toEqual([
       { event: 'trigger_setup_tool.created', action: 'reload' },
     ])
@@ -151,60 +160,23 @@ describe('trigger_setup_tool 触发器声明（B1）', () => {
       condition: { field: 'trigger_type', equals: 'condition' },
     })
 
+    // 页面承载者：卡片化改造后 = triggers_card_list（widget_stage 平铺承载退役）
     const page = contributionRegistry.getPages().find((p) => p.id === 'triggers')
     expect(page?.path).toBe('/triggers')
-    expect(page?.widget).toBe('widget_stage')
+    expect(page?.widget).toBe('triggers_card_list')
   })
 
-  it('列表渲染 + status 分支：启用按钮只在 pending 行出现、禁用只在 active 行', async () => {
-    apiGet.mockResolvedValue({
-      data: {
-        rows: [
-          { trigger_id: 't1', name: '定时器', status: 'active' },
-          { trigger_id: 't2', name: '手动器', status: 'pending' },
-        ],
-      },
-    })
-    render(<WidgetStage space="triggers" />)
-    await waitFor(() => expect(screen.getByText('定时器')).toBeInTheDocument())
-    const disableBtns = screen.getAllByRole('button', { name: '禁用' })
-    expect(disableBtns).toHaveLength(1)
-    const enableBtns = screen.getAllByRole('button', { name: '启用' })
-    expect(enableBtns).toHaveLength(1)
-    expect(screen.getAllByRole('button', { name: '触发' })).toHaveLength(2)
-    expect(screen.getAllByRole('button', { name: '删除' })).toHaveLength(2)
-  })
-
-  it('点击「触发」→ POST {trigger_id} 模板端点 → 成功后重拉', async () => {
-    apiGet.mockResolvedValue({
-      data: { rows: [{ trigger_id: 't9', status: 'pending', name: 'n' }] },
-    })
-    render(<WidgetStage space="triggers" />)
-    // 等行渲染完成（满载下表格初始化有瞬态双渲染窗口，「恰好1个」由上一
-    // 用例的 status 分支用例锁定，此处只锚点击→POST→重拉链）
-    await screen.findAllByRole('button', { name: '触发' })
-    apiCall.mockClear()
-    const getsBefore = apiGet.mock.calls.length
-    fireEvent.click(screen.getAllByRole('button', { name: '触发' })[0])
-    await waitFor(() => expect(apiCall).toHaveBeenCalled())
-    expect(apiCall.mock.calls[0][0]).toMatchObject({
-      method: 'POST',
-      url: '/ext/trigger_setup_tool/triggers/t9/trigger',
-    })
-    await waitFor(() => expect(apiGet.mock.calls.length).toBeGreaterThan(getsBefore))
-  })
-
-  it('创建表单：填消息提交（类型预选首项）→ 切类型再提交（body=工具入参契约）', async () => {
+  it('创建子页面：填消息提交（类型预选首项）→ 切类型再提交（body=工具入参契约）', async () => {
     // 目标管道留空 → 载荷回落当前激活管道（BUG-22：无激活管道的提交已被
     // FormWidget 本地拦截，payload 契约锚在「有激活管道」场景）
     usePipelineMessageStore.setState({ activePipelineId: 'pipe-x' })
     apiPost.mockResolvedValue({ data: { ok: true } })
     apiGet.mockResolvedValue({ data: { columns: [], rows: [] } })
-    render(<WidgetStage space="triggers" />)
+    await openCreateOverlay()
 
     // 类型 select 值缺省时落首选项（RJSF/antd 既有语义）——delay 类型须带
     // delay_seconds（requiredWhen 条件必填），填消息+延迟秒数后可提交
-    fireEvent.change(await screen.findByLabelText('触发消息'), { target: { value: '检查任务状态' } })
+    fireEvent.change(screen.getByLabelText('触发消息'), { target: { value: '检查任务状态' } })
     fireEvent.change(screen.getByLabelText('延迟秒数'), { target: { value: '60' } })
     fireEvent.submit((screen.getByLabelText('触发消息') as HTMLElement).closest('form')!)
     await waitFor(() => expect(apiPost).toHaveBeenCalled())
@@ -216,8 +188,14 @@ describe('trigger_setup_tool 触发器声明（B1）', () => {
       pipeline_id: 'pipe-x',
     })
 
-    // 切类型（antd Select：mouseDown 展开 → 点选项）→ 提交体跟随切换；
-    // interval 类型须带 interval（requiredWhen 条件必填）
+    // 创建成功 → 子页自动关闭（onSaved 契约，卡片化后创建收进独立子页）
+    await waitFor(() => expect(screen.queryByLabelText('触发消息')).toBeNull())
+    // 重开子页做第二轮：切类型（antd Select：mouseDown 展开 → 点选项）→
+    // 提交体跟随切换；interval 类型须带 interval（requiredWhen 条件必填）
+    fireEvent.click(screen.getByTestId('trigger-create-btn'))
+    await screen.findByLabelText('触发消息')
+    // 重开子页 = 全新表单实例，必填字段重新填写
+    fireEvent.change(screen.getByLabelText('触发消息'), { target: { value: '检查任务状态' } })
     fireEvent.mouseDown(screen.getByRole('combobox', { name: /类型/ }))
     await waitFor(() => expect(screen.getByText('周期（按间隔重复）')).toBeInTheDocument())
     fireEvent.click(screen.getByText('周期（按间隔重复）'))
@@ -237,21 +215,21 @@ describe('trigger_setup_tool 触发器声明（B1）', () => {
   it('条件必填提醒：类型=延迟缺延迟秒数 → 提交被拦且字段级提示可见', async () => {
     apiPost.mockResolvedValue({ data: { ok: true } })
     apiGet.mockResolvedValue({ data: { columns: [], rows: [] } })
-    render(<WidgetStage space="triggers" />)
+    await openCreateOverlay()
 
-    fireEvent.change(await screen.findByLabelText('触发消息'), { target: { value: '检查任务状态' } })
+    fireEvent.change(screen.getByLabelText('触发消息'), { target: { value: '检查任务状态' } })
     fireEvent.submit((screen.getByLabelText('触发消息') as HTMLElement).closest('form')!)
     expect(await screen.findByText('延迟秒数不能为空')).toBeInTheDocument()
     expect(apiPost).not.toHaveBeenCalled()
   })
 
-  it('无激活管道 → 创建表单提供「新建会话」入口，模态框保存走 createSession 流', async () => {
+  it('无激活管道 → 创建子页提供「新建会话」入口，模态框保存走 createSession 流', async () => {
     const createSessionMock = vi.fn().mockResolvedValue({ id: 's1', title: '触发目标会话' })
     useSessionListStore.setState({ createSession: createSessionMock })
     apiGet.mockResolvedValue({ data: { columns: [], rows: [] } })
-    render(<WidgetStage space="triggers" />)
+    await openCreateOverlay()
 
-    fireEvent.click(await screen.findByRole('button', { name: '新建会话' }))
+    fireEvent.click(screen.getByRole('button', { name: '新建会话' }))
     // 桩化模态框暴露保存按钮 → 驱动 onSave 回调（title/agent/插件表单产物）
     fireEvent.click(screen.getByTestId('mock-session-modal-save'))
     await waitFor(() =>
@@ -262,17 +240,16 @@ describe('trigger_setup_tool 触发器声明（B1）', () => {
     )
   })
 
-  it('已有激活管道 → 不再显示「新建会话」入口', async () => {
+  it('已有激活管道 → 创建子页不再显示「新建会话」入口', async () => {
     usePipelineMessageStore.setState({ activePipelineId: 'p-active' })
     apiGet.mockResolvedValue({ data: { columns: [], rows: [] } })
-    render(<WidgetStage space="triggers" />)
-    await screen.findByLabelText('触发消息')
+    await openCreateOverlay()
     expect(screen.queryByRole('button', { name: '新建会话' })).not.toBeInTheDocument()
   })
 
   it('管道下拉选项拉 /ext/trigger_setup_tool/pipelines（options 信封）', async () => {
     apiGet.mockResolvedValue({ data: { columns: [], rows: [] } })
-    render(<WidgetStage space="triggers" />)
+    await openCreateOverlay()
     await waitFor(() =>
       expect(apiGet).toHaveBeenCalledWith('/ext/trigger_setup_tool/pipelines'),
     )

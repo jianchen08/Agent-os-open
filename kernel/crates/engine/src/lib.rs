@@ -39,3 +39,17 @@ pub use round_events::{ConsumedPendingRecord, PendingConsumed, RoundEnd, RoundEv
 pub use store::SqliteStore;
 pub use store::VOLATILE_RUN_KEYS;
 pub use transient::{global_registry, TransientStateRegistry};
+
+/// 内核自有跨 run 键（state 真值面统一，ADR
+/// 2026-12-04-state-single-truth-checkpoint-demote）：随步骤边界投影进
+/// pipeline_state 表行的内核侧固定集——这些键由派发层组装、跨 run 消费
+/// （resume 无透传轮的连续性兜底），此前只有 checkpoint 承载（无表行写面）。
+/// - execution_context：执行上下文契约键（ADR 2026-08-28，会话级/消息级组装）；
+/// - agent.id：执行身份契约键（ADR 2026-11-17）——HTTP chat / WS 路由的
+///   agent_id 经 state_overlay 入内存态，旧持久面 = checkpoint 边车（不在
+///   表行），快照切表行后断供；身份是管道持久语义（非 per-run 指令），
+///   归内核契约键投影。
+///
+/// 插件语义键不走本表：谁写谁声明 persistent_fields（P1-4 声明化对称机制），
+/// 内核对插件键零知识。
+pub const KERNEL_PERSIST_STATE_KEYS: &[&str] = &["execution_context", "agent.id"];

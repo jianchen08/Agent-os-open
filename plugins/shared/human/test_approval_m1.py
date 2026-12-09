@@ -1,10 +1,12 @@
-"""审批非阻塞 M1 测试（ticket 写入 / mode=async / approval.fold / inbox 端点）。
+"""审批非阻塞 M1 测试（ticket 写入 / mode=async / 决定回传 / inbox 端点）。
 
-按设计文档 docs/working/3a9cc256c6d7_审批非阻塞方案设计.md §5.7/§5.10/§5.11：
+按需求 docs/req/features/RQ-APV-01.md（回传机制 = ADR
+docs/decisions/2026-12-08-approval-decision-delivered-as-message.md）：
 - ticket 落 pipeline_state（approval.tickets.<id> + approval.inbox_rev），经
   注入的 state-writer 回调走 pipeline-state.update 单一路径（审计铁律）；
-- approval.fold 聚合注入 + 两阶段清理（consumed_at 先置位 → delete_keys 真删）——
-  票只从引擎投喂的 state 读（manifest state.reads 声明），不调聚合读面；
+- 决定回传：非阻塞票决定落定后以一条消息经 chat.send_message 发给该管道
+  agent，送达后 delete_keys 清票；待决项只进审批队列，不进 agent 上下文；
+- fold 注入步（approval.fold → prompt.dynamic_vars）退役守卫；
 - inbox 端点只返回未决 + 短暂已决窗口（consumed_at 置位后即从输出消失）；
 - mode=async 非阻塞：立即返回 submitted，不建等待事件。
 
@@ -38,9 +40,7 @@ for _p in (_HUMAN_DIR, _APPROVAL_DIR, _SECURITY_DIR, _SHARED_ROOT, _SDK_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-from _libs.testing.state_slice import manifest_reads, slice_feed  # noqa: E402
-
-_FOLD_READS = manifest_reads(_HUMAN_DIR)
+from _libs.testing.state_slice import manifest_reads  # noqa: E402
 
 
 def _load(module_path: Path, name: str) -> Any:
@@ -400,222 +400,346 @@ class TestDecisionWriteback:
         assert ticket.get("status") == "expired"
 
 
-# ══ approval.fold 聚合注入步（server.py）══════════════════════════════
+# ══ 决定回传（RQ-APV-01 SR-03：非阻塞票决定落定后以消息发给 agent）═════════
 
 
-def _fold_state(working: dict[str, Any], content: str = "base") -> dict[str, Any]:
-    """本管道工作态 → 按 manifest 声明切片（与引擎投喂同形）。"""
-    working["prompt.dynamic_vars"] = {"content": content}
-    return slice_feed(working, _FOLD_READS)
+class FakeChatCap:
+    """假 chat capability：记录 send_message 入参；``fail`` 时拒绝派发。"""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.fail = fail
+
+    async def call(self, method: str, params: dict[str, Any]) -> Any:
+        assert method == "send_message", f"unexpected method: {method}"
+        if self.fail:
+            raise RuntimeError("chat.send_message 派发失败 (fake)")
+        self.sent.append(params)
+        return {"status": "dispatched", "pipeline_id": params["pipeline_id"]}
 
 
-class TestApprovalFold:
-    """approval.fold：聚合注入 + 两阶段清理 + 幂等不重复注入。
+class _AnomalyRecorder:
+    """假 notifier：其余通知一律 no-op，只记录 anomaly 告警（送达失败的可观测面）。"""
 
-    票只从引擎投喂的 state 读：``working`` = 本管道工作态（扁平键形态），同时
-    作为 FakeStateCap 的行——update 的置位/删除直接改写它，镜像「落库后经
-    步边界并回工作态」。替身另备他管道行，被问 list 才会给：用例断言 list
-    零调用，反证本步没去聚合面取数。
+    def __init__(self) -> None:
+        self.anomalies: list[tuple[str, str, str, str]] = []
+
+    async def _noop(self, *args: Any, **kwargs: Any) -> bool:
+        return True
+
+    notify_request = _noop
+    notify_cancel = _noop
+    notify_timeout = _noop
+    notify_timeout_reminder = _noop
+    notify_conversation_start = _noop
+    notify_settled = _noop
+
+    async def notify_anomaly(
+        self, request_id: str, *, anomaly: str, detail: str, thread_id: str = ""
+    ) -> bool:
+        self.anomalies.append((request_id, anomaly, detail, thread_id))
+        return True
+
+
+class TestDecisionDelivery:
+    """submit_response 决定落定后：一条决定消息发给该管道的 agent，送达后清票。
+
+    断言面：发消息只发生在「非阻塞票 + 真实决定」组合——阻塞票（唤醒归
+    Event/挂起恢复链）、超时/取消路径、无 pipeline_id、「进入对话」形态
+    均不发；chat 能力缺席静默跳过、发送失败不破坏响应提交。
     """
 
-    def _load_server(self) -> Any:
-        return _load(_HUMAN_DIR / "server.py", "human_server_m1_fold")
+    def _make_service(self, *, deliverer_fail: bool = False, deleter_fail: bool = False) -> Any:
+        mod = _load(_HUMAN_DIR / "service.py", "human_service_deliver")
+        svc = mod.HumanInteractionService()
+        cap = FakeStateCap(rows=[_make_ticket_row("p1", {})])
+        notifier = _AnomalyRecorder()
+        sent: list[tuple[str, str]] = []
+        deleted: list[str] = []
 
-    def _fold_cap(self, working: dict[str, Any], fail_delete: bool = False) -> FakeStateCap:
-        return FakeStateCap(
-            rows=[
-                working,
-                _make_ticket_row("p2", {"ap-x": _pending_ticket("ap-x", "别管道的事")}),
-            ],
-            fail_delete=fail_delete,
+        async def _writer(pipeline_id: str, fields: dict[str, Any]) -> None:
+            await cap.call("update", {"pipeline_id": pipeline_id, "fields": fields})
+
+        async def _deliver(pipeline_id: str, message: str) -> None:
+            if deliverer_fail:
+                raise RuntimeError("chat.send_message 派发失败 (fake)")
+            sent.append((pipeline_id, message))
+
+        async def _delete(pipeline_id: str, ticket_id: str) -> None:
+            if deleter_fail:
+                raise RuntimeError("db busy (fake)")
+            deleted.append(ticket_id)
+            await cap.call(
+                "update",
+                {"pipeline_id": pipeline_id, "fields": {}, "delete_keys": [f"approval.tickets.{ticket_id}"]},
+            )
+
+        svc.set_notifier(notifier)
+        svc.set_state_writer(_writer)
+        svc.set_decision_deliverer(_deliver)
+        svc.set_ticket_deleter(_delete)
+        svc._fake_cap = cap
+        svc._sent = sent
+        svc._deleted = deleted
+        svc._anomalies = notifier.anomalies
+        return svc
+
+    async def _drain(self, svc: Any) -> None:
+        """等待在飞回传任务收口（fire-and-forget create_task 的测试观测面）。
+
+        不 drain 则正例断言假红（任务未跑）、反例断言假绿（误触发未观测）。
+        """
+        if svc._delivery_tasks:
+            await asyncio.gather(*svc._delivery_tasks)
+
+    async def _create(
+        self, svc: Any, *, category: str = "decision", pipeline_id: str | None = "p1",
+        options: list[dict[str, Any]] | None = None,
+    ) -> str:
+        return await svc.create_interaction_request(
+            session_id="s1",
+            thread_id="s1",
+            tab_id="t1",
+            title="合并分支",
+            options=options if options is not None else [{"id": "opt-yes", "label": "批准"}],
+            pipeline_id=pipeline_id,
+            category=category,
+            presentation="conversation",
         )
 
-    async def _run_fold(self, server: Any, cap: FakeStateCap, state: dict[str, Any]) -> dict[str, Any]:
-        server.plugin._capabilities["pipeline-state"] = cap  # type: ignore[attr-defined]
-        result = await server.approval_fold(state, None)
-        assert cap.list_calls == 0, "approval.fold 只读引擎投喂的 state，不得问聚合读面"
-        return result
+    def _ticket_key(self, svc: Any, rid: str) -> str:
+        return f"approval.tickets.{rid}"
 
-    async def test_aggregates_pending_tickets_into_dynamic_vars(self) -> None:
-        """多审批项聚合：同管道多条 pending 折叠注入单条消息尾部。"""
-        server = self._load_server()
-        working = _make_ticket_row("p1", {
-            "ap-1": _pending_ticket("ap-1", "合并 12 个文件"),
-            "ap-2": _pending_ticket("ap-2", "删除 build 目录", category="permission", blocking=True),
-        })
-        cap = self._fold_cap(working)
-        result = await self._run_fold(server, cap, _fold_state(working, "本轮上下文"))
-        dvm = result["state_updates"]["prompt.dynamic_vars"]
-        assert "合并 12 个文件" in dvm["content"]
-        assert "删除 build 目录" in dvm["content"]
-        assert dvm["content"].startswith("本轮上下文"), "尾部追加，不覆盖原内容"
-        assert cap.updates == [], "待决票不产生清理写"
-
-    async def test_includes_decision_results_in_injection(self) -> None:
-        """已决未消费条目注入决定结果（G3：决定后 agent 下一轮能看到）。"""
-        server = self._load_server()
-        decided = _pending_ticket("ap-9", "推送 release")
-        decided["status"] = "approved"
-        decided["decision"] = {"response_type": "answered", "selected_option": "approve"}
-        working = _make_ticket_row("p1", {"ap-9": decided})
-        cap = self._fold_cap(working)
-        result = await self._run_fold(server, cap, _fold_state(working))
-        content = result["state_updates"]["prompt.dynamic_vars"]["content"]
-        assert "推送 release" in content
-        assert "批准" in content or "approved" in content
-
-    async def test_two_phase_cleanup_marks_consumed_then_deletes(self) -> None:
-        """两阶段清理：先写 consumed_at（幂等闸）→ delete_keys 真删。"""
-        server = self._load_server()
-        decided = _pending_ticket("ap-9", "推送 release")
-        decided["status"] = "denied"
-        decided["decision"] = {"response_type": "answered", "selected_option": "deny"}
-        working = _make_ticket_row("p1", {"ap-9": decided})
-        cap = self._fold_cap(working)
-        await self._run_fold(server, cap, _fold_state(working))
-        upd = [u for u in cap.updates if u["pipeline_id"] == "p1"]
-        assert upd, "fold 产生 state 写"
-        # 第一段：consumed_at 置位经 update fields（幂等先置位）
-        marked = [u for u in upd if any(
-            k.endswith("consumed_at") for k in (u.get("fields") or {})
-        )]
-        assert marked, "consumed_at 先置位"
-        # 第二段：真删经 delete_keys
-        deleters = [u for u in upd if u.get("delete_keys")]
-        assert deleters, "delete_keys 真删"
-        assert any("approval.tickets.ap-9" in u["delete_keys"] for u in deleters)
-        # fake 镜像内核行为：删除后行内键已消失
-        assert "approval.tickets.ap-9" not in working
-
-    async def test_consumed_ticket_not_reinjected(self) -> None:
-        """已消费（consumed_at 非空）不再注入（G7 幂等：fold 崩溃重试不重复打扰）。"""
-        server = self._load_server()
-        consumed = _pending_ticket("ap-7", "旧决定")
-        consumed["status"] = "approved"
-        consumed["consumed_at"] = "2026-11-20T10:00:00+08:00"
-        working = _make_ticket_row("p1", {"ap-7": consumed})
-        cap = self._fold_cap(working)
-        result = await self._run_fold(server, cap, _fold_state(working))
-        content = result["state_updates"]["prompt.dynamic_vars"]["content"]
-        assert "旧决定" not in content
-        # 只重试删除、不重复注入
-        deleters = [u for u in cap.updates if u.get("delete_keys")]
-        assert any("approval.tickets.ap-7" in u["delete_keys"] for u in deleters)
-
-    async def test_delete_failure_only_retries_no_reinject(self) -> None:
-        """删除失败：consumed_at 已置位 → 下轮不重复注入，只重试删除（G7）。"""
-        server = self._load_server()
-        decided = _pending_ticket("ap-8", "失败重试")
-        decided["status"] = "approved"
-        decided["decision"] = {"response_type": "answered"}
-        working = _make_ticket_row("p1", {"ap-8": decided})
-        cap = self._fold_cap(working, fail_delete=True)
-        # 第一轮：注入 + consumed_at 置位成功 + 删除失败
-        result = await self._run_fold(server, cap, _fold_state(working))
-        assert "失败重试" in result["state_updates"]["prompt.dynamic_vars"]["content"]
-        assert working["approval.tickets.ap-8.consumed_at"], "置位已并回工作态"
-        # 第二轮（删除恢复）：consumed_at 已置位 → 不重复注入，仅补删
-        cap.fail_delete = False
-        cap.updates.clear()
-        result2 = await self._run_fold(server, cap, _fold_state(working))
-        content = result2["state_updates"]["prompt.dynamic_vars"]["content"]
-        assert "失败重试" not in content, "已消费条目不得重复注入（G7）"
-        deleters = [u for u in cap.updates if u.get("delete_keys")]
-        assert any("approval.tickets.ap-8" in u["delete_keys"] for u in deleters), "重试删除"
-
-    async def test_no_dynamic_vars_zero_action(self) -> None:
-        """prompt.dynamic_vars 缺失：零动作直通（todo_fold 同款降级契约）。"""
-        server = self._load_server()
-        working = _make_ticket_row("p1", {"ap-1": _pending_ticket("ap-1")})
-        cap = self._fold_cap(working)
-        result = await self._run_fold(server, cap, slice_feed(dict(working), _FOLD_READS))
-        assert result["state_updates"] == {}
-
-    async def test_no_tickets_zero_writes(self) -> None:
-        """无 ticket：零写入（无 approval.* 键的管道 fold 不产生任何 state 变更）。"""
-        server = self._load_server()
-        working = {"pipeline_id": "p1", "thread_id": "p1", "source": "memory"}
-        cap = self._fold_cap(working)
-        result = await self._run_fold(server, cap, _fold_state(working))
-        assert result["state_updates"] == {}
-        assert cap.updates == []
-
-    async def test_capability_missing_fails_soft(self) -> None:
-        """pipeline-state 能力未注入：warning 直通零写入（不阻断管道）。"""
-        server = self._load_server()
-        server.plugin._capabilities.pop("pipeline-state", None)  # type: ignore[attr-defined]
-        state = _fold_state({"pipeline_id": "p1"})
-        result = await server.approval_fold(state, None)
-        assert result["state_updates"] == {}
-
-    async def test_only_own_pipeline_tickets_are_folded(self) -> None:
-        """投喂 state 只含本管道的票：他管道的票不串台，本步也不去聚合面找。"""
-        server = self._load_server()
-        working = _make_ticket_row("p1", {"ap-1": _pending_ticket("ap-1", "本管道的事")})
-        cap = self._fold_cap(working)
-        result = await self._run_fold(server, cap, _fold_state(working))
-        content = result["state_updates"]["prompt.dynamic_vars"]["content"]
-        assert "本管道的事" in content
-        assert "别管道的事" not in content
-
-
-# ══ approval.fold 线上入口链（清单 invoke_entry → 合宿聚合 → _step_method 分发）═══
-
-
-class TestApprovalFoldWireEntry:
-    """approval.fold 的线上调用链：按内核发出的调用形态打到合宿聚合服务端。
-
-    内核管道路径的入口名取值：清单 ``invoke_entry``（缺失即
-    MISSING_INVOKE_ENTRY）→ 合宿成员加 ``{plugin_id}.`` 前缀 → SDK 按
-    ``config._step_method`` 路由到步骤 handler。TestApprovalFold 直调
-    handler，覆盖不到这段接线。
-
-    背景实证（装机 kernel.log 2026-11-22~24，4761 次）：清单声明了 steps 却缺
-    invoke_entry，步骤 handler 一次未执行，直调单测全绿。
-    """
-
-    def _cohost_target(self, server: Any) -> tuple[Any, str]:
-        """(合宿聚合服务端, 内核入口名)——真实插件实例 + 真实清单。"""
-        manifest = json.loads((_HUMAN_DIR / "plugin.json").read_text(encoding="utf-8"))
-        entry = manifest.get("invoke_entry")
-        missing = (
-            "human 插件 manifest 缺 invoke_entry——内核管道路径取不到入口名，"
-            "approval.fold 每轮在内核侧即失败 MISSING_INVOKE_ENTRY（2026-11-22 装机实证）"
+    async def test_nonblocking_decision_sent_as_message_then_ticket_removed(self) -> None:
+        """非阻塞票决定落定 → 一条决定消息发给该管道 agent → 票从 state 清除。"""
+        svc = self._make_service()
+        rid = await self._create(svc)
+        ok = await svc.submit_response(
+            rid, "answered", selected_option="opt-yes", feedback="回归通过，可以上"
         )
-        assert isinstance(entry, str), missing
-        assert entry, missing
-        from agentos_plugin_sdk.cohost import CohostServer
+        assert ok is True
+        await self._drain(svc)
+        assert svc._sent == [
+            ("p1", "【审批决定】合并分支：已批准（选项：批准）\n用户备注：回归通过，可以上")
+        ]
+        assert svc._deleted == [rid]
+        row = svc._fake_cap.rows[0]
+        assert self._ticket_key(svc, rid) not in row, "送达后票已清除"
 
-        cohost = CohostServer({manifest["id"]: server.plugin})
-        return cohost, f"{manifest['id']}.{entry}"
+    async def test_denied_decision_sent_without_option_clause(self) -> None:
+        """拒绝同样回传；未选选项则无选项子句。"""
+        svc = self._make_service()
+        rid = await self._create(svc)
+        assert await svc.submit_response(rid, "denied", feedback="方向不对") is True
+        await self._drain(svc)
+        assert svc._sent == [("p1", "【审批决定】合并分支：已拒绝\n用户备注：方向不对")]
 
-    async def _fold_via_wire(self, working: dict[str, Any]) -> dict[str, Any]:
-        """内核帧：入口名 + 按清单切片的 state 整包 + 步骤级 config（_step_method）。"""
-        server = _load(_HUMAN_DIR / "server.py", "human_server_m1_wire")
-        cap = FakeStateCap(rows=[working])
-        server.plugin._capabilities["pipeline-state"] = cap  # type: ignore[attr-defined]
-        cohost, wire_name = self._cohost_target(server)
-        result = await cohost._server._handle_tools_call(
+    async def test_no_feedback_no_remark_line(self) -> None:
+        """无备注时消息只有决定行。"""
+        svc = self._make_service()
+        rid = await self._create(svc)
+        assert await svc.submit_response(rid, "answered", selected_option="opt-yes") is True
+        await self._drain(svc)
+        assert svc._sent == [("p1", "【审批决定】合并分支：已批准（选项：批准）")]
+
+    async def test_option_label_resolved_from_ticket_options(self) -> None:
+        """选项文案取票面 options 的 label（id 对人不可读）；票面无 options 回落原词形。"""
+        svc = self._make_service()
+        rid = await self._create(svc, options=[{"id": "0", "label": "方案甲"}, {"id": "1", "label": "方案乙"}])
+        assert await svc.submit_response(rid, "answered", selected_option="方案乙") is True
+        rid2 = await self._create(svc, options=[{"id": "opt-x", "label": "旧卡"}])
+        svc._requests[rid2]["message_data"]["options"] = None
+        assert await svc.submit_response(rid2, "answered", selected_option="opt-x") is True
+        await self._drain(svc)
+        assert [m.splitlines()[0] for _, m in svc._sent] == [
+            "【审批决定】合并分支：已批准（选项：方案乙）",
+            "【审批决定】合并分支：已批准（选项：opt-x）",
+        ]
+
+    async def test_blocking_decision_not_sent(self) -> None:
+        """阻塞票（permission）唤醒归 Event/挂起恢复链，不发消息。"""
+        svc = self._make_service()
+        rid = await self._create(svc, category="permission")
+        assert await svc.submit_response(rid, "answered", selected_option="opt-yes") is True
+        await self._drain(svc)
+        assert svc._sent == []
+        assert svc._deleted == []
+
+    async def test_user_arrived_form_skips_delivery(self) -> None:
+        """「进入对话」形态（approved 无选项）：run 已对话挂起等用户消息，不发。"""
+        svc = self._make_service()
+        rid = await self._create(svc)
+        assert await svc.submit_response(rid, "approved") is True
+        await self._drain(svc)
+        assert svc._sent == []
+
+    async def test_timeout_does_not_send(self) -> None:
+        """超时裁决不发消息（用户长时间不批不误触发）。"""
+        svc = self._make_service()
+        rid = await self._create(svc)
+        await svc._handle_timeout(rid)
+        await self._drain(svc)
+        assert svc._sent == []
+
+    async def test_cancel_does_not_send(self) -> None:
+        """取消路径不发消息。"""
+        svc = self._make_service()
+        rid = await self._create(svc)
+        assert await svc.cancel_request(rid, reason="测试取消") is True
+        await self._drain(svc)
+        assert svc._sent == []
+
+    async def test_no_pipeline_id_skips_delivery(self) -> None:
+        """无 pipeline_id（票未落 state）：消息无处投递，不发。"""
+        svc = self._make_service()
+        rid = await self._create(svc, pipeline_id=None)
+        assert await svc.submit_response(rid, "answered", selected_option="opt-yes") is True
+        await self._drain(svc)
+        assert svc._sent == []
+
+    async def test_pending_ticket_creation_sends_nothing(self) -> None:
+        """待决项只进审批队列，不以任何消息进 agent 上下文。"""
+        svc = self._make_service()
+        await self._create(svc)
+        await self._drain(svc)
+        assert svc._sent == []
+        assert any(
+            k.startswith("approval.tickets.") for k in svc._fake_cap.rows[0]
+        ), "票照常落审批队列"
+
+    async def test_chat_capability_missing_degrades(self) -> None:
+        """回传面未装配（chat 能力缺席）：决定照常落 state，静默跳过。"""
+        mod = _load(_HUMAN_DIR / "service.py", "human_service_deliver_nocap")
+        svc = mod.HumanInteractionService()
+        cap = FakeStateCap()
+
+        async def _writer(pipeline_id: str, fields: dict[str, Any]) -> None:
+            await cap.call("update", {"pipeline_id": pipeline_id, "fields": fields})
+
+        svc.set_state_writer(_writer)
+        rid = await self._create(svc)
+        assert await svc.submit_response(rid, "answered", selected_option="opt-yes") is True
+        assert any(
+            "approval.tickets." in k for f in cap.written_fields() for k in f
+        ), "票照常落 state"
+
+    async def test_delivery_failure_keeps_ticket_and_notifies_anomaly(self) -> None:
+        """发送失败（内核拒派发等）：响应提交不受影响，票保留备查，发 anomaly 告警。"""
+        svc = self._make_service(deliverer_fail=True)
+        rid = await self._create(svc)
+        assert await svc.submit_response(rid, "answered", selected_option="opt-yes") is True
+        await self._drain(svc)
+        assert svc._deleted == [], "未送达不得清票"
+        assert self._ticket_key(svc, rid) in svc._fake_cap.rows[0]
+        assert len(svc._anomalies) == 1
+        got_rid, anomaly, detail, thread_id = svc._anomalies[0]
+        assert (got_rid, anomaly, thread_id) == (rid, "decision_delivery_failed", "s1")
+        assert "p1" in detail
+        assert "合并分支" in detail
+
+    async def test_ticket_delete_failure_after_delivery_does_not_raise(self) -> None:
+        """送达后清票失败：消息已送达为既成事实，任务不外抛。"""
+        svc = self._make_service(deleter_fail=True)
+        rid = await self._create(svc)
+        assert await svc.submit_response(rid, "answered", selected_option="opt-yes") is True
+        await self._drain(svc)  # 外抛会在此炸出
+        assert len(svc._sent) == 1
+
+
+# ══ 回传接线（server.on_load 用内核注入的 chat / pipeline-state 装配）═══════
+
+
+class TestDecisionDeliveryWiring:
+    def _load_server(self, name: str, *, with_chat: bool = True) -> tuple[Any, FakeStateCap, FakeChatCap]:
+        server = _load(_HUMAN_DIR / "server.py", name)
+        state_cap = FakeStateCap(rows=[_make_ticket_row("p1", {})])
+        chat_cap = FakeChatCap()
+        server.plugin._capabilities["pipeline-state"] = state_cap  # type: ignore[attr-defined]
+        if with_chat:
+            server.plugin._capabilities["chat"] = chat_cap  # type: ignore[attr-defined]
+        else:
+            server.plugin._capabilities.pop("chat", None)  # type: ignore[attr-defined]
+        return server, state_cap, chat_cap
+
+    async def _decide(self, server: Any) -> str:
+        await server._on_load({})
+        svc = server._service
+        rid = await svc.create_interaction_request(
+            session_id="s1",
+            thread_id="s1",
+            tab_id="t1",
+            title="合并分支",
+            options=[{"id": "opt-yes", "label": "批准"}],
+            pipeline_id="p1",
+            category="decision",
+            presentation="conversation",
+        )
+        assert await svc.submit_response(rid, "answered", selected_option="opt-yes") is True
+        await asyncio.gather(*svc._delivery_tasks)
+        return rid
+
+    async def test_on_load_wires_send_message_and_ticket_cleanup(self) -> None:
+        """线上链路：决定 → chat.send_message 注入该管道 → delete_keys 清票。"""
+        server, state_cap, chat_cap = self._load_server("human_server_deliver_wire")
+        rid = await self._decide(server)
+        assert chat_cap.sent == [
             {
-                "name": wire_name,
-                "arguments": {"state": _fold_state(working, "本轮上下文"), "config": {"_step_method": "approval.fold"}},
+                "message": "【审批决定】合并分支：已批准（选项：批准）",
+                "user_id": "",
+                "pipeline_id": "p1",
             }
-        )
-        assert cap.list_calls == 0, "线上链路同样不得问聚合读面"
-        return json.loads(result.content[0].text)
+        ]
+        assert f"approval.tickets.{rid}" not in state_cap.rows[0], "送达后票已清除"
+        assert state_cap.list_calls == 0, "回传不读聚合面"
 
-    async def test_kernel_shaped_call_folds_own_pending_ticket(self) -> None:
-        """本管道 pending 票据经线上调用链注入动态变量消息尾部。"""
-        working = _make_ticket_row("p1", {"ap-1": _pending_ticket("ap-1", "合并 12 个文件")})
-        dvm = (await self._fold_via_wire(working))["state_updates"]["prompt.dynamic_vars"]
-        assert "合并 12 个文件" in dvm["content"]
-        assert dvm["content"].startswith("本轮上下文"), "尾部追加，不覆盖原内容"
+    async def test_send_message_user_id_mirrors_injected_identity(self) -> None:
+        """形参 user_id 镜像内核注入的反调身份（形参不可指派：无注入身份即留空）。"""
+        from agentos_plugin_sdk.capability import bind_reverse_call_identity, reset_reverse_call_identity
 
-    async def test_kernel_shaped_call_scopes_to_calling_pipeline(self) -> None:
-        """state 随帧送达：本管道工作态里没有他管道的票据（零写入）。"""
-        working = _make_ticket_row("p1", {})
-        payload = await self._fold_via_wire(working)
-        assert payload["state_updates"] == {}
+        server, _state_cap, chat_cap = self._load_server("human_server_deliver_identity")
+        token = bind_reverse_call_identity({"tenant_id": "t-9", "session_id": "s1", "user_id": "u-9"})
+        try:
+            await self._decide(server)
+        finally:
+            reset_reverse_call_identity(token)
+        assert chat_cap.sent[0]["user_id"] == "u-9"
+
+    async def test_chat_capability_missing_keeps_decision_in_state(self) -> None:
+        """chat 未注入：决定落 state，不发消息，不抛。"""
+        server, state_cap, chat_cap = self._load_server("human_server_deliver_nocap", with_chat=False)
+        rid = await self._decide(server)
+        assert chat_cap.sent == []
+        assert f"approval.tickets.{rid}" in state_cap.rows[0]
+
+
+# ══ fold 注入步退役守卫 ════════════════════════════════════════════════════
+
+
+class TestFoldRetired:
+    """决定不再经 prompt.dynamic_vars 进上下文、待决项不进 prompt（用户裁定 2026-12-08）。"""
+
+    def test_fold_step_not_registered(self) -> None:
+        server = _load(_HUMAN_DIR / "server.py", "human_server_fold_retired")
+        assert "approval.fold" not in server.plugin.get_declared_steps()
+        manifest = json.loads((_HUMAN_DIR / "plugin.json").read_text(encoding="utf-8"))
+        declared = (manifest.get("capabilities") or {}).get("steps") or []
+        assert "approval.fold" not in [s.get("name") for s in declared]
+
+    def test_manifest_declares_no_prompt_reads(self) -> None:
+        assert "prompt.dynamic_vars" not in manifest_reads(_HUMAN_DIR)
+
+    def test_sources_do_not_touch_dynamic_vars(self) -> None:
+        for name in ("service.py", "server.py"):
+            source = (_HUMAN_DIR / name).read_text(encoding="utf-8")
+            assert "prompt.dynamic_vars" not in source, f"{name} 仍写读 prompt.dynamic_vars"
+
+    @pytest.mark.parametrize(
+        "config_name",
+        sorted(p.name for p in (_REPO_ROOT / "config" / "pipelines").glob("*.yaml")),
+    )
+    def test_pipeline_configs_do_not_mount_fold(self, config_name: str) -> None:
+        text = (_REPO_ROOT / "config" / "pipelines" / config_name).read_text(encoding="utf-8")
+        assert "approval.fold" not in text, f"{config_name} 仍挂载 approval.fold"
 
 
 # ══ inbox 只读端点（approval/server.py http.handle 分发）══════════════

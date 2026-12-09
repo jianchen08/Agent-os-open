@@ -64,36 +64,44 @@ def _run(coro: Any) -> Any:
 
 
 def _valid_compress_json() -> str:
-    """合法的 5 部分 JSON 压缩响应（l1 非空，供压缩主链路使用）。"""
-    return """{
-  "l1": {
-    "session_title": "测试会话",
-    "workflow": "完成了 X 任务",
-    "errors_and_corrections": null,
-    "decisions": null,
-    "key_results": null
-  },
-  "l2": {
-    "intent": "做 X",
-    "process": "步骤 A 然后 B",
-    "results": "产出 X | 待办 Y"
-  },
-  "keywords": ["关键词1"],
-  "state_snapshot": {
-    "current_state": "进行中",
-    "task_specification": "测试任务",
-    "pending": "收尾",
-    "key_entities": "entity_a",
-    "domain_knowledge": "约束 Z",
-    "user_feedback": "",
-    "attention_hints": "注意 Q"
-  },
-  "memory_items": {
-    "user_profile_updates": null,
-    "project_knowledge_updates": null,
-    "experience_updates": null
-  }
-}"""
+    """合法的标签分块压缩响应（五段各在一个同名标签里，l1 非空）。"""
+    return """<l1>
+{
+  "session_title": "测试会话",
+  "workflow": "完成了 X 任务",
+  "errors_and_corrections": null,
+  "decisions": null,
+  "key_results": null
+}
+</l1>
+<l2>
+{
+  "intent": "做 X",
+  "process": "步骤 A 然后 B",
+  "results": "产出 X | 待办 Y"
+}
+</l2>
+<keywords>
+["关键词1"]
+</keywords>
+<state_snapshot>
+{
+  "current_state": "进行中",
+  "task_specification": "测试任务",
+  "pending": "收尾",
+  "key_entities": "entity_a",
+  "domain_knowledge": "约束 Z",
+  "user_feedback": "",
+  "attention_hints": "注意 Q"
+}
+</state_snapshot>
+<memory_items>
+{
+  "user_profile_updates": null,
+  "project_knowledge_updates": null,
+  "experience_updates": null
+}
+</memory_items>"""
 
 
 class _RecordingLlm:
@@ -282,17 +290,11 @@ class TestTruncateToBudgetJsonPaths:
 
 
 # ═══════════════════════════════════════════════════════════
-# _extract_json / _format_messages / fork 队列 / _estimate_tokens
+# _format_messages / fork 队列 / _estimate_tokens
 # ═══════════════════════════════════════════════════════════
 
 
 class TestCompressorHelpers:
-    def test_extract_json_empty_input(self) -> None:
-        """空文本原样返回（调用方上游已拦截空响应，此处为纯函数边界）。"""
-        mod = _load_plugin_module()
-        compressor = mod.ContextCompressor()
-        assert compressor._extract_json("") == ""
-
     @pytest.mark.parametrize("content", ["", None], ids=["empty-str", "none"])
     def test_format_messages_skips_blank_content(self, content: Any) -> None:
         """content 为空的消息不进格式化输出，其余消息保留。"""
@@ -596,23 +598,27 @@ class TestBuildCompressionContent:
 
     def test_empty_l1_rejected(self) -> None:
         """压缩产物 l1 为空 → 视为无效结果跳过（不接受空摘要）。"""
-        import json
+        import re
 
         mod = _load_plugin_module()
-        parsed = json.loads(_valid_compress_json())
-        parsed["l1"] = ""
-        svc = mod.CompressionService(
-            backend=None, llm_call_fn=_RecordingLlm(json.dumps(parsed, ensure_ascii=False))
+        response = re.sub(
+            r"<l1>.*?</l1>", "<l1>\n{}\n</l1>", _valid_compress_json(), flags=re.DOTALL
         )
+        svc = mod.CompressionService(backend=None, llm_call_fn=_RecordingLlm(response))
         assert _run(svc._build_compression_content([{"role": "user", "content": "x"}])) is None
 
     def test_save_without_backend_returns_empty_refs(self) -> None:
         """backend 为 None → 不落库，引用清单为空（块退化为纯内联摘要）。"""
         mod = _load_plugin_module()
         svc = mod.CompressionService(backend=None)
-        import json
 
-        comp_result = json.loads(_valid_compress_json())
+        comp_result = {
+            "l1": "x",
+            "l2": "",
+            "keywords": [],
+            "state_snapshot": {},
+            "memory_items": {},
+        }
         refs = _run(
             svc.save_compression_result(
                 old_msgs=[{"role": "user", "content": "x", "seq": 1}],
@@ -825,6 +831,44 @@ class TestPluginBasics:
         messages = [{"role": "user", "content": "x" * 1000, "seq": i} for i in range(3)]
         estimate = _run(plugin._estimate_effective_tokens(messages, ctx, 5))
         assert estimate.tokens == 800
+        assert estimate.basis == "prev_no_delta"
+
+    @pytest.mark.parametrize("tracked", [5, 0], ids=["no-delta", "delta"])
+    def test_estimate_effective_tokens_subtracts_removed(self, tracked: int) -> None:
+        """本次 execute 读面已删消息（clean/裁剪/状态单件回填）从 prev_input 基线扣除。
+
+        上一轮真实 input_tokens 含这些消息；不扣会把已瘦身的上下文继续判超线
+        （2026-12-08 装机实证：主会话估算 500134 仅过线 134，旧快照块淘汰后
+        仍按旧基线触发一次注定失败的压缩）。
+        """
+        mod = _load_plugin_module()
+        plugin = mod.ContextWindowGuardPlugin()
+        prev_input, removed = 800, 300
+        ctx = mod._make_minimal_ctx(state={"llm_usage": {"input_tokens": prev_input}})
+        messages = [{"role": "user", "content": "x" * 1000, "seq": i} for i in range(3)]
+        # tracked=5：消息数未超追踪计数 → 无增量；tracked=0：三条全算增量
+        delta = (
+            0
+            if len(messages) <= tracked
+            else sum(mod.ContextWindowGuardPlugin._estimate_msg_tokens(m) for m in messages)
+        )
+
+        estimate = _run(plugin._estimate_effective_tokens(messages, ctx, tracked, removed_tokens=removed))
+
+        assert estimate.tokens == (prev_input - removed) + delta
+        assert estimate.basis == ("prev_no_delta" if delta == 0 else "prev_delta")
+        assert estimate.prev_input == prev_input, "读取基线仍回报原始 input_tokens"
+
+    def test_estimate_effective_tokens_removed_clamps_at_zero(self) -> None:
+        """扣除量超过基线时钳到 0，不产生负估算。"""
+        mod = _load_plugin_module()
+        plugin = mod.ContextWindowGuardPlugin()
+        ctx = mod._make_minimal_ctx(state={"llm_usage": {"input_tokens": 800}})
+        messages = [{"role": "user", "content": "x" * 1000, "seq": i} for i in range(3)]
+
+        estimate = _run(plugin._estimate_effective_tokens(messages, ctx, 5, removed_tokens=1000))
+
+        assert estimate.tokens == 0
         assert estimate.basis == "prev_no_delta"
 
 
@@ -1123,6 +1167,217 @@ class TestCompressFailureNotification:
         result = _run(plugin.execute(ctx))
         assert not result.skip_remaining
         assert result.state_updates.get("messages") is None
+
+    def test_failure_payload_carries_concrete_reason(self) -> None:
+        """失败通知、state 留痕、ended 事件带同一个具体原因（哪一块坏了）——
+        取自压缩服务，不再是「未产生有效收缩」这类症状描述。"""
+        mod = _load_plugin_module()
+        mod._memory_backend = None
+        mod._capability_caller = None
+        events: list[tuple[str, dict[str, Any], str]] = []
+
+        async def _emit(event: str, payload: dict[str, Any], thread_id: str) -> None:
+            events.append((event, payload, thread_id))
+
+        async def _empty_process_block(_payload: Any) -> str:
+            return "<l1>\n{}\n</l1>"
+
+        mod.set_frontend_emit(_emit)
+        try:
+            service = mod.CompressionService(backend=None, llm_call_fn=_empty_process_block)
+            ctx = mod._make_minimal_ctx(
+                state=_trigger_state({"session_id": "sess-r"}), pipeline_id="pipe-reason"
+            )
+            ctx._services["context_service"] = service
+            result = _run(mod.ContextWindowGuardPlugin({"trigger_ratio": 0.5}).execute(ctx))
+        finally:
+            mod.set_frontend_emit(None)
+
+        reason = "过程块 <l1> 内容为空"
+        assert service.last_failure_reason == reason
+        assert result.state_updates["context.compression"]["reason"] == reason
+        failed = next(p for name, p, _ in events if name == "compression_failed")
+        assert failed["reason"] == reason
+        assert reason in failed["message"]
+        ended = next(p for name, p, _ in events if name == "compression_ended")
+        assert ended["status"] == "failed"
+        assert ended["reason"] == reason
+
+    def test_failure_reason_is_text_when_service_gives_none(self) -> None:
+        """服务没给出原因（duck-typed 桩 / 老实现）：回落为一句确定的文字，
+        不把任意对象字符串化塞进前端报错。"""
+        mod = _load_plugin_module()
+        mod._memory_backend = None
+        mod._capability_caller = None
+        events: list[tuple[str, dict[str, Any], str]] = []
+
+        async def _emit(event: str, payload: dict[str, Any], thread_id: str) -> None:
+            events.append((event, payload, thread_id))
+
+        mod.set_frontend_emit(_emit)
+        try:
+            ctx = mod._make_minimal_ctx(state=_trigger_state(), pipeline_id="pipe-silent")
+            ctx._services["context_service"] = _mock_service(return_value=None)
+            result = _run(mod.ContextWindowGuardPlugin({"trigger_ratio": 0.5}).execute(ctx))
+        finally:
+            mod.set_frontend_emit(None)
+
+        state_reason = result.state_updates["context.compression"]["reason"]
+        payload = next(p for name, p, _ in events if name == "compression_failed")
+        assert isinstance(state_reason, str)
+        assert "MagicMock" not in state_reason
+        assert payload["reason"] == state_reason
+        assert state_reason in payload["message"]
+
+    def test_call_exception_reason_reaches_state_and_events(self) -> None:
+        """压缩调用本身抛异常：异常文本是失败原因，三处（通知 / state / ended）一致。"""
+        mod = _load_plugin_module()
+        mod._memory_backend = None
+        mod._capability_caller = None
+        events: list[tuple[str, dict[str, Any], str]] = []
+
+        async def _emit(event: str, payload: dict[str, Any], thread_id: str) -> None:
+            events.append((event, payload, thread_id))
+
+        mod.set_frontend_emit(_emit)
+        try:
+            service = _mock_service()
+            service.compress_messages = AsyncMock(side_effect=RuntimeError("模型网关 502"))
+            ctx = mod._make_minimal_ctx(state=_trigger_state(), pipeline_id="pipe-exc")
+            ctx._services["context_service"] = service
+            result = _run(mod.ContextWindowGuardPlugin({"trigger_ratio": 0.5}).execute(ctx))
+        finally:
+            mod.set_frontend_emit(None)
+
+        reason = result.state_updates["context.compression"]["reason"]
+        assert "模型网关 502" in reason
+        assert "压缩调用异常" in reason
+        failed = next(p for name, p, _ in events if name == "compression_failed")
+        assert failed["reason"] == reason
+        ended = next(p for name, p, _ in events if name == "compression_ended")
+        assert ended["reason"] == reason
+
+
+class TestCompressionFailureReason:
+    """压缩服务无产出时把具体原因留在 last_failure_reason（前端报错的真值源）。"""
+
+    @staticmethod
+    def _msgs() -> list[dict[str, Any]]:
+        """4 条各约 200 token 的消息（seq 1-4）；recent 预算 300 → 前三条待压。"""
+        roles = ["user", "assistant", "user", "assistant"]
+        return [{"role": roles[i], "content": "A" * 400, "seq": i + 1} for i in range(4)]
+
+    @staticmethod
+    def _svc(*responses: Any) -> Any:
+        """伪压缩 LLM：按调用序返回预设响应（Exception 实例则抛出）。"""
+        calls: list[Any] = []
+
+        async def _llm(_payload: Any) -> str:
+            item = responses[min(len(calls), len(responses) - 1)]
+            calls.append(item)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        svc = _load_plugin_module().CompressionService(backend=None, llm_call_fn=_llm)
+        svc._probe_calls = calls  # type: ignore[attr-defined]
+        return svc
+
+    @pytest.mark.parametrize(
+        ("response", "fragment"),
+        [
+            ("<l1>\n{}\n</l1>", "过程块 <l1> 内容为空"),
+            ("<think>只有思考</think>", "没有任何块标签"),
+            ("   ", "空响应"),
+        ],
+        ids=["empty-process-block", "no-tags", "blank"],
+    )
+    def test_batch_output_failure_reason(self, response: str, fragment: str) -> None:
+        svc = self._svc(response)
+        out = _run(svc._do_compress_round(self._msgs(), 128_000, {"recent": 300}))
+        assert out is None
+        assert fragment in svc.last_failure_reason
+
+    def test_llm_call_exception_reason(self) -> None:
+        svc = self._svc(RuntimeError("上游 502"))
+        out = _run(svc._do_compress_round(self._msgs(), 128_000, {"recent": 300}))
+        assert out is None
+        assert "上游 502" in svc.last_failure_reason
+
+    def test_all_batches_failed_counts_batches(self) -> None:
+        """context_window=800 → 批预算 400 → 三条待压消息切两批，两批都坏。"""
+        svc = self._svc("<l1>\n{}\n</l1>")
+        out = _run(svc._do_compress_round(self._msgs(), 800, {"recent": 300}))
+        assert out is None
+        assert len(svc._probe_calls) == 2
+        assert "2 批全部压缩失败" in svc.last_failure_reason
+        assert "过程块 <l1> 内容为空" in svc.last_failure_reason
+
+    def test_partial_success_clears_reason(self) -> None:
+        """一批坏、一批好：压缩照常产出，不留上一批的失败原因。"""
+        svc = self._svc("<l1>\n{}\n</l1>", _valid_compress_json())
+        out = _run(svc._do_compress_round(self._msgs(), 800, {"recent": 300}))
+        assert out is not None
+        assert svc.last_failure_reason == ""
+
+    def test_nothing_compressible_reason(self) -> None:
+        svc = self._svc(_valid_compress_json())
+        out = _run(svc._do_compress_round(self._msgs(), 128_000, {"recent": 10**9}))
+        assert out is None
+        assert "没有可压缩的内容" in svc.last_failure_reason
+        assert svc._probe_calls == []
+
+    def test_missing_llm_channel_reason(self) -> None:
+        svc = _load_plugin_module().CompressionService(backend=None)
+        out = _run(svc.compress_messages(self._msgs(), 128_000, 0.5))
+        assert out is None
+        assert "未提供压缩模型调用通道" in svc.last_failure_reason
+
+    def test_reason_reset_per_call(self) -> None:
+        """每次 compress_messages 重新计：上一次失败的原因不串到这一次。
+
+        context_window=800 → 两批：前两次响应都坏（第一次调用两批全败），
+        之后都好（第二次调用成功）。
+        """
+        broken = "<l1>\n{}\n</l1>"
+        svc = self._svc(broken, broken, _valid_compress_json())
+        assert _run(svc.compress_messages(self._msgs(), 800, 0.5)) is None
+        assert "2 批全部压缩失败" in svc.last_failure_reason
+        assert _run(svc.compress_messages(self._msgs(), 800, 0.5)) is not None
+        assert svc.last_failure_reason == ""
+
+    def test_top_level_exception_reason(self) -> None:
+        svc = self._svc(_valid_compress_json())
+        svc._compress_messages_impl = AsyncMock(side_effect=RuntimeError("炸了"))  # type: ignore[method-assign]
+        out = _run(svc.compress_messages(self._msgs(), 128_000, 0.5))
+        assert out is None
+        assert "炸了" in svc.last_failure_reason
+
+    def test_only_system_messages_reason(self) -> None:
+        svc = self._svc(_valid_compress_json())
+        out = _run(
+            svc._do_compress_round(
+                [{"role": "system", "content": "提示", "seq": 1}], 128_000, {"recent": 300}
+            )
+        )
+        assert out is None
+        assert "没有可压缩的对话消息" in svc.last_failure_reason
+
+    def test_tool_pair_protection_leaves_nothing_reason(self) -> None:
+        """待压段只剩一条工具调用、其结果在保留段：配对保护把它划回保留段。"""
+        msgs = [
+            {
+                "role": "assistant",
+                "content": "A" * 400,
+                "tool_calls": [{"id": "t1", "type": "function", "function": {}}],
+                "seq": 1,
+            },
+            {"role": "tool", "tool_call_id": "t1", "content": "B" * 400, "seq": 2},
+        ]
+        svc = self._svc(_valid_compress_json())
+        out = _run(svc._do_compress_round(msgs, 128_000, {"recent": 300}))
+        assert out is None
+        assert "工具调用配对保护" in svc.last_failure_reason
 
 
 class TestCompressAppliedNotification:

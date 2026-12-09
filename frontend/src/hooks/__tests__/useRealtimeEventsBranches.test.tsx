@@ -11,6 +11,7 @@
  */
 import { act, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+// eslint-disable-next-line import-x/order -- vi.mock 装配段须先于被测模块 import 写出（mock 先注册），import 分两段
 import { WS_LOCAL_EVENTS, WS_SERVER_EVENTS } from '@/constants/websocket'
 
 const listeners: Record<string, Set<(...args: unknown[]) => void>> = {}
@@ -123,19 +124,6 @@ function seedSessionWithLoadSpy(
   const loadSpy = vi.fn().mockResolvedValue({ ok: true })
   usePipelineMessageStore.setState({ loadPipelineMessages: loadSpy } as never)
   return loadSpy
-}
-
-/** task 事件族共用：播种任务缓存 + 记录版本号 + 挂载 + 发事件，返回断言上下文 */
-async function seedTasksMountAndEmit(
-  tasks: Array<Record<string, unknown>>,
-  eventType: string,
-  payload: Record<string, unknown>,
-) {
-  queryClient.setQueryData(queryKeys.longTermTasks, tasks as never)
-  const before = useLayoutModeStore.getState().workspaceDataVersion
-  const { unmount } = renderHook(() => useRealtimeEvents())
-  act(() => emit(eventType, payload))
-  return { before, unmount }
 }
 
 /** task 事件族共用：播种任务缓存 + 记录版本号 + 挂载（emit 留在用例内） */
@@ -633,6 +621,7 @@ describe('useRealtimeEvents — pending_inputs_changed', () => {
     expect(msgs[0].recordId).toBe('mc-x')
     expect(msgs[0].sequence).toBe(42)
     expect(msgs[0].content).toBe('排队中消息')
+    unmount()
   })
 
   it('consumed 不带 consumed_messages（链级 drain 路径）：不补插气泡（认领链路不受扰）', () => {
@@ -758,6 +747,33 @@ describe('useRealtimeEvents — 通知类事件', () => {
     expect(notif?.message).toBe('模型返回 413')
     expect(notif?.priority).toBe('high')
     expect(notif?.sourceLabel).toBe('上下文压缩')
+    unmount()
+  })
+
+  it('compression_failed 常驻：不自动消失、进通知中心、展开面板', () => {
+    // 8 秒即消失的浮条不持久化也不展开面板——压缩要跑一分半以上，用户离开
+    // 屏幕就永远看不到（2026-10-28、2026-12-08 装机实证）
+    useNotificationStore.setState({ isPanelOpen: false })
+    const { unmount } = renderHook(() => useRealtimeEvents())
+    const findFailure = () =>
+      useNotificationStore
+        .getState()
+        .notifications.find((n) => n.title === '上下文压缩失败')
+    act(() =>
+      emit(WS_SERVER_EVENTS.COMPRESSION_FAILED, {
+        data: {
+          pipeline_id: 'p1',
+          message: '上下文压缩失败：快照块 <state_snapshot> 不是合法 JSON',
+        },
+      }),
+    )
+
+    expect(findFailure()?.autoDismissMs).toBe(0)
+    expect(findFailure()?.category).toBe('error')
+    expect(useNotificationStore.getState().isPanelOpen).toBe(true)
+    act(() => vi.advanceTimersByTime(8000))
+    expect(findFailure()).toBeDefined()
+    useNotificationStore.setState({ isPanelOpen: false })
     unmount()
   })
 

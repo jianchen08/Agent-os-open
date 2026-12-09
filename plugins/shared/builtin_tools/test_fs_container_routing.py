@@ -183,8 +183,11 @@ class TestContainerReadImageModality:
         assert result.output["container"] == "tb-x"
         # 契约核心：base64 无损还原原字节（非乱码文本）
         assert base64.b64decode(result.output["base64_data"]) == self._PNG
-        # 模态结果不携带文本面字段（防两态混杂）
-        assert "content" not in result.output
+        # content 只承载摘要注记（2026-12-04 ADR：serialize_for_content 文本
+        # 直通通道短路 YAML dump，base64 不进 tool 消息正文），不是解码文件
+        # 文本；行区间字段仍不携带（防两态混杂）
+        assert "已读取图片" in result.output["content"]
+        assert self._PNG.decode("latin-1") not in result.output["content"]
         assert "lines" not in result.output
 
     def test_jpeg_also_routed_to_modality(
@@ -520,5 +523,5 @@ class TestContainerReadImageSplit:
             )
         )
         assert result.success is True
-        assert set(result.output) == {"path", "mime_type", "base64_data", "size", "container"}
+        assert set(result.output) == {"path", "mime_type", "base64_data", "size", "container", "content"}
         assert calls == [], "无规格不得触达切分服务"

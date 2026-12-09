@@ -22,7 +22,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -46,6 +45,7 @@ from human.service import (  # noqa: E402
 
 from agentos_plugin_sdk import AgentOSPlugin  # noqa: E402
 from agentos_plugin_sdk.approval_contract import InteractionErrorCode, is_valid_semantics  # noqa: E402
+from agentos_plugin_sdk.capability import reverse_call_identity_params  # noqa: E402
 
 # run 停止看门狗（与 bash 工具同一根因、同一插件侧解法）：交互等待默认
 # 86400s，run 卡在等待里时注入队列轮边界消费点（pipeline_loop.rs:814 →
@@ -240,6 +240,44 @@ async def _on_load(params: dict[str, Any]) -> None:
                 )
 
         _service.set_state_writer(_write_ticket_state_and_notify)
+
+        # 清票面：非阻塞票的决定送达 agent 后真删 approval.tickets.<id>
+        # （pipeline-state.update 的 delete_keys）。
+        async def _delete_ticket_state(pipeline_id: str, ticket_id: str) -> None:
+            await state_cap.call(
+                "update",
+                {
+                    "pipeline_id": pipeline_id,
+                    "fields": {},
+                    "delete_keys": [f"approval.tickets.{ticket_id}"],
+                },
+            )
+
+        _service.set_ticket_deleter(_delete_ticket_state)
+
+        # 决定回传面（RQ-APV-01 SR-03）：非阻塞票决定落定后以一条消息发给该
+        # 管道的 agent——chat.send_message 注入分支，与触发器/前端同一条派发
+        # 路径（run 在飞时消息入持久队列等 run 边界，空闲时直接起新一轮）。
+        # user_id 形参镜像内核注入的反调身份（ADR 2026-10-17：注入身份优先、
+        # 形参不可指派；无注入身份留空，由内核派发守卫如实拒绝）。
+        try:
+            chat_cap = plugin.get_capability("chat")
+
+            async def _deliver_decision(pipeline_id: str, message: str) -> None:
+                await chat_cap.call(
+                    "send_message",
+                    {
+                        "message": message,
+                        "user_id": reverse_call_identity_params().get("_user_id", ""),
+                        "pipeline_id": pipeline_id,
+                    },
+                )
+
+            _service.set_decision_deliverer(_deliver_decision)
+        except KeyError:
+            logger.info(
+                "[HumanInteraction] chat 未注入，决定回传停用（决定仍落 state）"
+            )
     except KeyError:
         logger.info("[HumanInteraction] pipeline-state 未注入，ticket 持久化停用（writer=None）")
     logger.info("Human interaction service initialized (dual-role: tool + service)")
@@ -557,8 +595,8 @@ async def _do_conversation(
     统一交互入口（2026-12-01 用户裁定）：``blocking`` 不再由调用方传入——
     服务层建卡时按 category 单点派生（SDK derive_blocking），本函数创建后读
     record 数据面同一结论决定是否阻塞等待；非阻塞时创建后立即返回
-    ``{status: submitted, ticket_id}``，决定经审批页写回 state，下一轮
-    approval.fold 注入（G1/G3）。
+    ``{status: submitted, ticket_id}``，用户在审批页做出决定后，决定以一条
+    消息发给本管道 agent（RQ-APV-01 SR-03）。
     """
     assert _service is not None, "human_interaction 入口已保证 _service 初始化"
     rid = await _service.create_interaction_request(
@@ -610,120 +648,6 @@ async def _do_conversation(
     if response.get("feedback"):
         result["feedback"] = response["feedback"]
     return result
-
-
-# ════════════════════════════════════════════════════════════════════
-# 角色 1.5：approval.fold 聚合注入步（审批非阻塞 M1，设计 §三 ③）
-# mode=async 提交的审批不阻塞工具——下一 LLM 轮由此步把待决项与已决结果
-# 并入 prompt.dynamic_vars 消息尾部（todo_fold 同款降级契约：dynamic_vars
-# 缺失零动作、能力缺席 warning 直通、任何异常不阻断管道）。
-#
-# 本管道 state 的读取路径 = 引擎投喂（manifest state.reads 声明
-# `approval.tickets.*` 与 `prompt.dynamic_vars`）。票的写者只有本插件交互
-# 服务，写入经 pipeline-state.update——内核落库后投递托盘、引擎在步边界
-# 并入运行中工作态；本步不调任何读面。
-# ════════════════════════════════════════════════════════════════════
-
-_TICKET_KEY_PREFIX = "approval.tickets."
-_DECISION_WORDS = {
-    "approved": "已批准",
-    "denied": "已拒绝",
-    "expired": "已过期",
-    "withdrawn": "已撤回",
-    "cancelled": "已取消",
-}
-
-
-async def _approval_fold_impl(state: dict[str, Any]) -> dict[str, Any]:
-    """fold 实现：收集投喂 state 里的本管道 ticket → 注入 + 两阶段清理。"""
-    dvm = state.get("prompt.dynamic_vars")
-    if not isinstance(dvm, dict) or "content" not in dvm:
-        return {}  # dynamic_vars 缺失：零动作直通（todo_fold 同款降级契约）
-    pipeline_id = str(state.get("pipeline_id") or "")
-    try:
-        state_cap = plugin.get_capability("pipeline-state")
-    except KeyError:
-        # 清理写面缺席即零动作：注入而无从标记消费，已决票会逐轮重复注入（破 G7）。
-        logger.warning("[approval_fold] pipeline-state 未注入，零写入直通")
-        return {}
-
-    pending: list[dict[str, Any]] = []
-    decided: list[tuple[str, dict[str, Any]]] = []
-    consumed_keys: list[str] = []
-    consumed_markers: list[str] = []  # 兄弟标记键（fold 置位形态），随批删除
-    for key, ticket in state.items():
-        if not key.startswith(_TICKET_KEY_PREFIX) or not isinstance(ticket, dict):
-            continue  # 兄弟 consumed_at 标记键非 dict，自然跳过
-        marker = f"{key}.consumed_at"
-        if ticket.get("consumed_at") or state.get(marker):
-            # 已消费双形态：ticket 字典内置位 / fold 兄弟键置位——
-            # 只补删，绝不重复注入（G7）
-            consumed_keys.append(key)
-            if state.get(marker):
-                consumed_markers.append(marker)
-        elif ticket.get("status") == "pending":
-            pending.append(ticket)
-        elif isinstance(ticket.get("decision"), dict):
-            decided.append((key, ticket))
-    if not pending and not decided and not consumed_keys:
-        return {}  # 无审批 ticket：零写入
-
-    lines: list[str] = []
-    if pending:
-        lines.append("待决策的审批项（用户稍后在审批页决定，决定结果下轮注入）：")
-        for t in pending:
-            cat = str(t.get("category") or "generic")
-            blocking_mark = "【须当场处理】" if t.get("blocking") else ""
-            title = str(t.get("title") or t.get("ticket_id") or "")
-            lines.append(f"- {blocking_mark}{title}（{cat}）")
-    if decided:
-        lines.append("已收敛的审批决定：")
-        for _, t in decided:
-            status = str(t.get("status") or "")
-            word = _DECISION_WORDS.get(status, status)
-            sel = (t.get("decision") or {}).get("selected_option")
-            title = str(t.get("title") or t.get("ticket_id") or "")
-            lines.append(f"- {title}：{word}" + (f"（选项：{sel}）" if sel else ""))
-
-    new_content = dvm["content"]
-    if lines:
-        new_content = f"{new_content}\n\n" + "\n".join(lines)
-
-    # 两阶段清理（设计 §5.11）：先 consumed_at 置位（幂等闸，删除失败后
-    # 下轮不重复注入）→ delete_keys 真删（内核 pipeline-state.update 支持）。
-    # 置位 = 兄弟扁平键 ``<ticket键>.consumed_at``（state 行是扁平键列，
-    # timestamp 单值键独立于 ticket 字典）；两段独立 update：置位成功即落定，
-    # 删除失败只重试删除（G7 不丢决定）。已决键与标记键同批真删。
-    now_iso = datetime.now(UTC).isoformat()
-    mark_fields: dict[str, Any] = {f"{key}.consumed_at": now_iso for key, _ in decided}
-    delete_keys = (
-        [key for key, _ in decided]
-        + [f"{key}.consumed_at" for key, _ in decided]
-        + consumed_keys
-        + consumed_markers
-    )
-    if mark_fields:
-        await state_cap.call("update", {"pipeline_id": pipeline_id, "fields": mark_fields})
-    if delete_keys:
-        try:
-            await state_cap.call(
-                "update", {"pipeline_id": pipeline_id, "fields": {}, "delete_keys": delete_keys}
-            )
-        except Exception as exc:  # noqa: BLE001 — 删除失败下轮重试，不阻断注入
-            logger.warning(
-                "[approval_fold] delete_keys 失败（下轮仅重试删除，不重复注入）| err=%s", exc
-            )
-    return {"prompt.dynamic_vars": {"content": new_content}}
-
-
-@plugin.step("approval.fold")
-async def approval_fold(state: dict, config: dict | None = None) -> dict:
-    """输入阶段：审批 ticket 聚合注入动态变量消息尾部 + 已决条目两阶段清理。"""
-    try:
-        return {"state_updates": await _approval_fold_impl(state or {})}
-    except Exception as exc:  # noqa: BLE001 — 降级契约：失败不阻断管道
-        logger.warning("[approval_fold] 执行失败，零写入直通 | err=%s", exc)
-        return {"state_updates": {}}
 
 
 # ════════════════════════════════════════════════════════════════════

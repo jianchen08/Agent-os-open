@@ -9,10 +9,12 @@ channel_api 的 /ext/channel_api/triggers/* 原为纯 stub（创建返回硬编�
 与检查循环的到期触发互相独立。
 
 创建（POST /triggers）的目标管道由 body.pipeline_id 指定（缺省回退前端
-FormWidget 注入的当前激活管道）；到期注入需要 user_id（chat.send_message
-硬校验 tenant 反查），身份取内核权威注入的 x-agentos-user 头（路由鉴权
-auth=user 已由内核完成；头缺失时回退 Authorization Bearer 自解析，仍无效
-即 401），并写进触发器 metadata 属主字段（user_id + tenant_id）。
+FormWidget 注入的当前激活管道）；注册需要调用者身份——它是触发器归属字段
+（metadata 的 user_id + tenant_id）的判定键。身份取内核权威注入的
+x-agentos-user 头（路由鉴权 auth=user 已由内核完成；头缺失时回退
+Authorization Bearer 自解析，仍无效即 401）。到期注入不依赖调用方持有身份：
+chat.send_message 的 user_id 可选，缺省由内核按目标管道解析属主
+（ADR 2026-12-08-interface-call-identity-from-target-pipeline）。
 
 归属过滤（X6-F1 跨租户收口）：读面（list/get/stats）只覆盖调用方可见集
 （admin 角色全见，其余仅属主本人，缺身份头空集 fail-closed）；写面
@@ -24,6 +26,7 @@ routes_memory.py（读面 fail-closed 归属过滤，X4-F1）。
 """
 from __future__ import annotations
 
+import datetime
 import os
 import sys
 import time
@@ -44,9 +47,9 @@ from _root_api import (  # noqa: E402
     ok as _ok,
     protocol_error as _protocol_error,
 )
-from tool import TriggerSetupTool
+from tool import TriggerSetupTool, normalize_schedule_time
 from triggers.manager import get_trigger_manager
-from triggers.types import TriggerConfig, TriggerStatus
+from triggers.types import TriggerConfig, TriggerStatus, TriggerType, parse_duration
 
 PREFIX = "/ext/trigger_setup_tool/triggers"
 PIPELINES_PATH = "/ext/trigger_setup_tool/pipelines"
@@ -62,16 +65,150 @@ _ROLE_HEADER = "x-agentos-role"
 _FORBIDDEN_MSG = "无权操作该触发器（非属主且非 admin 角色）"
 
 
+def _apply_edit_fields(cfg: TriggerConfig, body: dict[str, Any]) -> dict[str, Any] | None:
+    """编辑子页面字段应用（先全量校验后赋值；返回 None=成功，否则协议错误响应）。
+
+    字段名与创建表单契约对齐（triggers_create fields）：event_type→event_name、
+    condition→condition_expression、max_count→max_fires、interval/max_time 走
+    parse_duration、schedule_time 走 normalize_schedule_time（naive 按本地时区
+    归一 UTC，与创建通道同解析）。trigger_type 不可改（入参忽略）。
+    校验失败零改动（cfg 不被部分写入），非法值 400 fail-visible。
+    """
+    staged: dict[str, Any] = {}
+
+    if "name" in body:
+        staged["name"] = str(body["name"] or "")
+
+    if "message" in body:
+        msg = str(body["message"] or "")
+        if not msg.strip():
+            return _protocol_error("message 不能为空（触发时需注入非空消息）", 400)
+        staged["message"] = msg
+
+    if "pipeline_id" in body:
+        staged["pipeline_id"] = str(body["pipeline_id"] or "")
+
+    if "delay_seconds" in body and body["delay_seconds"] is not None:
+        try:
+            delay = float(body["delay_seconds"])
+        except (TypeError, ValueError):
+            return _protocol_error("delay_seconds 须为数字", 400)
+        if delay < 1 or delay > 86400:
+            return _protocol_error("delay_seconds 须在 1-86400 秒内", 400)
+        staged["delay_seconds"] = delay
+
+    if "schedule_time" in body and body["schedule_time"]:
+        try:
+            staged["scheduled_at"] = normalize_schedule_time(str(body["schedule_time"]))
+        except (ValueError, TypeError) as exc:
+            return _protocol_error(f"schedule_time 非法: {exc}", 400)
+
+    if "interval" in body and body["interval"]:
+        try:
+            seconds = parse_duration(str(body["interval"]))
+        except ValueError as exc:
+            return _protocol_error(f"interval 非法: {exc}", 400)
+        if seconds < 10 or seconds > 86400 * 30:
+            return _protocol_error("interval 须在 10 秒 - 30 天内", 400)
+        staged["interval_seconds"] = seconds
+
+    if "event_type" in body:
+        staged["event_name"] = str(body["event_type"] or "")
+
+    if "condition" in body:
+        expr = str(body["condition"] or "")
+        if expr.strip():
+            # 裸名导入（本模块经 importlib 独立装载，非包成员——相对导入不可用，
+            # 与模块顶部 from triggers.types 同款口径）：注册期语法闸同 manager.register
+            from triggers.condition_parser import compile_condition  # noqa: PLC0415
+
+            try:
+                compile_condition(expr)
+            except Exception as exc:  # noqa: BLE001 —— 语法错误统一翻译 400
+                return _protocol_error(f"条件表达式语法错误: {exc}", 400)
+        staged["condition_expression"] = expr
+
+    if "max_count" in body and body["max_count"] is not None:
+        try:
+            count = int(body["max_count"])
+        except (TypeError, ValueError):
+            return _protocol_error("max_count 须为整数", 400)
+        if count < 0:
+            return _protocol_error("max_count 不能为负", 400)
+        staged["max_fires"] = count
+
+    if "max_time" in body and body["max_time"]:
+        try:
+            staged["max_time_seconds"] = parse_duration(str(body["max_time"]))
+        except ValueError as exc:
+            return _protocol_error(f"max_time 非法: {exc}", 400)
+
+    for key, value in staged.items():
+        setattr(cfg, key, value)
+    return None
+
+
+def _parse_iso_utc(value: Any) -> datetime.datetime | None:
+    """ISO 串 → UTC aware datetime；非法/缺失 → None（派生失败不炸列表）。"""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.UTC)
+    return dt.astimezone(datetime.UTC)
+
+
+def _next_fire_time(cfg: TriggerConfig) -> datetime.datetime | None:
+    """按类型推导下次触发时刻（与 TriggerManager 到期检查同口径）。
+
+    delay = register_time + delay_seconds；scheduled = scheduled_at；
+    interval = (last_fire_time[fire_count>0] ?? register_time) + interval_seconds
+    （首触发以 register_time 为基准，与 _check_interval 一致）；
+    event/condition 无可推导时刻 → None。metadata 时间串损坏 → None，不炸列表。
+    """
+    meta = cfg.metadata or {}
+    if cfg.trigger_type == TriggerType.SCHEDULED:
+        if cfg.scheduled_at is None:
+            return None
+        dt = cfg.scheduled_at
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.UTC)
+        return dt.astimezone(datetime.UTC)
+    if cfg.trigger_type == TriggerType.DELAY:
+        reg = _parse_iso_utc(meta.get("register_time"))
+        if reg is None or cfg.delay_seconds <= 0:
+            return None
+        return reg + datetime.timedelta(seconds=cfg.delay_seconds)
+    if cfg.trigger_type == TriggerType.INTERVAL:
+        if cfg.interval_seconds <= 0:
+            return None
+        base = _parse_iso_utc(meta.get("last_fire_time")) if cfg.fire_count > 0 else None
+        if base is None:
+            base = _parse_iso_utc(meta.get("register_time"))
+        if base is None:
+            return None
+        return base + datetime.timedelta(seconds=cfg.interval_seconds)
+    return None
+
+
 def _serialize(cfg: TriggerConfig) -> dict[str, Any]:
     """TriggerConfig → JSON 安全 dict（Enum 转 value、datetime 转 ISO、空容器兜底）。
 
     P-30 三字段可见性：检查循环写在 ``metadata["last_fire_time"]`` 的最近
     触发时间平铺到条目顶层——前端 TableWidget 列取值 ``row[col.key]`` 不
     支持嵌套路径，深键不可声明为列。只增不删（既有键原样保留）。
+
+    卡片化改造追加派生字段 ``next_fire_time``（ISO 串或 None）：卡片「下次
+    触发」展示与后端排序消费同源，前端不重复推导（双口径漂移禁）。
     """
     d = cfg.to_state_dict()
     meta = d.get("metadata") or {}
     d["last_fire_time"] = meta.get("last_fire_time")
+    nft = _next_fire_time(cfg)
+    d["next_fire_time"] = nft.isoformat() if nft is not None else None
     return d
 
 
@@ -151,18 +288,59 @@ def _may_access(cfg: TriggerConfig, headers: dict[str, Any] | None) -> bool:
 
 # ── 9 个端点 handler ──────────────────────────────────────────────
 
+# 列表排序白名单（键 = _serialize 输出键）：next_fire_time 是后端推导的派生
+# 值（register_time + 间隔/定时刻），前端不重复推导——排序必须在后端做。
+_SORTABLE_FIELDS = ("next_fire_time", "name", "status", "trigger_type", "fire_count")
+_SORT_ORDERS = ("asc", "desc")
+
+
+def _sort_items(items: list[dict[str, Any]], sort: str, order: str) -> list[dict[str, Any]]:
+    """对序列化后的条目列表排序；None 值垫底（任何方向都不排最前——
+    「没排过时间的触发器」不应伪装成「最早触发」）。数值列按数值序，
+    其余按字符串序。"""
+    reverse = order == "desc"
+
+    def key_fn(item: dict[str, Any]) -> tuple[int, Any]:
+        v = item.get(sort)
+        if v is None:
+            return (1, 0)  # None 组恒在最后（reverse 时组序也反转，见下方组内方向处理）
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return (0, v)
+        return (0, str(v))
+
+    # None 垫底对 desc 方向也成立：按 (组, 值) 升序排后，仅对值组按方向反转、
+    # None 组固定在尾部
+    non_null = [i for i in items if i.get(sort) is not None]
+    nulls = [i for i in items if i.get(sort) is None]
+    non_null.sort(key=key_fn, reverse=reverse)
+    return non_null + nulls
+
 
 async def list_triggers(
     query: dict[str, Any] | None, headers: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """GET /triggers：调用方可见触发器（可选 status 过滤；X6-F1 归属过滤）。
+    """GET /triggers：调用方可见触发器（可选 status 过滤 + sort/order 排序；
+    X6-F1 归属过滤）。
 
     admin 角色全见（运维面）；其余已认证用户仅见属主本人的触发器；缺身份头
     → 空集（fail-closed，绝不返回全量）；P-63 存量（metadata 缺属主）对非
     admin 不可见。
+
+    排序：sort 白名单（next_fire_time/name/status/trigger_type/fire_count），
+    order ∈ (asc, desc)；非法值 400 fail-visible（不静默回缺省）；缺省 =
+    next_fire_time asc（马上要触发的排前面，管理面主诉求）；None 值垫底。
     """
     mgr = get_trigger_manager()
-    status_filter = (query or {}).get("status") or None
+    q = query or {}
+    status_filter = q.get("status") or None
+    sort = q.get("sort") or "next_fire_time"
+    order = (q.get("order") or "asc").lower()
+    if sort not in _SORTABLE_FIELDS:
+        return _protocol_error(
+            f"非法排序字段: {sort}（可选: {'/'.join(_SORTABLE_FIELDS)}）", 400
+        )
+    if order not in _SORT_ORDERS:
+        return _protocol_error(f"非法排序方向: {order}（可选: asc/desc）", 400)
     items = []
     for cfg in mgr.list_all():
         if not _may_access(cfg, headers):
@@ -170,7 +348,7 @@ async def list_triggers(
         if status_filter and cfg.status.value != status_filter:
             continue
         items.append(_serialize(cfg))
-    return _ok(_json_response({"items": items, "total": len(items)}))
+    return _ok(_json_response({"items": _sort_items(items, sort, order), "total": len(items)}))
 
 
 async def list_pipeline_options() -> dict[str, Any]:
@@ -197,8 +375,9 @@ async def list_pipeline_options() -> dict[str, Any]:
 async def create_trigger(body: dict[str, Any], headers: dict[str, Any] | None = None) -> dict[str, Any]:
     """POST /triggers：创建（与 LLM 工具 trigger_setup action=setup 同语义）。
 
-    user_id 从 Authorization Bearer token 解出（chat.send_message 硬校验
-    user_id 非空，缺失/无效即 401——注册一个到期必投递失败的触发器是静默债）。
+    user_id 从身份头 / Authorization Bearer token 解出：触发器归属字段（读/写
+    面归属过滤的判定键）由此落定，缺失/无效即 401——归属不可判的触发器对非
+    admin 不可见不可操作。
 
     拒绝路径走协议错误信封（success:true + data 携真实 HTTP 状态）：内核
     SidecarHttpHandler 对 success:false 信封一律回 502，前端会按可重试 5xx
@@ -216,7 +395,7 @@ async def create_trigger(body: dict[str, Any], headers: dict[str, Any] | None = 
         user_id = _decode_bearer_user(headers)
     if not user_id:
         return _protocol_error(
-            "无法识别调用者（缺少有效 Bearer 凭据）：触发器到期注入消息需要 user_id",
+            "无法识别调用者（缺少有效 Bearer 凭据）：触发器归属判定需要 user_id",
             401,
         )
     tool = TriggerSetupTool()
@@ -249,18 +428,26 @@ async def get_trigger(trigger_id: str, headers: dict[str, Any] | None = None) ->
 async def update_trigger(
     trigger_id: str, body: dict[str, Any], headers: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """PUT /triggers/{id}：更新（与工具 action=update 同语义；越权 403）。"""
+    """PUT /triggers/{id}：编辑更新（卡片编辑子页面保存通道；越权 403）。
+
+    直改语义（与 TriggerSetupTool.update 的 LLM 通道分离）：管理面编辑允许改
+    name/message/pipeline_id 与类型专属参数（delay_seconds/schedule_time/
+    interval/event_type/condition）及停止条件（max_count/max_time），落 persist；
+    trigger_type 不可改（卡片类型只读，入参忽略）。字段名与创建表单契约对齐
+    （event_type→event_name、condition→condition_expression、max_count→max_fires、
+    interval/max_time 走 parse_duration）。非法值 400 fail-visible。
+    """
     cfg = get_trigger_manager().get(trigger_id)
     if cfg is None:
         return _error(f"trigger not found: {trigger_id}", 404)
     if not _may_access(cfg, headers):
         return _protocol_error(_FORBIDDEN_MSG, 403)
-    tool = TriggerSetupTool()
-    result = await tool.execute({**body, "action": "update", "trigger_id": trigger_id})
-    if not result.success:
-        return _error(result.error or "trigger update failed", 400)
+    edits = _apply_edit_fields(cfg, body)
+    if edits is not None:
+        return edits  # 校验失败：协议错误响应，cfg 未被改动（先校验后赋值）
+    get_trigger_manager().persist(cfg)
     payload_cfg = get_trigger_manager().get(trigger_id)
-    payload = _serialize(payload_cfg) if payload_cfg is not None else result.output
+    payload = _serialize(payload_cfg) if payload_cfg is not None else {}
     return _ok(_json_response({"trigger": payload}))
 
 

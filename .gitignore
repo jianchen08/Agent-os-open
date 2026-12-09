@@ -355,3 +355,12 @@ plugins/shared/llm_provider_gateway/bin/
 # 兜底产物一律不入库（tracked 面违例由 dev-artifacts 门禁执法）。
 *.backup
 docs/working/**/*{{*}}*
+
+# 下载物 / 打包产物 / 宣传素材（大文件，禁入库；AGENTS.md 构建产物三层政策）
+ndk-r27c-linux.zip
+pbs-python-arm64.tar.gz
+*.deb
+app-mobile/*.rar
+app-mobile/*.apk
+promo/
+p1head_check/

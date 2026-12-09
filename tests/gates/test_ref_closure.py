@@ -37,7 +37,7 @@ classes:
   {include}: doc
 decision_doc_roots:
   - {decision_roots}
-decision_types: [requirement, adr, design, plan]
+decision_types: [feature, record]
 declare_relations: [归属, 真值, 验收]
 requirements:
   root: {req_root}
@@ -93,7 +93,7 @@ def test_parse_config_subset() -> None:
     """嵌套映射/块列表/行内列表/注释剥离——配置面合同。"""
     raw = crc.parse_config_text(_cfg() + "nonsense line without colon\n# 全行注释\n")
     assert raw["managed"]["include"] == ["docs/"]
-    assert raw["decision_types"] == ["requirement", "adr", "design", "plan"]
+    assert raw["decision_types"] == ["feature", "record"]
     assert raw["anchors"] == []
     assert raw["requirements"]["skip_stems"] == ["README"]
     assert raw["classes"]["docs/"] == "doc"
@@ -205,12 +205,12 @@ def test_import_alias_resolution(tmp_path: Path) -> None:
 
 
 def test_hub_target_exempt_from_duplicate(tmp_path: Path) -> None:
-    """需求/标准枢纽：多份决策文档声明指向同一份 requirement 不是决策点重复（扇入常态）。"""
+    """功能点枢纽：多份决策文档声明指向同一份 feature 不是决策点重复（扇入常态）。"""
     fm = "---\ndoc_id: {did}\ntype: {typ}\nstatus: active\n---\n\n{body}\n"
     repo = make_repo(tmp_path, {
-        "docs/req/RQ-HUB.md": fm.format(did="20260101-hub", typ="requirement", body="需求枢纽"),
-        "docs/decisions/d1.md": fm.format(did="20260101-d1", typ="adr", body="[[20260101-hub|归属|服务该需求]]"),
-        "docs/decisions/d2.md": fm.format(did="20260101-d2", typ="adr", body="[[20260101-hub|真值|另一决策点]]"),
+        "docs/req/RQ-HUB.md": fm.format(did="20260101-hub", typ="feature", body="需求枢纽"),
+        "docs/decisions/d1.md": fm.format(did="20260101-d1", typ="record", body="[[20260101-hub|归属|服务该需求]]"),
+        "docs/decisions/d2.md": fm.format(did="20260101-d2", typ="record", body="[[20260101-hub|真值|另一决策点]]"),
     })
     assert scan_json(repo)["duplicate_decl_groups"] == []
 
@@ -268,7 +268,7 @@ def test_exclude_prefix_removes_subtree(tmp_path: Path) -> None:
 
 def test_wikilink_docid_resolution_and_single_declaration(tmp_path: Path) -> None:
     """doc_id 双链解析成引用（互指双方均有入边）；单份声明不构成重复组。"""
-    fm = "---\ndoc_id: {did}\ntype: adr\nstatus: active\n---\n\n{body}\n"
+    fm = "---\ndoc_id: {did}\ntype: record\nstatus: active\n---\n\n{body}\n"
     repo = make_repo(
         tmp_path,
         {
@@ -285,12 +285,12 @@ def test_duplicate_declaration_group(tmp_path: Path) -> None:
     """两份决策文档以声明类关系指向同一目标 → 重复组；事实提及（报告类/无关类）不算。"""
     fm = "---\ndoc_id: {did}\ntype: {typ}\nstatus: active\n---\n\n{body}\n"
     base = {
-        "docs/decisions/target.md": fm.format(did="20260101-tt", typ="design", body="目标"),
-        "docs/decisions/d1.md": fm.format(did="20260101-d1", typ="adr", body="[[20260101-tt|归属|唯一]]"),
+        "docs/decisions/target.md": fm.format(did="20260101-tt", typ="record", body="目标"),
+        "docs/decisions/d1.md": fm.format(did="20260101-d1", typ="record", body="[[20260101-tt|归属|唯一]]"),
     }
     dup = make_repo(tmp_path / "dup", {
         **base,
-        "docs/decisions/d2.md": fm.format(did="20260101-d2", typ="plan", body="[[20260101-tt|真值|第二份声明]]"),
+        "docs/decisions/d2.md": fm.format(did="20260101-d2", typ="record", body="[[20260101-tt|真值|第二份声明]]"),
     })
     groups = scan_json(dup)["duplicate_decl_groups"]
     assert len(groups) == 1
@@ -302,7 +302,7 @@ def test_duplicate_declaration_group(tmp_path: Path) -> None:
 
     fact = make_repo(tmp_path / "fact", {
         **base,
-        "docs/reports/r.md": fm.format(did="20260101-r1", typ="report", body="[[20260101-tt|依赖|事实性提及不算声明]]"),
+        "docs/reports/r.md": fm.format(did="20260101-r1", typ="record", body="[[20260101-tt|依赖|事实性提及不算声明]]"),
     })
     assert scan_json(fact)["duplicate_decl_groups"] == []
 
@@ -311,28 +311,39 @@ def test_duplicate_declaration_group(tmp_path: Path) -> None:
 
 
 def test_req_test_carrier_rules(tmp_path: Path) -> None:
-    """三组输入：有真实载体=过；零载体=红；载体写了但文件不存在=红（缺位不达标）。"""
+    """四组输入：active 有真实载体=过；active 零载体=红；active 载体文件不存在=红；draft 无载体=过。"""
+    req_fm = "---\ndoc_id: {did}\ntype: feature\nstatus: {status}\n---\n\n{body}\n"
     good = make_repo(tmp_path / "g", {
-        "docs/req/RQ-1.md": "载体：docs/test_ok.py::test_x",
+        "docs/req/RQ-1.md": req_fm.format(did="20260101-rq1", status="active", body="载体：docs/test_ok.py::test_x"),
         "docs/test_ok.py": "def test_x():\n    assert True\n",
         "docs/req/README.md": "方法论文档（skip_stems）",
         "docs/req/RQ-T-TEMPLATE.md": "模板（skip_stem_endswith）",
     }, baseline="orphans: 99\nduplicate_decl_groups: 9\n")
     assert run(good) == 0
 
-    missing = make_repo(tmp_path / "m", {"docs/req/RQ-2.md": "无任何载体"}, baseline="orphans: 9\nduplicate_decl_groups: 9\n")
+    missing = make_repo(
+        tmp_path / "m",
+        {"docs/req/RQ-2.md": req_fm.format(did="20260101-rq2", status="active", body="无任何载体")},
+        baseline="orphans: 9\nduplicate_decl_groups: 9\n",
+    )
     assert run(missing) == 1
 
     dangling = make_repo(tmp_path / "d", {
-        "docs/req/RQ-3.md": "载体：docs/test_ghost.py（不存在）",
+        "docs/req/RQ-3.md": req_fm.format(did="20260101-rq3", status="active", body="载体：docs/test_ghost.py（不存在）"),
     }, baseline="orphans: 9\nduplicate_decl_groups: 9\n")
     assert run(dangling) == 1
+
+    draft_req = make_repo(tmp_path / "dr", {
+        "docs/req/RQ-4.md": req_fm.format(did="20260101-rq4", status="draft", body="草案阶段尚无载体"),
+    }, baseline="orphans: 9\nduplicate_decl_groups: 9\n")
+    assert run(draft_req) == 0
 
 
 def test_req_exemption_registry(tmp_path: Path) -> None:
     """R4 豁免登记后硬阻断放行（收敛路径：修一件撤一条）。"""
+    active_missing = "---\ndoc_id: 20260101-rq2\ntype: feature\nstatus: active\n---\n\n无任何载体\n"
     repo = make_repo(tmp_path, {
-        "docs/req/RQ-2.md": "无任何载体",
+        "docs/req/RQ-2.md": active_missing,
     }, baseline="orphans: 9\nduplicate_decl_groups: 9\n", exemptions="docs/req/RQ-2.md  # 归因：载体待补\n")
     assert run(repo) == 0
 
@@ -359,11 +370,12 @@ def test_missing_or_malformed_baseline_fails_closed(tmp_path: Path) -> None:
 
 def test_gate_end_to_end_red_green(tmp_path: Path) -> None:
     """注入违规必红、清理后恢复绿——三类违例各验一次（CI 常驻的判别力证据）。"""
-    fm = "---\ndoc_id: {did}\ntype: adr\nstatus: active\n---\n\n{body}\n"
+    fm = "---\ndoc_id: {did}\ntype: record\nstatus: active\n---\n\n{body}\n"
+    req_fm = "---\ndoc_id: {did}\ntype: feature\nstatus: active\n---\n\n{body}\n"
     files = {
         "docs/a.md": "见 docs/b.md",
         "docs/b.md": "依赖 docs/a.md",
-        "docs/req/RQ-9.md": "载体：docs/test_r9.py",
+        "docs/req/RQ-9.md": req_fm.format(did="20260101-rq9", body="载体：docs/test_r9.py"),
         "docs/test_r9.py": "def test_r9():\n    assert True\n",
         "docs/decisions/t.md": fm.format(did="20260101-t1", body="目标"),
     }
@@ -379,8 +391,10 @@ def test_gate_end_to_end_red_green(tmp_path: Path) -> None:
     subprocess.run(["git", "add", "-A"], cwd=tmp_path, capture_output=True, check=True)
     assert run(repo) == 0
 
-    # 注入不引用测试的需求 → 必红（R4 硬阻断；其孤儿入边违例同时成立）
-    (tmp_path / "docs" / "req" / "RQ-BAD.md").write_text("无载体", encoding="utf-8")
+    # 注入不引用测试的 active 需求 → 必红（R4 硬阻断；其孤儿入边违例同时成立）
+    (tmp_path / "docs" / "req" / "RQ-BAD.md").write_text(
+        req_fm.format(did="20260101-rqbad", body="无载体"), encoding="utf-8"
+    )
     subprocess.run(["git", "add", "-A"], cwd=tmp_path, capture_output=True, check=True)
     assert run(repo) == 1
     (tmp_path / "docs" / "req" / "RQ-BAD.md").unlink()

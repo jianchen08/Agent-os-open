@@ -25,7 +25,15 @@ parking_lot = "0.12"
 chrono.workspace = true
 uuid.workspace = true
 sha2 = "0.10"
-rusqlite = { version = "0.32", features = ["bundled"] }
+# unlock_notify：共享缓存连接（open_memory 测试面）表锁冲突（SQLITE_LOCKED_
+# SHAREDCACHE）转阻塞等待——busy_timeout 只覆盖 SQLITE_BUSY，不覆盖该错误类。
+rusqlite = { version = "0.32", features = ["bundled", "unlock_notify"] }
+# 读连接池（读写分离，ADR 2026-12-04-kernel-storage-read-pool）：r2d2 同步池
+# 与 DedicatedDbPool 线程上的同步读函数契合（deadpool-sqlite 是 async 面，
+# 不接）；r2d2_sqlite 提供 rusqlite manager（连接级 busy_timeout init、共享
+# 缓存内存库挂接）。
+r2d2 = "0.8"
+r2d2_sqlite = "0.25"
 
 [dev-dependencies]
 tempfile = "3"

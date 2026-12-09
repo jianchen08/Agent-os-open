@@ -1,5 +1,6 @@
 {
   "id": "acp_quota_pool",
+  "host_group": "light",
   "name": "ACP Quota Pool",
   "description": "ACP 额度池——外部编码 agent 统一派发（技能包载荷形态）：载荷 = SKILL.md 路由口径（任务分级 S0/S1/S2、性能基础线、选型优先序）+ providers.toml 注册表 + scripts/acp_pool.py 派发与记账 CLI（双后端：acp=官方 agent-client-protocol SDK 原生握手，现役 opencode；oneshot=一次性 CLI spawn 如 zcode -p，无会话）。on_load 把载荷镜像到 <USER_ROOT>/skills/acp-quota-pool/（播种机制只认仓根/mode_* 包/用户根三类源，插件载荷经此入链）。额度账本 v0 落用户空间 JSON（被动记账：派发计数/最近会话/撞墙归类）。on_load 同刀探活 CPA 网关（2026-11-21 拉起面单点化：拉起职责移交 llm_provider_gateway provider 插件——捆绑网关自包含拉起 + via=plugin 出口，本插件仅探活与控制台页）；插件页 acp_gateway_console = webview 直嵌网关管理页（网关不在时显示移交提示，登录由用户在页内完成，管理密钥不入仓不入前端）。网关参数单源 config_files[gateway]。",
   "version": "0.2.3",

@@ -24,13 +24,15 @@
  * 这是「展开活动历史 → 压缩产物区 → 内容溢出重叠」的触发条件。
  */
 
-/* eslint-disable react-refresh/only-export-components -- dev-only 取证夹具页：
+/* eslint-disable react-refresh/only-export-components, no-restricted-syntax -- HACK: dev-only 取证夹具页（存量段内联样式承载取证视觉锚定，不进生产路径）：
    入口经 createRoot 直挂 root、文件无导出，fast-refresh 不适用（.html 直载页非热更目标） */
 import '@/index.css'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { StrictMode, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import ActivityCard from '@/components/chat/ActivityCard'
 import { TaskSceneStatusRow } from '@/components/chat/TaskSceneStatusRow'
+import { TriggersCardList } from '@/components/schema/widgets/TriggersCardList'
 import { extractSceneActivities } from '@/components/workspace/taskScene/sceneActivities'
 import { isScreenshotActivity } from '@/components/workspace/taskScene/sceneImageSource'
 import { SceneInstanceBoard } from '@/components/workspace/taskScene/SceneInstanceBoard'
@@ -38,7 +40,9 @@ import { SceneInstanceDetail } from '@/components/workspace/taskScene/SceneInsta
 import { buildSceneInstances } from '@/components/workspace/taskScene/sceneInstances'
 import { TaskSceneArtifacts } from '@/components/workspace/taskScene/TaskSceneArtifacts'
 import { TaskScenePanel } from '@/components/workspace/taskScene/TaskScenePanel'
+import { TRIGGER_SETUP_TOOL_ENDPOINTS } from '@/services/api/endpoints.generated'
 import { describeOpenTarget } from '@/services/fileOpener'
+import { contributionRegistry } from '@/services/schema/ContributionRegistry'
 import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
 import { registerGlobalOpenFileCallback } from '@/utils/toolCardRegistry'
 import { collectSceneRows, countSceneRows, findVerticalOverlaps, type BoxRect } from './sceneLayoutChecker'
@@ -47,6 +51,43 @@ import type { ActivityData } from '@/types/activity'
 import type { Message } from '@/types/models'
 
 const TASK_ID = `harness-${Math.random().toString(36).slice(2, 10)}`
+
+// 触发器取证段：注册创建表单声明（字段=plugin.json triggers_create 生产契约副本；
+// 管道选项端点由 playwright 请求拦截注入 fixture）
+contributionRegistry.registerPresetWidgets([
+  {
+    id: 'triggers_create',
+    type: 'form',
+    space: 'triggers',
+    order: 20,
+    props: {
+      title: '创建触发器',
+      eventName: 'trigger_setup_tool.created',
+      successText: '触发器已创建，列表已刷新',
+      endpoint: TRIGGER_SETUP_TOOL_ENDPOINTS.trigger_list,
+      submitLabel: '创建',
+      fields: [
+        { name: 'pipeline_id', type: 'select', label: '目标管道', datasourceUri: TRIGGER_SETUP_TOOL_ENDPOINTS.trigger_pipelines, description: '触发时向该管道注入消息' },
+        { name: 'trigger_type', type: 'select', label: '类型', required: true, options: [
+          { label: '延迟（指定秒数后）', value: 'delay' },
+          { label: '定时（指定时间点）', value: 'schedule' },
+          { label: '周期（按间隔重复）', value: 'interval' },
+          { label: '事件（监听域事件）', value: 'event' },
+          { label: '条件（表达式为真）', value: 'condition' },
+        ] },
+        { name: 'message', type: 'textarea', label: '触发消息', required: true, description: '触发时注入目标管道的消息内容' },
+        { name: 'name', type: 'input', label: '名称', description: '可选，便于识别' },
+        { name: 'delay_seconds', type: 'number', label: '延迟秒数', min: 1, max: 86400, requiredWhen: { field: 'trigger_type', equals: 'delay' } },
+        { name: 'schedule_time', type: 'input', label: '定时时间', placeholder: '2026-08-27T15:00:00', requiredWhen: { field: 'trigger_type', equals: 'schedule' } },
+        { name: 'interval', type: 'input', label: '周期间隔', placeholder: '30s / 5m / 1h / 1d', requiredWhen: { field: 'trigger_type', equals: 'interval' } },
+        { name: 'event_type', type: 'input', label: '监听事件', placeholder: 'task_completed', requiredWhen: { field: 'trigger_type', equals: 'event' } },
+        { name: 'condition', type: 'input', label: '条件表达式', placeholder: "task.status == 'completed'", requiredWhen: { field: 'trigger_type', equals: 'condition' } },
+        { name: 'max_count', type: 'number', label: '最大触发次数', min: 0 },
+        { name: 'max_time', type: 'input', label: '最长运行时间', placeholder: '30m / 2h / 3d' },
+      ],
+    },
+  },
+])
 
 function message(id: string, parts: Array<Record<string, unknown>>): Message {
   return {
@@ -521,6 +562,33 @@ function PanelMountCompact(): React.ReactElement {
   )
 }
 
+/** T：触发器卡片列表取证段（2026-12-04 卡片化改造）——真实 TriggersCardList + 声明契约副本，
+ *  数据面经 playwright 请求拦截注入 fixture；列表配置走组件 props（与 plugin.json
+ *  triggers_table 声明同构）。 */
+function TriggersSection(): React.ReactElement {
+  return (
+    <div className="p-3" data-testid="triggers-mount-area">
+      <div className="text-muted-foreground mb-1.5 text-xs">
+        触发器卡片列表（真实 TriggersCardList · 卡片形态/排序/创建与编辑子页面取证载体）
+      </div>
+      <div className="border-border bg-background h-[460px] w-[760px] overflow-hidden rounded border p-2">
+        <TriggersCardList
+          space="triggers"
+          title="触发器列表"
+          datasourceUri={TRIGGER_SETUP_TOOL_ENDPOINTS.trigger_list}
+          watch={[{ event: 'trigger_setup_tool.created', action: 'reload' }]}
+          rowActions={[
+            { key: 'trigger', label: '触发', url: TRIGGER_SETUP_TOOL_ENDPOINTS.trigger_fire, successText: '已触发' },
+            { key: 'enable', label: '启用', url: TRIGGER_SETUP_TOOL_ENDPOINTS.trigger_enable, when: { key: 'status', equals: 'pending' } },
+            { key: 'disable', label: '禁用', url: TRIGGER_SETUP_TOOL_ENDPOINTS.trigger_disable, when: { key: 'status', equals: 'active' } },
+            { key: 'delete', label: '删除', variant: 'destructive', method: 'DELETE', url: TRIGGER_SETUP_TOOL_ENDPOINTS.trigger_delete, confirm: '确认删除该触发器？' },
+          ]}
+        />
+      </div>
+    </div>
+  )
+}
+
 /** A+B：实例看板（可点）+ 运行窗口 + 产物区 */
 function SceneSection(): React.ReactElement {
   const [openKey, setOpenKey] = useState<string | null>(null)
@@ -583,6 +651,7 @@ function Harness(): React.ReactElement {
       </div>
       <PanelMount />
       <PanelMountCompact />
+        <TriggersSection />
       <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start', padding: 12 }}>
         <div style={{ flex: '1 1 0', minWidth: 0 }}>
           <SceneSection />
@@ -606,8 +675,13 @@ function Harness(): React.ReactElement {
 
 const root = document.getElementById('root')
 if (!root) throw new Error('root missing')
+// 触发器取证段的 FormWidget 消费 useSessionsQuery（react-query 宿主设施）：
+// 夹具页补最小 QueryClient，否则首查抛 "No QueryClient set" 炸穿整树
+const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 createRoot(root).render(
-  <StrictMode>
-    <Harness />
-  </StrictMode>,
-)
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <Harness />
+      </QueryClientProvider>
+    </StrictMode>,
+  )

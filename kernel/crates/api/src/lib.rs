@@ -10,6 +10,7 @@
 //! [来源: docs/0.2_rust_plugin_solution.md §2.2 Web 框架映射]
 //! [来源: docs/tasks/task_07_llm_api.md]
 
+pub mod alloc_track;
 pub mod allocator;
 pub mod auth;
 pub mod capability_router;
@@ -20,6 +21,7 @@ pub mod family_watch;
 pub mod http_dispatcher;
 pub mod kernel_capabilities;
 pub mod log_liveness;
+pub mod mem_layout;
 pub mod metrics;
 pub mod mode_view;
 pub mod panic_log;

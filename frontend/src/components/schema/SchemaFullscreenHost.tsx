@@ -26,10 +26,8 @@ import { FullscreenOverlay } from '@/components/layout/FullscreenOverlay'
 import { usePipelineStatesQuery } from '@/hooks/queries/usePipelineRunsQuery'
 import { globalWS } from '@/services/websocket/GlobalWebSocket'
 import { useSessionStore } from '@/stores/sessionStore'
-import {
-  type ApprovalItemInput,
-  type GroupTitleResolver,
-} from '@/utils/approvalGroups'
+import { useUIStore } from '@/stores/uiStore'
+import { type ApprovalItemInput, type GroupTitleResolver } from '@/utils/approvalGroups'
 import {
   formatApprovalSourceLine,
   rawPayloadToOriginInput,
@@ -109,7 +107,9 @@ function ApprovalActionBar({
             // 按语义查卡面选项提交 id，不再自造 approved/rejected 固定词；
             // 卡面未声明对应语义 → 按钮禁用（fail-closed，契约违约可见）
             const denyOption = (current.options ?? []).find((o) => o.semantics === 'deny')
-            const approveOption = (current.options ?? []).find((o) => o.semantics === 'approve_once')
+            const approveOption = (current.options ?? []).find(
+              (o) => o.semantics === 'approve_once',
+            )
             const missingHint = '该审批未提供此操作选项，已禁用'
             return (
               <>
@@ -150,6 +150,11 @@ export function SchemaFullscreenHost({
   const { eventDecls, queue, setQueue } = useApprovalQueue({ declarations, space })
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [submittingId, setSubmittingId] = useState<string | null>(null)
+  // 审批列表主动入口（可见性修复）：GlobalInteractionOverlay 控制栏「审批列表」按钮写入。
+  // true 时即使队列空也渲染浮层空态（用户可主动打开列表等待/查看新审批），
+  // 且卡片正常态让位为徽标（GlobalInteractionOverlay 互斥），z-[100] 列表不再被
+  // z-[10000] 卡片盖住。
+  const approvalListOpen = useUIStore((s) => s.approvalListOpen)
 
   // 选中自动校正：选中条目消失（已处理/移除）→ 回落首条待决；无选中 → 选中首条待决
   useEffect(() => {
@@ -172,28 +177,28 @@ export function SchemaFullscreenHost({
   // state.title（任务级标题，主标识）→ 管道元数据 agent 名，绝不回退裸 hex。
   // 依赖 [pipelineStates]：缓存数据到达即换 resolver 引用 → groups memo 重算，
   // L2 组头从回退链（agent 名）热更新为管道标题
-  const resolver = useMemo<GroupTitleResolver>(
-    () => {
-      // void 引用使 pipelineStates 成为真实依赖：缓存数据到达 → resolver 引用
-      // 更换 → groups memo 重算（P4：L2 组头从回退链热更新为管道标题）
-      void pipelineStates
-      return {
-        sessionTitle: (item) => resolveSessionTitle(rawPayloadToOriginInput(item.payload)),
-        pipelineLabel: (item) =>
-          resolvePipelineTitle(item.pipelineId) || resolvePipelineDisplayName(item.pipelineId),
-      }
-    },
-    [pipelineStates],
-  )
+  const resolver = useMemo<GroupTitleResolver>(() => {
+    // void 引用使 pipelineStates 成为真实依赖：缓存数据到达 → resolver 引用
+    // 更换 → groups memo 重算（P4：L2 组头从回退链热更新为管道标题）
+    void pipelineStates
+    return {
+      sessionTitle: (item) => resolveSessionTitle(rawPayloadToOriginInput(item.payload)),
+      pipelineLabel: (item) =>
+        resolvePipelineTitle(item.pipelineId) || resolvePipelineDisplayName(item.pipelineId),
+    }
+  }, [pipelineStates])
 
   // 来源行（用户裁定 2026-11-22）：管道标题在前主位 · 会话标题带「会话：」前缀在后
   const sourceLine = current
     ? formatApprovalSourceLine(rawPayloadToOriginInput(current.payload))
     : ''
 
-  const removeItem = useCallback((requestId: string) => {
-    setQueue((prev) => prev.filter((p) => p.requestId !== requestId))
-  }, [setQueue])
+  const removeItem = useCallback(
+    (requestId: string) => {
+      setQueue((prev) => prev.filter((p) => p.requestId !== requestId))
+    },
+    [setQueue],
+  )
 
   /** 当前命中的声明（props 合并条目 payload 后传给 widget） */
   const activeDecl = useMemo(() => {
@@ -211,11 +216,14 @@ export function SchemaFullscreenHost({
       if (!current || (submittingId && submittingId !== current.requestId)) return
       setSubmittingId(current.requestId)
       try {
+        // 路由键只取条目自身坐标（与卡片通道 respondChoice 同契约）：交互响应按
+        // request_id 解析、thread_id 决定回执广播线程——条目来自其它会话/管道时
+        // 用 activeSessionId 会把回执广播到错误线程（跨会话审批可点但不达）。
         const sid = useSessionStore.getState().activeSessionId
         const threadId =
-          sid ||
           (typeof current.payload?.thread_id === 'string' ? current.payload.thread_id : '') ||
           (typeof current.payload?.run_id === 'string' ? current.payload.run_id : '') ||
+          sid ||
           'approval'
         // review 与 choice 统一走 interaction_response：内核 ws 白名单
         // （kernel session router）只接受 interaction_response，type:'approval' 会被忽略。
@@ -234,27 +242,34 @@ export function SchemaFullscreenHost({
     [current, submittingId, removeItem],
   )
 
-  // 空态：队列空整页不渲染（批量处理体验——批完即隐，v3 同款）
-  if (!current) return null
+  // 空态：队列空且入口未开不渲染（批量处理体验——批完即隐，v3 同款）；
+  // 入口态（approvalListOpen）下渲染空态分组列表——用户主动打开的列表不因暂无待决消失
+  if (!current && !approvalListOpen) return null
 
-  const closeCurrent = () => removeItem(current.requestId)
-  const isSubmitting = submittingId === current.requestId
+  const handleExit = () => {
+    useUIStore.getState().setApprovalListOpen(false)
+    if (current) removeItem(current.requestId)
+  }
+  const isSubmitting = submittingId === current?.requestId
 
   return (
-    <FullscreenOverlay isActive title={current.title} onExit={closeCurrent}>
+    <FullscreenOverlay isActive title={current?.title ?? '审批列表'} onExit={handleExit}>
       <div className="flex h-full flex-col">
         {/* 顶栏：来源行（管道标题主位 · 会话归属）+ 模式/事件标识 */}
         <div className="flex items-center justify-between gap-3 border-b px-4 py-2">
           {sourceLine ? (
-            <span className="text-muted-foreground max-w-[50vw] truncate text-xs" title={sourceLine}>
+            <span
+              className="text-muted-foreground max-w-[50vw] truncate text-xs"
+              title={sourceLine}
+            >
               来源：{sourceLine}
             </span>
           ) : (
             <span />
           )}
           <span className="text-muted-foreground shrink-0 text-xs">
-            {current.mode}
-            {current.eventName ? ` · ${current.eventName}` : ''}
+            {current ? current.mode : ''}
+            {current?.eventName ? ` · ${current.eventName}` : ''}
           </span>
         </div>
 
@@ -264,24 +279,34 @@ export function SchemaFullscreenHost({
             <ApprovalGroupList
               items={queue}
               resolver={resolver}
-              selectedRequestId={current.requestId}
+              selectedRequestId={current?.requestId ?? null}
               onSelect={(item) => setSelectedId(item.requestId)}
             />
           </aside>
           <div className="min-h-0 min-w-0 flex-1 overflow-auto p-4">
             {activeDecl ? (
               <DeclaredWidgetLayer space={space} declarations={[activeDecl]} />
-            ) : (
+            ) : current ? (
               <div className="text-muted-foreground flex h-full items-center justify-center text-sm">
                 暂无 widget 声明
                 {current.eventName ? `（trigger: on_event:${current.eventName}）` : ''}
+              </div>
+            ) : (
+              <div className="text-muted-foreground flex h-full items-center justify-center text-sm">
+                暂无待处理审批——新审批到达时自动入列
               </div>
             )}
           </div>
         </div>
 
-        {/* 通用操作栏（按 mode 提供交互，提交走既有真实通道） */}
-        <ApprovalActionBar current={current} isSubmitting={isSubmitting} onSubmit={handleSubmit} />
+        {/* 通用操作栏（按 mode 提供交互，提交走既有真实通道）；入口空态无条目不渲染 */}
+        {current && (
+          <ApprovalActionBar
+            current={current}
+            isSubmitting={isSubmitting}
+            onSubmit={handleSubmit}
+          />
+        )}
       </div>
     </FullscreenOverlay>
   )

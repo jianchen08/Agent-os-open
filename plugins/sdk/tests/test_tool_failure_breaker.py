@@ -143,8 +143,14 @@ async def test_fourth_consecutive_failure_carries_retryable_false() -> None:
 async def test_success_resets_streak() -> None:
     """同点成功清零：3 败 → 成功 → 再 3 败无标记（清零实证）→ 第 4 败带标记。"""
     script: list[str] = [
-        "fail", "fail", "fail", "ok",
-        "fail", "fail", "fail", "fail",
+        "fail",
+        "fail",
+        "fail",
+        "ok",
+        "fail",
+        "fail",
+        "fail",
+        "fail",
     ]
 
     def scripted(state: Any = None) -> Any:
@@ -268,10 +274,7 @@ def _bash_style_envelope(exit_code: int = 1) -> dict[str, Any]:
     """bash 插件 _failure_envelope 的同构业务失败信封（COMMAND_FAILED 形态）。"""
     return {
         "success": False,
-        "error": (
-            "实际执行的命令：\ngrep foo /dev/null\n"
-            "命令执行失败，退出码: 1\n输出：\n"
-        ),
+        "error": ("实际执行的命令：\ngrep foo /dev/null\n命令执行失败，退出码: 1\n输出：\n"),
         "error_code": "COMMAND_FAILED",
         "metadata": {
             "exit_code": exit_code,

@@ -123,23 +123,15 @@ fn raw_row(store: &SqliteStore, pid: &str, key: &str) -> Option<(String, String)
         .expect("表行查询")
 }
 
-/// 按 agentos_api::routes::merge_cold_state 的文档化合并序等价复算（该函数是
-/// api crate 内部可见，engine 集成测试调不到）：最新 checkpoint 为基线，表行
-/// 逐键覆盖。两路输入取自与它相同的公开读方法。
+/// 冷读合并的真值面（ADR 2026-12-04-state-single-truth-checkpoint-demote）：
+/// 恢复基线 = 表行唯一一路（checkpoint 不参与恢复，快照 ⊆ 表行由构造保证——
+/// 旧「checkpoint 基线 + 表行逐键覆盖」合并序随查询面解耦卡整体退役）。
 async fn cold_merge_equivalent(store: &SqliteStore, pid: &str) -> BTreeMap<String, Value> {
-    let ckpt = StorageBackend::load_latest_checkpoint(store, pid, TENANT)
-        .await
-        .expect("读 checkpoint");
-    let mut merged = ckpt
-        .and_then(|(_, state)| state.as_object().cloned())
-        .unwrap_or_default();
-    for (k, v) in StorageBackend::load_pipeline_state(store, pid, TENANT)
+    StorageBackend::load_pipeline_state(store, pid, TENANT)
         .await
         .expect("表行读取")
-    {
-        merged.insert(k, v);
-    }
-    merged.into_iter().collect()
+        .into_iter()
+        .collect()
 }
 
 /// 新 run 行的读面形状：running、无终点、未署名、无挂起归因；终点与归因是
@@ -405,8 +397,7 @@ async fn fresh_row_runs_list_has_no_ended_at() {
     );
 }
 
-/// d) 冷读合并：checkpoint 不带簿记键时，合并行只有表行那一份（无终点、
-/// 未署名、无挂起归因）。
+/// d) 冷读合并：合并行只有表行那一份（无终点、未署名、无挂起归因）。
 #[tokio::test]
 async fn cold_merge_without_stale_copy_carries_no_prior_bookkeeping() {
     let store = SqliteStore::open_memory().expect("open memory db");
@@ -415,7 +406,7 @@ async fn cold_merge_without_stale_copy_carries_no_prior_bookkeeping() {
     start_run(&store, pid, "run-2", "2026-11-25T04:05:00+00:00")
         .await
         .expect("续跑轮起步簿记");
-    StorageBackend::save_checkpoint(&store, pid, TENANT, 3, &json!({ "task.status": "running" }))
+    StorageBackend::save_checkpoint(&store, pid, TENANT, 3)
         .await
         .expect("落 checkpoint");
 
@@ -426,29 +417,30 @@ async fn cold_merge_without_stale_copy_carries_no_prior_bookkeeping() {
     assert!(!merged.contains_key("suspended_reason"));
 }
 
-/// d) 冷读合并里 `run_stop_reason` 不被 checkpoint 旧署名顶替：表行的未署名
-/// 空串压过副本（实现方为该键不真删的理由，这里独立复核）。
+/// d) 冷读行 `run_stop_reason` 不被 checkpoint 旧署名复活：起步前拍下的快照
+/// 带着上一轮署名副本，但恢复基线只认表行（checkpoint 不参与恢复）——新 run
+/// 行的未署名空串不受在场旧快照影响（独立复核，ADR
+/// 2026-12-04-state-single-truth-checkpoint-demote）。
 #[tokio::test]
 async fn cold_merge_keeps_unsigned_stop_reason_over_stale_checkpoint_copy() {
     let store = SqliteStore::open_memory().expect("open memory db");
     let pid = "pipe-cold-sr";
     seed_crash_swept_after_drain(&store, pid, "run-1").await;
-    let recovered_at_dispatch = table(&store, pid).await;
+    // 起步前拍快照：署名副本（crash_swept）随表行进档。
+    StorageBackend::save_checkpoint(&store, pid, TENANT, 9)
+        .await
+        .expect("落 checkpoint");
     start_run(&store, pid, "run-2", "2026-11-25T04:10:00+00:00")
         .await
         .expect("续跑轮起步簿记");
-    let snapshot = Value::Object(recovered_at_dispatch.clone().into_iter().collect());
-    StorageBackend::save_checkpoint(&store, pid, TENANT, 9, &snapshot)
-        .await
-        .expect("落 checkpoint");
-    let (_, ckpt) = StorageBackend::load_latest_checkpoint(&store, pid, TENANT)
+    let (_, ckpt) = StorageBackend::load_checkpoint_before_seq(&store, pid, TENANT, i64::MAX)
         .await
         .expect("读 checkpoint")
         .expect("checkpoint 在位");
     assert_eq!(
         ckpt.get("run_stop_reason").and_then(Value::as_str),
         Some("crash_swept"),
-        "前置：快照里带着上一轮署名副本"
+        "前置：在场快照带着上一轮署名副本"
     );
 
     let merged = cold_merge_equivalent(&store, pid).await;
@@ -457,61 +449,6 @@ async fn cold_merge_keeps_unsigned_stop_reason_over_stale_checkpoint_copy() {
         text(&merged, "run_stop_reason"),
         Some(""),
         "上一轮署名不得经 checkpoint 副本复活到新 run 行"
-    );
-}
-
-/// 冷读合并里 `run_ended_at` 不被 checkpoint 旧副本顶替。
-///
-/// 缺陷复现件（验收 V-B 的期望，当前不成立，默认不跑）：真删终点后表行缺席，
-/// 合并序是「checkpoint 基线 → 表行逐键覆盖」，缺席的表行压不住快照里的
-/// 上一轮终点副本——冷读行带着旧终点与 running 并存。
-#[tokio::test]
-#[ignore = "验收 V-B 缺陷复现件（当前失败）：冷读合并复活真删的 run_ended_at。单独跑 --ignored"]
-async fn cold_merge_does_not_resurrect_deleted_end_time_from_checkpoint_copy() {
-    let store = SqliteStore::open_memory().expect("open memory db");
-    let pid = "pipe-cold-end";
-    seed_crash_swept_after_drain(&store, pid, "run-1").await;
-    // 快照须在起步之后落：存的是起步后仍留在 run state 里的那一份
-    let recovered_at_dispatch = table(&store, pid).await;
-    start_run(&store, pid, "run-2", "2026-11-25T04:20:00+00:00")
-        .await
-        .expect("续跑轮起步簿记");
-    let snapshot = Value::Object(recovered_at_dispatch.clone().into_iter().collect());
-    StorageBackend::save_checkpoint(&store, pid, TENANT, 9, &snapshot)
-        .await
-        .expect("落 checkpoint");
-
-    let merged = cold_merge_equivalent(&store, pid).await;
-    assert_eq!(
-        text(&merged, "run_ended_at"),
-        None,
-        "冷读合并行不得带上一轮终点，实际 {:?}",
-        merged.get("run_ended_at")
-    );
-}
-
-/// 冷读合并里 `suspended_reason` 不被 checkpoint 旧副本顶替（同上，缺陷复现件）。
-#[tokio::test]
-#[ignore = "验收 V-B 缺陷复现件（当前失败）：冷读合并复活真删的 suspended_reason。单独跑 --ignored"]
-async fn cold_merge_does_not_resurrect_deleted_suspension_attribution_from_checkpoint_copy() {
-    let store = SqliteStore::open_memory().expect("open memory db");
-    let pid = "pipe-cold-susp";
-    seed_crash_swept_after_drain(&store, pid, "run-1").await;
-    let recovered_at_dispatch = table(&store, pid).await;
-    start_run(&store, pid, "run-2", "2026-11-25T04:30:00+00:00")
-        .await
-        .expect("续跑轮起步簿记");
-    let snapshot = Value::Object(recovered_at_dispatch.clone().into_iter().collect());
-    StorageBackend::save_checkpoint(&store, pid, TENANT, 9, &snapshot)
-        .await
-        .expect("落 checkpoint");
-
-    let merged = cold_merge_equivalent(&store, pid).await;
-    assert_eq!(
-        text(&merged, "suspended_reason"),
-        None,
-        "冷读合并行不得带上一轮挂起归因，实际 {:?}",
-        merged.get("suspended_reason")
     );
 }
 

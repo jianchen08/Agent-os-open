@@ -22,7 +22,7 @@ vi.mock('@/services/api/pipelines', async (importOriginal) => ({
 fetchStatesMock.mockImplementation(() => new Promise(() => {}))
 import { useChatInputStore } from '@/stores/chatInputStore'
 import { renderWithProviders as render } from '@/test/renderWithProviders'
-import { composeCitationEntry } from '@/utils/citationCompose'
+import { parseCitationBlocks } from '@/utils/citationBlocks'
 import { ChatInput } from '../ChatInput'
 
 vi.mock('@/hooks/useModelCapabilities', () => ({
@@ -374,7 +374,6 @@ describe('ChatInput 引用条目发送生命周期（R5 卡片通道：落定清
     useChatInputStore.setState({
       pendingInsert: null,
       drafts: {},
-      citationsByDraftKey: {},
       sendInFlightByPipeline: {},
       sendOutcomes: [],
     })
@@ -399,18 +398,15 @@ describe('ChatInput 引用条目发送生命周期（R5 卡片通道：落定清
     typeAndSend('看这个')
     expect(onSendMessage).toHaveBeenCalledTimes(1)
     const params = onSendMessage.mock.calls[0][0] as { content: string }
-    // 期望=旧通道真源组装（requestInsert 插入的正是该字符串）+ 空行分隔
-    const oldChannelBlock = composeCitationEntry({
-      content: '被引用段落',
-      sourceLabel: '用户',
-      timestamp: TS,
-    })
-    expect(params.content).toBe(`看这个\n\n${oldChannelBlock}`)
+      // 现象4 单源：卡片文本已内嵌草稿，content=草稿全文（含块引用单元）
+      expect(params.content).toContain('> 【用户 · ')
+      expect(params.content).toContain('> 被引用段落')
+      expect(params.content.startsWith('看这个')).toBe(true)
 
     act(() => {
       useChatInputStore.getState().landSendByCmid('cmid-1')
     })
-    expect(useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY]).toBeUndefined()
+    expect(parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')).toHaveLength(0)
     expect(textareaValue()).toBe('')
   })
 
@@ -429,8 +425,8 @@ describe('ChatInput 引用条目发送生命周期（R5 卡片通道：落定清
     act(() => {
       useChatInputStore.getState().endSendByCmid('cmid-1', 'ack 拒收')
     })
-    const remain = useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY] ?? []
-    expect(remain.map((c) => c.id)).toEqual(['cit-2'])
+    const remain = parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')
+    expect(remain.map((b) => b.excerpt)).toEqual(['L2: line2'])
     expect(remain[0].comment).toBe('复核')
   })
 
@@ -448,8 +444,8 @@ describe('ChatInput 引用条目发送生命周期（R5 卡片通道：落定清
     act(() => {
       vi.advanceTimersByTime(5000)
     })
-    const remain = useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY] ?? []
-    expect(remain.map((c) => c.id)).toEqual(['cit-3'])
+    const remain = parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')
+    expect(remain.map((b) => b.excerpt)).toEqual(['超时条目'])
   })
 
   it('仅卡片条目无正文也可发送（旧通道引用文本即正文的等价能力）', () => {

@@ -584,6 +584,9 @@ def _precipitation_promote_request(body: dict[str, Any]) -> tuple[dict[str, Any]
     os.makedirs(user_dir, exist_ok=True)
     from _root_api import atomic_write_text
 
+    # config-write-surface-exempt: 写用户层 RP 内容资产（precipitation 固化包），
+    # 经 _root_api.atomic_write_text 单一出口落 user_config_dir；文内 /data/
+    # 命中均为 HTTP 路由字面量非文件系统配置面。
     atomic_write_text(
         os.path.join(user_dir, f"{pack_id}.yaml"),
         yaml.safe_dump(payload, allow_unicode=True, sort_keys=False),

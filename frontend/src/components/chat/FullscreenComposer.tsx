@@ -30,6 +30,7 @@ import { useAgentTabStore } from '@/stores/agentTabStore'
 import { useChatInputStore, type SendOutcome } from '@/stores/chatInputStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useUIStore } from '@/stores/uiStore'
+import { replaceBodyKeepingCitations, splitContentCitations } from '@/utils/citationBlocks'
 
 /** 落定「已发送」轻反馈自动消退时长 */
 const LANDED_FEEDBACK_MS = 2500
@@ -61,6 +62,8 @@ export function FullscreenComposer() {
   /** 草稿键与 ChatContainer 接线同构：activeTabId || sessionId */
   const draftKey = activeTabId || activeSessionId || undefined
   const draftText = useChatInputStore((s) => (draftKey ? (s.drafts[draftKey] ?? '') : ''))
+  // 现象4 单源：textarea 展示正文投影（rest），引用块单元由 CitationCardRow 渲染
+  const draftBody = splitContentCitations(draftText).rest
   const saveDraft = useChatInputStore((s) => s.saveDraft)
   const requestRemoteSend = useChatInputStore((s) => s.requestRemoteSend)
   const consumeRemoteSend = useChatInputStore((s) => s.consumeRemoteSend)
@@ -111,14 +114,14 @@ export function FullscreenComposer() {
   }, [consumeRemoteSend])
 
   /** 正文 auto-grow：草稿变化（手动输入/外部写入/引用插入同路）即重算高度 */
-  const textareaRef = useAutoGrowTextarea<HTMLTextAreaElement>(draftText, {
+  const textareaRef = useAutoGrowTextarea<HTMLTextAreaElement>(draftBody, {
     maxHeight: FULLSCREEN_TEXTAREA_MAX_HEIGHT,
   })
 
   if (!workspaceFullscreen) return null
 
   const handleTextChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
-    if (draftKey) saveDraft(draftKey, e.target.value)
+    if (draftKey) saveDraft(draftKey, replaceBodyKeepingCitations(draftText, e.target.value))
   }
 
   const handleSend = () => {
@@ -192,7 +195,7 @@ export function FullscreenComposer() {
               'focus:outline-none',
             )}
             placeholder="输入消息（与主输入框同步）"
-            value={draftText}
+            value={draftBody}
             onChange={handleTextChange}
             disabled={sendInFlight}
             rows={2}

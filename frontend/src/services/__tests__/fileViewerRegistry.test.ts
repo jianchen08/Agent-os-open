@@ -2,7 +2,8 @@
 /**
  * fileViewerRegistry（声明驱动查看器路由，ADR 2026-10-24）单元测试
  *
- * - 自带内置表：图片/PDF/HTML 扩展名命中对应查看器，其余落默认文本
+ * - 自带内置表：图片/HTML 扩展名命中对应查看器，其余落默认文本（文档/表格
+ *   已退役至 file_viewer_docs 插件，本表不再认领 pdf/docx/pptx/xlsx/xls）
  * - 插件声明：extensions/mimes 绑定、优先于内置、schema 刷新全量重放
  * - 坏声明 fail-closed：结构违规整条丢弃（id/label/render.widget/extensions
  *   非法形态），不崩注册表
@@ -23,11 +24,10 @@ describe('fileViewerRegistry 路由', () => {
     vi.restoreAllMocks()
   })
 
-  it('内置：图片扩展名 → image_preview，pdf → pdf_preview，html → html_preview', () => {
+  it('内置：图片扩展名 → image_preview，html → html_preview', () => {
     expect(resolveFileViewer('a/photo.PNG').viewer.render.widget).toBe('image_preview')
-    expect(resolveFileViewer('doc.pdf').viewer.render.widget).toBe('pdf_preview')
     expect(resolveFileViewer('page.htm').viewer.render.widget).toBe('html_preview')
-    expect(isPluginViewer(resolveFileViewer('doc.pdf'))).toBe(false)
+    expect(isPluginViewer(resolveFileViewer('a/photo.PNG'))).toBe(false)
   })
 
   it('内置：未列出扩展名与无扩展名 → 默认文本编辑器兜底', () => {
@@ -178,22 +178,54 @@ describe('内置声明表行为等价（退役 fileEditors.ts 的删值实验锚
   })
 })
 
-describe('内置声明表：Excel（excel_viewer，选型接入新增）', () => {
+describe('内置表退役降级语义（文档/表格渲染归 file_viewer_docs 插件）', () => {
   beforeEach(() => {
     loadFileViewers([])
   })
 
-  it('xlsx/xlsm/xls 命中 excel_preview（builtin 来源，大小写不敏感）', () => {
-    for (const name of ['a.xlsx', 'b.XLSX', 'c.xlsm', 'd.xls']) {
+  it('无插件声明时 pdf/docx/pptx/xlsx/xlsm/xls 落默认文本编辑器（插件禁用降级，不白屏）', () => {
+    for (const name of ['a.pdf', 'b.docx', 'c.pptx', 'd.xlsx', 'e.xlsm', 'f.xls']) {
       const resolved = resolveFileViewer(name)
-      expect(resolved.viewer.render.widget).toBe('excel_preview')
+      expect(resolved.viewer.render.widget).toBe('code_editor')
       expect(resolved.source).toBe('builtin')
     }
   })
 
-  it('近似扩展名不误伤：.xlsb 未声明走默认文本编辑器，复合扩展名按尾段判定', () => {
+  it('近似扩展名不误伤：.xlsb 未声明与复合扩展名按尾段判定', () => {
     expect(resolveFileViewer('a.xlsb').viewer.render.widget).toBe('code_editor')
     expect(resolveFileViewer('a.xlsx.txt').viewer.render.widget).toBe('code_editor')
+  })
+
+  it('插件声明接管：file_viewer_docs 声明后六类扩展名路由进插件 webview（机制证据）', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    loadFileViewers([
+      {
+        plugin_id: 'file_viewer_docs',
+        contributes: {
+          file_viewers: [
+            {
+              id: 'document_viewer',
+              label: '文档查看器',
+              extensions: ['.pdf', '.docx', '.pptx'],
+              render: { widget: 'webview', props: { pluginId: 'file_viewer_docs', htmlPath: '/page/document' } },
+            },
+            {
+              id: 'excel_viewer',
+              label: '表格查看器',
+              extensions: ['.xlsx', '.xlsm', '.xls'],
+              render: { widget: 'webview', props: { pluginId: 'file_viewer_docs', htmlPath: '/page/table' } },
+            },
+          ],
+        },
+      },
+    ])
+    for (const name of ['a.pdf', 'b.docx', 'c.pptx', 'd.xlsx', 'e.xlsm', 'f.xls']) {
+      const resolved = resolveFileViewer(name)
+      expect(resolved.viewer.render.widget).toBe('webview')
+      expect(resolved.source).toBe('file_viewer_docs')
+      expect(isPluginViewer(resolved)).toBe(true)
+    }
+    warnSpy.mockRestore()
   })
 })
 
@@ -202,11 +234,10 @@ describe('内置声明表：既有类型路由命中补证（接入类型 × 路
     loadFileViewers([])
   })
 
-  it('docx/pptx → document_viewer（可批注文档查看器）；pdf 仍优先命中 pdf_viewer', () => {
-    expect(resolveFileViewer('报告.docx').viewer.render.widget).toBe('document_viewer')
-    expect(resolveFileViewer('slides/演示.PPTX').viewer.render.widget).toBe('document_viewer')
-    // .pdf 在声明表中先被 pdf_viewer 命中（声明序语义，不得改动）
-    expect(resolveFileViewer('doc.pdf').viewer.render.widget).toBe('pdf_preview')
+  it('docx/pptx/pdf 已退役内置表（无插件声明落默认文本编辑器）', () => {
+    expect(resolveFileViewer('报告.docx').viewer.render.widget).toBe('code_editor')
+    expect(resolveFileViewer('slides/演示.PPTX').viewer.render.widget).toBe('code_editor')
+    expect(resolveFileViewer('doc.pdf').viewer.render.widget).toBe('code_editor')
   })
 
   it('markdown 双扩展名与媒体全集合命中既有查看器', () => {

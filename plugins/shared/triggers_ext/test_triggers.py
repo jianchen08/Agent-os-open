@@ -866,6 +866,26 @@ class TestServer:
         assert result == {"ok": True}
         assert chat.calls == [("send_message", {"pipeline_id": "pipe-1", "message": "hello", "user_id": "u-1"})]
 
+    def test_trigger_injector_omits_empty_user_id(self) -> None:
+        """触发器未携带 user_id 时不传该键：user_id 契约 minLength 1，空串会被内核
+        契约校验拒绝（装机 2026-12-08 实证「入参.user_id: 长度 0 低于契约 minLength 1」，
+        定时触发消息零投递）；缺省由内核按目标管道解析属主。"""
+        server = _load_server()
+
+        class FakeChat:
+            def __init__(self) -> None:
+                self.calls: list[dict] = []
+
+            async def call(self, method: str, params: dict) -> dict:
+                self.calls.append(params)
+                return {"ok": True}
+
+        chat = FakeChat()
+        server.plugin.get_capability = lambda name: chat  # type: ignore[method-assign]
+        injector = server._make_trigger_injector()
+        _run(injector("pipe-1", "hello", ""))
+        assert chat.calls == [{"pipeline_id": "pipe-1", "message": "hello"}]
+
     def test_trigger_setup_tool_forward(self) -> None:
         server = _load_server()
         result = _run(server.trigger_setup(trigger_type="delay", delay_seconds=3600, message="m", pipeline_id="p"))
@@ -1205,8 +1225,8 @@ class TestDomainEventBridge:
                         "task_id": "t_child",
                         "parent_pipeline_id": "parent_pipe",
                         # 内核从子任务 state 的 task.submitted_by 带出（task_submit
-                        # 创建时写入）——注入器必须透传，chat.send_message 硬校验
-                        # user_id 非空，传空串会被内核 -32603 拒绝（2026-08-17 断点）
+                        # 创建时写入）——注入器透传作显式身份（内核口径：显式非空
+                        # > 目标管道属主）
                         "user_id": "u_admin",
                     },
                 )

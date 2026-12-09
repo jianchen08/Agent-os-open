@@ -610,9 +610,14 @@ export function useRealtimeEvents(): void {
     globalWS.subscribe(WS_SERVER_EVENTS.COMPRESSION_ENDED, handleCompressionEnded)
 
     /**
-     * 上下文压缩彻底失败（context_window_guard 经 frontend.emit 透传）：
+     * 上下文压缩无产出（context_window_guard 经 frontend.emit 透传）：
      * 压缩失败不阻塞管线（fail-open 降级），但上下文会持续膨胀——后端
      * 已按故障周期去重（连续失败只推一次，成功后复位），前端照常弹通知。
+     *
+     * 常驻（autoDismissMs: 0）：压缩本身要跑一分半以上，8 秒即消失、又不进
+     * 通知中心的浮条，用户离开屏幕就永远看不到（2026-10-28、2026-12-08 两次
+     * 装机实证）。常驻报错会展开通知面板，用户关闭才消失。message 是后端给出
+     * 的具体原因（哪一块解析失败 / 没有可压缩内容 / 调用失败）。
      */
     const handleCompressionFailed = (eventData: {
       data?: { thread_id?: string; pipeline_id?: string; message?: string }
@@ -624,7 +629,7 @@ export function useRealtimeEvents(): void {
         priority: 'high',
         category: 'error',
         isBlocking: false,
-        autoDismissMs: 8000,
+        autoDismissMs: 0,
         sourceLabel: '上下文压缩',
       })
     }

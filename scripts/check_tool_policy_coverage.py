@@ -157,7 +157,7 @@ def load_manifest_surface(plugins_dir: Path) -> tuple[dict[str, list[ToolDecl]],
         enums = {d.actions for d in decls}
         if len(enums) > 1:
             raise ContextError(
-                f"工具 {name} 跨插件声明 action 枚举不一致（{sorted(enums)}）——同名声明漂移，拒绝静默"
+                f"工具 {name} 跨插件声明 action 枚举不一致（{sorted(enums, key=lambda a: tuple(a or ()))}）——同名声明漂移，拒绝静默"
             )
     return surface, plugin_tools
 
@@ -313,7 +313,9 @@ def compute_required(
                 "不可静态推导键，仅记录不执法（运行时未分类 deny 兜底）"
             )
         else:
-            notes.append(f"白名单条目 {entry}（{kind}）不解析到声明面/插件 id——漂移归 agent-tool-ids 闸执法，此处仅记录")
+            notes.append(
+                f"白名单条目 {entry}（{kind}）不解析到声明面/插件 id——漂移归 agent-tool-ids 闸执法，此处仅记录"
+            )
 
     for entry, sources in sorted(whitelist.items()):
         add_entry(entry, sources, "tool_ids")
@@ -368,7 +370,7 @@ def check_policy_table(
         tools = {}
     defaults = table.get("defaults")
     if not isinstance(defaults, dict) or defaults.get("uncategorized") != "deny":
-        violations.append('defaults.uncategorized 必须为 deny（fail-closed 常量，ADR D2 固化，表数据不得改写）')
+        violations.append("defaults.uncategorized 必须为 deny（fail-closed 常量，ADR D2 固化，表数据不得改写）")
 
     multi_action = {name for name, decls in surface.items() if decls[0].actions}
     for raw_key, entry in sorted(tools.items(), key=lambda kv: str(kv[0])):
@@ -388,7 +390,7 @@ def check_policy_table(
         if base in multi_action and not key.endswith(".*"):
             actions = surface[base][0].actions
             violations.append(
-                f'"{key}" 为多动作工具整工具裸键（声明枚举 {list(actions)}）——'
+                f'"{key}" 为多动作工具整工具裸键（声明枚举 {list(actions or ())}）——'
                 f'§6 schema 整工具键仅限单动作工具；请逐 action 列键或改 "{base}.*" 通配（notes 登记理由）'
             )
 
@@ -401,8 +403,8 @@ def check_policy_table(
         extra = f"（命令执行类：登记 {tool}.execute）" if tool in command_tools else ""
         violations.append(
             f"策略表缺口: {key_hint}（声明: {decl_dirs}）无任何分级键覆盖（必需来源: {sources}）"
-            f'→ 请在 config/plugins/grants/tool_policy.yaml 登记（多动作工具逐 action；'
-            f'整工具默认仅限单动作；通配 {tool}.* 须 notes 登记理由）{extra}'
+            f"→ 请在 config/plugins/grants/tool_policy.yaml 登记（多动作工具逐 action；"
+            f"整工具默认仅限单动作；通配 {tool}.* 须 notes 登记理由）{extra}"
         )
     return violations
 
@@ -474,7 +476,14 @@ def check(
         violations.append(str(error))
     notes.append(
         "动态转发壳证据: "
-        + ("; ".join(f"{s} 声明于 " + ",".join(sorted({d.plugin_dir for d in surface[s]})) for s in DYNAMIC_SHELL_TOOLS if s in surface) or "无")
+        + (
+            "; ".join(
+                f"{s} 声明于 " + ",".join(sorted({d.plugin_dir for d in surface[s]}))
+                for s in DYNAMIC_SHELL_TOOLS
+                if s in surface
+            )
+            or "无"
+        )
         + "——任一壳在声明面即全部声明工具按目标键分级（执行方案 §3 第④项）"
     )
     report = build_report(violations, surface, required, notes)

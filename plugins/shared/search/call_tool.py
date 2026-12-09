@@ -23,6 +23,10 @@
 - 参数注入**不在本壳**：注入由管道注入级 ``tool_args_inject`` 前瞻完成（与原生
   工具调用共用同一份注入代码：身份/工作区/默认参数/vision/父级/agent_config/
   模板展开），壳不持有第二份注入键表（2026-11-18 用户裁定：注入只留注入方一处）。
+- **路由信封随行**：内核注入本调用的 ``_call_context``（call_id / pipeline_id /
+  message_id / thread_id）经执行面入参 params 级原样转交（壳不构造、不改写）——
+  这是内核路由键的转交，不是参数注入；缺席则被转发的长任务工具装不上 run 中止
+  看门狗，停止/立即发送切不断在途命令。
 - 参数**校验也不在本壳**：``arguments`` 解析为对象后直接透传，参数合法性终审归
   目标工具自身 handler/schema；壳只保留黑名单门禁（``tool_deny`` 否决集 +
   ``security_check``/``level_guard`` 按目标名展开的既有判定）。
@@ -33,7 +37,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Any, Protocol
 
 from agentos_plugin_sdk import (
     Tool,
@@ -56,7 +60,22 @@ DYNAMIC_TOOLS_INPUT_KEY = "_dynamic_tools"
 
 #: 目标工具的调用名 → 「读 state 取动态定义」「转发既有执行面」两个接线缝。
 StateReader = Callable[[], Awaitable[Any]]
-ToolInvoker = Callable[[str, dict[str, Any], str], Awaitable[Any]]
+
+
+class ToolInvoker(Protocol):
+    """「转发既有执行面」（``tool-executor.invoke``）接线缝。
+
+    ``call_context`` = 内核路由信封（``_call_context``），仅关键字、可缺席。
+    """
+
+    def __call__(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        plugin_id: str,
+        *,
+        call_context: dict[str, Any] | None = ...,
+    ) -> Awaitable[Any]: ...
 
 _state_reader: StateReader | None = None
 _tool_invoker: ToolInvoker | None = None
@@ -124,6 +143,34 @@ def _require_tool_invoker() -> ToolInvoker:
     if _tool_invoker is None:
         raise ToolExecutorUnavailable("tool-executor 转发通道未注入（on_load 未接线）")
     return _tool_invoker
+
+
+def _call_context_of(inputs: dict[str, Any]) -> dict[str, Any] | None:
+    """取内核路由信封（``inputs["_call_context"]``）；缺席/非对象 → None。"""
+    ctx = inputs.get("_call_context")
+    return ctx if isinstance(ctx, dict) and ctx else None
+
+
+def build_invoke_payload(
+    tool_name: str,
+    args: dict[str, Any],
+    plugin_id: str,
+    call_context: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """既有执行面 ``tool-executor.invoke`` 的入参（键位与内核 ``build_invoke_params``
+    对齐：tool_name / args / plugin_id / ``_call_context``）。
+
+    路由信封置于 params 级：内核以自身 params 权威值把它合入被调工具 args
+    （``tool_executor.rs``），被转发的长任务工具（bash）据此装 run 中止看门狗
+    与进度前向器——缺席则停止信号切不断在途命令。不得混进 ``args``（args 级
+    同名键按伪造剥离）。
+    """
+    payload: dict[str, Any] = {"tool_name": tool_name, "args": args}
+    if plugin_id:
+        payload["plugin_id"] = plugin_id
+    if isinstance(call_context, dict) and call_context:
+        payload["_call_context"] = call_context
+    return payload
 
 
 def _parse_arguments(raw: Any) -> dict[str, Any] | None:
@@ -296,7 +343,9 @@ class CallTool:
         # security_check / level_guard 按目标工具名+目标参数展开判定（判定单源）。
         plugin_id = str(definition.get("plugin_id") or "")
         try:
-            payload = await _require_tool_invoker()(name, arguments, plugin_id)
+            payload = await _require_tool_invoker()(
+                name, arguments, plugin_id, call_context=_call_context_of(inputs)
+            )
         except ToolExecutorUnavailable as exc:
             logger.warning("[call_tool] 执行面通道不可用: %s", exc)
             return create_failure_result(error=f"执行面不可用: {exc}", error_code="TOOL_EXECUTOR_UNAVAILABLE")

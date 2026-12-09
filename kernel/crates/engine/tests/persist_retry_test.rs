@@ -80,6 +80,11 @@ struct FlakyStorage {
     // ── 镜像面：run.plugin_errors 起点清零（run 起点 run.plugin_errors 独立配额，不耗通用 upsert 预算）──
     mirror_attempts: AtomicUsize,
     mirror_failures_remaining: AtomicUsize,
+    // ── 身份锚面（state 真值面统一 ADR 2026-12-04）：persist_run_start 起步落
+    // pipeline_id/session_id/user_id——独立配额（默认 0 失败），不耗投影键预算
+    // （投影重试契约测试的故障注入只针对投影键，与镜像面同判据）。
+    identity_attempts: AtomicUsize,
+    identity_failures_remaining: AtomicUsize,
     /// 全部 upsert_state_field 调用 (key, value)（补偿标记断言用）。
     upsert_calls: Mutex<Vec<(String, serde_json::Value)>>,
 }
@@ -98,6 +103,8 @@ impl FlakyStorage {
             status_failures_remaining: AtomicUsize::new(0),
             mirror_attempts: AtomicUsize::new(0),
             mirror_failures_remaining: AtomicUsize::new(0),
+            identity_attempts: AtomicUsize::new(0),
+            identity_failures_remaining: AtomicUsize::new(0),
             upsert_calls: Mutex::new(Vec::new()),
         }
     }
@@ -189,6 +196,13 @@ impl StorageBackend for FlakyStorage {
             self.mirror_attempts.fetch_add(1, Ordering::SeqCst);
             return take_one_fail(&self.mirror_failures_remaining);
         }
+        if matches!(key, "pipeline_id" | "session_id" | "user_id") {
+            // 身份锚面独立配额（默认 0 失败）：persist_run_start 起步身份写
+            // （ADR 2026-12-04-state-single-truth-checkpoint-demote），同镜像面
+            // 判据——不耗投影键预算。
+            self.identity_attempts.fetch_add(1, Ordering::SeqCst);
+            return take_one_fail(&self.identity_failures_remaining);
+        }
         self.upsert_attempts.fetch_add(1, Ordering::SeqCst);
         take_one_fail(&self.upsert_failures_remaining)
     }
@@ -197,7 +211,6 @@ impl StorageBackend for FlakyStorage {
         _pipeline_id: &str,
         _tenant_id: &str,
         _step_no: i64,
-        _state: &serde_json::Value,
     ) -> Result<(), agentos_core::types::StorageError> {
         self.checkpoint_attempts.fetch_add(1, Ordering::SeqCst);
         take_one_fail(&self.checkpoint_failures_remaining)

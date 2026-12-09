@@ -162,7 +162,7 @@ class TestFileWrite:
         f = tmp_path / "append.txt"
         f.write_text("line1\n")
         result = await file_write(
-            str(f), action="append", content="line2\n", create_backup=False, workspace=str(tmp_path),
+            str(f), action="append", content="line2\n", workspace=str(tmp_path),
         )
         assert result.success
         assert f.read_text() == "line1\nline2\n"
@@ -172,8 +172,7 @@ class TestFileWrite:
         f = tmp_path / "replace.txt"
         f.write_text("hello world\nfoo bar")
         result = await file_write(
-            str(f), action="search_replace", old_str="world", new_str="Rust", create_backup=False,
-            workspace=str(tmp_path),
+            str(f), action="search_replace", old_str="world", new_str="Rust",            workspace=str(tmp_path),
         )
         assert result.success
         assert "Rust" in f.read_text()
@@ -183,7 +182,7 @@ class TestFileWrite:
         f = tmp_path / "insert.txt"
         f.write_text("A\nC\n")
         result = await file_write(
-            str(f), action="insert", content="B", line=1, create_backup=False, workspace=str(tmp_path),
+            str(f), action="insert", content="B", line=1, workspace=str(tmp_path),
         )
         assert result.success
         lines = f.read_text().split("\n")
@@ -194,7 +193,7 @@ class TestFileWrite:
         f = tmp_path / "del.txt"
         f.write_text("L1\nL2\nL3\n")
         result = await file_write(
-            str(f), action="delete_lines", start_line=2, end_line=2, create_backup=False, workspace=str(tmp_path),
+            str(f), action="delete_lines", start_line=2, end_line=2, workspace=str(tmp_path),
         )
         assert result.success
         assert "L2" not in f.read_text()
@@ -203,15 +202,14 @@ class TestFileWrite:
 class TestFileWriteStatusOnlyOutput:
     """file_write 只回执行状态摘要，不回显写入内容（用户裁定 2026-12-01）。
 
-    契约：五 action 的成功输出带 file/action/added/removed/size/delta_bytes/
-    backup[/replacements]，永不含 old_content/new_content——55KB 文档改一句话
+    契约：五 action 的成功输出带 file/action/added/removed/size/delta_bytes/replacements，永不含 old_content/new_content——55KB 文档改一句话
     曾回显 ~112KB 双份全文。内容核对走 file_read（读类工具不受影响）。
     """
 
     # 输出键集合（唯一状态契约面，含 search_replace 专属 replacements）
     _ALLOWED_KEYS = {
         "file", "action", "added", "removed", "replacements",
-        "size", "delta_bytes", "backup", "created", "container",
+        "size", "delta_bytes", "created", "container",
     }
 
     async def _status_only(self, result: Any) -> dict[str, Any]:
@@ -236,7 +234,7 @@ class TestFileWriteStatusOnlyOutput:
         f = tmp_path / "exist.txt"
         f.write_text("old text")
         result = await file_write(
-            str(f), action="write", content="new text", create_backup=False, workspace=str(tmp_path),
+            str(f), action="write", content="new text", workspace=str(tmp_path),
         )
         out = await self._status_only(result)
         assert out["delta_bytes"] == 0  # old text(8B) → new text(8B)，净变化 0
@@ -248,7 +246,7 @@ class TestFileWriteStatusOnlyOutput:
         f.write_text("line1\n", encoding="utf-8")
         before = f.stat().st_size
         result = await file_write(
-            str(f), action="append", content="line2\n", create_backup=False, workspace=str(tmp_path),
+            str(f), action="append", content="line2\n", workspace=str(tmp_path),
         )
         out = await self._status_only(result)
         assert out["delta_bytes"] == f.stat().st_size - before
@@ -260,8 +258,7 @@ class TestFileWriteStatusOnlyOutput:
         f = tmp_path / "replace.txt"
         f.write_text("hello world")
         result = await file_write(
-            str(f), action="search_replace", old_str="world", new_str="Rust", create_backup=False,
-            workspace=str(tmp_path),
+            str(f), action="search_replace", old_str="world", new_str="Rust",            workspace=str(tmp_path),
         )
         out = await self._status_only(result)
         assert out["replacements"] == 1
@@ -274,7 +271,7 @@ class TestFileWriteStatusOnlyOutput:
         f.write_text("A\nC", encoding="utf-8")
         before = f.stat().st_size
         result = await file_write(
-            str(f), action="insert", content="B", line=1, create_backup=False, workspace=str(tmp_path),
+            str(f), action="insert", content="B", line=1, workspace=str(tmp_path),
         )
         out = await self._status_only(result)
         assert out["delta_bytes"] == f.stat().st_size - before
@@ -287,7 +284,7 @@ class TestFileWriteStatusOnlyOutput:
         f.write_text("L1\nL2\nL3", encoding="utf-8")
         before = f.stat().st_size
         result = await file_write(
-            str(f), action="delete_lines", start_line=2, end_line=2, create_backup=False, workspace=str(tmp_path),
+            str(f), action="delete_lines", start_line=2, end_line=2, workspace=str(tmp_path),
         )
         out = await self._status_only(result)
         assert out["removed"] == 1
@@ -307,7 +304,7 @@ class TestFileWriteStatusOnlyOutput:
         f = tmp_path / "exist.txt"
         f.write_text("here")
         result = await file_write(
-            str(f), action="append", content="!", create_backup=False, workspace=str(tmp_path)
+            str(f), action="append", content="!", workspace=str(tmp_path)
         )
         out = await self._status_only(result)
         assert out["created"] is False
@@ -321,7 +318,7 @@ class TestFileWriteStatusOnlyOutput:
         )
         result = await file_write(
             str(f), action="search_replace", old_str="目标句子甲在此", new_str="目标句子乙在此",
-            create_backup=False, workspace=str(tmp_path),
+            workspace=str(tmp_path),
         )
         assert result.success
         # 口径：file 是前端「打开文件」指针（R174 契约，随工作区路径长度变化，
@@ -338,8 +335,7 @@ class TestFileWriteStatusOnlyOutput:
         f = tmp_path / "r.txt"
         f.write_text("hello world")
         result = await file_write(
-            str(f), action="search_replace", old_str="目标句子甲在此", create_backup=False,
-            workspace=str(tmp_path),
+            str(f), action="search_replace", old_str="目标句子甲在此",            workspace=str(tmp_path),
         )
         assert not result.success
         assert "old_str not found" in result.error
@@ -354,7 +350,6 @@ class TestFileWriteStatusOnlyOutput:
             str(f),
             action="search_replace",
             old_str="锚" * 300,
-            create_backup=False,
             workspace=str(tmp_path),
         )
         assert not result.success
@@ -371,7 +366,6 @@ class TestFileWriteStatusOnlyOutput:
             str(f),
             action="search_replace",
             old_str="首行锚点\n次行机密内容不应回显",
-            create_backup=False,
             workspace=str(tmp_path),
         )
         assert not result.success
@@ -424,9 +418,11 @@ class TestFileWriteStatusOnlyOutput:
     def test_output_schema_declares_status_fields(self) -> None:
         """状态摘要字段必须在 output_schema 声明（契约锁步，防再断链）。"""
         props = FILE_WRITE_OUTPUT_SCHEMA["properties"]
-        for key in ("file", "action", "added", "removed", "size", "delta_bytes", "backup", "created"):
+        for key in ("file", "action", "added", "removed", "size", "delta_bytes", "created"):
             assert key in props
         assert "replacements" in props
+        # 备份能力已移除（用户裁定）：schema 不再声明 backup 字段
+        assert "backup" not in props
         assert "old_content" not in props
         assert "new_content" not in props
 
@@ -452,8 +448,7 @@ class TestFileWriteSizeOutput:
         f = tmp_path / "r.txt"
         f.write_text("hello world", encoding="utf-8")
         result = await file_write(
-            str(f), action="search_replace", old_str="world", new_str="Rust!", create_backup=False,
-            workspace=str(tmp_path),
+            str(f), action="search_replace", old_str="world", new_str="Rust!",            workspace=str(tmp_path),
         )
         assert result.success
         assert result.output["size"] == f.stat().st_size
@@ -464,8 +459,7 @@ class TestFileWriteSizeOutput:
         f = tmp_path / "del.txt"
         f.write_text("L1\nL2\nL3", encoding="utf-8")
         result = await file_write(
-            str(f), action="delete_lines", start_line=2, end_line=2, create_backup=False,
-            workspace=str(tmp_path),
+            str(f), action="delete_lines", start_line=2, end_line=2,            workspace=str(tmp_path),
         )
         assert result.success
         assert result.output["size"] == f.stat().st_size

@@ -26,11 +26,11 @@ import {
 import { useChatInputStore } from '@/stores/chatInputStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { mockSelection } from '@/test/fakeSelection'
+import { parseCitationBlocks } from '@/utils/citationBlocks'
 
 const DRAFT_KEY = 'sess-container-1'
 
-const citationsOf = () =>
-  useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY] ?? []
+const citationsOf = () => parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')
 
 /** 临时预览类型 A：最简纯文本组件（代表任意未来的新预览形态） */
 function FakeViewerA() {
@@ -65,7 +65,7 @@ function containerEl(): HTMLElement {
 
 beforeEach(() => {
   useSessionStore.setState({ activeSessionId: DRAFT_KEY })
-  useChatInputStore.setState({ pendingInsert: null, drafts: {}, citationsByDraftKey: {} })
+  useChatInputStore.setState({ pendingInsert: null, drafts: {} })
 })
 
 afterEach(() => {
@@ -99,7 +99,7 @@ describe('FileCitationContainer 容器级机制（任何子组件自动具备浮
     let items = citationsOf()
     expect(items).toHaveLength(1)
     expect(items[0].kind).toBe('doc')
-    expect(items[0].title).toBe('docs/容器测试.md')
+    expect(items[0].sourceLabel).toBe('docs/容器测试.md')
     expect(items[0].excerpt).toBe('通用性验证文本甲')
     // 动作后浮条关闭、选区清除
     expect(screen.queryByTestId('citation-float-bar')).toBeNull()
@@ -113,7 +113,7 @@ describe('FileCitationContainer 容器级机制（任何子组件自动具备浮
     items = citationsOf()
     expect(items).toHaveLength(2)
     expect(items[1].kind).toBe('code')
-    expect(items[1].title).toBe('src/demo.py')
+    expect(items[1].sourceLabel).toBe('src/demo.py')
     expect(items[1].excerpt).toBe('通用性验证文本甲')
   })
 
@@ -209,7 +209,7 @@ describe('FileCitationContainer 容器级机制（任何子组件自动具备浮
 
     const items = citationsOf()
     expect(items).toHaveLength(1)
-    expect(items[0].title).toBe('docs/容器测试.md:L1-8')
+    expect(items[0].sourceLabel).toBe('docs/容器测试.md:L1-8')
     expect(items[0].excerpt).toBe('L1: 被增强的目标文本')
   })
 
@@ -237,7 +237,7 @@ describe('FileCitationContainer 容器级机制（任何子组件自动具备浮
     const items = citationsOf()
     expect(items).toHaveLength(1)
     // enhancer 已注销 → 不再出现假标题，回落默认 filePath
-    expect(items[0].title).toBe('docs/容器测试.md')
+    expect(items[0].sourceLabel).toBe('docs/容器测试.md')
     expect(items[0].excerpt).toBe('注销后目标文本')
   })
 
@@ -253,7 +253,7 @@ describe('FileCitationContainer 容器级机制（任何子组件自动具备浮
 
     const items = citationsOf()
     expect(items).toHaveLength(1)
-    expect(items[0].title).toBe('docs/容器测试.md')
+    expect(items[0].sourceLabel).toBe('docs/容器测试.md')
     expect(items[0].excerpt).toBe('被增强的目标文本')
   })
 
@@ -274,7 +274,7 @@ describe('FileCitationContainer 容器级机制（任何子组件自动具备浮
     fireEvent.click(screen.getByText('引用'))
     const items = citationsOf()
     expect(items).toHaveLength(1)
-    expect(items[0].title).toBe('docs/容器测试.md')
+    expect(items[0].sourceLabel).toBe('docs/容器测试.md')
     expect(items[0].excerpt).toBe('被增强的目标文本')
   })
 
@@ -301,7 +301,7 @@ describe('FileCitationContainer 容器级机制（任何子组件自动具备浮
     const items = citationsOf()
     expect(items).toHaveLength(1)
     expect(items[0].kind).toBe('doc')
-    expect(items[0].title).toBe('docs/b.md')
+    expect(items[0].sourceLabel).toBe('docs/b.md')
     expect(items[0].excerpt).toBe('通用性验证文本甲')
   })
 

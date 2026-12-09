@@ -1,6 +1,6 @@
 ---
 doc_id: 20261116-guide-deployment
-type: standard
+type: record
 status: active
 ---
 
@@ -243,7 +243,7 @@ done
 | `AGENTOS_ALLOW_EMPTY_PLUGINS` | `=1` 插件 discover 失败时以空插件集启动（嵌入式/最小化部署逃生门） | 未设（discover 失败拒启） | `bin/agentos-kernel.rs` |
 | `AGENTOS_GRANTS_STRICT` | `=1` 插件未声明 `granted_capabilities` 时反向能力调用一律拒绝 | 未设（未声明默认全授予） | 同上 |
 | `AGENTOS_MAX_BLOCKING_THREADS` | tokio 阻塞池上限；未设时按设备档/核数推导：phone `2×核`→[8,24]、desktop `4×核`→[32,96]、cloud `4×核`→[32,128] | 推导值（桌面 16 核=64） | `kernel/crates/memory/src/lib.rs`（`BlockingPoolConfig::resolve`） |
-| `AGENTOS_THREAD_KEEP_ALIVE_SECS` | 阻塞线程空闲保活；空闲即退休，退休页由周期 collect + `page_reclaim_on_free` 结算 | `300` | 同上 |
+| `AGENTOS_THREAD_KEEP_ALIVE_SECS` | 阻塞线程空闲保活；到期线程退出，由 mimalloc 退出结算归还页库存。保活窗须短于周期负载的复用间隔——存活期间空闲阻塞线程不 collect，其页库存不归还 | `30` | 同上；ADR `docs/decisions/2026-12-09-blocking-thread-keep-alive-idle-retention.md` |
 | `AGENTOS_MAX_INFLIGHT_TOOLS` | 全局同时执行中的工具调用上限（异步准入闸，不占线程；超出的调用排队挂 future）；未设时按设备档/核数推导：phone `2×核`→[8,32]、desktop `2×核`→[16,64]、cloud `2×核`→[16,96] | 推导值（桌面 16 核=32） | `kernel/crates/memory/src/lib.rs`（`resolve_max_inflight_tools`）+ `PluginInvokerImpl::with_tool_admission_limit` |
 | `AGENTOS_MEM_COLLECT_SECS` | 后台内存清理周期（采样 mimalloc 统计 + `mi_collect(true)`） | `60` | `agentos-kernel` 内存维护循环（`BlockingPoolConfig::collect_interval`） |
 | `AGENTOS_THREAD_STACK_KIB` | 线程栈大小 KiB | `2048` | 同上（`BlockingPoolConfig`） |

@@ -248,7 +248,7 @@ class TestWildcardFormContract:
             ({"find_malformed_reads": lambda: {"p_bad": ["a..*"]}}, "畸形 reads 条目"),
             ({"find_malformed_reads": lambda: {"p_bad": [""]}}, "畸形 reads 条目"),
             (
-                {"plugins_declaring_wildcards": lambda: {"human", "task_reminder"}},
+                {"plugins_declaring_wildcards": lambda: {"p_wild", "task_reminder"}},
                 "清单外插件声明了前缀通配",
             ),
             ({"plugins_declaring_wildcards": set}, "已不再声明前缀通配"),
@@ -261,8 +261,10 @@ class TestWildcardFormContract:
         patch: dict[str, object],
         expect_fragment: str,
     ) -> None:
+        # 允许清单打桩为合成插件：判定逻辑不随真实清单内容（现为空集）漂移
+        monkeypatch.setattr(csr, "WILDCARD_READS_ALLOWED", frozenset({"p_wild"}))
         monkeypatch.setattr(csr, "find_malformed_reads", lambda: {})
-        monkeypatch.setattr(csr, "plugins_declaring_wildcards", lambda: {"human"})
+        monkeypatch.setattr(csr, "plugins_declaring_wildcards", lambda: {"p_wild"})
         for name, replacement in patch.items():
             monkeypatch.setattr(csr, name, replacement)
 
@@ -270,7 +272,8 @@ class TestWildcardFormContract:
         assert expect_fragment in capsys.readouterr().out
 
     def test_cli_stays_green_when_shape_and_allow_list_hold(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(csr, "WILDCARD_READS_ALLOWED", frozenset({"p_wild"}))
         monkeypatch.setattr(csr, "find_malformed_reads", lambda: {})
-        monkeypatch.setattr(csr, "plugins_declaring_wildcards", lambda: {"human"})
+        monkeypatch.setattr(csr, "plugins_declaring_wildcards", lambda: {"p_wild"})
 
         assert csr.main([]) == 0

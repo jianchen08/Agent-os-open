@@ -3,11 +3,11 @@
 import { memo } from 'react'
 import { AlertCircle, AlertTriangle, Info } from '@/assets/icons'
 import ActivityCard from '@/components/chat/ActivityCard'
-import { LobeChatMarkdown } from '@/components/chat/LobeChatMarkdown'
 import { ThinkingDisplay } from '@/components/chat/ThinkingDisplay'
 import { MarkdownRenderer } from '@/components/shared/markdown/MarkdownRenderer'
 import { cn } from '@/lib/utils'
 import { markdownLinkInterceptor } from '@/services/fileLoaderRegistry'
+import { MessageBubbleContent } from './MessageBubbleContent'
 import type { RenderFragment } from '@/components/chat/hooks/useMessageRender'
 import type { SystemLevel } from '@/types/messageParts'
 import type { ReactNode } from 'react'
@@ -125,7 +125,7 @@ function renderFragment(
       if (USE_LOBECHAT_MARKDOWN) {
         return (
           <div key={fragment.key}>
-            <LobeChatMarkdown content={content} isStreaming={isLastStreaming} onLinkClick={attachmentLinkInterceptor} />
+            <MessageBubbleContent content={content} isStreaming={isLastStreaming} onLinkClick={attachmentLinkInterceptor} />
           </div>
         )
       }

@@ -61,6 +61,11 @@
             "type": "integer",
             "description": "入口占位行保留槽位（ADR 2026-11-06-round-entry-slot-placeholder）：消息在管道内的权威排序坐标，与 message_slots.seq 同源。前端占位气泡据此落位；旧内核缺省时回落既有挂空路径"
           },
+          "round_index": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "run 内轮次序号（引擎 per-run 从 1 递增；仅内核 LLM 路径携带，插件路径/旧内核缺省）：1 = 新 run 首轮，≥2 = 同一 run 的后续轮。前端据此区分「同 run 续轮」与「新 run 首轮」——停止尾轮不点亮生成态、输出收敛后的续轮撤销收敛；缺省时前端维持旧判定"
+          },
           "client_message_id": {
             "type": "string",
             "description": "触发本轮的 user 消息幂等键（ADR 2026-08-21），供前端关联流式消息与触发轮次（认领动作由 new_message 执行，不在本事件）"

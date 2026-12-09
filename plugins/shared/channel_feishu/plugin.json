@@ -1,5 +1,6 @@
 {
   "id": "channel_feishu",
+  "host_group": "light",
   "requires_services": [
     "packaging",
     "human-interaction"

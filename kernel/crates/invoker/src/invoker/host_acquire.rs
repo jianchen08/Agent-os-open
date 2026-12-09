@@ -985,8 +985,9 @@ impl PluginInvokerImpl {
             });
         }
         // 解析序：①插件目录 .venv（dev 现行为，恒优先）→ ②用户空间登记处
-        // （装机态兜底：打包排除 .venv 且插件目录只读，venv 由 uv_provision
-        // 插件落 `<USER_ROOT>/plugin-venvs/<键>`，ADR 2026-09-28）→ 均无则
+        // （装机态兜底：打包排除 .venv 且插件目录只读，venv 本体由 uv_provision
+        // 插件落登记处 active 位 `<USER_ROOT>/plugin-venvs/<键>/.venv`，
+        // ADR 2026-09-28 + 2026-12-08 落位迁移）→ 均无则
         // fail-closed（uv 单轨，无 PATH python 回退轨）。
         let (interpreter, from_user_space) = match find_venv_interpreter(plugin_path) {
             Some(interp) => (interp, false),
@@ -997,17 +998,19 @@ impl PluginInvokerImpl {
                         message: format!(
                             "插件 {} 的 {}（插件目录 {} 的 \
                              .venv/Scripts/python.exe 与 .venv/bin/python \
-                             均不存在，用户空间登记处 plugin-venvs/{} 亦无）\
+                             均不存在，用户空间登记处 plugin-venvs/{}/.venv \
+                             （active 位）与 plugin-venvs/{}（预烤形态）亦无）\
                              ——Python sidecar 不回退 PATH 裸 python。\
                              修复：dev 在插件目录下 `uv venv --python 3.12 && \
                              uv pip install -e <repo>/plugins/sdk + 确认清单依赖`，\
                              或 `uv sync --project <插件目录>`；\
-                             装机态由 uv_provision 插件重建到用户空间\
+                             装机态由 uv_provision 插件重建到用户空间 active 位\
                              （缺失态经插件状态 awaiting_provision 上报，\
                              供给完成后复验自动转正）",
                             manifest.id,
                             crate::VENV_INTERPRETER_MISSING_MSG_MARKER,
                             plugin_path.display(),
+                            manifest.id,
                             manifest.id
                         ),
                         code: Some(crate::VENV_INTERPRETER_MISSING_CODE.to_string()),
@@ -1361,8 +1364,9 @@ impl PluginInvokerImpl {
             })?;
         // 共享 venv 解释器（fail-closed，与 resolve_sidecar_command 的 uv 单轨
         // 同轨；解析序同源：宿主目录 .venv 优先，缺席回退用户空间登记处
-        // `plugin-venvs/_host`——装机态宿主 venv 由 uv_provision 插件按
-        // shared-host 契约供给，ADR 2026-09-28-venv-user-space-provisioning）。
+        // `plugin-venvs/_host/.venv`（active 位，2026-12-08 落位迁移）——装机态
+        // 宿主 venv 由 uv_provision 插件按 shared-host 契约供给，ADR
+        // 2026-09-28-venv-user-space-provisioning）。
         let (interpreter, from_user_space) = match find_venv_interpreter(&host_dir) {
             Some(interp) => (interp, false),
             None => match find_user_space_venv_interpreter(GROUP_HOST_DIR) {
@@ -1373,9 +1377,10 @@ impl PluginInvokerImpl {
                             "light 合宿宿主 {} 的共享 venv 解释器缺失\
                              （探测 {}/.venv/Scripts/python.exe 与 \
                              .venv/bin/python 均不存在，用户空间登记处 \
-                             plugin-venvs/{GROUP_HOST_DIR} 亦无）——\
+                             plugin-venvs/{GROUP_HOST_DIR}/.venv（active 位）\
+                             与 plugin-venvs/{GROUP_HOST_DIR}（预烤形态）亦无）——\
                              共享 venv dev 由宿主侧任务构建，\
-                             装机态由 uv_provision 插件重建到用户空间",
+                             装机态由 uv_provision 插件重建到用户空间 active 位",
                             host_dir.display(),
                             GROUP_HOST_DIR
                         ),

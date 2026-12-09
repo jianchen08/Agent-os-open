@@ -45,6 +45,8 @@ production:
     description: 事件总线令牌桶每秒回填速率。
   AGENTOS_G2_VERIFY_FAIL_THRESHOLD:
     description: 新插件 G2 校验连续失败熔断阈值，默认 3（装机 2026-10-17 事故归因面）。
+  AGENTOS_GENERIC_COLLECT_N:
+    description: mimalloc generic_collect 自收窗（每 N 次 generic 分配调用 theap 自收一次），默认 1000（v3 原生 10000 调小 ×10，忙线程按分配量自收停泊页，与轮转 collect 互补；0/负/非法回落默认；MIMALLOC_GENERIC_COLLECT 显式设置时不落值）。
   AGENTOS_HOST_EST_COMMIT_MB:
     description: 新宿主预估内存提交 MB（D5 预算闸准入分子）覆盖。
   AGENTOS_HOST_MEM_LIMIT_MB:
@@ -92,11 +94,13 @@ production:
   AGENTOS_MEM_COLLECT_SECS:
     description: 内存采样循环间隔（秒）。
   AGENTOS_MEM_COMMIT_RATIO:
-    description: 内存提交比阈值（水位监控参与面）。
+    description: commit 相对保留闸排水线倍率（ADR 2026-11-16），默认 1.8（用户裁定 2026-12-04：优化目标 1.1~1.2、>1.5 由 AGENTOS_MEM_COMMIT_RATIO_WARN 告警、越线连续 3 拍 purge 无效排空重启）；0/负/非法=禁用闸。
+  AGENTOS_MEM_COMMIT_RATIO_WARN:
+    description: commit/RSS 比 WARN 阈值（KPI 契约②，与执法键 AGENTOS_MEM_COMMIT_RATIO 同族），默认 1.5；未设/非法/非正值 fail-soft 回落默认；超阈值由内存维护循环 WARN（≥1.8 保底红线的自动重启执法属后续 ADR）；env 只在启动读，重启生效。
   AGENTOS_MEM_HARD_LIMIT_MB:
     description: 内存硬上限 MB（超限处置面）。
   AGENTOS_MEM_RETENTION_FLOOR_MB:
-    description: 内存保留下限 MB。
+    description: 内存保留下限 MB（ratio 判定绝对下限，只防小进程误触发），默认 500（2026-12-04 调整：旧默认 1024/装机 2048 曾把判定压死）；0/非法回落默认。
   AGENTOS_MEM_WATERMARK_MB:
     description: 水位重启阈值 MB；正值才启用水位监控（打断业务，不得默认触发）。
   AGENTOS_MEM_WATERMARK_MIN:
@@ -113,6 +117,8 @@ production:
     description: mimalloc 清扫延迟（毫秒）传递面，显式 0 = 立即。
   AGENTOS_PY_SPY_BIN:
     description: py-spy 可执行文件路径（宿主恢复栈采样用），默认 py-spy。
+  AGENTOS_ROTATE_COLLECT_SECS:
+    description: 全线程轮转 collect 周期（秒，默认 60；0=禁用）——每周期把 worker 线程数量只 mi_collect 任务经 tokio 调度摊到各 worker theap（v3 collect 只收调用线程 theap，维护循环单线程 collect 够不到其余 worker；2026-12-04 跨线程页滞留治理）。
   AGENTOS_SERVICE_DECL_CHECKER:
     description: plugin_check 服务声明检查器路径覆盖。
   AGENTOS_SPAWN_BREAKER_THRESHOLD:
@@ -120,7 +126,7 @@ production:
   AGENTOS_STORAGE_DRIVER:
     description: 存储驱动名（storage.yaml driver 化切换的 env 覆盖位）。
   AGENTOS_THREAD_KEEP_ALIVE_SECS:
-    description: 阻塞线程保活时长（秒）。
+    description: 阻塞线程保活时长（秒，默认 30）——到期线程退出，由 mimalloc 退出结算归还页库存；存活期间空闲阻塞线程不 collect、页库存不归还，保活窗须短于周期负载的复用间隔（ADR 2026-12-09-blocking-thread-keep-alive-idle-retention）。
   AGENTOS_THREAD_MAP_TTL_SECS:
     description: thread 映射 TTL（秒），默认 24h。
   AGENTOS_THREAD_STACK_KIB:

@@ -50,7 +50,7 @@ function makeSpawnFake(script: (child: FakeChild, call: SpawnCall) => void) {
 const BATCH_REPORT = {
   plugins_dir: "X",
   target_count: 2,
-  summary: { built: 1, hit: 0, present: 0, noop: 1, shared_host_ok: 0, failed: 0 },
+  summary: { built: 1, hit: 0, skip: 0, noop: 1, shared_host_ok: 0, failed: 0 },
   failed: [],
   results: [],
   duration_secs: 0.1,
@@ -174,8 +174,21 @@ describe("summarizeBatchResult", () => {
     });
     expect(line).toContain("targets=2");
     expect(line).toContain("built=1");
+    expect(line).toContain("skip=0");
     expect(line).toContain("failed=1");
     expect(line).toContain("(bad)");
+  });
+
+  it("增量判定轮：skip 计数进摘要行（健康同指纹目标零重建）", () => {
+    const line = summarizeBatchResult({
+      ok: true,
+      report: {
+        ...BATCH_REPORT,
+        summary: { ...BATCH_REPORT.summary, built: 0, skip: 2 },
+      },
+    });
+    expect(line).toContain("built=0");
+    expect(line).toContain("skip=2");
   });
 });
 
@@ -198,14 +211,36 @@ describe("parseAwaitingPlugins", () => {
 });
 
 describe("venvPresent", () => {
-  it("解释器在位判真，缺席判假", () => {
+  it("用户空间登记处 active 位解释器在位判真，缺席判假", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "venvpresent-"));
     try {
-      const interp = venvInterpreterPath(path.join(root, "alpha", ".venv"));
-      expect(venvPresent(root, "alpha")).toBe(false);
+      const userRoot = path.join(root, "user_root");
+      const interp = venvInterpreterPath(
+        path.join(userRoot, "plugin-venvs", "alpha", ".venv"),
+      );
+      expect(venvPresent(userRoot, "alpha")).toBe(false);
       fs.mkdirSync(path.dirname(interp), { recursive: true });
       fs.writeFileSync(interp, "", "utf-8");
-      expect(venvPresent(root, "alpha")).toBe(true);
+      expect(venvPresent(userRoot, "alpha")).toBe(true);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("AGENTOS_PLUGIN_VENVS_DIR 覆盖优先于 userRoot/plugin-venvs（与供给子进程同键序）", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "venvpresent2-"));
+    try {
+      const userRoot = path.join(root, "user_root");
+      const overrideDir = path.join(root, "custom_registry");
+      const interp = venvInterpreterPath(
+        path.join(overrideDir, "beta", ".venv"),
+      );
+      fs.mkdirSync(path.dirname(interp), { recursive: true });
+      fs.writeFileSync(interp, "", "utf-8");
+      expect(venvPresent(userRoot, "beta")).toBe(false);
+      expect(
+        venvPresent(userRoot, "beta", { AGENTOS_PLUGIN_VENVS_DIR: overrideDir }),
+      ).toBe(true);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
@@ -279,8 +314,11 @@ describe("runPostBootProvisionWatch", () => {
   });
 
   it("供给收敛而内核粘滞 → 对 venv 在位的粘滞插件重发 enable 复活", async () => {
-    // 磁盘面：粘滞插件 venv 已在位（供给完成、内核复验被熔断盖住的形态）
-    const interp = venvInterpreterPath(path.join(root, "plugins", "stuck", ".venv"));
+    // 磁盘面：粘滞插件 venv 已在用户空间登记处 active 位（供给完成、内核复验
+    // 被熔断盖住的形态；刀3 落位迁移后复活判定同源对账）
+    const interp = venvInterpreterPath(
+      path.join(root, "user_root", "plugin-venvs", "stuck", ".venv"),
+    );
     fs.mkdirSync(path.dirname(interp), { recursive: true });
     fs.writeFileSync(interp, "", "utf-8");
     const puts: Array<{ url: string; body: string }> = [];
@@ -341,7 +379,9 @@ describe("runPostBootProvisionWatch", () => {
       }
       return { ok: false } as Response;
     });
-    const interp = venvInterpreterPath(path.join(root, "plugins", "stuck", ".venv"));
+    const interp = venvInterpreterPath(
+      path.join(root, "user_root", "plugin-venvs", "stuck", ".venv"),
+    );
     fs.mkdirSync(path.dirname(interp), { recursive: true });
     fs.writeFileSync(interp, "", "utf-8");
     const delay = vi.fn().mockResolvedValue(undefined);

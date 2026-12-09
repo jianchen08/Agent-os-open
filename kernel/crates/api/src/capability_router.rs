@@ -97,6 +97,9 @@ pub struct KernelCapabilityRouter {
     /// state 出口声明查询闭包（manifest export_fields 并集，见 routes::ExportFields）。
     /// None = 无插件声明（仅内核基线出口，兼容旧装配/测试）。
     export_fields_lookup: Option<ExportFieldsLookupFn>,
+    /// pipeline-state.list 单飞 + 短 TTL 缓存（同租户并发聚合合并 + 轮询风暴吸收，
+    /// 2026-12-04 装机聚合雪崩修复；机制见 [`pipeline_list_cache`]）。
+    list_cache: Arc<pipeline_list_cache::PipelineListCache<(Value, usize)>>,
     /// state 持久写面声明查询闭包（manifest `state.writes`，按插件 id 查）。
     /// None = 未装配 → 写面 fail-closed（无声明可放行，仅测试装配态需显式注入）。
     state_writes_lookup: Option<StateWritesLookupFn>,
@@ -399,6 +402,10 @@ impl KernelCapabilityRouter {
             rejected_tool_names_lookup: None,
             tool_failure_tracker: None,
             export_fields_lookup: None,
+            list_cache: Arc::new(pipeline_list_cache::PipelineListCache::new(
+                Self::LIST_CACHE_TTL,
+                Self::LIST_CACHE_MAX_ENTRIES,
+            )),
             state_writes_lookup: None,
             pipeline_resumer: None,
             tool_registry_heal: None,
@@ -1498,7 +1505,13 @@ impl KernelCapabilityRouter {
 
     /// pipeline-state.list：当前租户全部管道的 state 摘要行（扁平点号键，task.*/
     /// lineage.* 经 STATE_SUMMARY_KEYS 出口）——内存 registry 热行为主，DB 冷数据
-    /// 兜底；messages 全文不出口。CONDITION 求值上下文数据源（GAP-2）。
+    /// 兜底（仅 pipeline_state 表行，查询面不读 checkpoint）；messages 全文不出口。
+    /// CONDITION 求值上下文数据源（GAP-2）。
+    ///
+    /// 并发与时效（2026-12-04 装机聚合雪崩修复）：同租户并发调用经单飞合并为一次
+    /// 聚合，结果带短 TTL 缓存（窗口见 [`Self::LIST_CACHE_TTL`]）。耗时直方图与
+    /// 慢调用告警只记 leader（真实聚合成本——命中/合并是亚毫秒路径，混入样本会
+    /// 稀释「修复前后聚合成本对比」这一指标本意），缓存命中/单飞合并另设计数器。
     async fn handle_pipeline_state_list(&self) -> Result<Value, McpError> {
         let started = std::time::Instant::now();
         let tenant_id = agentos_tenant::current_or_default("default").tenant_id;
@@ -1508,6 +1521,50 @@ impl KernelCapabilityRouter {
             .map(|f| f())
             .unwrap_or_default();
         let export_keys = crate::routes::state_export_keys(&export);
+        let cache_key = tenant_id.clone();
+        let export_ref = &export;
+        let export_keys_ref = &export_keys;
+        let (result, outcome) = self
+            .list_cache
+            .get_or_compute(&cache_key, move || {
+                let tenant = tenant_id.clone();
+                async move {
+                    let (rows, memory_rows) = self
+                        .aggregate_pipeline_state_list(tenant.as_str(), export_ref, export_keys_ref)
+                        .await;
+                    (Value::Array(rows), memory_rows)
+                }
+            })
+            .await;
+        let (value, memory_rows) = result.as_ref();
+        match outcome {
+            pipeline_list_cache::ListOutcome::Computed => {
+                self.record_list_duration(
+                    started.elapsed(),
+                    value.as_array().map(Vec::len).unwrap_or(0),
+                    *memory_rows,
+                );
+            }
+            pipeline_list_cache::ListOutcome::CacheHit => self.record_list_cache_counter(
+                Self::LIST_CACHE_HIT_METRIC,
+                "pipeline-state.list 缓存命中次数（TTL 窗口内免聚合）",
+            ),
+            pipeline_list_cache::ListOutcome::Merged => self.record_list_cache_counter(
+                Self::LIST_SINGLEFLIGHT_METRIC,
+                "pipeline-state.list 单飞合并次数（并发调用共享一次聚合）",
+            ),
+        }
+        Ok(value.clone())
+    }
+
+    /// pipeline-state.list 的全库聚合（单飞 leader 路径专属）：内存 registry 行 +
+    /// DB 任务域镜像补齐 + DB 冷行兜底（仅表行）。
+    async fn aggregate_pipeline_state_list(
+        &self,
+        tenant_id: &str,
+        export: &crate::routes::ExportFields,
+        export_keys: &[String],
+    ) -> (Vec<Value>, usize) {
         let registry = agentos_session::pipeline_state_registry::global_registry();
         let mut rows: Vec<Value> = Vec::new();
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1522,7 +1579,7 @@ impl KernelCapabilityRouter {
             seen.insert(listing.pipeline_id.clone());
             let mut row = {
                 let e = entry.read();
-                crate::routes::summarize_state(&e.state, &export)
+                crate::routes::summarize_state(&e.state, export)
             };
             if let Some(obj) = row.as_object_mut() {
                 obj.insert("pipeline_id".to_string(), json!(listing.pipeline_id));
@@ -1543,7 +1600,7 @@ impl KernelCapabilityRouter {
         if let Some(store) = &self.store {
             for (pid, idx) in &memory_row_idx {
                 let fields = match store
-                    .load_pipeline_state_keys(pid, &tenant_id, &export_keys)
+                    .load_pipeline_state_keys(pid, tenant_id, export_keys)
                     .await
                 {
                     Ok(f) => f,
@@ -1578,12 +1635,14 @@ impl KernelCapabilityRouter {
             }
         }
         // DB 冷数据兜底（与 /api/v1/pipelines/state 同策略）：registry 未覆盖的
-        // 冷管道（重启后未再轮）从「最新 checkpoint + pipeline_state 表最新标量
-        // 覆盖」组装扁平行——任务完成态（task.status=completed 落 pipeline_state
-        // 表）在内存 registry 丢失后仍可见，task_manage 冷任务查询不再
-        // "任务不存在"/过期 pending。枚举失败降级为仅内存行（读面不崩）。
+        // 冷管道（重启后未再轮）仅用 pipeline_state 表行组装扁平行——查询面不读
+        // checkpoint（2026-12-04 口径：表行 = 唯一查询真值，checkpoint 仅存档供
+        // 回退/分支；出生键创建即落表 + persistent_fields 随写保证列表消费键齐全）。
+        // 任务完成态（task.status=completed 落表）在内存 registry 丢失后仍可见，
+        // task_manage 冷任务查询不再"任务不存在"/过期 pending。枚举失败降级为仅
+        // 内存行（读面不崩）。
         if let Some(store) = &self.store {
-            let owners = match store.list_state_pipeline_ids(&tenant_id).await {
+            let owners = match store.list_state_pipeline_ids(tenant_id).await {
                 Ok(o) => o,
                 Err(e) => {
                     warn!(
@@ -1598,27 +1657,26 @@ impl KernelCapabilityRouter {
                 if seen.contains(&pid) {
                     continue;
                 }
-                // 运行状态 run_status 是表行簿记键，随 merge_cold_state 合并行
-                // 如实出口；投影缺失即如实缺键——读面不补写不伪造（谁终态谁
-                // 随写，runs 退役收尾 ADR 2026-10-08，旧 runs 表权威 overlay
-                // 已废：fill-if-absent 会把簿记缺键 fabrication 成 running）。
-                let Some(merged) =
-                    crate::routes::merge_cold_state(store, &pid, &tenant_id, &export_keys).await
+                // 运行状态 run_status 是表行簿记键，随表行如实出口；投影缺失即
+                // 如实缺键——读面不补写不伪造（谁终态谁随写，runs 退役收尾
+                // ADR 2026-10-08，旧 runs 表权威 overlay 已废：fill-if-absent
+                // 会把簿记缺键 fabrication 成 running）。
+                let Some(cold) =
+                    crate::routes::table_state_row(store, &pid, tenant_id, export_keys).await
                 else {
-                    continue; // checkpoint 与表行双空的真孤儿不出口（表行可独立兜底）
+                    continue; // 表行空 = 真孤儿不出口（checkpoint-only 行不属查询面）
                 };
-                let mut row = crate::routes::summarize_state(&merged, &export);
+                let mut row = crate::routes::summarize_state(&cold, export);
                 if let Some(obj) = row.as_object_mut() {
                     obj.insert("pipeline_id".to_string(), json!(pid));
                     obj.insert("thread_id".to_string(), json!(th));
-                    obj.insert("source".to_string(), json!("checkpoint"));
+                    obj.insert("source".to_string(), json!("table"));
                 }
                 rows.push(row);
             }
         }
         let memory_rows = memory_row_idx.len();
-        self.record_list_duration(started.elapsed(), rows.len(), memory_rows);
-        Ok(Value::Array(rows))
+        (rows, memory_rows)
     }
 
     /// `pipeline-state.list` 单次耗时直方图（秒）：成本随库内管道总数增长，
@@ -1632,6 +1690,36 @@ impl KernelCapabilityRouter {
     /// 慢调用告警阈值：正常规模（数十条管道）为毫秒级，装机实测 240 条管道
     /// 单次 2.69 秒；越过即 warn 留痕（带行数构成，可检索）。
     const LIST_SLOW_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(1000);
+
+    /// pipeline-state.list 聚合结果的 TTL 缓存窗口：同租户轮询/重试风暴的吸收
+    /// 窗（2026-12-04 雪崩修复）。可配置常量——消费面是 5s/10s 兜底轮询，1.5s
+    /// 窗口不改变可观测语义（状态更新最迟下一轮询可见）。
+    const LIST_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
+
+    /// list 缓存的租户条目容量上限：超限按最旧淘汰（LRU 语义），全在飞满载时
+    /// 该调用不登记只合并（正确性不受容量影响）。
+    const LIST_CACHE_MAX_ENTRIES: usize = 8;
+
+    /// list 缓存命中计数（TTL 窗口内免聚合的调用数）。
+    const LIST_CACHE_HIT_METRIC: &str = "pipeline_state.list_cache_hits_total";
+
+    /// list 单飞合并计数（并发调用共享一次聚合的调用数）。
+    const LIST_SINGLEFLIGHT_METRIC: &str = "pipeline_state.list_singleflight_merged_total";
+
+    /// list 缓存命中 / 单飞合并计数：每次命中/合并记 1（聚合器累加）。
+    fn record_list_cache_counter(&self, metric: &'static str, help: &'static str) {
+        if let Some(agg) = self.metrics.as_ref() {
+            agg.record(
+                "kernel",
+                metric,
+                MetricType::Counter,
+                1.0,
+                &Labels::new(),
+                None,
+                Some(help),
+            );
+        }
+    }
 
     /// `pipeline-state.list` 耗时度量：每次调用记一个直方图样本；越过
     /// [`Self::LIST_SLOW_THRESHOLD`] 另发结构化告警（行数构成定位成本来源）。
@@ -1716,8 +1804,9 @@ impl KernelCapabilityRouter {
     ///   （内核基线键 ∪ 插件 `export_fields`），再挑请求键——出口外的键如实缺席，
     ///   不报错；租户取调用上下文，查询一律带租户键；
     /// - 行来源：registry 命中 = 内存行（缺的请求键才回表补齐，与 list 的
-    ///   「DB 任务域镜像补齐」同语义）；未命中 = 冷管道，落库读（与 list 同一
-    ///   冷读合并）。两处皆无（含他租户 id、不存在的 id）不出行、不报错。
+    ///   「DB 任务域镜像补齐」同语义）；未命中 = 冷管道，落库读 pipeline_state
+    ///   表行（与 list 同一表行读面，查询面不读 checkpoint）。两处皆无（含他
+    ///   租户 id、不存在的 id）不出行、不报错。
     async fn handle_pipeline_state_get(&self, params: Value) -> Result<Value, McpError> {
         let started = std::time::Instant::now();
         let ids = Self::state_get_pipeline_ids(&params)?;
@@ -1742,10 +1831,11 @@ impl KernelCapabilityRouter {
                     };
                     (summarized, true)
                 }
-                // 冷管道：落库读（带租户键；他租户 id 与不存在的 id 同样查无）
+                // 冷管道：落库读表行（带租户键；他租户 id 与不存在的 id 同样查无；
+                // 查询面不读 checkpoint——表行 = 唯一查询真值，2026-12-04 口径）
                 None => match self.store.as_ref() {
                     Some(store) => {
-                        match crate::routes::merge_cold_state(store, pid, &tenant_id, &export_keys)
+                        match crate::routes::table_state_row(store, pid, &tenant_id, &export_keys)
                             .await
                         {
                             Some(cold) => (crate::routes::summarize_state(&cold, &export), false),
@@ -1792,7 +1882,7 @@ impl KernelCapabilityRouter {
             row.insert("pipeline_id".to_string(), json!(pid));
             row.insert(
                 "source".to_string(),
-                json!(if from_memory { "memory" } else { "checkpoint" }),
+                json!(if from_memory { "memory" } else { "table" }),
             );
             rows.push(Value::Object(row));
         }
@@ -2282,15 +2372,22 @@ fn parse_labels_safe(raw: Option<&Value>) -> Result<Labels, McpError> {
 
 // 域处理器子模块（按职责拆分，见模块文档）：
 // - pipeline_executor：runs 表状态簿记（审批挂起/恢复/轮询/任务删除）
+// - pipeline_list_cache：pipeline-state.list 单飞 + 短 TTL 缓存（雪崩修复）
+// - pipeline_owner：目标管道坐标 → 派发属主解析（无上下文调用的身份回落，
+//   chat 注入面与 resume 面共用）
 // - service_registry：基础设施共享存储读面（messages/traces/pipeline-runs）
 // - tool_executor：工具插件 sidecar 委托执行（治理三段 + 失败告警）
 mod pipeline_executor;
+mod pipeline_list_cache;
+pub mod pipeline_owner;
 mod service_registry;
 mod session;
 mod tool_executor;
 
 #[cfg(test)]
 mod list_duration_tests;
+#[cfg(test)]
+mod list_singleflight_tests;
 #[cfg(test)]
 mod live_write_tests;
 #[cfg(test)]

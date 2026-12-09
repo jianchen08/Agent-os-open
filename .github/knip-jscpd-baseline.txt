@@ -12,5 +12,8 @@
 #     import（knip 不把 config 文件当入口）；left-pad = 单测文件断言用（未声明
 #     依赖，按裁定不动 package.json）；tasklist = measure-renderer-rss.mjs 的
 #     Windows 系统二进制（ignoreBinaries）。
-knip_findings=99
+# 2026-12-09 收紧：待发送队列行形态改造触碰 chat/types.ts，同刀清其未用类型
+#   导出（ChatInputState 接口 + MessageRole/MessageToolCall/ThinkingContent
+#   三个无引用再导出），knip 99→98。
+knip_findings=98
 jscpd_clones=547

@@ -1,6 +1,6 @@
 ---
 doc_id: 20261116-guide-plugin-native-rust
-type: standard
+type: record
 status: active
 ---
 

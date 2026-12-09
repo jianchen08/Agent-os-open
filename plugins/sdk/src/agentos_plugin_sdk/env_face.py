@@ -40,9 +40,7 @@ def _repo_root() -> Path:
     here = Path(__file__).resolve()
     for ancestor in here.parents[:6]:
         try:
-            if (ancestor / "config" / "plugins" / "llm" / "llm.yaml").is_file() or (
-                ancestor / ".git"
-            ).exists():
+            if (ancestor / "config" / "plugins" / "llm" / "llm.yaml").is_file() or (ancestor / ".git").exists():
                 return ancestor
         except OSError:
             continue
@@ -79,7 +77,7 @@ def _llm_models() -> tuple[Path, list[str]]:
         import yaml  # noqa: PLC0415
 
         data = yaml.safe_load(path.read_text(encoding="utf-8", errors="replace")) or {}
-        models = (data.get("models") or {})
+        models = data.get("models") or {}
         return path, sorted(models.keys())
     except Exception:
         # 无 yaml 库/解析失败：退化文本扫描（models: 段内两空格缩进键）
@@ -127,8 +125,7 @@ def _diag_sandbox_masked(error_text: str) -> str:
     lines = [
         "DIAGNOSIS: 目标路径不可达——沙箱 /mnt 整体 tmpfs 遮蔽（装机目录/宿主盘不可见属预期）",
         f"核对: 装机目录在沙箱内可见={installed_visible}",
-        "修复: 验证需自含供给（工作区内的配置/密钥/二进制），勿引用装机路径；"
-        "若确需装机资源，改宿主侧执行",
+        "修复: 验证需自含供给（工作区内的配置/密钥/二进制），勿引用装机路径；若确需装机资源，改宿主侧执行",
     ]
     return "\n".join(lines)
 
@@ -146,8 +143,7 @@ def _diag_platform_mismatch(error_text: str) -> str:
 def _diag_wsl_nat(error_text: str) -> str:
     lines = [
         "DIAGNOSIS: 目标端口不可达——WSL NAT 下 127.0.0.1 是 WSL 自身，不通 Windows 宿主",
-        "修复: 验证应起自含 scratch 内核（工作区配置+密钥即可全栈自洽），"
-        "勿依赖装机 9101；确需连宿主请用宿主网关地址",
+        "修复: 验证应起自含 scratch 内核（工作区配置+密钥即可全栈自洽），勿依赖装机 9101；确需连宿主请用宿主网关地址",
     ]
     return "\n".join(lines)
 

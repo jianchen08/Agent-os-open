@@ -152,5 +152,3 @@ def parse_minimax_native_tool_calls(text: str) -> tuple[list[dict[str, Any]], st
         return [], text
     cleaned = _MINIMAX_BLOCK_RE.sub("", text).strip()
     return tool_calls, cleaned
-
-

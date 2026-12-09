@@ -25,6 +25,19 @@
   "permissions": {},
   "priority": 50,
   "host_group": "light",
+  "persistent_fields": [
+    "router.duplicate_intercepts",
+    "router.dynamic_tool_fail_banned",
+    "router.dynamic_tool_fail_streak",
+    "router.last_response",
+    "router.last_response_text",
+    "router.llm_error_cursor",
+    "router.llm_fail_streak",
+    "router.recent_tool_sigs",
+    "router.repetitive_count",
+    "router.tool_fail_banned",
+    "router.tool_fail_streak"
+  ],
   "state": {
     "reads": [
       "_plugin_error_stats",

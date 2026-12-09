@@ -11,13 +11,17 @@
 #   条目对应的调用点被消除后须同刀摘除本行并同步 entries（失效条目 = 红）。
 # entries=<条数> 是摘要行（检查器校验与条数一致；基线总表据此取数）。
 #
-# 与并行线 C 的关系：本名单 3 条都是非每轮路径（工具调用面 / HTTP 端点），不属于「声明 + 投喂」
-# 改写范围——任务书 C 入库后本名单无需变更，需要摘除的条目全在基线文件里。
+# 与并行线 C 的关系：名单内条目均不属于「声明 + 投喂」改写范围——工具调用面 / HTTP 端点 /
+# on_load 注入 / 交互等待期轮询，需要摘除的条目全在基线文件里。
 #
-# human：交互等待期的 run 停止看门狗——只有 human_interaction 工具调用面会到达，不在每轮步骤
-# 路径上。主路是按 pipeline_id 的点查；兜底臂 pipeline-state.list 是全量聚合（主能力缺席时
-# 每 2s 轮询一次），属后续改点查/事件推送的候选，本豁免只认定其「非每轮」这一事实。
-human:run_stop_watch.py:build_status_reader.<locals>._read#1 | non-round | entry=server.py:human_interaction | note=交互等待期 run 停止看门狗，仅 human_interaction 工具调用面触发，不在每轮步骤路径
+# human：交互等待期的 run 停止看门狗——human_interaction 阻塞等待期间每 2s 轮询 run 簿记，
+# 检出 run_status=suspended 即取消交互收口。须实时点查的原因：引擎切片投喂是步骤调用时的
+# 快照，覆盖不了等待期中才发生的停止翻转。两条读取臂都按 pipeline_id 点查（2026-12-09：
+# 原类一「非每轮」定性随 approval.fold 退役、invoke_entry 成为该插件每轮根而失效；兜底臂
+# 同刀由 pipeline-state.list 全量聚合改为 pipeline-state.get 单行点查——原先登记的
+# 「改点查」候选兑现）。
+human:run_stop_watch.py:build_status_reader.<locals>._read_primary#1 | cross-pipeline | external=内核 run 簿记键 run_status（ws_session 停止通道 suspend_pipeline_execution 运行中写 suspended；经 service-registry.pipeline-runs.list_by_pipeline 读运行投影） | id=pipeline_id | note=交互等待期停止看门狗主路，按 pipeline_id 点查运行投影
+human:run_stop_watch.py:build_status_reader.<locals>._read_state#1 | cross-pipeline | external=内核 run 簿记键 run_status（与主路同一真源；pipeline-state.get 单行点查表行，主能力 service-registry 缺席时才装配） | id=pipeline_id | note=交互等待期停止看门狗兜底臂，按 pipeline_id 单行点查只取 run_status 一键
 # sync_agent：备份导出的内核读端口——只有 HTTP 端点（备份导出请求）会到达；整表分页读是备份
 # 导出的本职（确需本管道以外数据且非点查形态，故走类一而非类二）。
 sync_agent:server.py:_BackupKernelReads.list_table_rows#1 | non-round | entry=server.py:http_handle | note=备份导出按请求整表分页读，仅 HTTP 端点触发
@@ -27,4 +31,4 @@ sync_agent:server.py:_BackupKernelReads.list_pipeline_messages#1 | non-round | e
 # 空间的兜底臂）。确需本管道以外数据、且是按 id 的单行点查（pipeline-state.get
 # 单 id 简写形，非全量聚合）；执行入口每 run 至多一次（有父且读面在位才查）。
 workspace_lifecycle:server.py:_on_load.<locals>._read_parent_row#1 | cross-pipeline | external=父管道行的 task.ws_meta / ws_meta（子任务共享父工作空间的坐标） | id=pipeline_id | note=实参值来自本管道 state 的 lineage.parent_pipeline_id；每 run 至多一次单行点查
-entries=4
+entries=5

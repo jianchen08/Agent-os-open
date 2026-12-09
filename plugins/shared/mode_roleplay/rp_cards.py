@@ -669,6 +669,9 @@ def _combo_save_request(body: dict[str, Any]) -> dict[str, Any]:
     os.makedirs(directory, exist_ok=True)
     from _root_api import atomic_write_text
 
+    # config-write-surface-exempt: 写用户层 RP 内容资产（combos/cards/lorebooks/
+    # personas），经 _root_api.atomic_write_text 单一出口落 user_config_dir；
+    # 文内 /data/ 命中均为 HTTP 路由字面量非文件系统配置面。
     atomic_write_text(
         os.path.join(directory, f"{combo_id}.json"),
         json.dumps(payload, ensure_ascii=False, indent=2),

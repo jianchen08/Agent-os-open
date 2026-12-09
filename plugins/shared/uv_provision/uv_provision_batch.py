@@ -15,7 +15,7 @@ spawn 内核（启动屏障：G2 首 spawning 跑在 venv 就绪之后，消灭�
    插件 sidecar 不可达（uv_provision 自身 venv 也尚未供给，鸡生蛋）；屏障
    语义要求供给先于内核 spawn，故 electron 以子进程形态触发同一供给代码。
    服务面（uv_provision.provision）保留：运行期补供给与前端诊断继续走服务
-   通道。供给结果（built/hit/present/shared_host_ok/noop/failed）两版同构。
+   通道。供给结果（built/hit/skip/shared_host_ok/noop/failed）两版同构。
 2. **目标声明派生**见 [`uv_provision_core.derive_provision_decl`]：manifest
    显式 `provision` 字段优先；缺省按既有事实派生（host_group→shared-host、
    pyproject+uv.lock→uv、其余零动作、_host 恒 uv）。内核 manifest 结构
@@ -51,11 +51,12 @@ from uv_provision_core import (  # noqa: E402
 logger = logging.getLogger("uv_provision_batch")
 
 # 单插件供给认得的 outcome（与 plugin.json output_schema 同源；未知取值归入
-# other 计数，不让汇总面漏账）。
+# other 计数，不让汇总面漏账）。skip=增量判定命中（健康+指纹一致零动作，
+# 2026-12-08 用户裁定：不全盘重建）。
 KNOWN_OUTCOMES = (
     "built",
     "hit",
-    "present",
+    "skip",
     "noop",
     "shared_host_ok",
     "failed",

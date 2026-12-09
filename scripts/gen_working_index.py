@@ -26,7 +26,7 @@ HEADER_NOTE = (
 # 值与 scripts/graph_model.py 词表对应：report ∈ DOC_TYPES、active ∈ DOC_STATUSES，
 # doc_id/type/status 三键 ∈ FRONTMATTER_FIELDS 白名单（doc-frontmatter/graph 闸可解析）。
 INDEX_DOC_ID = "20261030-working-index"
-INDEX_DOC_TYPE = "report"
+INDEX_DOC_TYPE = "record"
 INDEX_DOC_STATUS = "active"
 
 

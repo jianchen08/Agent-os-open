@@ -23,4 +23,3 @@ jobs = 1
 [env]
 CFLAGS = { value = "-DMI_STAT=1", force = true }
 CXXFLAGS = { value = "-DMI_STAT=1", force = true }
-

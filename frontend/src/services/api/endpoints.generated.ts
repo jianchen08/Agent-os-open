@@ -123,6 +123,12 @@
     'metric_detail': '/ext/evaluation_service/metrics/{metric_id}',
   } as const
 
+  /** file_viewer_docs（文档/表格查看器）：plugin.json 声明 2 端点 */
+  export const FILE_VIEWER_DOCS_ENDPOINTS = {
+    'file_viewer_docs_page_document': '/ext/file_viewer_docs/page/document',
+    'file_viewer_docs_page_table': '/ext/file_viewer_docs/page/table',
+  } as const
+
   /** file_viewer_table（表格查看器）：plugin.json 声明 1 端点 */
   export const FILE_VIEWER_TABLE_ENDPOINTS = {
     'file_viewer_table_page': '/ext/file_viewer_table/page/table_viewer',

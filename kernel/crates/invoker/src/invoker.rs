@@ -42,7 +42,7 @@ mod spawn_backoff;
 mod timeout;
 mod tool_pre_dispatch;
 mod unload;
-mod venv;
+pub(crate) mod venv;
 
 use spawn_backoff::{GateDecision, SpawnBackoffLedger};
 

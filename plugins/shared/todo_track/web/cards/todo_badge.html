@@ -335,6 +335,9 @@
     var pid = d.params && typeof d.params.pipelineId === 'string' ? d.params.pipelineId : '';
     if (pid === pipelineId) return;
     pipelineId = pid;
+    // 换管道即弃旧桶：新桶取数失败/超时窗口内不得串显上一管道待办
+    lastTodo = null;
+    render(false);
     refresh();
   });
 

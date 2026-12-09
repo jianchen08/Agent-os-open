@@ -658,7 +658,8 @@ async def _read_image_modality(
     """图片模态契约装配单点（宿主/容器双分支共用，R20 定稿：原图+分块一次注入）。
 
     无规格（max_pixels 非法/未注入）→ 原样单图契约（path/mime_type/base64_data/
-    size[/container]），与 R14 既往行为逐键一致（向后兼容）。
+    size/content 注记[/container]），与 R14 既往契约键一致 + content 注记
+    （serialize_for_content 文本直通，base64 不进 tool 消息正文）。
     有规格 → 调 multimodal.split_image：超规格时返回 原图(base64_data，前端
     卡片与 tool_core 注图首图)+分块(images[]，tool_core 注图随后的块)+切分标注
     （content 键：serialize_for_content 文本直通通道，行/列与坐标拼合关系随
@@ -674,6 +675,10 @@ async def _read_image_modality(
         "mime_type": mime,
         "base64_data": base64.b64encode(raw).decode("ascii"),
         "size": size,
+        # serialize_for_content 文本直通通道（data.content 字符串短路 YAML
+        # dump）：tool 消息正文只进摘要注记，base64_data 不再整串进上下文
+        # （像素由 tool_core inject_multimodal 按视觉能力另行注入）。
+        "content": f"已读取图片 {path_label}（{mime}, {size} bytes）",
     }
     if container_id:
         result["container"] = container_id
@@ -976,7 +981,6 @@ FILE_WRITE_SCHEMA: dict[str, Any] = {
         "line": {"type": "integer", "description": "插入位置行号（insert 使用）"},
         "old_str": {"type": "string", "description": "要搜索的原始文本（search_replace 使用）"},
         "new_str": {"type": "string", "description": "替换后的新文本（search_replace 使用）"},
-        "create_backup": {"type": "boolean", "description": "是否创建 .bak 备份", "default": True},
     },
     "required": ["path", "action"],
 }
@@ -994,7 +998,6 @@ FILE_WRITE_OUTPUT_SCHEMA: dict[str, Any] = {
         "size": {"type": "integer"},
         # 内容变化字节数 = 写后磁盘字节数 - 写前磁盘字节数（新建按写前 0 计）
         "delta_bytes": {"type": "integer"},
-        "backup": {"type": ["string", "null"]},
         # 是否为新建文件（True=写入前文件不存在）——产物新增/修改分类判据
         "created": {"type": "boolean"},
         # 写入类工具只回执行状态、不回显内容（前端 diff 由入参或文件按需加载提供）。
@@ -1015,14 +1018,13 @@ async def _write_status(
     added: int = 0,
     removed: int = 0,
     replacements: int | None = None,
-    backup: str | None = None,
     container: str | None = None,
     file_str: str | None = None,
     size_after: int | None = None,
 ) -> ToolResult:
     """写入工具统一成功返回：只回执行状态摘要，不回显写入内容。
 
-    构造 file + action + added/removed + size/delta_bytes + backup/replacements
+    构造 file + action + added/removed + size/delta_bytes/replacements
     的状态摘要。size_before 传 None 表示文件写入前不存在（新建，按 0 计）；
     写盘后调用，size 以磁盘为准（容器路由传 file_str/size_after 直给，宿主
     Path 摸不到容器内磁盘），delta_bytes = 写后 - 写前。created = 写入前文件
@@ -1039,7 +1041,6 @@ async def _write_status(
         "removed": removed,
         "size": size_after,
         "delta_bytes": size_after - (size_before or 0),
-        "backup": backup,
         "created": size_before is None,
     }
     if replacements is not None:
@@ -1078,7 +1079,6 @@ async def file_write(
     line: int | None = None,
     old_str: str | None = None,
     new_str: str | None = None,
-    create_backup: bool = True,
     workspace: str | None = None,
     project_root: str | None = None,
     authorized_zones: str | None = None,
@@ -1091,7 +1091,7 @@ async def file_write(
     （parents）；search_replace/delete_lines 只改已存在文件，不建目录。
 
     返回契约（用户裁定 2026-12-01）：只回执行状态摘要（file/action/added/
-    removed/size/delta_bytes/backup），不回显写入内容；内容核对走 file_read。
+    removed/size/delta_bytes），不回显写入内容；内容核对走 file_read。
     """
     # 容器路由（R11）：绑定会话写收养容器内文件——cat 读旧内容、base64 stdin
     # 写新内容（动作语义客户端复刻，与宿主 write/append/search_replace/
@@ -1156,7 +1156,6 @@ async def file_write(
             len(existing.encode("utf-8")) if existed else None,
             added=added_lines,
             removed=removed,
-            backup="",
             container=_container_id,
             file_str=target,
             size_after=len(new_content.encode("utf-8")),
@@ -1179,20 +1178,17 @@ async def file_write(
         if action == "write":
             existed = await asyncio.to_thread(file_path.exists)
             size_before = await asyncio.to_thread(_disk_size, file_path) if existed else None
-            backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
             await asyncio.to_thread(_write_text_exact, file_path, content)
             return await _write_status(
                 file_path,
                 action,
                 size_before,
                 added=content.count("\n") + (1 if content and not content.endswith("\n") else 0),
-                backup=backup,
             )
 
         if action == "append":
             existed = await asyncio.to_thread(file_path.exists)
             size_before = await asyncio.to_thread(_disk_size, file_path) if existed else None
-            backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
             existing = await asyncio.to_thread(_read_text_exact, file_path) if existed else ""
             await asyncio.to_thread(_write_text_exact, file_path, existing + content)
             return await _write_status(
@@ -1200,7 +1196,6 @@ async def file_write(
                 action,
                 size_before,
                 added=content.count("\n") + (1 if content and not content.endswith("\n") else 0),
-                backup=backup,
             )
 
         if action == "search_replace":
@@ -1209,7 +1204,6 @@ async def file_write(
             if not await asyncio.to_thread(file_path.exists):
                 return ToolResult.failure_result(f"File not found: {path}")
             size_before = await asyncio.to_thread(_disk_size, file_path)
-            backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
             existing = await asyncio.to_thread(_read_text_exact, file_path)
             replacement = new_str if new_str is not None else ""
             count_replace = existing.count(old_str)
@@ -1217,7 +1211,6 @@ async def file_write(
                 # 匹配失败必须明确报错（不能静默成功）：带目标片段帮执行方定位锚点
                 return ToolResult.failure_result(
                     f"old_str not found in {path}: no match for {_snippet_head(old_str)!r}",
-                    backup=backup or "",
                 )
             new_content = existing.replace(old_str, replacement)
             await asyncio.to_thread(_write_text_exact, file_path, new_content)
@@ -1226,7 +1219,6 @@ async def file_write(
                 action,
                 size_before,
                 replacements=count_replace,
-                backup=backup,
             )
 
         if action == "insert":
@@ -1234,7 +1226,6 @@ async def file_write(
                 return ToolResult.failure_result("line is required for insert")
             existed = await asyncio.to_thread(file_path.exists)
             size_before = await asyncio.to_thread(_disk_size, file_path) if existed else None
-            backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
             existing = await asyncio.to_thread(_read_text_exact, file_path) if existed else ""
             lines = existing.split("\n")
             insert_idx = min(max(line, 0), len(lines))
@@ -1245,7 +1236,6 @@ async def file_write(
                 action,
                 size_before,
                 added=content.count("\n") + 1,
-                backup=backup,
             )
 
         if action == "delete_lines":
@@ -1254,7 +1244,6 @@ async def file_write(
             if not await asyncio.to_thread(file_path.exists):
                 return ToolResult.failure_result(f"File not found: {path}")
             size_before = await asyncio.to_thread(_disk_size, file_path)
-            backup = await asyncio.to_thread(_maybe_backup, file_path, create_backup)
             existing = await asyncio.to_thread(_read_text_exact, file_path)
             lines = existing.split("\n")
             end = end_line if end_line is not None else len(lines)
@@ -1265,22 +1254,12 @@ async def file_write(
                 action,
                 size_before,
                 removed=end - start_line + 1,
-                backup=backup,
             )
 
         return ToolResult.failure_result(f"Unknown action: {action}")
 
     except OSError as e:
         return ToolResult.failure_result(f"IO error: {e}")
-
-
-def _maybe_backup(path: Path, create: bool) -> str | None:
-    """创建 .bak 备份。"""
-    if not create or not path.exists():
-        return None
-    bak_path = path.with_suffix(path.suffix + ".bak")
-    shutil.copy2(path, bak_path)
-    return str(bak_path)
 
 
 # ═════════════════════════════════════════════════════════════

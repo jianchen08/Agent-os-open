@@ -1,6 +1,6 @@
 ---
 doc_id: 20261116-guide-execution-semantics
-type: standard
+type: record
 status: active
 ---
 

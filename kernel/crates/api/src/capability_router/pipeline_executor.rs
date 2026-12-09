@@ -273,7 +273,20 @@ impl KernelCapabilityRouter {
         let store = self.store.as_ref().ok_or_else(|| McpError::Protocol {
             message: "resume_pipeline disabled: kernel store not injected".to_string(),
         })?;
-        let tenant_id = agentos_tenant::current_or_default("default").tenant_id;
+        // 调用上下文租户优先；后台发起的调用（触发器定时器、HTTP 面回传）没有
+        // 执行上下文，上下文租户回落 default——而管道数据住在属主用户的租户下，
+        // run 簿记须按映射行租户读（按 default 读不到在飞 run 会叠出第二轮）。
+        // 映射行缺席（孤儿/伪造 id）回落后由下方坐标解析拒绝。
+        let tenant_id = match agentos_tenant::current() {
+            Some(ctx) => ctx.tenant_id,
+            None => store
+                .get_pipeline_tenant_id(pipeline_id)
+                .await
+                .map_err(|e| McpError::Protocol {
+                    message: format!("resume_pipeline 解析管道租户失败: {e}"),
+                })?
+                .unwrap_or_else(|| "default".to_string()),
+        };
         let runs = store
             .list_runs_by_pipeline(pipeline_id, &tenant_id)
             .await
@@ -374,29 +387,24 @@ impl KernelCapabilityRouter {
         let injected_user = agentos_tenant::current()
             .and_then(|c| c.user_id)
             .filter(|u| !u.is_empty());
-        // 启动期系统面（插件装载自愈恢复，2026-11-11 排空自动恢复）没有执行
-        // 上下文身份：回落到管道持久化的属主 task.submitted_by（任务出生/提交
-        // 面写入）。身份仍不由调用方提供，信任模型不变（params.user_id 依旧
-        // 不可指派）；属主不可解析才 fail-fast。
+        // 调用链无身份：回落目标管道属主（pipeline_owner::resolve——内核自有二源：
+        // 会话属主 → 管道身份键，按映射行租户读；内核对业务域键零知识）。启动期
+        // 系统面（插件装载自愈恢复）与后台发起面（审批决定回传）都没有执行上下文
+        // 身份；属主仍不由调用方提供，信任模型不变（params.user_id 依旧不可指派），
+        // 属主不可解析才 fail-fast。
         let user_id = match injected_user {
             Some(u) => Some(u),
-            None => store
-                .load_pipeline_state_keys(
-                    pipeline_id,
-                    &tenant_id,
-                    &["task.submitted_by".to_string()],
-                )
+            None => super::pipeline_owner::resolve(store.as_ref(), pipeline_id, &thread_id)
                 .await
-                .ok()
-                .and_then(|fields| fields.get("task.submitted_by").cloned())
-                .and_then(|v| v.as_str().map(str::to_string))
-                .filter(|u| !u.is_empty()),
+                .map_err(|e| McpError::Protocol {
+                    message: format!("resume_pipeline 解析管道属主失败: {e}"),
+                })?,
         };
         let Some(user_id) = user_id else {
             return Err(McpError::Protocol {
                 message: format!(
-                    "resume_pipeline 拒绝派发：调用链未携带用户身份且管道无持久化属主\
-                     （task.submitted_by）可回落（反调面身份由内核 scope 注入，\
+                    "resume_pipeline 拒绝派发：调用链未携带用户身份且目标管道无可解析属主\
+                     （会话属主 / 管道身份键）可回落（反调面身份由内核 scope 注入，\
                      params.user_id 已退役）pipeline={pipeline_id}"
                 ),
             });

@@ -257,9 +257,7 @@ def test_client_retries_once_after_autostart(monkeypatch) -> None:
     ]
     monkeypatch.setattr(client, "_dispatch", lambda payload: responses.pop(0))
     ensured: list[tuple] = []
-    monkeypatch.setattr(
-        gw, "ensure_gateway", lambda base, token="": ensured.append((base, token)) or "started"
-    )
+    monkeypatch.setattr(gw, "ensure_gateway", lambda base, token="": ensured.append((base, token)) or "started")
     assert client.call("browser_navigate", {"url": "http://x"}) == {"content": [{"type": "text", "text": "hi"}]}
     assert ensured == [("http://127.0.0.1:8765", "tok-x")]
 
@@ -633,8 +631,8 @@ def _fake_gateway(port: int, auth_field: bool | None) -> None:
     "auth_field,expect_reachable,expect_auth,expect_health",
     [
         (True, True, True, True),
-        (False, True, False, False),   # 活着但没凭据：存活≠可用
-        (None, True, True, True),       # 旧版网关无该字段 → 向后兼容按可用
+        (False, True, False, False),  # 活着但没凭据：存活≠可用
+        (None, True, True, True),  # 旧版网关无该字段 → 向后兼容按可用
     ],
 )
 def test_probe_reports_auth_state(auth_field, expect_reachable, expect_auth, expect_health) -> None:
@@ -727,9 +725,7 @@ def test_live_ticket_autostarts_gateway_and_retries(monkeypatch) -> None:
     ]
     monkeypatch.setattr(client, "_open_with_errors", lambda req, timeout: responses.pop(0))
     ensured: list[tuple] = []
-    monkeypatch.setattr(
-        gw, "ensure_gateway", lambda base, token="": ensured.append((base, token)) or "started"
-    )
+    monkeypatch.setattr(gw, "ensure_gateway", lambda base, token="": ensured.append((base, token)) or "started")
     result = client.live_ticket()
     assert result["ok"] is True
     assert result["body"]["ticket"] == "t-1"

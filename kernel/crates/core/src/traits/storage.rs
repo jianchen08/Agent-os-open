@@ -241,56 +241,19 @@ pub trait StorageBackend: Send + Sync {
     /// 缺省空集（不剥任何声明键）；后写覆盖（manifest 热重载后随下一次派发刷新）。
     fn set_declared_volatile_keys(&self, _keys: &[String]) {}
 
-    /// 保存全量 state checkpoint（每 N 步留档，O(1) 重建基线）。
+    /// 保存 checkpoint（每 N 步留档，回退/分支专用存档）。
+    ///
+    /// 单一真值（ADR 2026-12-04-state-single-truth-checkpoint-demote）：快照源 =
+    /// pipeline_state 表当前内容（同源；SQLite 实现同事务读行后落档，checkpoint
+    /// 内容 ⊆ 表行内容由构造保证）。不取引擎内存 state——内存与表行的漂移正是
+    /// 被消灭的对象。
     async fn save_checkpoint(
         &self,
         _pipeline_id: &str,
         _tenant_id: &str,
         _step_no: i64,
-        _state: &serde_json::Value,
     ) -> Result<(), StorageError> {
         Ok(())
-    }
-
-    /// 取最近 checkpoint（step_no 最大），返回 (step_no, state)。
-    async fn load_latest_checkpoint(
-        &self,
-        _pipeline_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Option<(i64, serde_json::Value)>, StorageError> {
-        Ok(None)
-    }
-
-    /// 取最近 checkpoint 并按键集裁剪顶层 state 键（列裁剪读面）：
-    /// - 键匹配语义与 [`Self::load_pipeline_state_keys`] 一致：非空尾点条目按
-    ///   区分大小写的尾点前缀匹配，裸 `"."` 忽略，其余精确匹配；
-    /// - 请求键全不在时仍返回 `Some((step, {}))`（保留 checkpoint 在场语义）；
-    /// - 默认实现为全量拉取后内存过滤，SQLite 实现覆盖为 SQL 下推。
-    async fn load_latest_checkpoint_keys(
-        &self,
-        pipeline_id: &str,
-        tenant_id: &str,
-        keys: &[String],
-    ) -> Result<Option<(i64, serde_json::Value)>, StorageError> {
-        let Some((step, state)) = self.load_latest_checkpoint(pipeline_id, tenant_id).await? else {
-            return Ok(None);
-        };
-        let mut out = serde_json::Map::new();
-        if let Some(obj) = state.as_object() {
-            for key in keys {
-                if let Some(stem) = key.strip_suffix('.') {
-                    if stem.is_empty() {
-                        continue;
-                    }
-                    for (k, v) in obj.iter().filter(|(k, _)| k.starts_with(key.as_str())) {
-                        out.insert(k.clone(), v.clone());
-                    }
-                } else if let Some(v) = obj.get(key.as_str()) {
-                    out.insert(key.clone(), v.clone());
-                }
-            }
-        }
-        Ok(Some((step, serde_json::Value::Object(out))))
     }
 
     /// 取目标消息序号之前最近的一份 checkpoint（step_no 最大且
@@ -527,6 +490,18 @@ pub trait StorageBackend: Send + Sync {
     /// （chat.send_message 注入分支）据此报协议错误，不做 sessions 回退。
     /// 默认 `Ok(None)`（mock/null store 不破），SqliteStore 覆盖为真实查询。
     async fn get_thread_id_by_pipeline(
+        &self,
+        _pipeline_id: &str,
+    ) -> Result<Option<String>, StorageError> {
+        Ok(None)
+    }
+
+    /// 按管道唯一坐标反查映射行租户（`pipeline_sessions.tenant_id`）。
+    /// 后台发起的调用没有调用上下文租户：管道数据（会话行 / 身份键）住在属主
+    /// 用户的租户下，须按管道自身租户读。口径同
+    /// [`Self::get_thread_id_by_pipeline`]：pipeline_id 全局唯一、不按租户过滤、
+    /// 未命中即 None。默认 `Ok(None)`，SqliteStore 覆盖为真实查询。
+    async fn get_pipeline_tenant_id(
         &self,
         _pipeline_id: &str,
     ) -> Result<Option<String>, StorageError> {

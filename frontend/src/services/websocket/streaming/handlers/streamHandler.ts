@@ -16,15 +16,21 @@ import {
   flushBlockBuffers,
 } from './blockHandler'
 import {
+  asErrorObject,
   clearStopRequested,
   ensureStreamingPlaceholder,
   extractMessageId,
+  extractRoundIndex,
   extractThreadId,
   mergeStreamingParts,
   noteFreshStreamStart,
+  noteStopTailRound,
   sweepEmptyStreamingPlaceholders,
   terminatePipeline,
 } from './utils'
+import type { StreamEvent } from './utils'
+import type { ErrorSource } from '@/types/api'
+import type { Message } from '@/types/models'
 import type { NotificationAction } from '@/types/notification'
 
 const _debugLogger = loggers.websocket
@@ -36,7 +42,7 @@ export function flushStreamChunkBuffer(): void {
 }
 
 /** 处理流式开始事件 */
-export function handleStreamStart(eventData: any) {
+export function handleStreamStart(eventData: StreamEvent) {
   const pipelineId = resolvePipelineId(eventData)
   if (!pipelineId) {
     // pipeline_id 为空时 warn 并 return，_threadId 不参与消息路由
@@ -49,14 +55,36 @@ export function handleStreamStart(eventData: any) {
   }
   const messageId = extractMessageId(eventData)
   if (!messageId) return
+  // run 内轮次序号（per-run 从 1 递增；旧内核载荷缺席 → 维持既有判定）：
+  // 1 = 新 run 首轮，≥2 = 同一 run 的后续轮。
+  const roundIndex = extractRoundIndex(eventData)
+
+  // 停止尾轮（2026-12-08）：点停落在工具步时，工具被杀后 DSL 回环仍补跑一轮
+  // LLM，由插件把停止信号折算成 run 终态——该轮属于被停的同一 run，不是新回合：
+  // 不得解除「停止中」、不得把生成态重新点亮（「转圈停一下又转几秒」的来源）。
+  // 护栏改押尾轮消息，其迟到增量同样压制。新 run 首轮（round_index=1）不走本支。
+  if (
+    roundIndex != null &&
+    roundIndex > 1 &&
+    pipelineStore.getState().stoppingByPipeline?.[pipelineId]
+  ) {
+    noteStopTailRound(pipelineId, messageId)
+    return
+  }
 
   // 停止护栏解除判定：新轮次（不同 message_id）说明内核已在跑下一轮，护栏放行。
   noteFreshStreamStart(pipelineId, messageId)
 
-  // 新轮次开始：上一轮收尾快照（队列深度/停止中）失效——本轮实际状态由后续
+  // 新一轮开始：上一轮收尾快照（队列深度/停止中）失效——本轮实际状态由后续
   // 事件重建（queue_depth 下一次 round_finished 刷新；stream_start 即证明链在跑）。
   pipelineStore.getState().setRoundQueueDepth(pipelineId, 0)
   pipelineStore.getState().setStopping(pipelineId, false)
+  // 输出收敛标记让位：载荷带轮次序号即引擎真实开出的 LLM 轮，run 仍在产出——
+  // 同 run 续轮 = 收敛后的回环/重试/注入轮，首轮 = 新 run。旧内核载荷无
+  // round_index 时维持「stream_start 不清除」（单次体幽灵轮防复亮）。
+  if (roundIndex != null) {
+    pipelineStore.getState().setGenerationSettled(pipelineId, false)
+  }
 
   // 管道注册表实时同步：running（在相关性门控之前——面板要展示未打开/未注册的管道）
   usePipelineRegistryStore.getState().applyStreamStatus(pipelineId, 'running')
@@ -105,7 +133,7 @@ export function handleStreamStart(eventData: any) {
 }
 
 /** 处理流式结束事件 */
-export function handleStreamEnd(eventData: any) {
+export function handleStreamEnd(eventData: StreamEvent) {
   // 先刷写缓冲区中的残留 chunk，再进行最终合并，避免数据丢失
   flushStreamChunkBuffer()
 
@@ -128,7 +156,7 @@ export function handleStreamEnd(eventData: any) {
       // 下方 mergeStreamingParts / 对账兜底）
       clearBlockStateForMessage(pipelineId, messageId)
       const msgs = pipelineStore.getState().getMessages(pipelineId)
-      const msg = msgs.find((m: any) => m.id === messageId)
+      const msg = msgs.find((m) => m.id === messageId)
 
       if (msg) {
         // msg 存在：合并后端权威 parts/sequence，收尾占位。
@@ -139,7 +167,7 @@ export function handleStreamEnd(eventData: any) {
         if (finalSeq != null && finalSeq !== msg.sequence) {
           pipelineStore.getState().updateMessage(pipelineId, messageId, {
             sequence: finalSeq,
-          } as any)
+          })
         }
 
         // 合并而非覆盖：本地有实质内容就优先保留本地，serverParts 仅作兜底（详见 mergeStreamingParts）。
@@ -153,7 +181,7 @@ export function handleStreamEnd(eventData: any) {
           const { parts: finalParts, content } = mergeStreamingParts(
             localParts, serverParts, fullContent, msg.content,
           )
-          const updatePayload: any = {
+          const updatePayload: Partial<Message> = {
             parts: finalParts,
             content,
             status: 'completed',
@@ -167,7 +195,7 @@ export function handleStreamEnd(eventData: any) {
             if (msg.status === 'streaming') {
               pipelineStore.getState().updateMessage(pipelineId, messageId, {
                 status: 'completed',
-              } as any)
+              })
             }
           } else {
             // 空轮次收尾：stream_end 前未收到 new_message 的占位是「本轮无产出」
@@ -190,7 +218,7 @@ export function handleStreamEnd(eventData: any) {
                 pipelineId.slice(0, 12), messageId.slice(0, 12),
               )
               const current = pipelineStore.getState().getMessages(pipelineId)
-              if (current.find((m: any) => m.id === messageId)) {
+              if (current.find((m) => m.id === messageId)) {
                 pipelineStore.getState().removeMessage(pipelineId, messageId)
               }
             }
@@ -221,7 +249,7 @@ export function handleStreamEnd(eventData: any) {
 
   const usage = eventData?.usage || eventData?.data?.usage
   if (usage && typeof usage === 'object') {
-    useContextUsageStore.getState().updateUsage(pipelineId, usage)
+    useContextUsageStore.getState().updateUsage(pipelineId, usage as Record<string, unknown>)
   }
 
   // REQ-28: 首次 AI 回复完成后自动重命名会话
@@ -280,7 +308,7 @@ function retryActionPatch(
 }
 
 /** 处理流式错误事件 */
-export function handleStreamError(eventData: any) {  // 先刷写缓冲区，确保错误前的内容不丢失
+export function handleStreamError(eventData: StreamEvent) {  // 先刷写缓冲区，确保错误前的内容不丢失
   flushStreamChunkBuffer()
 
   const pipelineId = resolvePipelineId(eventData)
@@ -309,19 +337,17 @@ export function handleStreamError(eventData: any) {  // 先刷写缓冲区，确
   // 统一错误信封（config/kernel/error_codes.json）：error 可能为对象（{code, message,
   // source, retryable}）或旧形态字符串——提前提取供消息落元数据与通知渲染。
   const errorMsg = eventData?.data?.error || eventData?.error || '流式响应异常'
+  const errorObj = asErrorObject(errorMsg)
   // error 为对象时提取 message 保留具体信息，不再降级成通用文案（错误透传收口）。
   const errorText =
     typeof errorMsg === 'string'
       ? errorMsg
-      : typeof errorMsg?.message === 'string'
-        ? errorMsg.message
+      : typeof errorObj?.message === 'string'
+        ? errorObj.message
         : '生成过程中发生错误，请重试'
   // 通知标题按错误码归因，不再一律「流式响应错误」（内核 NO_ASSISTANT_REPLY
   // 携带 LLM 真实失败原因，标题应与之一致而非笼统归为流式问题）。
-  const errorCode =
-    typeof errorMsg === 'object' && errorMsg !== null && typeof errorMsg.code === 'string'
-      ? errorMsg.code
-      : undefined
+  const errorCode = typeof errorObj?.code === 'string' ? errorObj.code : undefined
   const errorTitleByCode: Record<string, string> = {
     NO_ASSISTANT_REPLY: '模型调用失败',
     ENGINE_RUN_FAILED: '任务执行失败',
@@ -333,25 +359,24 @@ export function handleStreamError(eventData: any) {  // 先刷写缓冲区，确
     clearBlockStateForMessage(pipelineId, messageId)
     // error 为对象时落消息顶层 error 字段（source 渲染来源标签、retryable
     // 驱动重试）；旧形态字符串不落（渲染端已按 status='error' 展示文案）。
-    const errorEnvelope =
-      typeof errorMsg === 'object' && errorMsg !== null
-        ? {
-            code: typeof errorMsg.code === 'string' ? errorMsg.code : 'UNKNOWN',
-            message: typeof errorMsg.message === 'string' ? errorMsg.message : errorText,
-            source: errorMsg.source,
-            retryable: errorMsg.retryable,
-          }
-        : undefined
+    const errorEnvelope = errorObj
+      ? {
+          code: typeof errorObj.code === 'string' ? errorObj.code : 'UNKNOWN',
+          message: typeof errorObj.message === 'string' ? errorObj.message : errorText,
+          source: errorObj.source,
+          retryable: errorObj.retryable,
+        }
+      : undefined
     pipelineStore.getState().updateMessage(pipelineId, messageId, {
       status: 'error',
       ...(errorEnvelope ? { error: errorEnvelope } : {}),
-    } as any)
+    } as Partial<Message>)
 
     // 将所有 streaming 状态的 part 标记为 done/error
     const store = pipelineStore.getState()
-    const msg = store.getMessages(pipelineId)?.find((m: any) => m.id === messageId)
+    const msg = store.getMessages(pipelineId).find((m) => m.id === messageId)
     if (msg?.parts) {
-      msg.parts.forEach((p: any, i: number) => {
+      msg.parts.forEach((p, i) => {
         if (p.type === 'text' || p.type === 'thinking') {
           if (p.state === 'streaming') {
             store.updatePart(pipelineId, messageId, i, { state: 'done' })
@@ -380,9 +405,7 @@ export function handleStreamError(eventData: any) {  // 先刷写缓冲区，确
     isBlocking: false,
     // 统一错误信封来源（config/kernel/error_codes.json）：通知中心渲染来源标签
     errorSource:
-      typeof errorMsg === 'object' && errorMsg !== null && typeof errorMsg.source === 'string'
-        ? errorMsg.source
-        : undefined,
+      typeof errorObj?.source === 'string' ? (errorObj.source as ErrorSource) : undefined,
     // P-26：retryable=true 时附「重新发送」动作 + 会话坐标（定位不代发）
     ...(retryActionPatch(errorMsg, extractThreadId(eventData)) ?? {}),
   })
@@ -406,7 +429,7 @@ export function handleGenerationSettled(eventData: { data?: { pipeline_id?: stri
  * 发送分支失效（乐观气泡与待发队列同屏互斥破坏）。终止生成态由本事件承载，
  * 失败路径 stream_error 已先行终止（此处再终止幂等）。
  */
-export function handlePipelineRoundFinished(eventData: any) {
+export function handlePipelineRoundFinished(eventData: StreamEvent) {
   const pipelineId = resolvePipelineId(eventData)
   if (!pipelineId) {
     _debugLogger.error(
@@ -571,7 +594,7 @@ export function handleRunFailed(eventData: RunFailedEvent) {
  * （errorSource=plugin），不标记消息失败、不终止管道。统一错误信封
  * （config/kernel/error_codes.json）：code 缺省 PLUGIN_EXEC_FAILED，retryable=false。
  */
-export function handlePluginError(eventData: any) {
+export function handlePluginError(eventData: StreamEvent) {
   const pipelineId = resolvePipelineId(eventData)
   if (!pipelineId) {
     _debugLogger.warn(
@@ -582,16 +605,14 @@ export function handlePluginError(eventData: any) {
   }
 
   const errorMsg = eventData?.data?.error || eventData?.error
+  const errorObj = asErrorObject(errorMsg)
   const errorText =
     typeof errorMsg === 'string'
       ? errorMsg
-      : typeof errorMsg?.message === 'string'
-        ? errorMsg.message
+      : typeof errorObj?.message === 'string'
+        ? errorObj.message
         : '插件执行失败'
-  const code =
-    typeof errorMsg === 'object' && errorMsg !== null && typeof errorMsg.code === 'string'
-      ? errorMsg.code
-      : 'PLUGIN_EXEC_FAILED'
+  const code = typeof errorObj?.code === 'string' ? errorObj.code : 'PLUGIN_EXEC_FAILED'
   const pluginId = eventData?.data?.plugin_id || eventData?.plugin_id
 
   _debugLogger.warn(

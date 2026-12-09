@@ -88,9 +88,7 @@ def parse_eslint_errors(output: str) -> int:
     print("原始输出尾部：")
     print(output[-1500:] if output.strip() else "(空输出)")
     if exit_codes:
-        raise RuntimeError(
-            f"eslint 退出码 {exit_codes[-1]} 且无 problems 汇总行（崩溃/配置错误），拒绝记 0"
-        )
+        raise RuntimeError(f"eslint 退出码 {exit_codes[-1]} 且无 problems 汇总行（崩溃/配置错误），拒绝记 0")
     raise RuntimeError(
         "ESLint 输出缺 ESLINT_EXIT 退出码标记，无法区分干净通过与 eslint 崩溃"
         "（调用方须按模块 docstring 协议捕获退出码）"
@@ -269,7 +267,9 @@ def main() -> int:
             # 慢车道拒绝 --init：write_baseline 只管理三键，会把 type 数写进
             # eslint_errors 污染全量基线；收紧走 .github/frontend-baseline.txt
             # 手动编辑 + commit 归因（棘轮账本语义）
-            print("\n❌ --init 在慢车道（--eslint-type-file）模式拒绝：比较键 eslint_type_errors 走手动收紧 + commit 归因")
+            print(
+                "\n❌ --init 在慢车道（--eslint-type-file）模式拒绝：比较键 eslint_type_errors 走手动收紧 + commit 归因"
+            )
             return 1
         if cur_c is not None and cur_c < base_c:
             print(

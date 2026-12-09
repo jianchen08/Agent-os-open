@@ -77,9 +77,7 @@ PATH_DENY_PATTERNS: tuple[str, ...] = (
 
 #: 豁免模式（先于禁入判定）：vendored 构建输入位——uia2-server 等 apk 是移动壳
 #: 构建期依赖（非我方打包应用），随源码入库；新 vendored 依赖位在此登记。
-PATH_EXEMPT_PATTERNS: tuple[str, ...] = (
-    "app-mobile/android/app/src/main/assets/*",
-)
+PATH_EXEMPT_PATTERNS: tuple[str, ...] = ("app-mobile/android/app/src/main/assets/*",)
 
 _MAX_LISTED = 30
 

@@ -253,13 +253,21 @@ class TestArtifactWritesDoNotSerialize:
 
 
 def _valid_compress_json() -> str:
-    return """{
-  "l1": {"session_title": "t", "workflow": "w", "errors_and_corrections": null, "decisions": null, "key_results": null},
-  "l2": {"intent": "i", "process": "p", "results": "r"},
-  "keywords": ["k"],
-  "state_snapshot": {"current_state": "s", "pending": "n"},
-  "memory_items": {"user_profile_updates": "P", "project_knowledge_updates": "D", "experience_updates": null}
-}"""
+    return """<l1>
+{"session_title": "t", "workflow": "w", "errors_and_corrections": null, "decisions": null, "key_results": null}
+</l1>
+<l2>
+{"intent": "i", "process": "p", "results": "r"}
+</l2>
+<keywords>
+["k"]
+</keywords>
+<state_snapshot>
+{"current_state": "s", "pending": "n"}
+</state_snapshot>
+<memory_items>
+{"user_profile_updates": "P", "project_knowledge_updates": "D", "experience_updates": null}
+</memory_items>"""
 
 
 def _round_messages() -> list[dict[str, Any]]:

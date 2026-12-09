@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>文档查看器（pdf/docx/pptx）</title>
+  <!-- 自包含契约（同 file_viewer_table）：单文件、无外链资源、无出网调用。
+       渲染件（pdf.js / docx-preview / pptx-preview）经 vendor 内联；
+       文件字节由宿主经 file.open 下行事件注入（opaque origin 拿不到宿主 token）。
+       批注为页内会话内存态：页签关闭即失（诚实标注，不假装持久化）。 -->
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif; color: #1d2539; background: #f5f7fb; }
+    #meta { padding: 8px 14px; font-size: 12px; color: #667; border-bottom: 1px solid #e2e7f0; background: #eef2f9; word-break: break-all; }
+    #layout { display: flex; height: calc(100vh - 35px); }
+    #body { flex: 1; overflow: auto; padding: 12px; min-width: 0; }
+    #anno { width: 260px; flex-shrink: 0; border-left: 1px solid #e2e7f0; background: #fff; display: flex; flex-direction: column; }
+    #anno-head { padding: 6px 10px; border-bottom: 1px solid #e2e7f0; font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+    #anno-head button { margin-left: auto; font-size: 11px; color: #4a6cf7; background: none; border: none; cursor: pointer; text-decoration: underline; }
+    #anno-head button:disabled { color: #aab; cursor: default; text-decoration: none; }
+    #anno-note { padding: 4px 10px; font-size: 10px; color: #b7791f; background: #fdf6e3; border-bottom: 1px solid #f0e4c0; }
+    #anno-list { flex: 1; overflow: auto; }
+    .anno-item { padding: 6px 10px; border-bottom: 1px solid #eef1f6; font-size: 12px; }
+    .anno-item .ctx { color: #889; font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .anno-empty { padding: 16px 10px; text-align: center; color: #99a; font-size: 11px; }
+    #composer { position: fixed; right: 14px; bottom: 14px; left: 292px; background: #fff; border: 1px solid #d6dce8; border-radius: 8px; padding: 8px; box-shadow: 0 4px 16px rgba(20,40,90,.12); display: none; }
+    #composer textarea { width: 100%; height: 56px; resize: none; border: 1px solid #d6dce8; border-radius: 4px; padding: 4px 6px; font-size: 12px; font-family: inherit; }
+    #composer .row { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+    #composer .sel { color: #889; font-size: 10px; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #composer button { font-size: 11px; padding: 2px 10px; border-radius: 4px; border: none; cursor: pointer; }
+    #c-save { background: #4a6cf7; color: #fff; }
+    #c-cancel { background: none; color: #889; text-decoration: underline; }
+    #export-box { position: fixed; inset: 40px; background: #fff; border: 1px solid #d6dce8; border-radius: 8px; padding: 12px; display: none; flex-direction: column; box-shadow: 0 8px 32px rgba(20,40,90,.2); }
+    #export-box textarea { flex: 1; font-size: 12px; font-family: monospace; border: 1px solid #d6dce8; border-radius: 4px; padding: 6px; white-space: pre; }
+    #export-box .row { margin-top: 8px; text-align: right; }
+    #export-box button { font-size: 12px; padding: 4px 12px; border-radius: 4px; border: 1px solid #d6dce8; background: #fff; cursor: pointer; }
+    .pdf-page { margin-bottom: 16px; background: #fff; border: 1px solid #e2e7f0; border-radius: 6px; overflow: hidden; }
+    .pdf-page-head { padding: 4px 10px; font-size: 10px; color: #889; border-bottom: 1px solid #eef1f6; }
+    .pdf-canvas-holder { position: relative; margin: 0 auto; }
+    .pdf-canvas-holder canvas { display: block; }
+    .textLayer { position: absolute; inset: 0; overflow: hidden; opacity: 1; line-height: 1; text-size-adjust: none; forced-color-adjust: none; transform-origin: 0 0; }
+    .textLayer span { position: absolute; color: transparent; white-space: pre; cursor: text; transform-origin: 0% 0%; }
+    .textLayer ::selection { background: rgba(74,108,247,.3); }
+    .docx-host { background: #fff; border: 1px solid #e2e7f0; border-radius: 6px; padding: 8px; }
+    .docx-host .docx-wrapper { background: #e8edf5; padding: 12px 0; }
+    .pptx-host { background: #fff; border: 1px solid #e2e7f0; border-radius: 6px; padding: 8px; }
+    .pptx-placeholder { border: 1px dashed #99a; border-radius: 6px; padding: 16px; color: #667; font-size: 12px; }
+    .page-error { border: 1px dashed #c66; border-radius: 6px; padding: 16px; color: #a44; font-size: 13px; background: #fff; }
+    .page-hint { border: 1px dashed #99a; border-radius: 6px; padding: 16px; color: #667; font-size: 12px; background: #fff; line-height: 1.8; }
+    .loading { padding: 20px; text-align: center; color: #889; font-size: 12px; }
+    .hl { position: absolute; background: rgba(240,180,60,.35); border-radius: 2px; pointer-events: none; }
+  </style>
+</head>
+<body>
+  <div id="meta">等待宿主注入文件…</div>
+  <div id="layout">
+    <div id="body"></div>
+    <div id="anno">
+      <div id="anno-head">批注 <span id="anno-count">0</span><button id="anno-export" disabled>导出</button></div>
+      <div id="anno-note">会话内批注：存于本页内存，页签关闭即失；文档本体只读不改写</div>
+      <div id="anno-list"><div class="anno-empty">还没有批注：选中文字即可添加</div></div>
+    </div>
+  </div>
+  <div id="composer">
+    <div class="sel" id="c-sel"></div>
+    <textarea id="c-input" placeholder="写批注…（文档只读，批注与文档分离存储）"></textarea>
+    <div class="row">
+      <button id="c-save">添加批注</button>
+      <button id="c-cancel">取消</button>
+    </div>
+  </div>
+  <div id="export-box">
+    <div style="font-size:12px;color:#667;margin-bottom:6px;">批注 Markdown（全选复制带走；iframe 沙箱禁自动下载）</div>
+    <textarea id="export-text" readonly></textarea>
+    <div class="row"><button id="export-close">关闭</button></div>
+  </div>
+
+  <script>
+/*__VENDOR_BUNDLE__*/
+  </script>
+  <script>
+  (function () {
+    'use strict';
+    var metaEl = document.getElementById('meta');
+    var bodyEl = document.getElementById('body');
+    var renderedKey = '';
+    var annotations = [];   // {start, end, text, note}
+    var pendingSel = null;  // {start, end, text}
+
+    // ── 下行协议：宿主 → iframe 的 widget.event {event:'file.open', data:{path, container_task_id, bytes?, size?, error?}} ──
+    // 宿主立即推 + 1500ms 重推（双投递幂等：同 key 不重渲染）。
+    window.addEventListener('message', function (ev) {
+      var d = ev.data;
+      if (!d || d.__agentos_webview !== true) return;
+      if (d.method !== 'widget.event') return;
+      var p = d.params || {};
+      if (p.event !== 'file.open') return;
+      handleFileOpen(p.data || {});
+    });
+
+    function handleFileOpen(data) {
+      var key = [data.path, data.container_task_id || '', data.bytes ? data.bytes.byteLength : 0, data.error || ''].join('|');
+      if (key === renderedKey) return; // 重推幂等
+      renderedKey = key;
+      metaEl.textContent = '文件：' + (data.path || '') + (data.container_task_id ? '（工作区 ' + data.container_task_id + '）' : '') + (data.size != null ? '（' + (data.size / 1024).toFixed(1) + ' KB）' : '');
+      bodyEl.innerHTML = '';
+      resetAnnotations();
+      if (data.error) {
+        bodyEl.appendChild(hintDiv('查看器未收到文件字节：' + data.error + '。可在文件树下载后用本机程序打开。'));
+        return;
+      }
+      if (!data.bytes) {
+        bodyEl.appendChild(hintDiv('查看器未收到文件字节（文件过大或取流失败）。可在文件树下载后用本机程序打开。'));
+        return;
+      }
+      renderDoc(String(data.path || ''), data.container_task_id, new Uint8Array(data.bytes));
+    }
+
+    function extOf(p) {
+      var b = String(p).split(/[\\/]/).pop();
+      var i = b.lastIndexOf('.');
+      return i < 0 ? '' : b.slice(i).toLowerCase();
+    }
+
+    function el(tag, cls, text) {
+      var n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text != null) n.textContent = text;
+      return n;
+    }
+
+    function hintDiv(msg) {
+      return el('div', 'page-hint', msg);
+    }
+
+    // ── 三格式渲染 ──
+    function renderDoc(path, cid, bytes) {
+      var ext = extOf(path);
+      if (ext === '.pdf') return renderPdf(bytes);
+      if (ext === '.docx') return renderDocx(bytes);
+      if (ext === '.pptx') return renderPptx(bytes);
+      bodyEl.appendChild(hintDiv('文档查看器不支持的扩展名：' + (ext || '（无）') + '（支持 .pdf / .docx / .pptx）'));
+    }
+
+    function renderPdf(bytes) {
+      var status = el('div', 'loading', 'PDF 解析中…');
+      bodyEl.appendChild(status);
+      pdfjsLib.getDocument({ data: bytes }).promise.then(function (doc) {
+        var pageNum = 0;
+        function next() {
+          pageNum += 1;
+          if (pageNum > doc.numPages) { status.remove(); return; }
+          var p = pageNum;
+          doc.getPage(p).then(function (page) {
+            var scale = 1.5;
+            var vp = page.getViewport({ scale: scale });
+            var wrap = el('div', 'pdf-page');
+            wrap.appendChild(el('div', 'pdf-page-head', '第 ' + p + ' 页 / 共 ' + doc.numPages + ' 页'));
+            var holder = el('div', 'pdf-canvas-holder');
+            holder.style.setProperty('--scale-factor', String(scale));
+            holder.style.width = vp.width + 'px';
+            var canvas = document.createElement('canvas');
+            canvas.width = Math.floor(vp.width);
+            canvas.height = Math.floor(vp.height);
+            var tlayer = el('div', 'textLayer');
+            holder.appendChild(canvas);
+            holder.appendChild(tlayer);
+            wrap.appendChild(holder);
+            bodyEl.appendChild(wrap);
+            return page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise.then(function () {
+              return page.getTextContent();
+            }).then(function (tc) {
+              return new pdfjsLib.TextLayer({ textContentSource: tc, container: tlayer, viewport: vp }).render();
+            });
+          }).then(next, function (e) {
+            status.remove();
+            bodyEl.appendChild(el('div', 'page-error', 'PDF 第 ' + p + ' 页渲染失败：' + (e && e.message ? e.message : e)));
+          });
+        }
+        next();
+      }).catch(function (e) {
+        status.remove();
+        bodyEl.innerHTML = '';
+        bodyEl.appendChild(el('div', 'page-error', 'PDF 解析失败：' + (e && e.message ? e.message : e)));
+      });
+    }
+
+    function renderDocx(bytes) {
+      var host = el('div', 'docx-host');
+      bodyEl.appendChild(host);
+      var status = el('div', 'loading', 'Word 渲染中…');
+      bodyEl.insertBefore(status, host);
+      docxRender.renderAsync(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength), host, null, { inWrapper: true, ignoreWidth: true })
+        .then(function () { status.remove(); })
+        .catch(function (e) {
+          status.remove();
+          bodyEl.innerHTML = '';
+          bodyEl.appendChild(el('div', 'page-error', 'Word 渲染失败（可下载后用本机 Word 打开）：' + (e && e.message ? e.message : e)));
+        });
+    }
+
+    function renderPptx(bytes) {
+      var host = el('div', 'pptx-host');
+      bodyEl.appendChild(host);
+      var status = el('div', 'loading', 'PPT 渲染中…');
+      bodyEl.insertBefore(status, host);
+      try {
+        var buf = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+        var inst = pptxPreview.init(host, { width: 960, height: 540 });
+        Promise.resolve(inst.preview(buf)).then(function () { status.remove(); }).catch(function (e) {
+          status.remove();
+          host.innerHTML = '';
+          host.className = 'pptx-placeholder';
+          host.textContent = 'PPT 内嵌渲染失败（渲染件不可用），可下载后用本机 PowerPoint 打开：' + (e && e.message ? e.message : e);
+        });
+      } catch (e) {
+        status.remove();
+        host.className = 'pptx-placeholder';
+        host.textContent = 'PPT 内嵌渲染失败：' + (e && e.message ? e.message : e);
+      }
+    }
+
+    // ── 批注层（字符偏移锚定，移植自 docAnnotation.ts 纯函数）──
+    function collectTextSpans(root) {
+      var spans = [];
+      var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+      var offset = 0, n;
+      while ((n = walker.nextNode())) {
+        var tag = n.parentElement ? n.parentElement.tagName.toLowerCase() : '';
+        if (tag === 'script' || tag === 'style' || tag === 'noscript' || !n.textContent) continue;
+        spans.push({ node: n, start: offset, length: n.textContent.length });
+        offset += n.textContent.length;
+      }
+      return spans;
+    }
+
+    function locateOffset(spans, offset) {
+      if (offset < 0) return null;
+      for (var i = 0; i < spans.length; i++) {
+        var s = spans[i];
+        if (offset <= s.start + s.length) return { node: s.node, offsetInNode: Math.min(offset - s.start, s.length) };
+      }
+      var last = spans[spans.length - 1];
+      if (last && offset === last.start + last.length) return { node: last.node, offsetInNode: last.length };
+      return null;
+    }
+
+    function selectionToTarget(root, sel) {
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) return null;
+      var range = sel.getRangeAt(0);
+      if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+      var spans = collectTextSpans(root);
+      var start = offsetOfPoint(spans, range.startContainer, range.startOffset);
+      var end = offsetOfPoint(spans, range.endContainer, range.endOffset);
+      if (start == null || end == null || end <= start) return null;
+      var text = range.toString();
+      if (!text.trim()) return null;
+      return { start: start, end: end, text: text };
+    }
+
+    function offsetOfPoint(spans, container, off) {
+      if (container.nodeType === Node.TEXT_NODE) {
+        for (var i = 0; i < spans.length; i++) if (spans[i].node === container) return spans[i].start + Math.min(off, spans[i].length);
+        return null;
+      }
+      var children = container.childNodes;
+      if (off >= children.length) {
+        var lastText = null, w = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null), n;
+        while ((n = w.nextNode())) lastText = n;
+        for (var j = 0; j < spans.length; j++) if (lastText && spans[j].node === lastText) return spans[j].start + spans[j].length;
+        return null;
+      }
+      var first = children[off];
+      var w2 = document.createTreeWalker(first, NodeFilter.SHOW_TEXT, null);
+      var ft = w2.nextNode();
+      for (var k = 0; k < spans.length; k++) if (ft && spans[k].node === ft) return spans[k].start;
+      return null;
+    }
+
+    function annotationRects(root, start, end) {
+      var spans = collectTextSpans(root);
+      var sp = locateOffset(spans, start), ep = locateOffset(spans, end);
+      if (!sp || !ep) return [];
+      var range = document.createRange();
+      try { range.setStart(sp.node, sp.offsetInNode); range.setEnd(ep.node, ep.offsetInNode); } catch (e) { return []; }
+      var rects = range.getClientRects ? range.getClientRects() : [];
+      var rootRect = root.getBoundingClientRect();
+      if (!rootRect || rootRect.width === 0) return [];
+      var out = [];
+      for (var i = 0; i < rects.length; i++) {
+        var r = rects[i];
+        if (r.width === 0 || r.height === 0) continue;
+        out.push({
+          left: (r.left - rootRect.left) / rootRect.width,
+          top: (r.top - rootRect.top) / rootRect.height,
+          width: r.width / rootRect.width,
+          height: r.height / rootRect.height
+        });
+      }
+      return out;
+    }
+
+    var composer = document.getElementById('composer');
+    var cInput = document.getElementById('c-input');
+    var cSel = document.getElementById('c-sel');
+
+    bodyEl.addEventListener('mouseup', function () {
+      var t = selectionToTarget(bodyEl, window.getSelection());
+      if (!t) return;
+      pendingSel = t;
+      cSel.textContent = '选中：' + t.text.slice(0, 60) + (t.text.length > 60 ? '…' : '') + '（' + t.start + '-' + t.end + '）';
+      cInput.value = '';
+      composer.style.display = 'block';
+      cInput.focus();
+    });
+
+    document.getElementById('c-cancel').addEventListener('click', function () {
+      pendingSel = null;
+      composer.style.display = 'none';
+    });
+
+    document.getElementById('c-save').addEventListener('click', function () {
+      if (!pendingSel || !cInput.value.trim()) return;
+      annotations.push({ start: pendingSel.start, end: pendingSel.end, text: pendingSel.text, note: cInput.value.trim() });
+      pendingSel = null;
+      composer.style.display = 'none';
+      renderAnnotations();
+    });
+
+    function resetAnnotations() {
+      annotations = [];
+      pendingSel = null;
+      composer.style.display = 'none';
+      renderAnnotations();
+    }
+
+    function renderAnnotations() {
+      var list = document.getElementById('anno-list');
+      document.getElementById('anno-count').textContent = String(annotations.length);
+      document.getElementById('anno-export').disabled = annotations.length === 0;
+      list.innerHTML = '';
+      if (annotations.length === 0) {
+        list.appendChild(el('div', 'anno-empty', '还没有批注：选中文字即可添加'));
+        return;
+      }
+      // 高亮矩形（相对滚动容器 bodyEl）
+      bodyEl.querySelectorAll('.hl').forEach(function (n) { n.remove(); });
+      annotations.forEach(function (a) {
+        var item = el('div', 'anno-item');
+        item.appendChild(el('div', 'ctx', '「' + a.text.slice(0, 40) + (a.text.length > 40 ? '…' : '') + '」'));
+        item.appendChild(document.createTextNode(a.note));
+        list.appendChild(item);
+        annotationRects(bodyEl, a.start, a.end).forEach(function (r) {
+          var hl = el('span', 'hl');
+          hl.style.left = (r.left * 100) + '%';
+          hl.style.top = (r.top * 100) + '%';
+          hl.style.width = (r.width * 100) + '%';
+          hl.style.height = (r.height * 100) + '%';
+          bodyEl.appendChild(hl);
+        });
+      });
+    }
+
+    document.getElementById('anno-export').addEventListener('click', function () {
+      var name = (metaEl.textContent.match(/文件：(\S+)/) || [])[1] || 'document';
+      var lines = ['# 批注导出 — ' + name, ''];
+      annotations.forEach(function (a, i) {
+        lines.push('## 批注 ' + (i + 1));
+        lines.push('- 锚点：' + a.start + '-' + a.end);
+        lines.push('- 原文：' + a.text.replace(/\n/g, ' '));
+        lines.push('- 批注：' + a.note);
+        lines.push('');
+      });
+      document.getElementById('export-text').value = lines.join('\n');
+      document.getElementById('export-box').style.display = 'flex';
+    });
+
+    document.getElementById('export-close').addEventListener('click', function () {
+      document.getElementById('export-box').style.display = 'none';
+    });
+  })();
+  </script>
+</body>
+</html>

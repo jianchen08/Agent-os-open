@@ -308,4 +308,3 @@ export const ClonerDepthEcho: React.FC = () => {
     </AbsoluteFill>
   );
 };
-

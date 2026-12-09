@@ -53,9 +53,7 @@ def check_installer_nsh(text: str) -> list[str]:
         stripped = raw.strip()
         if stripped.startswith(";"):
             continue
-        if ENV_VAR in raw and (
-            "DeleteRegValue" in raw or "DeleteRegKey" in raw
-        ):
+        if ENV_VAR in raw and ("DeleteRegValue" in raw or "DeleteRegKey" in raw):
             violations.append(
                 f"electron/nsis/installer-custom.nsh:{lineno}: "
                 f"删除口令播种 {ENV_VAR}——NSIS 升级先跑旧卸载器，删除即升级轮换"

@@ -1199,9 +1199,10 @@ impl PipelineExecutor {
     }
 
     /// 待输入队列轮边界注入（设计真值
-    /// docs/working/待输入队列轮边界注入_方案_20261025.md，用户裁定 2026-10-25）。
+    /// docs/working/待输入队列轮边界注入_方案_20261025.md）。
     ///
-    /// LLM 调用迭代开轮前原子消费队列至空：每条记录以 user 消息 op append 进
+    /// LLM 调用迭代开轮前原子消费队列中可注入的条目至空（来源分治见
+    /// [`Self::held_for_chain_tail`]）：每条记录以 user 消息 op append 进
     /// state.messages（[`apply_messages_op_update`] 内存+message_slots 同步落，
     /// 与 server.rs run 前 append op 同构），cmid 记入 run 内部键
     /// `_consumed_pending_cmids`（stage_finalize 提取进 EngineOutcome，api 层
@@ -1214,12 +1215,43 @@ impl PipelineExecutor {
     ///
     /// 落库失败不静默丢条目：apply 失败即原记录回队（created_at 原值保 FIFO
     /// 位）并停止本轮注入——下一轮边界自然重试；出队失败同理残留待下轮。
+    ///
+    /// 挂起的 run 不注入：执行中止面（停止按钮 / 强发 / 抢占）挂起 run 后，工具步
+    /// 被杀、DSL 回环补跑的 LLM 轮仍会走到这里；该轮调用随即被中断，此时出队的
+    /// 队列消息（含强发条目）会被吞进一个零回复的轮次（2026-12-08 装机实证）。
     async fn inject_pending_inputs(&self, state: &mut serde_json::Value) {
         let pipeline_id = state_str(state, "pipeline_id").unwrap_or_default();
         if pipeline_id.is_empty() {
             return;
         }
         let tenant_id = self.default_tenant.tenant_id.clone();
+        // 队列点查先行（读连接）：空队列是绝大多数轮次，一次点查即返，不为空队列
+        // 占写连接锁；非空才做挂起态判定与出队。
+        let rows = match self
+            .store
+            .list_pending_inputs(&tenant_id, &pipeline_id)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(
+                    pipeline = %pipeline_id,
+                    error = %e,
+                    "待输入队列读取失败（本轮停止注入，队列残留待下轮）"
+                );
+                return;
+            }
+        };
+        if rows.is_empty() {
+            return;
+        }
+        if self.run_is_suspended(&pipeline_id, &tenant_id).await {
+            return;
+        }
+        // 队首是留队条目（用户在会话输入框的普通发送）：整队本轮不注入。
+        if Self::held_for_chain_tail(rows.first()) {
+            return;
+        }
         let mut cmids: Vec<String> = Vec::new();
         let mut records: Vec<crate::round_events::ConsumedPendingRecord> = Vec::new();
         let mut ledgers: Vec<serde_json::Value> = Vec::new();
@@ -1236,6 +1268,11 @@ impl PipelineExecutor {
                     break;
                 }
             };
+            // 竞态窗（点查与出队之间条目被置为队首）：留队条目原记录回队保 FIFO 位。
+            if Self::held_for_chain_tail(Some(&rec)) {
+                self.requeue(&tenant_id, &pipeline_id, &rec).await;
+                break;
+            }
             let mut user_msg =
                 serde_json::json!({ "role": "user", "content": rec.request.content });
             if !rec.request.client_message_id.is_empty() {
@@ -1275,14 +1312,7 @@ impl PipelineExecutor {
                         "注入消息落库失败，原记录回队（防静默丢失；先落 DB 后动内存，\
                          内存零副作用——回队重注不产生重复消息）"
                     );
-                    if let Err(re) = self.store.enqueue_pending_input(&tenant_id, &rec).await {
-                        tracing::error!(
-                            pipeline = %pipeline_id,
-                            input = %rec.id,
-                            error = %re,
-                            "注入失败条目回队也失败，条目仅日志可追"
-                        );
-                    }
+                    self.requeue(&tenant_id, &pipeline_id, &rec).await;
                     break;
                 }
             }
@@ -1322,6 +1352,57 @@ impl PipelineExecutor {
                 records,
             })
             .await;
+        }
+    }
+
+    /// 原记录回队（created_at 原值保 FIFO 位；同 id 幂等）。回队也失败时条目仅日志可追。
+    async fn requeue(
+        &self,
+        tenant_id: &str,
+        pipeline_id: &str,
+        rec: &agentos_core::types::PendingInputRecord,
+    ) {
+        if let Err(re) = self.store.enqueue_pending_input(tenant_id, rec).await {
+            tracing::error!(
+                pipeline = %pipeline_id,
+                input = %rec.id,
+                error = %re,
+                "队列条目回队失败，条目仅日志可追"
+            );
+        }
+    }
+
+    /// 轮边界是否留队：用户在会话输入框的普通发送（`PendingInputSource::User`）不在
+    /// 在途 run 里注入——留到链尾由派发链按序各起一轮（要插话走「立即发送」）。
+    /// 任务域下发（任务管理给下级发消息）等其余来源照旧轮边界注入；队首即留队
+    /// 条目时整队本轮不注入（按序，不让后来的条目越位）。
+    fn held_for_chain_tail(rec: Option<&agentos_core::types::PendingInputRecord>) -> bool {
+        rec.is_some_and(|r| r.request.source == agentos_core::types::PendingInputSource::User)
+    }
+
+    /// 本 run 是否已被执行中止面挂起。挂起只写 DB 权威 run_status
+    /// （suspend_pipeline_execution），在途 run 的内存 state 看不到外部写入，
+    /// 须回读运行投影（每管道至多一条，按 id 点查）。
+    ///
+    /// 读失败按已挂起处理（fail-closed）：误判的代价只是本轮不注入、条目留队
+    /// 待下轮；反向误判会把队列消息吞进一个正在收尾、LLM 调用必被中断的轮次。
+    async fn run_is_suspended(&self, pipeline_id: &str, tenant_id: &str) -> bool {
+        match self
+            .store
+            .list_runs_by_pipeline(pipeline_id, tenant_id)
+            .await
+        {
+            Ok(runs) => runs.first().is_some_and(|run| {
+                run.run_id == self.run_id && run.status == agentos_core::types::RunStatus::Suspended
+            }),
+            Err(e) => {
+                tracing::warn!(
+                    pipeline = %pipeline_id,
+                    error = %e,
+                    "运行投影读取失败（按已挂起处理：本轮停止注入，队列残留待下轮）"
+                );
+                true
+            }
         }
     }
 

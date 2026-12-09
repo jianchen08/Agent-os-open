@@ -19,6 +19,7 @@ import { PRIORITY_STYLES } from '@/types/notification'
 import { playNotificationSound } from '@/utils/audioNotification'
 import { resolveInteractionSourceLabel } from '@/utils/interactionOrigin'
 import { loggers } from '@/utils/logger'
+import { pollBackoffInterval } from '@/utils/pollBackoff'
 import { showSystemNotification } from '@/utils/systemNotification'
 import type { PendingInteraction } from '@/stores/interactionStore'
 import type { NotificationPriority } from '@/types/notification'
@@ -55,12 +56,20 @@ function normalizeNotificationPriority(raw: unknown): NotificationPriority {
 }
 
 /**
- * get_pending 兜底轮询间隔（BUG-36）：WS 推送是 fire-and-forget，任何一跳丢失
+ * get_pending 兜底轮询基础间隔（BUG-36）：WS 推送是 fire-and-forget，任何一跳丢失
  * （瞬断、连接被替换未重连、内核投递失败）都会让审批卡在整个等待窗口内静默缺席，
- * 而恢复链只覆盖挂载与重连两个时刻。以有界间隔轮询 /interaction/pending 补偿，
- * ingest 去重保证幂等；间隔既不形成请求风暴，也不让用户干等一个超时窗口。
+ * 而恢复链只覆盖挂载与重连两个时刻。轮询 /interaction/pending 补偿，ingest 去重
+ * 保证幂等。
+ *
+ * 2026-12-04 装机事故整改（原固定间隔无条件轮询 = 雪崩燃料，实测 434 次/小时）：
+ * - WS 在线（事件通道覆盖）→ 停轮询，纯事件驱动；
+ * - 仅 WS 离线才轮询补偿，连续失败按 pollBackoffInterval 指数退避
+ *   （10s → 30s → 90s → 封顶 120s），成功回基础间隔。
  */
 export const INTERACTION_PENDING_POLL_INTERVAL_MS = 10_000
+
+/** 连续失败退避封顶（ms）：10s → 30s → 90s → 封顶 120s */
+export const INTERACTION_PENDING_POLL_BACKOFF_MAX_MS = 120_000
 
 /**
  * 把后端 `/interaction/pending` 返回的 record（嵌套结构）适配为 `parseInteractionEvent` 期望的扁平结构。
@@ -365,12 +374,6 @@ export function useInteractionHandler(sessionId: string | undefined) {
       }
     }
 
-    const handleWsStatusChange = (data: Record<string, unknown>) => {
-      if (data.status === 'disconnected') {
-        _isSubscribed = false
-      }
-    }
-
     /** 1 秒防抖时间戳，避免重连风暴下重复拉取 pending 列表。 */
     let lastRestoreAt = 0
 
@@ -379,10 +382,12 @@ export function useInteractionHandler(sessionId: string | undefined) {
      * 覆盖「页面刷新 / WS 重连」后交互卡片丢失的场景：WS 推送是 fire-and-forget，
      * 不重推历史请求，故由本函数在初始化与重连时主动拉取重建。
      * 复用 ingestParsedInteraction 完成去重与 mode 分流，addInteraction 自身也会去重。
+     * 返回拉取成败（true = 成功或 1s 防抖跳过——未发请求不算失败），供兜底
+     * 轮询的退避账本记账。
      */
-    const restorePendingInteractions = async () => {
+    const restorePendingInteractions = async (): Promise<boolean> => {
       const now = Date.now()
-      if (now - lastRestoreAt < 1000) return
+      if (now - lastRestoreAt < 1000) return true
       lastRestoreAt = now
 
       // 轮询发起时刻：此前入列的本地 pending 才参与对账（之后 WS 事件入列的
@@ -414,10 +419,59 @@ export function useInteractionHandler(sessionId: string | undefined) {
           if (item.timestamp >= pollStartedAt) continue
           dismissInteraction(item.requestId)
         }
+        return true
       } catch (err) {
         // 记日志即止：恢复失败时逐条循环已留痕，此处为整链失败兜底；
         // WS 实时事件仍会继续送达交互（OBS-R258-1 吞错误规则登记）
         console.warn('[InteractionHandler] 恢复待处理交互失败:', err)
+        return false
+      }
+    }
+
+    /** pending 兜底轮询的 WS 在线哨兵：初始直读连接单例（零新状态源） */
+    let pendingWsOnline = globalWS.status === 'connected'
+    /** 连续失败计数（退避账本）：成功拉取即归零 */
+    let pendingPollFailures = 0
+    let pendingPollTimer: ReturnType<typeof setTimeout> | null = null
+
+    const stopPendingPollTimer = () => {
+      if (pendingPollTimer) {
+        clearTimeout(pendingPollTimer)
+        pendingPollTimer = null
+      }
+    }
+
+    /** 离线兜底自排程：到点拉一次 → 按成败更新退避账本 → 仍离线才续排下一次 */
+    const schedulePendingPoll = () => {
+      stopPendingPollTimer()
+      pendingPollTimer = setTimeout(() => {
+        void restorePendingInteractions().then((ok) => {
+          pendingPollFailures = ok ? 0 : pendingPollFailures + 1
+          // 在线态（重连窗口竞态）不续排：WS 事件已接管，下一跳由状态事件驱动
+          if (!pendingWsOnline) schedulePendingPoll()
+        })
+      }, pollBackoffInterval(
+        pendingPollFailures,
+        INTERACTION_PENDING_POLL_INTERVAL_MS,
+        INTERACTION_PENDING_POLL_BACKOFF_MAX_MS,
+      ))
+    }
+
+    const handleWsStatusChange = (data: Record<string, unknown>) => {
+      const online = data.status === 'connected'
+      if (online) {
+        // WS 在线：事件通道覆盖，停兜底轮询并清退避账本（重连全量补拉由
+        // 下方既有 RECONNECTED 订阅承担）
+        pendingWsOnline = true
+        pendingPollFailures = 0
+        stopPendingPollTimer()
+      } else if (pendingWsOnline) {
+        // 在线 → 离线的跳变沿才启动轮询：reconnecting 等中间态事件不重复排程
+        pendingWsOnline = false
+        schedulePendingPoll()
+      }
+      if (data.status === 'disconnected') {
+        _isSubscribed = false
       }
     }
 
@@ -494,17 +548,18 @@ export function useInteractionHandler(sessionId: string | undefined) {
     globalWS.subscribe(WS_LOCAL_EVENTS.RECONNECTED, restorePendingInteractions)
 
     // 挂载即拉取一次：覆盖纯刷新、WS 尚未触发 reconnected 的窗口
-    restorePendingInteractions()
+    void restorePendingInteractions()
 
-    // 兜底轮询（BUG-36）：推送丢失时按有界间隔补偿拉取，审批卡不再依赖
-    // 「推送恰好送达」这一单点。restorePendingInteractions 自带去重与防抖。
-    const pendingPollTimer = setInterval(
-      () => void restorePendingInteractions(),
-      INTERACTION_PENDING_POLL_INTERVAL_MS,
-    )
+    // 兜底轮询（BUG-36 → 2026-12-04 同口径升级）：仅 WS 离线时补偿拉取
+    // （连续失败指数退避封顶，曲线共用 pollBackoffInterval）；WS 在线纯事件
+    // 驱动零轮询，起停由 handleWsStatusChange 随状态事件驱动。挂载时已在线
+    // 则不启动。restorePendingInteractions 自带去重与防抖。
+    if (!pendingWsOnline) {
+      schedulePendingPoll()
+    }
 
     return () => {
-      clearInterval(pendingPollTimer)
+      stopPendingPollTimer()
       globalWS.unsubscribe(WS_LOCAL_EVENTS.STATUS, handleWsStatusChange)
       globalWS.unsubscribe(WS_SERVER_EVENTS.INTERACTION_REQUEST, handleInteractionRequest)
       globalWS.unsubscribe(WS_SERVER_EVENTS.APPROVAL_TAKEN, handleApprovalTaken)

@@ -1,11 +1,11 @@
 /** 输入器发送面纯函数（ChatInput 破千行冻结拆件，2026-11-04）：
  *  输入框占位文案与发送参数装配。ChatInput 只保留状态编排与渲染。
- *  设计真值 = 发送受理协议 + 落定清空快照比对（ADR/台账口径见 ChatInput 内注释）。 */
+ *  设计真值 = 发送受理协议 + 落定清空快照比对（ADR/台账口径见 ChatInput 内注释）。
+ *  现象4 单源数据模型（2026-12-04）：引用块单元已内嵌在草稿文本中
+ *  （utils/citationBlocks 形态），发送 = 正文文本直传，装配期不再二次拼接。 */
 
 import { buildReferenceBlock, getReferenceProviders, type ReferenceSelection } from '@/services/references'
-import { composeCitationEntry, type CitationEntryInput } from '@/utils/citationCompose'
 import type { Attachment, ChatInputMode, PendingFile, SendMessageParams } from './types'
-import type { CitationItem } from '@/stores/chatInputStore'
 import type { ThinkingStrength } from '@/types/thinkingMode'
 
 /** 占位文案判定入参（逐项对应渲染期的状态/能力开关） */
@@ -13,9 +13,9 @@ export interface ComposerPlaceholderState {
   /** 发送态（已受理未落定，输入锁定） */
   sendInFlight: boolean
   /** 执行中（智能模式看管道运行态，其余模式看生成态） */
-  isExecuting: boolean
-  /** 输入器形态（smart 档执行中文案不同） */
   mode?: ChatInputMode
+  /** 输入器形态（smart 档执行中文案不同） */
+  isExecuting: boolean
   /** 拖拽悬停中 */
   isDragging: boolean
   /** 拖拽上传可用（外部开关 ∧ 模型能力） */
@@ -39,7 +39,7 @@ export function composerPlaceholder(state: ComposerPlaceholderState): string {
 
 /** 发送参数装配入参 */
 export interface ComposeSendParamsInput {
-  /** 已 trim 的正文（待发引用块在函数内拼接） */
+  /** 已 trim 的正文（含内嵌块引用单元——现象4 单源：引用随文本直发） */
   trimmedText: string
   /** 已就绪附件（正文引用的既有附件） */
   attachments: Attachment[]
@@ -53,42 +53,14 @@ export interface ComposeSendParamsInput {
   composerText: string
   /** 草稿键（受理快照的稳定锚） */
   draftKey?: string
-  /** 已入列引用条目（R5 卡片通道：按序拼回 markdown 块引用，位置=正文尾部，
-   *  与旧 requestInsert 追加等价；缺省/空列行为零变化） */
-  citations?: CitationItem[]
 }
 
-/**
- * CitationItem → markdown 组装入参：sourceLabel=来源注记（title），content=定格
- * 快照（excerpt）；消息类条目以 createdAt 还原来源时间注记（旧通道「角色 · 时间」
- * 形态），文件/制品类不带时间。
- */
-function citationItemToEntry(item: CitationItem): CitationEntryInput {
-  return {
-    content: item.excerpt,
-    sourceLabel: item.title,
-    ...(item.kind === 'message'
-      ? { timestamp: new Date(item.createdAt).toISOString() }
-      : {}),
-    ...(item.comment ? { comment: item.comment } : {}),
-  }
-}
-
-/** 装配 SendMessageParams：正文并入待发引用块，附件并入上传完成件 */
+/** 装配 SendMessageParams：正文直传（引用块已内嵌），附件并入上传完成件 */
 export function composeSendParams(input: ComposeSendParamsInput): SendMessageParams {
   const pendingRefs = getReferenceProviders()
     .map((p) => p.getSelection())
     .filter((sel): sel is ReferenceSelection => !!sel && sel.items.length > 0)
   let content = input.trimmedText
-  // R5 卡片通道：入列引用条目按序拼回 markdown 块引用（组装真源=citationCompose，
-  // 与旧 requestInsert 插入的字符串逐字等价），位置=正文尾部；正文空时条目即
-  // 开头（旧通道等价：引用文本单独成稿），否则空行分隔（旧通道为单 \n 续接，
-  // markdown 段落语义等价）。卡片块在 provider 实时引用块之前（入列条目属正文
-  // 尾部，实时引用保持队尾）。
-  for (const item of input.citations ?? []) {
-    const block = composeCitationEntry(citationItemToEntry(item))
-    content = content ? content + '\n\n' + block : block
-  }
   for (const ref of pendingRefs) {
     const block = buildReferenceBlock(ref)
     if (block) content = content + '\n\n' + block

@@ -146,7 +146,13 @@ class TestCallToolDenyGate:
         """定义在场 + deny 命中 → TOOL_DENIED，不转发执行。"""
         forwarded: list[tuple[str, dict[str, Any]]] = []
 
-        async def invoker(name: str, args: dict[str, Any], _plugin: str) -> dict[str, Any]:
+        async def invoker(
+            name: str,
+            args: dict[str, Any],
+            _plugin: str,
+            *,
+            call_context: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
             forwarded.append((name, dict(args)))
             return {"ok": True}
 
@@ -167,7 +173,13 @@ class TestCallToolDenyGate:
 
     def test_undenied_target_passes(self) -> None:
         """deny 未命中 → 正常转发（既有行为不受 deny 机制影响）。"""
-        async def invoker(name: str, args: dict[str, Any], _plugin: str) -> dict[str, Any]:
+        async def invoker(
+            name: str,
+            args: dict[str, Any],
+            _plugin: str,
+            *,
+            call_context: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
             return {"ok": True, "echo": args.get("x")}
 
         ct.set_tool_invoker(invoker)

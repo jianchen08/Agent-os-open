@@ -86,7 +86,14 @@ class _Recorder:
         self.calls: list[tuple[str, dict[str, Any], str]] = []
         self._result = result if result is not None else {"success": True, "output": {"ok": True}}
 
-    async def __call__(self, tool_name: str, args: dict[str, Any], plugin_id: str) -> Any:
+    async def __call__(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        plugin_id: str,
+        *,
+        call_context: dict[str, Any] | None = None,
+    ) -> Any:
         self.calls.append((tool_name, args, plugin_id))
         return self._result
 

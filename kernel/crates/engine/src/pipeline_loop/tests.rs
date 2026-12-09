@@ -272,7 +272,6 @@ impl StorageBackend for NullStorage {
         _pipeline_id: &str,
         _tenant_id: &str,
         step_no: i64,
-        _state: &serde_json::Value,
     ) -> Result<(), agentos_core::types::StorageError> {
         self.checkpoints.lock().unwrap().push(step_no);
         Ok(())
@@ -1149,8 +1148,12 @@ struct InjectScenarioInvoker {
     seen_messages: Mutex<Vec<Vec<serde_json::Value>>>,
     store: Option<Arc<dyn StorageBackend>>,
     enqueue_tenant: String,
-    /// call 序号 → invoke 前入队的记录（模拟 LLM 调用期间新消息到达）。
-    enqueue_on_call: HashMap<usize, PendingInputRecord>,
+    /// invoke 前入队的记录（call 序号, 记录；同序号按书写顺序入队——模拟 LLM
+    /// 调用期间新消息到达）。
+    enqueue_on_call: Vec<(usize, PendingInputRecord)>,
+    /// invoke 前把该管道 run 投影置 suspended 的 call 序号（模拟执行中止面在
+    /// 工具步期间落地：只写 DB 权威 run_status，在途 run 的内存 state 不可见）。
+    suspend_on_call: Vec<usize>,
 }
 
 #[async_trait]
@@ -1161,11 +1164,29 @@ impl PluginInvoker for InjectScenarioInvoker {
         ctx: &PluginContext<'a>,
     ) -> Result<PluginResult, PluginError> {
         let n = self.counter.fetch_add(1, Ordering::SeqCst);
-        if let (Some(store), Some(rec)) = (self.store.as_ref(), self.enqueue_on_call.get(&n)) {
+        if let (Some(store), true) = (self.store.as_ref(), self.suspend_on_call.contains(&n)) {
+            let pipeline_id = ctx
+                .state
+                .get("pipeline_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let mut fields = serde_json::Map::new();
+            fields.insert("run_status".to_string(), serde_json::json!("suspended"));
             store
-                .enqueue_pending_input(&self.enqueue_tenant, rec)
+                .upsert_state_fields(&pipeline_id, &self.enqueue_tenant, &fields)
                 .await
-                .expect("scenario enqueue should succeed");
+                .expect("scenario suspend should succeed");
+        }
+        if let Some(store) = self.store.as_ref() {
+            for (call, rec) in &self.enqueue_on_call {
+                if *call == n {
+                    store
+                        .enqueue_pending_input(&self.enqueue_tenant, rec)
+                        .await
+                        .expect("scenario enqueue should succeed");
+                }
+            }
         }
         let msgs = ctx
             .state
@@ -1203,6 +1224,7 @@ fn pending_record(
     content: &str,
     cmid: &str,
     created_at: &str,
+    source: PendingInputSource,
 ) -> PendingInputRecord {
     PendingInputRecord {
         id: format!("p_{cmid}"),
@@ -1214,7 +1236,7 @@ fn pending_record(
             pipeline_id: pipeline.to_string(),
             content: content.to_string(),
             client_message_id: cmid.to_string(),
-            source: PendingInputSource::User,
+            source,
             execution_context: None,
             state_overlay: None,
             pipeline_config_id: None,

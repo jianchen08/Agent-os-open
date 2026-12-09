@@ -199,12 +199,14 @@ async def test_call_kwargs_model_immune_to_rebind_before_build(monkeypatch: Any)
     plugin = _make_plugin(_RecordingCaller())
     original_build_messages = plugin._build_messages
 
-    def _stomping_build_messages(state: dict[str, Any]) -> list[dict[str, Any]]:
+    def _stomping_build_messages(
+        state: dict[str, Any], supports_vision: bool = False
+    ) -> list[dict[str, Any]]:
         # apply 之后、kwargs 构建之前的并发重绑（线程交错窗口）
         plugin._apply_model_from_state(dict(state_b))
-        return original_build_messages(state)
+        return original_build_messages(state, supports_vision)
 
-    # 实例属性直挂（非类绑定）：execute 内 self._build_messages(state) 命中
+    # 实例属性直挂（非类绑定）：execute 内 self._build_messages(state, ...) 命中
     plugin._build_messages = _stomping_build_messages  # type: ignore[method-assign]
     result = await plugin.execute(_make_ctx(_state()))
 

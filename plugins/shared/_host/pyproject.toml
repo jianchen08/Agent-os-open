@@ -11,7 +11,8 @@ dependencies = [
     # 成员依赖并集（成员清单与逐项归属见 bootstrap_plugin_envs.py 审计输出；
     # 闭包不变量由 tests/test_bootstrap_plugin_envs.py 两条真语料测试执法：
     # import 闭包 + pyproject 声明 ⊆ 本 venv 实装）：
-    "psutil",              # monitoring — 系统指标采集
+    "psutil>=7.0,<8",      # monitoring / plugin_verifier / hindsight_memory —
+                           # 系统指标采集（上界收口自 hindsight_memory 约束）
     "pyyaml",              # eval_harness
     "websockets>=12.0",    # eval_harness — ws 评估通道
     "websocket-client>=1.6,<2", # mcp-bridge — CDP 直连投屏（browser_runtime
@@ -44,9 +45,19 @@ dependencies = [
     "authlib>=1.6,<2",     # oauth_broker — OAuth 协议引擎（PKCE/token 兑换/刷新）
     "requests>=2.31",      # oauth_broker — authlib requests_client 集成运行依赖
                            # （authlib 1.9 起无 [requests] extra，显式声明）
+    # ── 2026-12-08 独立 venv 合宿化扩容（体积优化：原 19 独立件 45-99MB/件
+    # 同质基座依赖各装一份，并入后按 host_group 声明免建）新增成员依赖：
+    "cryptography",        # channel_wecom — 消息回调签名加解密（原仅经 authlib
+                           # 传递在位，成员直 import 故显式声明）
+    "hindsight-client>=0.9.0,<0.10", # hindsight_memory — 纯 HTTP 客户端
+                           # （aiohttp+pydantic，无 mcp 依赖，与 SDK mcp 2.x 共存）
+    "rich",                # channel_cli — 终端富文本渲染（纯 Python）
+    "agent-client-protocol>=0.12.1,<0.13", # acp_quota_pool — ACP 客户端 SDK
+                           # （minor 封顶与根 pyproject 同口径：0.x 无稳定契约）
 ]
 
 # 本地 SDK 源映射（editable，与成员插件 pyproject 同轨）：
-# 合宿宿主加载成员依赖并集——light 准入已排除重依赖，并集 = SDK + 标准库级别。
+# 合宿宿主加载成员依赖并集（并集随 2026-12-08 扩容含重依赖成员——
+# sherpa-onnx/litellm/docker 等已在位；成员侧重包函数级懒加载 + to_thread 隔离）。
 [tool.uv.sources]
 agentos-plugin-sdk = { path = "../../sdk", editable = true }

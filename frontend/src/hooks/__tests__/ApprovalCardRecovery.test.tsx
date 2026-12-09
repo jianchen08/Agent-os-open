@@ -136,7 +136,9 @@ describe('BUG-36 审批卡拉取补偿恢复（WS 推送丢失场景）', () => 
     vi.useFakeTimers()
     vi.clearAllMocks()
     ws.handlers.clear()
-    ws.status = 'connected'
+    // 2026-12-04 整改后契约：兜底轮询仅在 WS 离线时补偿拉取（在线纯事件驱动）。
+    // 本组用例覆盖的正是「推送不可达、靠轮询补偿」场景 → 连接态置离线。
+    ws.status = 'disconnected'
     pendingResponse.items = []
     warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
     useInteractionStore.setState(useInteractionStore.getInitialState(), true)
@@ -227,9 +229,12 @@ describe('BUG-36 审批卡拉取补偿恢复（WS 推送丢失场景）', () => 
       expect.anything(),
     )
 
-    // 失败后的下一个周期恢复拉取并补挂卡片
+    // 失败后的退避窗口（2026-12-04 契约：1 次失败 → 3 倍基础间隔 30s）内恢复
+    // 拉取并补挂卡片——失败不终止补偿链
     pendingResponse.items = [approvalRecord({ id: 'req-36-c', title: '安全审批: bash_execute' })]
-    await advancePolls(1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(INTERACTION_PENDING_POLL_INTERVAL_MS * 3)
+    })
     expect(screen.getByText('安全审批: bash_execute')).toBeInTheDocument()
   })
 
@@ -244,6 +249,9 @@ describe('BUG-36 对照：WS 推送在途时轮询去重不重挂', () => {
     vi.useFakeTimers()
     vi.clearAllMocks()
     ws.handlers.clear()
+    // 离线态让轮询真实发生（2026-12-04 契约：在线纯事件驱动不轮询），
+    // 断言「推送已入库 + 轮询拉到同 id → 单卡」的双入口去重
+    ws.status = 'disconnected'
     pendingResponse.items = []
     useInteractionStore.setState(useInteractionStore.getInitialState(), true)
     useNotificationStore.setState(useNotificationStore.getInitialState(), true)

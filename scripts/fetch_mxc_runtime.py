@@ -63,9 +63,7 @@ def _http_range(url: str, start: int, end: int, *, token: str | None) -> bytes:
             request = urllib.request.Request(url, headers=headers)
             with urllib.request.urlopen(request, timeout=_TIMEOUT_SECONDS) as response:
                 if response.status != 206:
-                    raise FetchError(
-                        f"服务器未按 Range 返回（status={response.status}, range={start}-{end}）"
-                    )
+                    raise FetchError(f"服务器未按 Range 返回（status={response.status}, range={start}-{end}）")
                 blob = response.read()
             if len(blob) != expected:
                 raise FetchError(f"Range 长度不符: {len(blob)} != {expected}")
@@ -103,18 +101,14 @@ def _parse_entries(cd: bytes, n_total: int) -> list[dict[str, Any]]:
     return entries
 
 
-def _parse_central_directory(
-    tail: bytes, tail_start: int
-) -> tuple[int, int, int, list[dict[str, Any]]]:
+def _parse_central_directory(tail: bytes, tail_start: int) -> tuple[int, int, int, list[dict[str, Any]]]:
     """从 zip 尾部解析中央目录：返回 (cd_offset, cd_size, n_total, entries)。"""
     pos = tail.rfind(b"PK\x05\x06")
     if pos < 0:
         raise FetchError("zip 尾部未找到 EOCD")
     _, _, _, _, n_total, cd_size, cd_off, _ = struct.unpack_from("<4s4H2LH", tail, pos)
     if cd_off + cd_size > tail_start + len(tail) or cd_off < tail_start:
-        raise FetchError(
-            f"中央目录不在尾部窗口内（cd_off={cd_off}, cd_size={cd_size}, tail_start={tail_start}）"
-        )
+        raise FetchError(f"中央目录不在尾部窗口内（cd_off={cd_off}, cd_size={cd_size}, tail_start={tail_start}）")
     cd = tail[cd_off - tail_start : cd_off - tail_start + cd_size]
     if len(cd) != cd_size:
         raise FetchError("中央目录截断")
@@ -129,9 +123,7 @@ def _extract_member(url: str, entry: dict[str, Any], dest: Path, *, token: str |
         raise FetchError(f"{entry['name']}: 本地头签名非法")
     name_len, extra_len = struct.unpack_from("<2H", header, 26)
     data_start = offset + 30 + name_len + extra_len
-    compressed = _http_range(
-        url, data_start, data_start + int(entry["csize"]) - 1, token=token
-    )
+    compressed = _http_range(url, data_start, data_start + int(entry["csize"]) - 1, token=token)
     if entry["method"] == 8:
         payload = zlib.decompress(compressed, -15)
     else:
@@ -186,9 +178,7 @@ def _copy_license(out: Path, manifest: dict[str, Any]) -> None:
     shutil.copyfile(source, out / "LICENSE.md")
 
 
-def fetch(
-    manifest_path: Path, out: Path, *, force: bool, source_url: str | None, token: str | None
-) -> int:
+def fetch(manifest_path: Path, out: Path, *, force: bool, source_url: str | None, token: str | None) -> int:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not force:
         problems = _verify_output(out, manifest)
@@ -217,10 +207,7 @@ def fetch(
         if entry is None:
             raise FetchError(f"发行包缺少成员: {member['path']}")
         if int(entry["usize"]) != int(member["size"]):
-            raise FetchError(
-                f"{member['path']}: 发行包成员大小与 pin 不符 "
-                f"{entry['usize']} != {member['size']}"
-            )
+            raise FetchError(f"{member['path']}: 发行包成员大小与 pin 不符 {entry['usize']} != {member['size']}")
         _extract_member(
             url,
             {**entry, "sha256": member["sha256"]},

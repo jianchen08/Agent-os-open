@@ -679,11 +679,13 @@ def test_derive_run_failed_with_terminal_projection_does_not_report_failure(
     mod, terminal_status: str
 ) -> None:
     # run.failed 到达而投影已持 completed 终态证据 → 终态证据权威，不派生
-    # task_failed（失败通知不得推翻评估终态）。词汇收敛后豁免收窄至
+    # task_failed（失败通知不得推翻评估终态）；异常终止不得对上级静默，改派
+    # task_run_aborted 通知面事件（FP-TASK AC-20）。词汇收敛后豁免收窄至
     # completed（ADR 2026-10-30）：stopped 是可恢复态非真终态证据，其失败
     # 镜像照常派生（见下组）。
     row = _task_row("pipe-f", terminal_status)
-    assert mod.events.derive_task_terminal_events("run.failed", row) == []
+    derived = mod.events.derive_task_terminal_events("run.failed", row)
+    assert [name for name, _ in derived] == ["task_run_aborted"]
 
 
 @pytest.mark.parametrize("undecided_status", ["running", "stopped"])

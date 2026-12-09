@@ -1,5 +1,6 @@
 {
   "id": "channel_wecom",
+  "host_group": "light",
   "requires_services": [
     "packaging",
     "human-interaction"

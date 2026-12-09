@@ -92,13 +92,46 @@ def test_light_member_with_own_venv_fails(tmp_path):
     assert "SLIM_MEMBER_VENV_PRESENT" in codes
 
 
-def test_host_venv_missing_fails(tmp_path):
+def test_host_venv_missing_is_by_design_info(tmp_path):
+    """HOST_VENV_MISSING=现役设计（2026-12-08 落位迁移）：venv 本体落用户空间
+    `<USER_ROOT>/plugin-venvs/<id>/.venv`，包/安装树不带 venv 属设计缺席（info
+    非 error），detail 指向用户空间落位真值。"""
     root = make_resources(tmp_path / "res")
     import shutil
 
     shutil.rmtree(root / "plugins" / "shared" / "_host" / ".venv")
-    codes = error_codes(C.check_resources(root))
-    assert "HOST_VENV_MISSING" in codes
+    findings = C.check_resources(root)
+    assert not error_codes(findings), findings
+    host_missing = [f for f in findings if f.code == "HOST_VENV_MISSING"]
+    assert host_missing, "HOST_VENV_MISSING 仍在（降 info 留可观测）"
+    assert host_missing[0].level == "info"
+    assert "plugin-venvs" in host_missing[0].detail, "detail 指向用户空间落位"
+
+
+def test_user_venvs_dir_clean_passes(tmp_path):
+    """用户空间登记处对账面（--user-venvs）：每个 `<id>/.venv` 实体树 → 零 error。"""
+    registry = tmp_path / "user_root" / "plugin-venvs"
+    venv = registry / "some_plugin" / ".venv"
+    (venv / "Scripts").mkdir(parents=True)
+    (venv / "Scripts" / "python.exe").write_text("", encoding="utf-8")
+    findings = C.check_user_venvs_dir(registry)
+    assert not error_codes(findings), findings
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junction 为 Windows 机制")
+def test_user_venvs_dir_junction_flagged(tmp_path):
+    """JUNCTION_IN_PACKAGE 红线在新位置同面执法：登记处 `<id>/.venv` 为
+    junction → USER_VENV_JUNCTION error（禁寄生口径不变）。"""
+    import _winapi
+
+    registry = tmp_path / "user_root" / "plugin-venvs"
+    real = registry / "some_plugin" / "cache_copy"
+    (real / "Scripts").mkdir(parents=True)
+    (real / "Scripts" / "python.exe").write_text("", encoding="utf-8")
+    # CreateJunction 连带创建链上父目录（some_plugin 由其产出），不再手工 mkdir
+    _winapi.CreateJunction(str(real), str(registry / "some_plugin" / ".venv"))
+    codes = error_codes(C.check_user_venvs_dir(registry))
+    assert "USER_VENV_JUNCTION" in codes
 
 
 def test_host_base_file_missing_fails(tmp_path):

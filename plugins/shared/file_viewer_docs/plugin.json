@@ -1,0 +1,132 @@
+{
+  "id": "file_viewer_docs",
+  "name": "文档/表格查看器",
+  "description": "声明式文件查看器：contributes.file_viewers 注册 .pdf/.docx/.pptx（文档页，pdf.js/docx-preview/pptx-preview）与 .xlsx/.xlsm/.xls（表格页，SheetJS）；渲染件经 vendor 内嵌自包含分发，文件字节由宿主经 file.open 事件下行注入",
+  "version": "0.1.0",
+  "plugin_type": "system",
+  "language": "python",
+  "host_type": "sidecar",
+  "entry": "python server.py",
+  "capabilities": {
+    "tools": [
+      {
+        "name": "http.handle",
+        "description": "HTTP endpoint handler for /ext/file_viewer_docs/page/document|table",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string"
+            },
+            "plugin_id": {
+              "type": "string"
+            },
+            "raw_body": {
+              "type": "string"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "query": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "integer"
+            },
+            "body": {
+              "type": "object"
+            }
+          }
+        },
+        "render": {
+          "card": "generic"
+        }
+      }
+    ]
+  },
+  "http_endpoints": [
+    {
+      "route_id": "file_viewer_docs_page_document",
+      "method": "GET",
+      "path": "/ext/file_viewer_docs/page/document",
+      "auth": "user",
+      "handler_capability": "http.handle",
+      "timeout_ms": 5000,
+      "max_concurrency": 4,
+      "description": "Webview HTML page: 文档查看器（pdf/docx/pptx 只读预览 + 页内批注）"
+    },
+    {
+      "route_id": "file_viewer_docs_page_table",
+      "method": "GET",
+      "path": "/ext/file_viewer_docs/page/table",
+      "auth": "user",
+      "handler_capability": "http.handle",
+      "timeout_ms": 5000,
+      "max_concurrency": 4,
+      "description": "Webview HTML page: 表格查看器（xlsx/xlsm/xls 只读预览）"
+    }
+  ],
+  "contributes": {
+    "file_viewers": [
+      {
+        "id": "document_viewer",
+        "label": "文档查看器",
+        "extensions": [
+          ".pdf",
+          ".docx",
+          ".pptx"
+        ],
+        "mimes": [
+          "application/pdf",
+          "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        ],
+        "render": {
+          "widget": "webview",
+          "props": {
+            "pluginId": "file_viewer_docs",
+            "htmlPath": "/page/document"
+          }
+        }
+      },
+      {
+        "id": "excel_viewer",
+        "label": "表格查看器",
+        "extensions": [
+          ".xlsx",
+          ".xlsm",
+          ".xls"
+        ],
+        "mimes": [
+          "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+          "application/vnd.ms-excel.sheet.macroEnabled.12",
+          "application/vnd.ms-excel"
+        ],
+        "render": {
+          "widget": "webview",
+          "props": {
+            "pluginId": "file_viewer_docs",
+            "htmlPath": "/page/table"
+          }
+        }
+      }
+    ]
+  },
+  "permissions": {},
+  "priority": 60,
+  "host_group": "light"
+}

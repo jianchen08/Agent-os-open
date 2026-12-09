@@ -306,3 +306,9 @@ import ThumbsUpIcon from './thumbs-up'
 import ToggleLeftIcon from './toggle-left'
 import Volume2Icon from './volume-2'
 export { PanelRightIcon }
+import GripVerticalIcon from './grip-vertical'
+export { GripVerticalIcon }
+export { GripVerticalIcon as GripVertical }
+import ArrowUpIcon from './arrow-up'
+export { ArrowUpIcon }
+export { ArrowUpIcon as ArrowUp }

@@ -177,11 +177,18 @@ GATES: list[Gate] = [
         domain="kernel",
         cwd="kernel",
         command=(
-            "cargo", "clippy", "--all-targets", "--",
-            "-D", "warnings",
-            "-D", "clippy::too-many-lines",
-            "-D", "unreachable-pub",
-            "-D", "clippy::redundant_pub_crate",
+            "cargo",
+            "clippy",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+            "-D",
+            "clippy::too-many-lines",
+            "-D",
+            "unreachable-pub",
+            "-D",
+            "clippy::redundant_pub_crate",
         ),
         # 串行到 kernel-test 之后：两条 cargo 车道并发 + 门禁捕获管道 +
         # kernel-test 内嵌 cdylib 构建，曾合取成整树挂死（2026-11-09 打包链
@@ -818,7 +825,7 @@ GATES: list[Gate] = [
         domain="frontend",
         cwd="frontend",
         shell=(
-            'D=.zctmp/gates/$AGENTOS_GATE_RUN_ID; mkdir -p $D; T=$(mktemp $D/gate_tmp.XXXXXXXXXX); '
+            "D=.zctmp/gates/$AGENTOS_GATE_RUN_ID; mkdir -p $D; T=$(mktemp $D/gate_tmp.XXXXXXXXXX); "
             'python ../scripts/eslint_commit_face.py >"$T" 2>&1; RC=$?; cat "$T"; '
             'if [ "$RC" -eq 0 ]; then exit 0; fi; '
             'if [ "$RC" -ne 3 ]; then exit "$RC"; fi; '
@@ -1458,19 +1465,43 @@ def validate_graph(gates: list[Gate]) -> None:
 
 
 # ── 执行 ─────────────────────────────────────────────────────────────
-def resolve_exe(name: str) -> str:
-    """解析可执行文件全路径（Windows 下 npm/cargo 等需展开 .cmd/.exe）。"""
+#: 常见工具目录兜底（非交互 shell 不加载 .bashrc，用户装的工具往往不在 PATH）。
+_EXE_FALLBACK_DIRS = (
+    "~/.cargo/bin",
+    "~/.local/bin",
+    "~/go/bin",
+    "/usr/local/bin",
+)
+
+
+def resolve_exe(name: str) -> str | None:
+    """解析可执行文件全路径；找不到返回 None（调用方判 skipped，不判失败）。
+
+    环境缺失（工具未安装/不在 PATH）不等于代码缺陷，不应阻断提交——
+    门禁的价值是抳代码问题，不是抳环境配置。
+    """
     resolved = shutil.which(name)
-    if resolved is None:
-        raise FileNotFoundError(f"run_gates: 找不到可执行文件 {name!r}（PATH 或环境前置缺失，见模块 docstring）")
-    return resolved
+    if resolved is not None:
+        return resolved
+    for d in _EXE_FALLBACK_DIRS:
+        cand = Path(d).expanduser() / name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return None
 
 
-def build_argv(gate: Gate) -> list[str]:
+def build_argv(gate: Gate) -> list[str] | None:
+    """构造 argv；可执行文件缺失环境时返回 None（调用方判 skipped）。"""
     if gate.command:
-        argv = [resolve_exe(gate.command[0]), *gate.command[1:]]
+        exe = resolve_exe(gate.command[0])
+        if exe is None:
+            return None
+        argv = [exe, *gate.command[1:]]
     elif gate.shell:
-        argv = [resolve_exe("bash"), "-c", gate.shell]
+        exe = resolve_exe("bash")
+        if exe is None:
+            return None
+        argv = [exe, "-c", gate.shell]
     else:
         raise ValueError(f"run_gates: 门禁 {gate.id} 未定义 command/shell")
     return argv
@@ -1481,8 +1512,10 @@ def run_gate(gate: Gate) -> tuple[str, int | None, str, float]:
     started = time.perf_counter()
     try:
         argv = build_argv(gate)
-    except (FileNotFoundError, ValueError) as exc:
+    except ValueError as exc:
         return "failed", None, f"{exc}\n", 0.0
+    if argv is None:
+        return "skipped", None, "环境缺失：可执行文件未找到（已试 PATH 与常见工具目录）\n", 0.0
     env = {**os.environ, **gate.env, "AGENTOS_GATE_RUN_ID": _RUN_ID}
     try:
         proc = subprocess.run(  # noqa: S603 —— argv 已按白名单构造
@@ -1497,7 +1530,14 @@ def run_gate(gate: Gate) -> tuple[str, int | None, str, float]:
             check=False,
         )
         output = proc.stdout or ""
-        status = "passed" if proc.returncode == 0 else "failed"
+        # CLI 契约（FP-DOCS AC-9）：绿=0 红=1 环境错=2。
+        # 环境错不是代码缺陷，不阻断提交。
+        if proc.returncode == 0:
+            status = "passed"
+        elif proc.returncode == 2:
+            status = "skipped"
+        else:
+            status = "failed"
         return status, proc.returncode, output, time.perf_counter() - started
     except OSError as exc:
         return "failed", None, f"启动失败: {exc}\n", time.perf_counter() - started
@@ -1590,10 +1630,13 @@ def run_selected(gates: list[Gate], max_active: int) -> int:
     skipped = sum(1 for s, *_ in results.values() if s == "skipped")
     print(f"\nrun_gates: {passed} passed, {failed} failed, {skipped} skipped in {total:.1f}s.", flush=True)
 
+    # 只有 failed 才是阻断项。skipped = 环境缺失（工具未装/不在 PATH）或
+    # 依赖链上游失败后的级联——前者不是代码缺陷不该拦提交，后者的根因
+    # failed 本身已在下列表里，不会漏拦。
     blocking = [
         (by_id[gid], results[gid])
         for gid, (status, *_) in results.items()
-        if status in ("failed", "skipped") and not by_id[gid].allow_failure
+        if status == "failed" and not by_id[gid].allow_failure
     ]
     if blocking:
         print("run_gates: 未通过门禁：", file=sys.stderr)

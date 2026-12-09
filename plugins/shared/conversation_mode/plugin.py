@@ -112,7 +112,7 @@ class ConversationModeDetector(IOutputPlugin):
             # 用户裁定 2026-12-02：前端用户行为不得改变后端执行状态）：
             # task.id 非空 = 任务管道，对话激活信号按「卡片作废、任务继续」处理
             # ——不写 conversation_mode/suspended（插件侧写入点被门控），游标照常
-            # 推进（与未命中分支同款防重扫语义）。task.id 是引擎注入权威值，
+            # 推进（与未命中分支同款防重扫语义）。task.id 是任务身份权威键（agent_config_load 按血缘投影写入，内核零血缘知识），
             # 读取面经 manifest state.reads 声明（["tool_results", "task.id"]）。
             task_id = ctx.state.get(StateKeys.TASK_ID, "")
             if isinstance(task_id, str) and task_id:

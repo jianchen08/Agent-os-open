@@ -22,9 +22,12 @@ vi.mock('@/services/api/config', () => ({
 // 避免测试结束后异步 resolve 触发 act() 告警噪声
 getModelsMock.mockImplementation(() => new Promise(() => {}))
 const fetchStatesMock = vi.fn()
+// 待发送队列对账拉取（PendingInputQueueBar 挂载即 GET）：缺省回空列表
+const fetchPendingMock = vi.fn().mockResolvedValue([])
 vi.mock('@/services/api/pipelines', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/services/api/pipelines')>()),
+  ...(await importOriginal<typeof pipelinesApi>()),
   fetchPipelineStates: (...args: unknown[]) => fetchStatesMock(...args),
+  fetchPendingInputs: (...args: unknown[]) => fetchPendingMock(...args),
 }))
 // 本文件用例只走 staticModel 展示路径：states 查询保持挂起，避免测试结束后
 // 异步 resolve 触发 act() 告警噪声
@@ -32,8 +35,11 @@ fetchStatesMock.mockImplementation(() => new Promise(() => {}))
 import { contributionRegistry } from '@/services/schema/ContributionRegistry'
 import { widgetRegistry } from '@/services/schema/WidgetRegistry'
 import { useChatInputStore } from '@/stores/chatInputStore'
+import { usePendingInputStore } from '@/stores/pendingInputStore'
 import { renderWithProviders as render } from '@/test/renderWithProviders'
 import { ChatInput } from '../ChatInput'
+import { PendingInputQueueBar } from '../PendingInputQueueBar'
+import type * as pipelinesApi from '@/services/api/pipelines'
 
 vi.mock('@/hooks/useModelCapabilities', () => ({
   useModelCapabilities: () => ({
@@ -137,8 +143,6 @@ describe('ChatInput 底部工具栏 — 发送按钮不被挤出', () => {
   it('底部工具栏：左组可收缩（min-w-0 flex-1），发送按钮 shrink-0', () => {
     renderInput()
 
-    const toolbar = document.querySelector('[data-testid="chat-input"] > div > div.flex') as HTMLElement
-    // 底部工具栏是输入容器内的最后一个 flex 行
     const sendButton = screen.getByTestId('chat-send-button')
 
     // 发送按钮显式不可收缩（防被挤出）
@@ -396,5 +400,87 @@ describe('ChatInput 引用卡片行挂载位置（R6：输入框容器内顶部�
     expect(
       row.compareDocumentPosition(textarea) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy()
+  })
+})
+
+describe('ChatInput topSlot 挂载位置（容器内顶部条目行：待发送队列）', () => {
+  beforeEach(() => {
+    useChatInputStore.setState({ citationsByDraftKey: {}, drafts: {} })
+    usePendingInputStore.setState({ byPipeline: {} })
+    fetchPendingMock.mockResolvedValue([])
+  })
+
+  it('插槽内容渲染在输入框容器内最顶部：引用卡片行与 textarea 之前', () => {
+    type AddInput = Parameters<ReturnType<typeof useChatInputStore.getState>['addCitation']>[1]
+    useChatInputStore.getState().addCitation('layout-slot-k', {
+      kind: 'message',
+      title: '用户',
+      excerpt: '被引用文字',
+      createdAt: 1710000000000,
+    } as AddInput)
+
+    render(
+      <ChatInput
+        mode="full"
+        onSendMessage={() => {}}
+        enableFileUpload
+        enableDragDrop
+        modelName="deepseek-v3"
+        draftKey="layout-slot-k"
+        topSlot={<div data-testid="slot-rows" />}
+      />,
+    )
+
+    const slot = screen.getByTestId('slot-rows')
+    const row = screen.getByTestId('citation-card-row')
+    const textarea = screen.getByTestId('chat-input-textarea')
+    const box = textarea.closest('[data-testid="chat-input-box"]') as HTMLElement
+    expect(box.contains(slot)).toBe(true)
+    // 容器内第一个节点（排在引用卡片行之前：排队中的消息先于正在编辑的内容）
+    expect(box.firstElementChild).toBe(slot)
+    expect(
+      slot.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+  })
+
+  it('真实接线：待发送队列行经插槽挂进输入框容器，排在 textarea 之前', async () => {
+    const queued = {
+      id: 'q-1',
+      pipeline_id: 'pipe-1',
+      content: '排队中的消息',
+      source: 'user',
+      created_at: '2026-08-26T01:00:00Z',
+    }
+    // 对账 GET 回同一份权威列表（挂载即拉，回空会清掉预置条目）
+    fetchPendingMock.mockResolvedValue([queued])
+    usePendingInputStore.getState().syncFromEvent('pipe-1', [queued])
+
+    render(
+      <ChatInput
+        mode="full"
+        onSendMessage={() => {}}
+        enableFileUpload
+        enableDragDrop
+        modelName="deepseek-v3"
+        draftKey="layout-slot-k"
+        topSlot={<PendingInputQueueBar pipelineId="pipe-1" />}
+      />,
+    )
+
+    expect(await screen.findByText('排队中的消息')).toBeInTheDocument()
+    const bar = screen.getByTestId('pending-queue-bar')
+    const textarea = screen.getByTestId('chat-input-textarea')
+    const box = textarea.closest('[data-testid="chat-input-box"]') as HTMLElement
+    expect(box.contains(bar)).toBe(true)
+    expect(
+      bar.compareDocumentPosition(textarea) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy()
+  })
+
+  it('未传 topSlot → 容器内不渲染插槽节点（首节点仍是展开/收起浮钮）', () => {
+    renderInput()
+
+    const box = screen.getByTestId('chat-input-box')
+    expect(box.firstElementChild).toBe(screen.getByTestId('chat-input-expand-toggle'))
   })
 })

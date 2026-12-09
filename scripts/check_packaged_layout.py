@@ -6,8 +6,9 @@ R208 先例——合宿成员跳过自身 venv、进程从 plugins/shared/_host/
 
   1. 共享合宿基座在位：plugins/shared/_host/{host.py, pyproject.toml}；
   2. 共享 venv 解释器在位：_host/.venv/{Scripts/python.exe | bin/python}
-     （内核合宿 spawn fail-closed 只认它——HOST_VENV_MISSING 即全体 light
-     成员 + 内置模式包不可用）；
+     （2026-12-08 落位迁移后降 info：venv 本体落用户空间登记处 active 位
+     `<USER_ROOT>/plugin-venvs/_host/.venv`，包/安装树不带 venv 属设计缺席；
+     运行健康对账走 --user-venvs 面）；
   3. 内置模式包（plugins/shared/mode_*，按 id 前缀识别）不带任何自身 .venv；
   4. 一切声明 host_group 的合宿成员不带自身 .venv（运行期零消费，纯装机浪费）；
   5. 包内不出现 junction/symlink 形态的 .venv（Windows junction 存绝对路径，
@@ -22,6 +23,7 @@ R208 先例——合宿成员跳过自身 venv、进程从 plugins/shared/_host/
 用法：
   python scripts/check_packaged_layout.py <resources根>
   python scripts/check_packaged_layout.py <resources根> --json   # 机器可读
+  python scripts/check_packaged_layout.py <resources根> --user-venvs <plugin-venvs>  # 用户空间登记处对账
 退出码：0 = 结构合格；1 = 存在 error 级 finding。
 """
 
@@ -219,41 +221,55 @@ def check_venv_home(root: Path, venv_dir: Path, *, will_relocate: bool = True) -
     except OSError:
         return [Finding("error", "VENV_CFG_UNREADABLE", str(cfg), "pyvenv.cfg 不可读——venv 基座无从校验")]
     home = next(
-        (value.strip() for line in text.splitlines() for name, sep, value in [line.partition("=")]
-         if sep and name.strip().lower() == "home"),
+        (
+            value.strip()
+            for line in text.splitlines()
+            for name, sep, value in [line.partition("=")]
+            if sep and name.strip().lower() == "home"
+        ),
         None,
     )
     if not home:
-        return [Finding("error", "VENV_HOME_MISSING", str(cfg), "pyvenv.cfg 无 home 行——venv 解释器无法定位基座（非标准 venv）")]
+        return [
+            Finding(
+                "error", "VENV_HOME_MISSING", str(cfg), "pyvenv.cfg 无 home 行——venv 解释器无法定位基座（非标准 venv）"
+            )
+        ]
     candidate = Path(home)
     if not candidate.is_absolute():
-        return [Finding(
-            "error",
-            "VENV_HOME_RELATIVE_UNSUPPORTED",
-            str(cfg),
-            f"相对 home={home}——CWD 依赖（getpath 按 cwd 解析，异 cwd 启动即 "
-            "``No Python at``，2026-11-12 实测）；venv 基座指针必须绝对且在包内，"
-            "装后由 boot autoprovision 原地生成",
-        )]
+        return [
+            Finding(
+                "error",
+                "VENV_HOME_RELATIVE_UNSUPPORTED",
+                str(cfg),
+                f"相对 home={home}——CWD 依赖（getpath 按 cwd 解析，异 cwd 启动即 "
+                "``No Python at``，2026-11-12 实测）；venv 基座指针必须绝对且在包内，"
+                "装后由 boot autoprovision 原地生成",
+            )
+        ]
     if not is_within(candidate, root):
-        return [Finding(
-            "error",
-            "VENV_HOME_OUT_OF_PACKAGE",
-            str(cfg),
-            f"venv 基座指向包外：{home}——净机无此路径，解释器找不到 stdlib（2026-11-12 "
-            "装机实证：_host venv home 指向用户机 uv python）；随包 venv 属违规形态，"
-            "由 strip_packaged_venvs 出包剥离、装后 autoprovision 自建",
-        )]
+        return [
+            Finding(
+                "error",
+                "VENV_HOME_OUT_OF_PACKAGE",
+                str(cfg),
+                f"venv 基座指向包外：{home}——净机无此路径，解释器找不到 stdlib（2026-11-12 "
+                "装机实证：_host venv home 指向用户机 uv python）；随包 venv 属违规形态，"
+                "由 strip_packaged_venvs 出包剥离、装后 autoprovision 自建",
+            )
+        ]
     if will_relocate:
-        return [Finding(
-            "warn",
-            "VENV_HOME_ABSOLUTE_IN_PACKAGE",
-            str(cfg),
-            f"随包 venv 基座为打包位绝对路径：{home}——产物挪位后即死链，且 uv "
-            "trampoline 可能另烘创建机基座路径（cfg 修复也不生效）；随包 venv 属"
-            "违规形态，应由 strip_packaged_venvs 出包剥离、装后 boot autoprovision "
-            "在安装位原地自建（HOST_VENV_MISSING 载荷阶段已豁免）",
-        )]
+        return [
+            Finding(
+                "warn",
+                "VENV_HOME_ABSOLUTE_IN_PACKAGE",
+                str(cfg),
+                f"随包 venv 基座为打包位绝对路径：{home}——产物挪位后即死链，且 uv "
+                "trampoline 可能另烘创建机基座路径（cfg 修复也不生效）；随包 venv 属"
+                "违规形态，应由 strip_packaged_venvs 出包剥离、装后 boot autoprovision "
+                "在安装位原地自建（HOST_VENV_MISSING 载荷阶段已豁免）",
+            )
+        ]
     return []
 
 
@@ -333,8 +349,7 @@ def check_editable_targets(root: Path, site_packages: Path, *, will_relocate: bo
                         "error",
                         "EDITABLE_TARGET_OUT_OF_ROOT",
                         str(pth),
-                        f"相对路径行解析越界：{line} -> {resolved}——逃出资源根，"
-                        "用户机 import 必失败",
+                        f"相对路径行解析越界：{line} -> {resolved}——逃出资源根，用户机 import 必失败",
                     )
                 )
                 break
@@ -349,6 +364,53 @@ def check_editable_targets(root: Path, site_packages: Path, *, will_relocate: bo
                     )
                 )
                 break
+    return findings
+
+
+def check_user_venvs_dir(user_venvs: Path) -> list[Finding]:
+    """用户空间 venv 登记处对账面（2026-12-08 落位迁移的新位置执法）。
+
+    `<USER_ROOT>/plugin-venvs/<id>/{.venv,<hash>}` 逐项检查：
+      1. 任何 `.venv` 为 junction/symlink → error `USER_VENV_JUNCTION`
+        （禁寄生口径在新位置不变——uv_provision 搬入/拷出恒实体树）；
+      2. `_host` active 位解释器缺席 → warn `USER_HOST_VENV_NOT_PROVISIONED`
+        （运行期合宿 spawn fail-closed 的前置；供给轮未跑完的过渡态，非阻断）。
+    """
+    findings: list[Finding] = []
+    if not user_venvs.is_dir():
+        return [
+            Finding(
+                "warn",
+                "USER_VENVS_DIR_MISSING",
+                str(user_venvs),
+                "用户空间 venv 登记处不存在（供给轮未跑或 USER_ROOT 未设）",
+            )
+        ]
+    for entry in sorted(user_venvs.iterdir()):
+        if not entry.is_dir():
+            continue
+        active_venv = entry / ".venv"
+        if is_link(active_venv):
+            findings.append(
+                Finding(
+                    "error",
+                    "USER_VENV_JUNCTION",
+                    str(active_venv),
+                    "登记处 active 位 .venv 为 junction/symlink——禁寄生口径"
+                    "（2026-11-09 裁定）在用户空间同面执法；供给产物必须实体树",
+                )
+            )
+            continue
+        if entry.name == "_host" and venv_interpreter(active_venv) is None:
+            findings.append(
+                Finding(
+                    "warn",
+                    "USER_HOST_VENV_NOT_PROVISIONED",
+                    str(active_venv),
+                    "登记处 _host 共享 venv active 位解释器缺席——合宿 spawn "
+                    "fail-closed 前置未就绪（uv_provision 供给轮未完成态）",
+                )
+            )
     return findings
 
 
@@ -374,14 +436,18 @@ def check_resources(root: Path, *, will_relocate: bool = True) -> list[Finding]:
             )
     host_venv = host_dir / ".venv"
     if venv_interpreter(host_venv) is None:
+        # 2026-12-08 落位迁移：venv 本体落用户空间登记处 active 位
+        # `<USER_ROOT>/plugin-venvs/<id>/.venv`（NSIS 升级卸载器只删安装目录，
+        # venv 免删除税）——包/安装树不带 venv 属设计缺席（info 非 error），
+        # 供给由 uv_provision 插件到登记处；JUNCTION_IN_PACKAGE 红线不变。
         findings.append(
             Finding(
-                "error",
+                "info",
                 "HOST_VENV_MISSING",
                 str(host_venv),
-                "共享 venv 解释器缺失（探测 .venv/Scripts/python.exe 与 "
-                ".venv/bin/python 均不存在）——内核合宿 spawn fail-closed 只认它，"
-                "全体 light 成员与内置模式包将 HOST_VENV_MISSING",
+                "共享 venv 不在包/安装树（现役设计，2026-12-08 落位迁移）：venv 本体"
+                "落用户空间 <USER_ROOT>/plugin-venvs/_host/.venv（active 位），由 "
+                "uv_provision 插件供给；运行健康对账走布局检查器 --user-venvs 面",
             )
         )
     else:
@@ -483,6 +549,12 @@ def main() -> int:
         action="store_true",
         help="装后位校验（树不再挪位：只拦越界，包内绝对路径合法）",
     )
+    parser.add_argument(
+        "--user-venvs",
+        type=Path,
+        default=None,
+        help="用户空间 venv 登记处（<USER_ROOT>/plugin-venvs）——落位迁移后的新位置对账（junction 归零 + _host active 位）",
+    )
     args = parser.parse_args()
 
     root = args.resources.resolve()
@@ -491,6 +563,8 @@ def main() -> int:
         return 1
 
     findings = check_resources(root, will_relocate=not args.installed)
+    if args.user_venvs is not None:
+        findings.extend(check_user_venvs_dir(args.user_venvs.resolve()))
     errors = [f for f in findings if f.level == "error"]
     if args.json:
         print(

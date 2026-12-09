@@ -17,7 +17,9 @@
 /components/chat/MessageItem.tsx|bg=bubble-user|fg=status-error
 # 2026-12-01 清偿（a70b88ed8）：MessageItem 清理气泡审批等待分支后
 # bg=bubble-user|fg=status-info 组合消失——按棘轮删残留行
-/components/chat/PendingInputQueueBar.tsx|bg=muted|fg=muted-foreground
+# 2026-12-09 清偿：待发送队列改输入框容器内行形态后，来源标签由「muted 底 +
+# 弱化字」改为描边 + 前景色，PendingInputQueueBar 的 bg=muted|fg=muted-foreground
+# 组合消失——按棘轮删残留行
 /components/chat/ReferenceChip.tsx|bg=primary|fg=primary
 /components/chat/VotingPanel.tsx|bg=muted|fg=primary
 /components/chat/VotingPanel.tsx|bg=primary|fg=primary

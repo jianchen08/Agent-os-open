@@ -361,14 +361,64 @@ pub(crate) async fn build_memory_breakdown(state: &AppState) -> MemoryBreakdown 
         detail: None,
     });
 
+    // ── 分配器滞留量（跨线程页滞留治理，2026-12-04）──
+    // collect_now 前后 committed 差额 = "页已释放但仍在提交"的滞留中被本次
+    // collect 实际收回的部分。口径如实（v3 collect 语义，allocator.rs 头
+    // 注释）：handler 线程的 mi_collect 只收本线程 theap + 可达 abandoned
+    // 页，差额是全进程滞留的**下界**，不是全进程量——其余 worker theap 由
+    // 轮转 collect（allocator::spawn_thread_collect_rotation）周期收敛。
+    // 与活账本合计（total_estimated_bytes 含本项）对照读：committed ≫ 合计
+    // 的部分即未收回的滞留面。两份快照各 ~20KiB JSON 解析 + 一次 force
+    // collect（可能昂贵的诊断级动作，消费面 = admin 诊断端点，可接受）。
+    {
+        let before = crate::allocator::snapshot_stats();
+        crate::allocator::collect_now();
+        let after = crate::allocator::snapshot_stats();
+        let retained = before
+            .committed_bytes
+            .zip(after.committed_bytes)
+            .map(|(b, a)| b.saturating_sub(a));
+        items.push(MemoryBreakdownItem {
+            name: "allocator_retention",
+            entries: 0,
+            // committed 口径 u64 → usize：32 位平台上超界钳 usize::MAX
+            // （诊断量级面，不 panic）。
+            approx_bytes: retained.map_or(0, |r| usize::try_from(r).unwrap_or(usize::MAX)),
+            measured: true,
+            note: Some(
+                "collect_now 前后 committed 差额（本线程 theap + 可达 abandoned 页口径 = 全进程滞留下界，非全进程）；与活账本合计对照读",
+            ),
+            detail: Some(serde_json::json!({
+                "committed_before_bytes": before.committed_bytes,
+                "committed_after_bytes": after.committed_bytes,
+            })),
+        });
+    }
+
     items.sort_by(|a, b| b.approx_bytes.cmp(&a.approx_bytes).then(a.name.cmp(b.name)));
     let total = items.iter().map(|i| i.approx_bytes).sum();
     let alloc = crate::allocator::snapshot_stats();
+    // 活占比 KPI（2026-12-04）：live_ledger = 活账本合计（items 总和），
+    // live_ratio = live_ledger / process_rss（百分比）。口径：分母是 OS RSS，
+    // 含 tokio/axum/代码段等运行时地板，空载时 ratio 天然偏低——废弃页治理
+    // 的观测指标是「collect 后 committed 与 live 账本的差值」（即
+    // allocator_retention 项）+ 本 ratio 的**趋势**，不是单点绝对值。
+    // KPI 契约（用户裁定 2026-12-04）：①活数据/RSS ≥95%（废弃内容页 <5%）；
+    // ②commit_rss_ratio 优化目标 1.1~1.2（常态设计值，修后验收按此判，
+    // 不得把 1.5~1.7 当达标），>1.5 告警（内存维护循环 WARN），≥1.8 保底
+    // 红线（自动重启执法属后续 ADR 任务，本刀只观测）。
+    let live_ratio_percent = alloc
+        .process_rss_bytes
+        .filter(|&rss| rss > 0)
+        .map(|rss| (total as f64 / rss as f64) * 100.0);
     let process = serde_json::json!({
         "mimalloc_committed_bytes": alloc.committed_bytes,
         "mimalloc_in_use_bytes": alloc.in_use_bytes,
         "process_commit_bytes": alloc.process_commit_bytes,
         "process_rss_bytes": alloc.process_rss_bytes,
+        "commit_rss_ratio": alloc.commit_rss_ratio,
+        "live_ledger_bytes": total,
+        "live_ratio_percent": live_ratio_percent,
     });
     MemoryBreakdown {
         items,
@@ -670,6 +720,93 @@ mod tests {
             bd.process["process_commit_bytes"].as_u64().unwrap_or(0) > 0,
             "进程参照 commit 应 > 0"
         );
+    }
+
+    /// 分配器滞留量常驻项：collect_now 前后 committed 差额，口径注释必须
+    /// 如实标注「本线程 theap + 可达 abandoned 页 = 全进程滞留下界」（v3
+    /// collect 语义，不得虚标全进程），detail 带前后 committed 原值。
+    #[tokio::test]
+    async fn breakdown_reports_allocator_retention_with_honest_scope() {
+        let state = AppState::new();
+        let bd = build_memory_breakdown(&state).await;
+        let item = bd
+            .items
+            .iter()
+            .find(|i| i.name == "allocator_retention")
+            .expect("allocator_retention 必须常驻分解面");
+        assert!(item.measured, "滞留量是 collect 前后实测差");
+        assert_eq!(item.entries, 0, "无条目语义的面为 0");
+        let note = item.note.expect("口径注释必须存在");
+        assert!(
+            note.contains("下界"),
+            "口径注释必须如实标注下界语义: {note}"
+        );
+        let detail = item.detail.as_ref().expect("detail 必须在位");
+        assert!(
+            detail["committed_before_bytes"].is_u64(),
+            "collect 前 committed 实测必须在位: {detail}"
+        );
+        assert!(
+            detail["committed_after_bytes"].is_u64(),
+            "collect 后 committed 实测必须在位: {detail}"
+        );
+        // 性质：收回的滞留量不得超过 collect 前持有量（物理不可能收回比
+        // 持有更多）。
+        let before = detail["committed_before_bytes"].as_u64().unwrap();
+        assert!(
+            item.approx_bytes as u64 <= before,
+            "滞留差额 {approx} 不得超 collect 前 committed {before}",
+            approx = item.approx_bytes
+        );
+    }
+
+    /// 活占比 KPI：process 段带 live_ledger_bytes（= 账本合计）与
+    /// live_ratio_percent（live/RSS ×100；分母含运行时地板，空载天然偏低，
+    /// 口径注释见 build_memory_breakdown——断言数值口径本身）。
+    #[tokio::test]
+    async fn breakdown_process_section_carries_live_ratio_kpi() {
+        let state = AppState::new();
+        let bd = build_memory_breakdown(&state).await;
+        assert_eq!(
+            bd.process["live_ledger_bytes"].as_u64(),
+            Some(bd.total_estimated_bytes as u64),
+            "live_ledger 必须等于账本合计"
+        );
+        let rss = bd.process["process_rss_bytes"].as_u64();
+        let ratio = bd.process["live_ratio_percent"].as_f64();
+        match rss {
+            Some(r) if r > 0 => {
+                let expect = bd.total_estimated_bytes as f64 / r as f64 * 100.0;
+                let got = ratio.expect("RSS>0 时 ratio 必须给出");
+                assert!(
+                    (got - expect).abs() < 1e-6,
+                    "ratio 口径 = live/RSS×100: {got} vs {expect}"
+                );
+                assert!(
+                    got <= 100.0,
+                    "live 账本不得超过 RSS（超出 = 估算口径失真信号）: {got}%"
+                );
+            }
+            _ => assert!(ratio.is_none(), "RSS 缺数/为 0 时 ratio 如实缺省"),
+        }
+        // commit/RSS 比（KPI 契约②）：与 process 两原值同口径（MemStats
+        // 派生字段透传——缺数不判）。
+        let commit = bd.process["process_commit_bytes"].as_u64();
+        let expect_ratio = commit
+            .zip(rss)
+            .filter(|&(_, r)| r > 0)
+            .map(|(c, r)| c as f64 / r as f64);
+        let got_ratio = bd.process["commit_rss_ratio"].as_f64();
+        match expect_ratio {
+            Some(e) => {
+                let g = got_ratio.expect("两侧都有时 commit_rss_ratio 必须给出");
+                assert!(
+                    (g - e).abs() < 1e-9,
+                    "commit_rss_ratio 口径 = commit/RSS: {g} vs {e}"
+                );
+            }
+            None => assert!(got_ratio.is_none(), "缺数时 commit_rss_ratio 如实缺省"),
+        }
     }
 
     #[tokio::test]

@@ -685,7 +685,9 @@ class StepIoAnalyzer:
         elif reads:
             self._site(fi, call, "direct", frozenset(), frozenset(), frozenset({"db-admin.execute"}))
 
-    def _note_listed_ns_calls(self, fi: FuncInfo, call: ast.Call, caps: frozenset[str], methods: frozenset[str]) -> None:
+    def _note_listed_ns_calls(
+        self, fi: FuncInfo, call: ast.Call, caps: frozenset[str], methods: frozenset[str]
+    ) -> None:
         """存储读面清单外命名空间的调用（transient / pipeline-executor / memory 等）：不判定，
         按插件记账供 ``--report`` 披露（V-D-07，ADR §二.1「记为盲区、--report 披露」）。"""
         outside = sorted(caps - KERNEL_STORAGE_WRITES.keys())

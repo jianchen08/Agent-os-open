@@ -12,6 +12,12 @@ import { toast } from '@/components/ui/sonner'
 import apiClient from '@/services/api/client'
 import { DataWidgetStatus, useDataWidget } from '@/services/schema/dataWidget'
 import { useConfirmDialog } from '@/utils/confirm'
+import {
+  extractRowActions,
+  renderActionUrl,
+  rowActionVisible,
+  type RowActionDecl,
+} from './tableRowActions'
 import { WidgetEmptyState } from './WidgetEmptyState'
 
 /** 列定义 */
@@ -37,52 +43,6 @@ interface SortState {
   direction: SortDirection
 }
 
-/**
- * 行操作声明（A1b：表格行内动作，Triggers/监控列表/健康度明细通用）。
- * 声明 JSON 可表达：method + url（支持 {列key} 模板，如
- * 插件声明 URL（如 trigger_setup_tool triggers/{id}/trigger））+ confirm + variant。
- */
-export interface RowActionDecl {
-  key: string
-  label: string
-  /** 点击前 DOM 确认层文案（缺省不确认；不用原生 confirm——自动化环境会被静默吞掉） */
-  confirm?: string
-  variant?: 'default' | 'destructive' | 'outline' | 'ghost'
-  /** HTTP 方法（缺省 POST） */
-  method?: 'POST' | 'PUT' | 'DELETE'
-  /** 端点 URL，支持 {列key} 模板替换为行值 */
-  url: string
-  /** 成功提示（缺省「操作成功」） */
-  successText?: string
-  /** 显隐条件：行字段等于值才渲染（如启停按 enabled 分支声明） */
-  when?: { key: string; equals?: unknown }
-}
-
-function extractRowActions(raw: unknown): RowActionDecl[] {
-  if (!Array.isArray(raw)) return []
-  return raw.filter(
-    (a): a is RowActionDecl =>
-      !!a &&
-      typeof a === 'object' &&
-      typeof (a as RowActionDecl).key === 'string' &&
-      typeof (a as RowActionDecl).label === 'string' &&
-      typeof (a as RowActionDecl).url === 'string',
-  )
-}
-
-/** when 条件过滤：无 when 恒显；有 when 且行值 === equals 才显 */
-function rowActionVisible(action: RowActionDecl, row: Record<string, unknown>): boolean {
-  if (!action.when) return true
-  return row[action.when.key] === action.when.equals
-}
-
-/** url 模板替换：{col} → 行值；缺列值保留原样 */
-function renderActionUrl(url: string, row: Record<string, unknown>): string {
-  return url.replace(/\{([a-zA-Z_][a-zA-Z0-9_]*)\}/g, (_m, key: string) => {
-    const v = row[key]
-    return v == null ? _m : encodeURIComponent(String(v))
-  })
-}
 
 /**
  * 提取列定义
@@ -99,10 +59,10 @@ function extractColumns(columns: unknown): ColumnDef[] {
 }
 
 /**
- * 提取行数据
+ * 提取列定义
  *
- * @param data - 原始行数据
- * @returns 类型安全的行数据数组
+ * @param columns - 原始列定义
+ * @returns 类型安全的 ColumnDef 数组
  */
 function extractRows(data: unknown): Record<string, unknown>[] {
   if (!Array.isArray(data)) return []
@@ -245,6 +205,7 @@ export function TableWidget(props: Record<string, unknown>) {
                   className={`text-muted-foreground whitespace-nowrap px-4 py-2.5 text-left text-xs font-medium uppercase tracking-wider ${
                     col.sortable ? 'cursor-pointer select-none hover:text-foreground' : ''
                   }`}
+                  // eslint-disable-next-line no-restricted-syntax -- HACK: 列宽来自插件声明的动态值，CSS 类无法表达
                   style={col.width ? { width: col.width } : undefined}
                   onClick={col.sortable ? () => handleSort(col.key) : undefined}
                 >
@@ -296,9 +257,8 @@ export function TableWidget(props: Record<string, unknown>) {
               pagedRows.map((row, ri) => (
                 <tr
                   key={ri}
-                  className="border-b transition-colors last:border-b-0 hover:bg-muted/30"
-                  style={ri % 2 === 1 ? { backgroundColor: 'var(--muted)' } : undefined}
-                >
+                  className="border-b even:bg-muted transition-colors last:border-b-0 hover:bg-muted/30"
+                                  >
                   {columns.map((col) => (
                     <td key={col.key} className="px-4 py-2.5 text-sm">
                       {renderCellValue(row[col.key])}

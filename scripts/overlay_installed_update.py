@@ -71,9 +71,7 @@ def is_runtime_face_artifact(rel: str) -> bool:
     segs = rel.split("/")
     if segs[-1].endswith(PYC_SUFFIX):
         return True
-    return any(
-        seg in RUNTIME_FACE_DIRS or seg.startswith(VENV_DIR_PREFIX) for seg in segs
-    )
+    return any(seg in RUNTIME_FACE_DIRS or seg.startswith(VENV_DIR_PREFIX) for seg in segs)
 
 
 def build_face_discovery_cache(face: Path) -> dict:
@@ -117,12 +115,15 @@ def die(msg: str, code: int = 1) -> None:
 
 
 def run(cmd: list[str], *, timeout: int = 600) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False)
+    proc = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False
+    )
     return proc
 
 
-def robocopy(src: Path, dst: Path, *, extra_xd: list[str] | None = None,
-             mirror: bool = False, list_only: bool = False) -> bool:
+def robocopy(
+    src: Path, dst: Path, *, extra_xd: list[str] | None = None, mirror: bool = False, list_only: bool = False
+) -> bool:
     """真增量覆盖（新/异才拷），返回「是否存在待拷变更」。
 
     - 缺省无 /IS /IT：内容相同不拷——rc bit0=有拷贝（=有变更）；
@@ -131,8 +132,7 @@ def robocopy(src: Path, dst: Path, *, extra_xd: list[str] | None = None,
       源须为构建输出（调用方守卫新鲜度）；
     - rc >= 8 = 失败（多为文件锁：有实例复活占用）。
     """
-    cmd = ["robocopy", str(src), str(dst), "/MIR" if mirror else "/E",
-           "/NFL", "/NDL", "/NJH", "/NP", "/R:1", "/W:1"]
+    cmd = ["robocopy", str(src), str(dst), "/MIR" if mirror else "/E", "/NFL", "/NDL", "/NJH", "/NP", "/R:1", "/W:1"]
     if list_only:
         cmd.append("/L")
     for d in ROBOCOPY_EXCLUDE_DIRS + (extra_xd or []):
@@ -176,11 +176,15 @@ def kill_app(install_root: Path) -> None:
 
 
 def install_kernel_running(install_root: Path) -> bool:
-    proc = run([
-        "powershell", "-NoProfile", "-Command",
-        "(Get-Process agentos-kernel -ErrorAction SilentlyContinue | "
-        f"Where-Object {{ $_.Path -like '{install_root}*' }} | Measure-Object).Count",
-    ])
+    proc = run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            "(Get-Process agentos-kernel -ErrorAction SilentlyContinue | "
+            f"Where-Object {{ $_.Path -like '{install_root}*' }} | Measure-Object).Count",
+        ]
+    )
     return proc.stdout.strip() not in ("", "0")
 
 
@@ -241,7 +245,7 @@ def _overlay_once(install_root: Path, *, build_frontend: bool = False) -> None:
     dst_exe.parent.mkdir(parents=True, exist_ok=True)
     if dst_exe.exists():
         # 备份名唯一化：同分钟重跑/残留同名不撞（FileExistsError 实证）
-        base = time.strftime('%m%d_%H%M%S')
+        base = time.strftime("%m%d_%H%M%S")
         backup = dst_exe.with_name(f"agentos-kernel.exe.old-{base}")
         n = 1
         while backup.exists():
@@ -260,11 +264,24 @@ def _overlay_once(install_root: Path, *, build_frontend: bool = False) -> None:
     build_head = run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"]).stdout.strip()
     if not build_head:
         die("git rev-parse HEAD 失败（清单 build_head 不可缺）")
-    proc = run([
-        sys.executable, str(REPO_ROOT / "deploy" / "verify_deploy_manifest.py"), "build",
-        "--root", str(resources), "--out", str(resources / MANIFEST_REL),
-        "--profile", "windows", "--version", version, "--build-head", build_head,
-    ], timeout=1800)
+    proc = run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "deploy" / "verify_deploy_manifest.py"),
+            "build",
+            "--root",
+            str(resources),
+            "--out",
+            str(resources / MANIFEST_REL),
+            "--profile",
+            "windows",
+            "--version",
+            version,
+            "--build-head",
+            build_head,
+        ],
+        timeout=1800,
+    )
     if proc.returncode != 0:
         die(f"清单生成失败:\n{proc.stdout[-1500:]}{proc.stderr[-500:]}")
 
@@ -285,8 +302,10 @@ def _overlay_once(install_root: Path, *, build_frontend: bool = False) -> None:
         if count_key in manifest:
             manifest[count_key] = len(files)
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), encoding="utf-8")
-    log(f"清单就绪: {len(files)} files / {len(manifest.get('critical', []))} critical"
-        f"（剔除受管 {len(removed)} 项: {sorted({r.rsplit('/', 1)[0] for r in removed})}）")
+    log(
+        f"清单就绪: {len(files)} files / {len(manifest.get('critical', []))} critical"
+        f"（剔除受管 {len(removed)} 项: {sorted({r.rsplit('/', 1)[0] for r in removed})}）"
+    )
 
     # ⑥ 烤制发现缓存（T4/R-2 层 2「不变不重来」的桌面接线）：种子未变=免扫描+
     # 免 G2 spawn 复验（cache_verified）。盘上任何缓存外文件=回退全量（无害但
@@ -295,11 +314,14 @@ def _overlay_once(install_root: Path, *, build_frontend: bool = False) -> None:
     face = resources / "plugins" / "shared"
     cache_path = face / "discovery-cache.json"
     cache = build_face_discovery_cache(face)
-    cache_path.write_text(json.dumps(cache, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n",
-                          encoding="utf-8")
-    log(f"发现缓存烤制: {len(cache['files'])} files / "
+    cache_path.write_text(
+        json.dumps(cache, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    log(
+        f"发现缓存烤制: {len(cache['files'])} files / "
         f"{len(next(iter(cache['plugin_dirs'].values())))} plugin dirs（不变不重来；"
-        f"运行期/开发期写入面 .venv*/__pycache__/.audit_tmp/data/tests 摘要面外）")
+        f"运行期/开发期写入面 .venv*/__pycache__/.audit_tmp/data/tests 摘要面外）"
+    )
 
 
 def launch_and_verify(install_root: Path) -> str:
@@ -311,15 +333,21 @@ def launch_and_verify(install_root: Path) -> str:
     while time.time() < deadline and not kernel_pid:
         time.sleep(10)
         # ExecutablePath 含安装位根 = 本次覆盖的内核（与 dev/其他实例区分）
-        proc = run([
-            "powershell", "-NoProfile", "-Command",
-            "(Get-Process agentos-kernel -ErrorAction SilentlyContinue | "
-            "Where-Object { $_.Path -like '" + str(install_root) + "*' }).Id",
-        ])
+        proc = run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-Process agentos-kernel -ErrorAction SilentlyContinue | "
+                "Where-Object { $_.Path -like '" + str(install_root) + "*' }).Id",
+            ]
+        )
         kernel_pid = proc.stdout.strip()
     if not kernel_pid:
-        die(f"{BOOT_WAIT_S}s 内未见装机内核拉起（部署回读闸/依赖解析弹窗见屏幕；"
-            f"日志 {install_root / 'resources' / 'kernel' / 'logs'}）")
+        die(
+            f"{BOOT_WAIT_S}s 内未见装机内核拉起（部署回读闸/依赖解析弹窗见屏幕；"
+            f"日志 {install_root / 'resources' / 'kernel' / 'logs'}）"
+        )
     log(f"装机内核 pid={kernel_pid}")
 
     # /health 探活（装机内核端口 9101；从日志监听行解析以防端口变更）
@@ -360,17 +388,30 @@ def validate_all(install_root: Path, port: str) -> None:
                 password = line.split("=", 1)[1].strip()
                 break
     if not password:
-        log("WARN: user_root .env 无 AGENTOS_ADMIN_PASSWORD，跳过 validate-all（首用工具若报 TOOL_TEMPORARILY_UNAVAILABLE 请手动触发）")
+        log(
+            "WARN: user_root .env 无 AGENTOS_ADMIN_PASSWORD，跳过 validate-all（首用工具若报 TOOL_TEMPORARILY_UNAVAILABLE 请手动触发）"
+        )
         return
     # 登录重试退避：装机版开机窗口期 /auth/login 可能长时间无响应
     # （auth.rs 记载 6~14.5 分钟形态；health 正常但 login 挂起），5 次×60s 兜底。
     token = ""
     for attempt in range(1, 6):
-        login = run([
-            "curl", "-s", "-m", "30", "-X", "POST", f"http://127.0.0.1:{port}/api/v1/auth/login",
-            "-H", "Content-Type: application/json",
-            "-d", json.dumps({"username": "admin", "password": password}),
-        ], timeout=40)
+        login = run(
+            [
+                "curl",
+                "-s",
+                "-m",
+                "30",
+                "-X",
+                "POST",
+                f"http://127.0.0.1:{port}/api/v1/auth/login",
+                "-H",
+                "Content-Type: application/json",
+                "-d",
+                json.dumps({"username": "admin", "password": password}),
+            ],
+            timeout=40,
+        )
         try:
             token = json.loads(login.stdout).get("access_token", "")
         except ValueError:
@@ -382,14 +423,26 @@ def validate_all(install_root: Path, port: str) -> None:
     if not token:
         log("WARN: 登录 5 次未成，跳过 validate-all（可稍后手动 POST /api/v1/plugins/validate-all）")
         return
-    proc = run([
-        "curl", "-s", "-m", "600", "-X", "POST", f"http://127.0.0.1:{port}/api/v1/plugins/validate-all",
-        "-H", f"Authorization: Bearer {token}",
-    ], timeout=660)
+    proc = run(
+        [
+            "curl",
+            "-s",
+            "-m",
+            "600",
+            "-X",
+            "POST",
+            f"http://127.0.0.1:{port}/api/v1/plugins/validate-all",
+            "-H",
+            f"Authorization: Bearer {token}",
+        ],
+        timeout=660,
+    )
     try:
         d = json.loads(proc.stdout)
-        log(f"validate-all: checked={d.get('checked')} clean={d.get('clean')} "
-            f"drifted={d.get('drifted')} errors={d.get('errors')}")
+        log(
+            f"validate-all: checked={d.get('checked')} clean={d.get('clean')} "
+            f"drifted={d.get('drifted')} errors={d.get('errors')}"
+        )
         if d.get("errors"):
             log(f"WARN errors 插件: {[r.get('plugin_id') for r in d.get('reports', []) if r.get('status') == 'error']}")
     except ValueError:
@@ -401,8 +454,11 @@ def main() -> int:
     parser.add_argument("--install-root", default=str(DEFAULT_INSTALL_ROOT), help="安装位根（缺省 %(default)s）")
     parser.add_argument("--skip-launch", action="store_true", help="只覆盖不拉起（人工启动验收）")
     parser.add_argument("--kill-app", action="store_true", help="应用在跑时先强杀（默认拒绝执行）")
-    parser.add_argument("--build-frontend", action="store_true",
-                        help="frontend/dist 缺失或比 src 旧时就地构建（默认拒绝，要求先手工构建）")
+    parser.add_argument(
+        "--build-frontend",
+        action="store_true",
+        help="frontend/dist 缺失或比 src 旧时就地构建（默认拒绝，要求先手工构建）",
+    )
     args = parser.parse_args()
     install_root = Path(args.install_root)
 

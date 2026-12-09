@@ -46,6 +46,15 @@
 //! - AGENTOS_COLLECT_FAST_SECS：自适应清扫节奏（ADR 2026-10-19 D3 修订）——
 //!   WARN 阈值触发期间 mi_collect 收紧到的间隔秒数（默认 10；显式 0/非法值=
 //!   禁用收紧，恒常规节奏）。收紧只影响清扫频率，绝不触发重启（区别于水位/硬限）
+//! - AGENTOS_ROTATE_COLLECT_SECS：全线程轮转 collect 周期秒（默认 60；0 =
+//!   禁用）。mimalloc v3 的 mi_collect 只收调用线程的 theap——独立轮转任务
+//!   每周期把 batch（=worker 线程数）只 collect 任务经 tokio 调度摊到各
+//!   worker，收敛其 theap 停泊的 abandoned/已释放页（2026-12-04 跨线程页
+//!   滞留治理，机制契约见 agentos_api::allocator::spawn_thread_collect_rotation）
+//! - AGENTOS_GENERIC_COLLECT_N：mimalloc generic_collect 自收窗（每 N 次
+//!   generic 分配调用，执行分配的 theap 自收一次；默认 1000 = v3 原生默认
+//!   10000 调小 ×10，忙线程按分配量自收停泊页，与轮转 collect 互补；0/负/
+//!   非法值回落默认；MIMALLOC_GENERIC_COLLECT 原生 env 显式设置时不落值）
 //! - AGENTOS_MEM_BUDGET_MB：内存预算闸 MB（**默认关闭**——未设置/0/非法值
 //!   不启用，显式正值才启用；2026-09-10「显式正值才启用」裁定同构，ADR
 //!   2026-10-19 D5 闸面）。启用后宿主 spawn 前准入预检：当前内核 Private
@@ -93,11 +102,11 @@ use boot_env::{
     attach_self_job_memory_limit, budget_exceeded, collect_fast_triggered,
     effective_sample_threshold_mb, load_user_root_env_file, migrate_plaintext_passwords,
     resolve_bind_host, resolve_collect_fast_secs, resolve_commit_retention_ratio,
-    resolve_host_est_commit_mb, resolve_log_dir, resolve_mem_budget_mb, resolve_mem_hard_limit_mb,
-    resolve_retention_floor_mb, resolve_user_plugins_dir, resolve_watermark_config,
-    resolve_worker_threads, retention_breach, run_boot_stage, run_boot_stage_async,
-    sample_private_bytes, sample_working_set_bytes, seed_admin_user, watermark_breach,
-    PressureAlertEdge, RetentionAction, RetentionGuardState,
+    resolve_commit_rss_warn_ratio, resolve_host_est_commit_mb, resolve_log_dir,
+    resolve_mem_budget_mb, resolve_mem_hard_limit_mb, resolve_retention_floor_mb,
+    resolve_user_plugins_dir, resolve_watermark_config, resolve_worker_threads, retention_breach,
+    run_boot_stage, run_boot_stage_async, sample_private_bytes, sample_working_set_bytes,
+    seed_admin_user, watermark_breach, PressureAlertEdge, RetentionAction, RetentionGuardState,
 };
 use plugin_boot::{
     build_plugin_loader, collect_boot_plugin_roots, commit_seed_reconciliation_at_boot,
@@ -273,6 +282,10 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
     // 循环同源共用，不重复读 env。
     let mem_commit_ratio = resolve_commit_retention_ratio();
     let mem_retention_floor_mb = resolve_retention_floor_mb();
+    // commit/RSS 比 WARN 阈值（KPI 契约②）：常量默认 + env 覆盖
+    // （AGENTOS_MEM_COMMIT_RATIO_WARN，默认 1.5）。此处解析一份供自证行与
+    // 采样循环同源共用，不重复读 env（env 只在启动读，重启生效）。
+    let commit_rss_warn_ratio = resolve_commit_rss_warn_ratio();
     let mut hard_limit_attached = false;
     if let Some(mb) = mem_hard_limit_mb {
         match attach_self_job_memory_limit(mb.saturating_mul(1024 * 1024)) {
@@ -304,6 +317,7 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
         purge_delay = agentos_api::allocator::purge_delay(),
         arena_eager_commit = agentos_api::allocator::arena_eager_commit(),
         page_reclaim_on_free = agentos_api::allocator::page_reclaim_on_free(),
+        generic_collect_n = agentos_api::allocator::generic_collect_n(),
         // 硬限生效值：0 = 未启用（与 env「0=关」口径一致）；attached=false
         // 含未启用与挂载失败两种（后者另有告警行可辨）。
         mem_hard_limit_mb = mem_hard_limit_mb.unwrap_or(0),
@@ -320,6 +334,8 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
         // 一致）；floor 为闸启用时的绝对下限（防小工作集倍率噪声）。
         mem_commit_ratio = mem_commit_ratio.unwrap_or(0.0),
         mem_retention_floor_mb = mem_retention_floor_mb,
+        // commit/RSS 比 WARN 阈值生效值（KPI 契约②，env 可覆盖，默认 1.5）。
+        commit_rss_warn_ratio = commit_rss_warn_ratio,
         // 宿主保活池（D1/B6+B8）：keepwarm 0 = 池关闭（旧行为）；ttl/轮换
         // 仅在池启用时有消费面。逐轮消费与启动期读同值（env 运行期不热变）。
         // 经 `agentos_invoker::invoker::` 直引（plugin_watcher 同款先例路径）
@@ -891,6 +907,19 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
             Err(e) => {
                 warn!(target: "agentos-kernel", error = %e, "启动清扫孤儿 run 失败（留待下次启动重扫）");
             }
+        }
+
+        // state 真值面启动对账（ADR 2026-12-04-state-single-truth-checkpoint-demote）：
+        // 存量行身份键补齐 + legacy 快照漂移审计（漂移明细由对账本体 error! 留痕，
+        // 此处只拦启动失败——对账属启动家政，失败留待下次启动重试，不阻断）。
+        if let Err(e) = run_boot_stage("state_truth_reconcile", || {
+            sqlite.reconcile_state_truth_at_boot()
+        }) {
+            warn!(
+                target: "agentos-kernel",
+                error = %e,
+                "启动对账（身份键补齐/legacy 漂移审计）失败（留待下次启动重试）"
+            );
         }
     }
 
@@ -2148,6 +2177,65 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                         allocs = stats.total_allocs,
                         "mimalloc stats snapshot"
                     );
+                    // 归因日志（2026-12-09）：总量口径答不出「commit 比工作集多在
+                    // 哪」（装机常态 1.6~2.1，红线 1.8 落在常态带内）。同 tick 补
+                    // 三个视图：① 地址空间布局——已提交按堆 arena / 映像 / 映射 /
+                    // 栈分「常驻 / 不常驻」；② mimalloc 页普查——在册页按页尺寸类
+                    // 与块尺寸类；③ 大块分配普查——在途 ≥64KiB 块的字节与调用点
+                    // （帧为本映像内 RVA，需同构建 PDB 离线解析）。对照读法：堆
+                    // arena 已提交 ≈ 在途大块 = 活对象的未写容量（按③调用点追）；
+                    // 堆 arena 已提交 ≫ 在途大块 = 分配器留存的空页（看②是页多
+                    // 还是页满）。
+                    let mb = |bytes: u64| bytes / (1024 * 1024);
+                    if let Some(layout) = agentos_api::mem_layout::capture() {
+                        info!(
+                            target: "agentos-kernel",
+                            heap_commit_mb = mb(layout.heap.committed),
+                            heap_resident_mb = mb(layout.heap.resident),
+                            heap_nonresident_mb = mb(layout.heap.empty()),
+                            image_commit_mb = mb(layout.image.committed),
+                            image_resident_mb = mb(layout.image.resident),
+                            mapped_commit_mb = mb(layout.mapped.committed),
+                            mapped_resident_mb = mb(layout.mapped.resident),
+                            stacks_commit_mb = mb(layout.stacks.committed),
+                            stacks_resident_mb = mb(layout.stacks.resident),
+                            other_commit_mb = mb(layout.other.committed),
+                            other_resident_mb = mb(layout.other.resident),
+                            "mem layout snapshot"
+                        );
+                    }
+                    let census = agentos_api::allocator::page_census();
+                    info!(
+                        target: "agentos-kernel",
+                        small_pages = census.small.pages,
+                        small_footprint_mb = mb(census.small.footprint_bytes),
+                        medium_pages = census.medium.pages,
+                        medium_footprint_mb = mb(census.medium.footprint_bytes),
+                        large_pages = census.large.pages,
+                        large_footprint_mb = mb(census.large.footprint_bytes),
+                        huge_pages = census.huge_pages,
+                        footprint_mb = mb(census.footprint_bytes()),
+                        top_bins = census
+                            .top_bins
+                            .iter()
+                            .map(|bin| format!("{}B:{}p", bin.block_size, bin.pages))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                        "mimalloc page census"
+                    );
+                    let tracked = agentos_api::alloc_track::snapshot();
+                    info!(
+                        target: "agentos-kernel",
+                        live_mb = mb(tracked.live_bytes),
+                        live_zeroed_mb = mb(tracked.live_zeroed_bytes),
+                        live_blocks = tracked.live_blocks,
+                        orphaned_blocks = tracked.orphaned_blocks,
+                        untracked_allocs = tracked.untracked_allocs,
+                        overflow_sites = tracked.overflow_sites,
+                        buckets = tracked.bucket_summary,
+                        sites = tracked.site_summary,
+                        "large alloc census"
+                    );
                     // 全家进程 WorkingSet 快照（父 electron + 全部 sidecar 直接
                     // 子进程）——与 mimalloc 堆快照同 tick 同时间戳，进程级归因
                     // 与堆剖析在同一对日志行内完成；非 Windows 平台为空快照。
@@ -2202,6 +2290,25 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                             target: "agentos-kernel",
                             abandoned_pages = stats.abandoned_pages,
                             "mimalloc abandoned 页超 50k（历史健康 <2k）——属主死亡悬空页累积"
+                        );
+                    }
+                    // commit/RSS 比 WARN（KPI 契约②，用户裁定 2026-12-04）：
+                    // 超 warn 阈值（env AGENTOS_MEM_COMMIT_RATIO_WARN 可
+                    // 覆盖，默认 1.5）即告警——周期口径与上方 P1 阈值告警
+                    // 同型，只打日志不打扰运行；优化目标 1.1~1.2 为修后
+                    // 验收设计值；≥1.8 保底红线的自动重启执法属独立安全
+                    // 语义（装机重启裁定）——后续 ADR 任务，本处只观测不执法。
+                    if stats
+                        .commit_rss_ratio
+                        .is_some_and(|r| r > commit_rss_warn_ratio)
+                    {
+                        warn!(
+                            target: "agentos-kernel",
+                            commit_rss_ratio = stats.commit_rss_ratio,
+                            commit_mb = stats.process_commit_bytes.map(|b| b / (1024 * 1024)),
+                            rss_mb = stats.process_rss_bytes.map(|b| b / (1024 * 1024)),
+                            warn_threshold = commit_rss_warn_ratio,
+                            "commit/RSS 比超 WARN 阈值（优化目标 1.1~1.2）——提交面滞留嫌疑，对照 memory-breakdown 的 allocator_retention 与活账本"
                         );
                     }
                     // D3 收紧触发判定（与 WARN 同阈值）：状态翻转才打 INFO 防
@@ -2267,7 +2374,9 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                     // 返还责任兜底：每个采样点主动 force collect——把"页空了也
                     // 无人触发 purge"的返还链从被动等属主/认领改为周期主动清扫；
                     // 与 allocator 的 page_reclaim_on_free=1 合围（退休页在 free
-                    // 时即认领，未被认领的由本 collect 结算）。
+                    // 时即认领，未被认领的由本 collect 结算）。口径（mimalloc v3
+                    // theap 语义）：本 collect 只收采样任务所在 worker 的 theap
+                    // ——其余 worker 由下方轮转 collect 任务周期覆盖。
                     agentos_api::allocator::collect_now();
                     let next_secs = if fast_active {
                         collect_fast_secs
@@ -2281,6 +2390,34 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                 }
             },
         ));
+    }
+
+    // 全线程轮转 collect（跨线程页滞留治理，2026-12-04）：mimalloc v3 的
+    // mi_collect(force) 只收调用线程的 theap（allocator.rs 头注释 v3 theap
+    // 语义依据），上方维护循环的周期 collect 只覆盖采样任务所在的一个
+    // worker——其余 worker theap 里停泊的 abandoned 页无人结算（装机 30h+
+    // 实证 commit ~1.36GB / RSS ~0.6GB vs 活数据账本 ~8.8MB）。此处派起
+    // 独立轮转任务：每拍派 batch（=worker 线程数）只短生命周期 collect
+    // 任务，经 tokio 调度器 work-stealing 落到不同 worker、各收各的 theap。
+    // 新开 OS 线程再 collect 无效（只会收自己的空 theap），故不复用该形态；
+    // 轮转落地是概率分散非硬保证（机制假设契约见
+    // allocator::spawn_thread_collect_rotation）。频率 =
+    // AGENTOS_ROTATE_COLLECT_SECS（默认 60s 与维护循环常规节奏同量级，0 =
+    // 禁用），每拍 batch 只轻量任务，不引入可感知调度开销。
+    let rotate_secs = agentos_api::allocator::resolve_rotate_collect_secs();
+    if rotate_secs > 0 {
+        let rotate_batch =
+            agentos_api::allocator::worker_collect_batch_size(resolve_worker_threads());
+        agentos_api::allocator::spawn_thread_collect_rotation(
+            std::time::Duration::from_secs(rotate_secs),
+            rotate_batch,
+        );
+        info!(
+            target: "agentos-kernel",
+            rotate_secs,
+            rotate_batch,
+            "全线程轮转 collect 已派起（每周期把 worker 数量只 mi_collect 任务摊到各 worker theap）"
+        );
     }
 
     // 内存水位监控（可选自愈兜底，**默认关闭**——2026-09-10 用户裁定：水位

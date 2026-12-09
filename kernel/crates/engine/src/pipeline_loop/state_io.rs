@@ -8,6 +8,7 @@ use super::journal::messages_chars_total;
 use super::journal::state_diff_from_journal;
 use super::*;
 use crate::pipeline_loop::journal::TRACE_MIRROR_DIGEST_KEYS;
+use crate::KERNEL_PERSIST_STATE_KEYS;
 
 impl PipelineExecutor {
     /// 落 step 级轨迹：checkpoint 计步 + 窗口轨迹落库 + 分层投影的 step 入口。
@@ -248,11 +249,16 @@ impl PipelineExecutor {
         Ok(())
     }
 
-    /// 从完整 state 投影到业务表（messages + 声明的累计字段）。
+    /// 从完整 state 投影到业务表（messages + 声明的累计字段 + 内核自有跨 run 键）。
     ///
     /// 在 persist_step_trace 内调用（每个配置 step 后），用 state 的当前完整值投影。
     /// project_messages 内部按索引增量对齐（幂等），upsert_state_field 覆盖最新值。
     /// pipeline_id 为空（测试/首轮未注入）时跳过。
+    ///
+    /// 投影键域 = 插件声明的 persistent_fields（声明即契约）∪ 内核自有跨 run 键
+    /// （[`KERNEL_PERSIST_STATE_KEYS`]：execution_context 执行上下文契约键 +
+    /// agent.id 执行身份契约键——两者均派发层组装、跨 run 消费，resume 连续性
+    /// 兜底依赖它们的表行写面）。
     ///
     /// 投影写失败重试后仍失败 = Err 上抛（调用方终止 run）——投影缺失段
     /// 重启后不可对账，禁止静默降级。
@@ -269,8 +275,14 @@ impl PipelineExecutor {
         }
         let tenant_id = self.default_tenant.tenant_id.clone();
         // messages 不在此投影——op 模型下 merge 时已实时落 message_slots（一次 apply）。
-        // 此处只投影 persistent_fields 声明的累计标量字段（声明即契约，逐键 upsert）。
-        for key in &self.persistent_fields {
+        // 此处投影 persistent_fields 声明的累计标量字段 + 内核自有跨 run 键
+        // （声明即契约，逐键 upsert，值在 state 才写）。
+        for key in self
+            .persistent_fields
+            .iter()
+            .map(String::as_str)
+            .chain(KERNEL_PERSIST_STATE_KEYS.iter().copied())
+        {
             if let Some(v) = state.get(key) {
                 self.retry_persist("upsert_state_field", || {
                     self.store

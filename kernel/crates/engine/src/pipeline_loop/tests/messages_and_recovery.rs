@@ -996,7 +996,8 @@ async fn pending_inputs_injected_before_llm_call_fifo_and_queue_drained() {
         seen_messages: Mutex::new(Vec::new()),
         store: None,
         enqueue_tenant: String::new(),
-        enqueue_on_call: HashMap::new(),
+        enqueue_on_call: Vec::new(),
+        suspend_on_call: Vec::new(),
     });
     let executor = PipelineExecutor::new(
         invoker.clone() as Arc<dyn PluginInvoker>,
@@ -1009,14 +1010,26 @@ async fn pending_inputs_injected_before_llm_call_fifo_and_queue_drained() {
     store
         .enqueue_pending_input(
             "tenant_inject",
-            &pending_record("pipe-inject", "排队消息A", "cmid-a", "2026-10-25T00:00:01Z"),
+            &pending_record(
+                "pipe-inject",
+                "排队消息A",
+                "cmid-a",
+                "2026-10-25T00:00:01Z",
+                agentos_core::types::PendingInputSource::Trigger,
+            ),
         )
         .await
         .unwrap();
     store
         .enqueue_pending_input(
             "tenant_inject",
-            &pending_record("pipe-inject", "排队消息B", "cmid-b", "2026-10-25T00:00:02Z"),
+            &pending_record(
+                "pipe-inject",
+                "排队消息B",
+                "cmid-b",
+                "2026-10-25T00:00:02Z",
+                agentos_core::types::PendingInputSource::Trigger,
+            ),
         )
         .await
         .unwrap();
@@ -1100,17 +1113,17 @@ async fn pending_inputs_not_consumed_at_tool_execute_iteration() {
         seen_messages: Mutex::new(Vec::new()),
         store: Some(store.clone()),
         enqueue_tenant: "tenant_inject".to_string(),
-        enqueue_on_call: [(
+        enqueue_on_call: vec![(
             0usize,
             pending_record(
                 "pipe-inject2",
                 "途中消息X",
                 "cmid-x",
                 "2026-10-25T00:00:03Z",
+                agentos_core::types::PendingInputSource::Trigger,
             ),
-        )]
-        .into_iter()
-        .collect(),
+        )],
+        suspend_on_call: Vec::new(),
     });
     let executor = PipelineExecutor::new(
         invoker.clone() as Arc<dyn PluginInvoker>,
@@ -1158,6 +1171,204 @@ async fn pending_inputs_not_consumed_at_tool_execute_iteration() {
         final_state["_consumed_pending_cmids"],
         json!(["cmid-x"]),
         "工具迭代不消费的条目由下一 LLM 迭代补消费"
+    );
+}
+#[tokio::test]
+async fn pending_inputs_not_consumed_while_run_is_suspended() {
+    // 停止尾轮不注入（2026-12-08 装机实证）：停止落在工具步 → 工具被杀 → DSL
+    // 回环补跑一轮 LLM，该轮调用随即被中断（run_status=suspended）；开轮前若
+    // 弹出队列消息即被吞（强发条目同样被吞，用户视角 = 点了强发零回复）。
+    // 模拟：call1（llm_call）→ 路由 tool_execute；call2（工具步）执行期间执行
+    // 中止落地（run 投影置 suspended）且有消息入队 → 路由回 llm_call → call3
+    // 开轮前必须不消费：消息原样留队、不进 messages、零消费回调。对照组 =
+    // pending_inputs_not_consumed_at_tool_execute_iteration（同场景不挂起 →
+    // call3 注入）。
+    let sqlite = Arc::new(SqliteStore::open_memory().unwrap());
+    let store: Arc<dyn StorageBackend> = sqlite.clone();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let invoker = Arc::new(InjectScenarioInvoker {
+        counter: counter.clone(),
+        results: vec![
+            updates(&[("flag", json!(true)), ("core_type", json!("tool_execute"))]),
+            updates(&[("flag", json!(true)), ("core_type", json!("llm_call"))]),
+            updates(&[("flag", json!(false))]),
+        ],
+        seen_messages: Mutex::new(Vec::new()),
+        store: Some(store.clone()),
+        enqueue_tenant: "tenant_inject".to_string(),
+        enqueue_on_call: vec![(
+            1usize,
+            pending_record(
+                "pipe-inject3",
+                "强发消息Y",
+                "cmid-y",
+                "2026-12-08T13:15:56Z",
+                agentos_core::types::PendingInputSource::Task,
+            ),
+        )],
+        suspend_on_call: vec![1],
+    });
+    let capture = Arc::new(ConsumedCapture {
+        events: Mutex::new(Vec::new()),
+    });
+    let executor = PipelineExecutor::new(
+        invoker.clone() as Arc<dyn PluginInvoker>,
+        PathBuf::from("."),
+        TenantContext::new("tenant_inject", "session_inject"),
+        std::iter::once("p".to_string()),
+        store.clone(),
+        "run_inject3",
+    )
+    .with_round_events(capture.clone());
+
+    let config = injection_loop_body(vec![StepItem::Bare("p".into())]);
+    let final_state = executor
+        .run_compiled(
+            &compile_pipeline(&config, &StepLibrary::default(), &executor.plugin_ids)
+                .expect("compile should succeed"),
+            json!({"pipeline_id": "pipe-inject3", "session_id": "thread_inject"}),
+        )
+        .await
+        .unwrap();
+
+    let seen = invoker.seen_messages.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "三次调用：llm → tool → llm");
+    let carries_y = |msgs: &[serde_json::Value]| {
+        msgs.iter()
+            .any(|m| m["role"] == json!("user") && m["content"] == json!("强发消息Y"))
+    };
+    assert!(
+        !seen.iter().any(|msgs| carries_y(msgs)),
+        "run 已挂起：停止尾轮 LLM 调用不得携带队列消息，实际 {:?}",
+        seen[2]
+    );
+    let remaining: Vec<String> = store
+        .list_pending_inputs("tenant_inject", "pipe-inject3")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.request.content)
+        .collect();
+    assert_eq!(
+        remaining,
+        vec!["强发消息Y"],
+        "消息必须原样留队（交链尾 drain / 下一 run 消费）"
+    );
+    assert!(
+        final_state.get("_consumed_pending_cmids").is_none(),
+        "停止尾轮零消费：cmid 不得记入 run 内部键"
+    );
+    assert!(
+        capture.events.lock().unwrap().is_empty(),
+        "停止尾轮零消费：不得发消费回调（队列条继续挂显示）"
+    );
+}
+#[tokio::test]
+async fn pending_user_input_held_until_chain_tail() {
+    // 用户在会话输入框的普通发送不在在途 run 里注入：留队到链尾，由派发链按序
+    // 各起一轮；要插话走「立即发送」。其余来源（任务域下发等）照旧轮边界注入，
+    // 但不得越过留队的用户条目（按序）。对照组 =
+    // pending_inputs_not_consumed_at_tool_execute_iteration（触发器条目在队首
+    // → 注入）。
+    let sqlite = Arc::new(SqliteStore::open_memory().unwrap());
+    let store: Arc<dyn StorageBackend> = sqlite.clone();
+    let counter = Arc::new(AtomicUsize::new(0));
+    let invoker = Arc::new(InjectScenarioInvoker {
+        counter: counter.clone(),
+        results: vec![
+            updates(&[("flag", json!(true)), ("core_type", json!("tool_execute"))]),
+            updates(&[("flag", json!(true)), ("core_type", json!("llm_call"))]),
+            updates(&[("flag", json!(false))]),
+        ],
+        seen_messages: Mutex::new(Vec::new()),
+        store: Some(store.clone()),
+        enqueue_tenant: "tenant_inject".to_string(),
+        enqueue_on_call: vec![
+            (
+                1usize,
+                pending_record(
+                    "pipe-inject4",
+                    "排队消息U",
+                    "cmid-u",
+                    "2026-12-08T14:04:00Z",
+                    agentos_core::types::PendingInputSource::User,
+                ),
+            ),
+            (
+                1usize,
+                pending_record(
+                    "pipe-inject4",
+                    "任务通知N",
+                    "cmid-n",
+                    "2026-12-08T14:04:01Z",
+                    agentos_core::types::PendingInputSource::Task,
+                ),
+            ),
+        ],
+        suspend_on_call: Vec::new(),
+    });
+    let capture = Arc::new(ConsumedCapture {
+        events: Mutex::new(Vec::new()),
+    });
+    let executor = PipelineExecutor::new(
+        invoker.clone() as Arc<dyn PluginInvoker>,
+        PathBuf::from("."),
+        TenantContext::new("tenant_inject", "session_inject"),
+        std::iter::once("p".to_string()),
+        store.clone(),
+        "run_inject4",
+    )
+    .with_round_events(capture.clone());
+
+    let config = injection_loop_body(vec![StepItem::Bare("p".into())]);
+    let final_state = executor
+        .run_compiled(
+            &compile_pipeline(&config, &StepLibrary::default(), &executor.plugin_ids)
+                .expect("compile should succeed"),
+            json!({"pipeline_id": "pipe-inject4", "session_id": "thread_inject"}),
+        )
+        .await
+        .unwrap();
+
+    let seen = invoker.seen_messages.lock().unwrap().clone();
+    assert_eq!(seen.len(), 3, "三次调用：llm → tool → llm");
+    let carries = |text: &str| {
+        seen[2]
+            .iter()
+            .any(|m| m["role"] == json!("user") && m["content"] == json!(text))
+    };
+    assert!(
+        !carries("排队消息U"),
+        "运行中的普通发送留队到当前回复结束，不得在下一轮 LLM 带入，实际 {:?}",
+        seen[2]
+    );
+    assert!(
+        !carries("任务通知N"),
+        "排在留队用户条目之后的条目不得越位注入，实际 {:?}",
+        seen[2]
+    );
+    let remaining: Vec<(String, String)> = store
+        .list_pending_inputs("tenant_inject", "pipe-inject4")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.request.content, format!("{:?}", r.request.source)))
+        .collect();
+    assert_eq!(
+        remaining,
+        vec![
+            ("排队消息U".to_string(), "User".to_string()),
+            ("任务通知N".to_string(), "Task".to_string()),
+        ],
+        "两条必须原样按序留队（交链尾 drain 各起一轮）"
+    );
+    assert!(
+        final_state.get("_consumed_pending_cmids").is_none(),
+        "零消费：cmid 不得记入 run 内部键"
+    );
+    assert!(
+        capture.events.lock().unwrap().is_empty(),
+        "零消费：不得发消费回调（队列条继续挂显示）"
     );
 }
 #[tokio::test]
@@ -1258,7 +1469,8 @@ async fn pending_consumed_carries_authoritative_records_for_claim() {
         seen_messages: Mutex::new(Vec::new()),
         store: None,
         enqueue_tenant: String::new(),
-        enqueue_on_call: HashMap::new(),
+        enqueue_on_call: Vec::new(),
+        suspend_on_call: Vec::new(),
     });
     let capture = Arc::new(ConsumedCapture {
         events: Mutex::new(Vec::new()),
@@ -1275,14 +1487,26 @@ async fn pending_consumed_carries_authoritative_records_for_claim() {
     store
         .enqueue_pending_input(
             "tenant_inject",
-            &pending_record("pipe-inject", "排队消息A", "cmid-a", "2026-10-25T00:00:01Z"),
+            &pending_record(
+                "pipe-inject",
+                "排队消息A",
+                "cmid-a",
+                "2026-10-25T00:00:01Z",
+                agentos_core::types::PendingInputSource::Trigger,
+            ),
         )
         .await
         .unwrap();
     store
         .enqueue_pending_input(
             "tenant_inject",
-            &pending_record("pipe-inject", "排队消息B", "cmid-b", "2026-10-25T00:00:02Z"),
+            &pending_record(
+                "pipe-inject",
+                "排队消息B",
+                "cmid-b",
+                "2026-10-25T00:00:02Z",
+                agentos_core::types::PendingInputSource::Trigger,
+            ),
         )
         .await
         .unwrap();

@@ -21,6 +21,7 @@ import { useChatInputStore } from '@/stores/chatInputStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useUIStore } from '@/stores/uiStore'
 import { renderWithProviders as render } from '@/test/renderWithProviders'
+import { parseCitationBlocks } from '@/utils/citationBlocks'
 import { ChatInput } from '../ChatInput'
 import { FullscreenComposer } from '../FullscreenComposer'
 
@@ -112,7 +113,6 @@ beforeEach(() => {
     pendingRemoteSend: false,
     remoteSendRefusal: null,
     drafts: {},
-    citationsByDraftKey: {},
     sendInFlightByPipeline: {},
     sendOutcomes: [],
   })
@@ -199,7 +199,7 @@ describe('FullscreenComposer 引用卡片行（R5 入列可见/R6 容器内挂�
     })
 
     const cards = screen.getAllByTestId('citation-card')
-    expect(cards.map((c) => c.getAttribute('data-card-id'))).toEqual(['fs-c1', 'fs-c2'])
+    expect(cards.map((c) => c.getAttribute('data-card-id'))).toEqual(['cb0', 'cb1'])
     expect(screen.getByText('代码')).toBeInTheDocument()
     expect(screen.getByText('消息')).toBeInTheDocument()
     // 评语文本直接可见（R6 后置渲染，非标记徽章）
@@ -232,7 +232,7 @@ describe('FullscreenComposer 引用卡片行（R5 入列可见/R6 容器内挂�
 
     fireEvent.click(screen.getByTestId('citation-card-remove'))
 
-    expect(useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY]).toBeUndefined()
+    expect(parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')).toHaveLength(0)
     expect(screen.queryByTestId('citation-card')).not.toBeInTheDocument()
   })
 
@@ -260,7 +260,7 @@ describe('FullscreenComposer 引用卡片行（R5 入列可见/R6 容器内挂�
     act(() => {
       useChatInputStore.getState().landSendByCmid('cmid-fs-cit')
     })
-    expect(useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY]).toBeUndefined()
+    expect(parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')).toHaveLength(0)
     expect(screen.queryByTestId('citation-card')).not.toBeInTheDocument()
   })
 })

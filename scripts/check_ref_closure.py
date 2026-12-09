@@ -45,8 +45,27 @@ import graph_model as gm  # noqa: E402 —— 双链/frontmatter 原语单源复
 
 #: 引用源文本扩展名（非文本文件只作引用目标，不当引用源）。
 _TEXT_EXTS = frozenset(
-    {".md", ".py", ".rs", ".ts", ".tsx", ".js", ".mjs", ".jsx", ".cjs",
-     ".yaml", ".yml", ".json", ".toml", ".txt", ".html", ".css", ".sh", ".bat", ".ps1"}
+    {
+        ".md",
+        ".py",
+        ".rs",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".mjs",
+        ".jsx",
+        ".cjs",
+        ".yaml",
+        ".yml",
+        ".json",
+        ".toml",
+        ".txt",
+        ".html",
+        ".css",
+        ".sh",
+        ".bat",
+        ".ps1",
+    }
 )
 
 #: 路径 token（边界断定靠正则字符类：token 外字符即边界，防 `x.md` 撞 `xx.md` 子串误报；
@@ -61,6 +80,7 @@ _PATHLIKE_EXT_RE = re.compile(r"\.(?:md|py|rs|ts|tsx|js|mjs|jsx|cjs|yaml|yml|jso
 def _is_pathlike(token: str) -> bool:
     return "/" in token or bool(_PATHLIKE_EXT_RE.search(token))
 
+
 #: 回退枚举（git 不可用时）的硬排除前缀——与受管面 exclude 配置相互独立。
 _FALLBACK_SKIP = (".git/", "node_modules/")
 
@@ -71,10 +91,17 @@ _LOCK_BASENAMES = frozenset(
 
 #: 归属枢纽目标类型（R3 豁免）：需求是「ADR 服务于项目需求」的常态扇入枢纽；
 #: standard 是全仓「现在是什么」真值层——多份决策文档声明指向它们不是决策点重复。
-_HUB_TARGET_TYPES = frozenset({"requirement", "standard"})
+# 枢纽豁免：目标是需求文档（模块级/功能点级）时，多份决策文档归属同一目标是
+# 「ADR 服务于需求」的常态扇入，不算决策点重复。类型收敛后需求统一为 feature；
+# record（含原 ADR/report/ledger）不豁免——多份 record 指向同一 record 才是真重复。
+_HUB_TARGET_TYPES = frozenset({"feature"})
 
 #: 别名解析候选扩展名（import 省略扩展名的常见形态；token+扩展名唯一命中才算引用）。
 _ALIAS_EXTS = (".py", ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".md", ".yaml", ".yml", ".json")
+
+#: Config 默认值单源（dataclass factory 与 schema 回落共用，禁直接实例化 Config() 取默认）。
+DEFAULT_DECISION_TYPES = ("feature", "record")
+DEFAULT_DECLARE_RELATIONS = ("归属", "真值", "验收")
 
 
 @dataclass
@@ -85,8 +112,8 @@ class Config:
     exclude: list[str] = field(default_factory=list)
     classes: dict[str, str] = field(default_factory=dict)
     decision_roots: list[str] = field(default_factory=list)
-    decision_types: list[str] = field(default_factory=lambda: ["requirement", "adr", "design", "plan"])
-    declare_relations: list[str] = field(default_factory=lambda: ["归属", "真值", "验收"])
+    decision_types: list[str] = field(default_factory=lambda: list(DEFAULT_DECISION_TYPES))
+    declare_relations: list[str] = field(default_factory=lambda: list(DEFAULT_DECLARE_RELATIONS))
     req_root: str = ""
     req_skip_stems: list[str] = field(default_factory=list)
     req_skip_endswith: list[str] = field(default_factory=list)
@@ -181,8 +208,8 @@ def load_config(root: Path, rel: str) -> Config | None:
         exclude=[str(p) for p in (managed.get("exclude") or [])],
         classes={str(k): str(v) for k, v in (raw.get("classes") or {}).items()},
         decision_roots=[str(p) for p in (raw.get("decision_doc_roots") or [])],
-        decision_types=[str(v) for v in (raw.get("decision_types") or Config().decision_types)],
-        declare_relations=[str(v) for v in (raw.get("declare_relations") or Config().declare_relations)],
+        decision_types=[str(v) for v in (raw.get("decision_types") or DEFAULT_DECISION_TYPES)],
+        declare_relations=[str(v) for v in (raw.get("declare_relations") or DEFAULT_DECLARE_RELATIONS)],
         req_root=str(req["root"]),
         req_skip_stems=[str(v) for v in (req.get("skip_stems") or [])],
         req_skip_endswith=[str(v) for v in (req.get("skip_stem_endswith") or [])],
@@ -199,7 +226,12 @@ def git_ls_files(root: Path) -> list[str]:
     """git 跟踪面（quotepath 关闭防中文路径八进制转义）；失败抛错由调用方回退。"""
     proc = subprocess.run(
         ["git", "-c", "core.quotepath=off", "ls-files"],
-        cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(proc.stderr.strip() or "git ls-files failed")
@@ -255,10 +287,9 @@ def load_sources(root: Path, cfg: Config, config_rel: str) -> list[str]:
             if p.is_file():
                 files.append(rel)
     return sorted(
-        f for f in files
-        if f not in skip
-        and Path(f).suffix in _TEXT_EXTS
-        and not any(f.startswith(e) for e in cfg.exclude)
+        f
+        for f in files
+        if f not in skip and Path(f).suffix in _TEXT_EXTS and not any(f.startswith(e) for e in cfg.exclude)
     )
 
 
@@ -326,6 +357,7 @@ def scan(root: Path, cfg: Config, config_rel: str = "") -> dict:
     texts: dict[str, str] = {}
     doc_id_map: dict[str, str] = {}
     fm_types: dict[str, str] = {}
+    fm_status: dict[str, str] = {}
     for rel in load_sources(root, cfg, config_rel):
         try:
             text = (root / rel).read_text(encoding="utf-8", errors="replace")
@@ -338,6 +370,8 @@ def scan(root: Path, cfg: Config, config_rel: str = "") -> dict:
             doc_id_map[did] = rel
         if fields.get("type"):
             fm_types[rel] = fields["type"]
+        if fields.get("status"):
+            fm_status[rel] = fields["status"]
 
     # 引用抽取：路径尾段（含代码块内真实路径）+ 无扩展名 import 别名（唯一命中）
     # + 双链 doc_id 精确解析。
@@ -364,8 +398,7 @@ def scan(root: Path, cfg: Config, config_rel: str = "") -> dict:
         if rel in anchors or rel in exempt:
             continue
         inbound = any(
-            segment_map.get(seg) == {rel} and referenced.get(seg, set()) - {rel}
-            for seg in tail_segments(rel)
+            segment_map.get(seg) == {rel} and referenced.get(seg, set()) - {rel} for seg in tail_segments(rel)
         )
         if not inbound:
             orphans.append({"path": rel, "class": class_of(rel, cfg)})
@@ -389,11 +422,13 @@ def scan(root: Path, cfg: Config, config_rel: str = "") -> dict:
             resolved = doc_id_map.get(t) or (next(iter(hits)) if hits and len(hits) == 1 else None)
             if resolved and resolved != rel and fm_types.get(resolved) not in _HUB_TARGET_TYPES:
                 decl.setdefault(resolved, set()).add(rel)
-    dup_groups = [
-        {"target": t, "docs": sorted(ds)} for t, ds in sorted(decl.items()) if len(ds) >= 2
-    ]
+    dup_groups = [{"target": t, "docs": sorted(ds)} for t, ds in sorted(decl.items()) if len(ds) >= 2]
 
-    # R4：需求文档必须引用 ≥1 个真实存在的测试载体（extract_carriers 含缺位判定）。
+    # R4：需求主文档必须引用 ≥1 个真实存在的测试载体。
+    #
+    # 两类豁免（新文档体系下引入）：
+    # 1. 补充说明（design.md 等）：功能点目录下存在同名主文件时，其余文件属
+    #    「服务于该功能点的材料」，不承担 AC 清单职责，不适用 R4。
     req_violations: list[str] = []
     for rel in managed:
         if not rel.startswith(cfg.req_root) or not rel.endswith(".md"):
@@ -401,8 +436,19 @@ def scan(root: Path, cfg: Config, config_rel: str = "") -> dict:
         stem = Path(rel).stem
         if stem in cfg.req_skip_stems or any(stem.endswith(s) for s in cfg.req_skip_endswith):
             continue
-        found, _missing = rri.extract_carriers(texts.get(rel, ""), root)
-        if not found and rel not in exempt:
+        parent_rel = Path(rel).parent
+        main_rel = parent_rel / (parent_rel.name + ".md")
+        if (root / main_rel).is_file() and main_rel != Path(rel):
+            continue
+        # 草稿（draft）是尚未实现的设计，不承诺载体存在；签发为 active
+        # 才意味着「这些断言现在就能跑」，此时载体必须真实存在。
+        if fm_status.get(rel) != "active":
+            continue
+        text = texts.get(rel, "")
+        found, _missing = rri.extract_carriers(text, root)
+        if found:
+            continue
+        if rel not in exempt:
             req_violations.append(rel)
     req_violations.sort()
 
@@ -478,7 +524,10 @@ def main(argv: list[str] | None = None) -> int:
 
     baseline = load_baseline(root, cfg)
     if baseline is None:
-        print(f"ref-closure: 基线缺位或非法: {cfg.baseline_file}（fail-closed，--init-baseline 取当前值）", file=sys.stderr)
+        print(
+            f"ref-closure: 基线缺位或非法: {cfg.baseline_file}（fail-closed，--init-baseline 取当前值）",
+            file=sys.stderr,
+        )
         return 2
 
     errors: list[str] = []

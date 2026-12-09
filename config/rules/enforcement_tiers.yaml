@@ -18,7 +18,7 @@ rules:
     metrics: [human_review]
     review_docs: [docs/working/规则语义档审查检查表.md]
     note: 上下文读写规则 mixed 档（文档治理方案 v2 阶段 2 升档，2026-11-14）。机械
-      子集=新文档三字段强制（doc-frontmatter，含 docs/decisions 新件 type 必为 adr）+
+      子集=新文档三字段强制（doc-frontmatter，含 docs/decisions 新件 type 必为 record）+
       type-status 矩阵与双链悬空（graph-check）+ 活文档路径存在性（doc-paths）+
       working 索引新鲜度（working-index-fresh）+ 生成物与基线一致（doc-baseline-sync）；
       指标子集=human_review（文档落位/归属/收录闸门四问需语义判断）；语义子集=检查表

@@ -106,32 +106,49 @@ def test_create_tool_failure_returns_400() -> None:
     assert get_trigger_manager().list_all() == []
 
 
-# ── PUT 更新：dispatch 分发 + 成功/校验失败双路径 ────────────────────
+# ── PUT 更新：dispatch 分发 + 编辑生效/校验失败双路径 ────────────────
 
 
 def test_update_via_dispatch_ok_and_validation_400() -> None:
-    """PUT /triggers/{id}：管道不匹配 → 400 不改配置；匹配 → 更新生效并回序列化结果。"""
+    """PUT /triggers/{id}（7e5658e06 卡片化编辑语义）：pipeline_id 为可编辑字段
+    （与 test_http_api_card_contract.test_update_pipeline_id 同契约钉）；非法值
+    （message 空串）→ 400 且零改动（先校验后赋值）；合法更新生效并回序列化。"""
     mgr = get_trigger_manager()
     cfg = _make_trigger()
     mgr.register(cfg)
-    resp = asyncio.run(http_api.handle_http_dispatch(
-        f"{PREFIX}/{cfg.trigger_id}", "PUT",
-        _encode_body({"pipeline_id": "other", "max_count": 5}),
-        {}, _OWNER_H,
-    ))
-    assert resp["success"] is False, resp
-    assert resp["data"]["status"] == 400
-    assert cfg.max_fires == 1, "校验失败的更新不得改动触发器"
-
+    # 编辑扩展：换绑目标管道 + 改停止条件 → 200 生效（管理面编辑语义）
     body = _unwrap(asyncio.run(http_api.handle_http_dispatch(
         f"{PREFIX}/{cfg.trigger_id}", "PUT",
-        _encode_body({"pipeline_id": "p1", "max_count": 5, "max_time": "2h"}),
+        _encode_body({"pipeline_id": "p_other", "max_count": 5}),
         {}, _OWNER_H,
     )))
     assert body["trigger"]["trigger_id"] == cfg.trigger_id
-    assert body["trigger"]["max_fires"] == 5
+    assert body["trigger"]["pipeline_id"] == "p_other"
+    assert cfg.pipeline_id == "p_other"
     assert cfg.max_fires == 5
+
+    # 校验失败路径：message 空串 → 400（protocol_error 信封：success:true +
+    # data.status=400，BUG-22 约定防 502 映射）且零改动（cfg 不被部分写入）
+    resp = asyncio.run(http_api.handle_http_dispatch(
+        f"{PREFIX}/{cfg.trigger_id}", "PUT",
+        _encode_body({"message": "   ", "max_count": 99}),
+        {}, _OWNER_H,
+    ))
+    assert resp["success"] is True, resp
+    assert resp["data"]["status"] == 400
+    assert cfg.max_fires == 5, "校验失败的更新不得改动触发器"
+    assert cfg.pipeline_id == "p_other"
+
+    # 合法更新：max_time 走 parse_duration 生效
+    body = _unwrap(asyncio.run(http_api.handle_http_dispatch(
+        f"{PREFIX}/{cfg.trigger_id}", "PUT",
+        _encode_body({"pipeline_id": "p1", "max_count": 6, "max_time": "2h"}),
+        {}, _OWNER_H,
+    )))
+    assert body["trigger"]["max_fires"] == 6
+    assert cfg.max_fires == 6
     assert cfg.max_time_seconds == 2 * 3600
+    assert cfg.pipeline_id == "p1"
 
 
 # ── DELETE / 手动触发：dispatch 分发 ────────────────────────────────

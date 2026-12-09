@@ -30,6 +30,12 @@ export type EditorType = 'ide' | 'builtin' | 'external'
 export const FILE_OPEN_CHUNK_BYTES = 64 * 1024
 
 /**
+ * 插件查看器字节下行上限（20MB）：超过不注入沙箱页（postMessage 克隆大
+ * ArrayBuffer 无收益），载荷带显式 error，页面侧降级为下载引导。
+ */
+export const PLUGIN_VIEWER_MAX_BYTES = 20 * 1024 * 1024
+
+/**
  * 可编辑文件体积上限（1MB，与 CodeEditor 大文件只读阈值同源单值）：
  * 超过则只读预览禁编辑；装配层外部修改轮询也以它为跳过线（只读无编辑
  * 冲突面）。单源在此防 CodeEditor（懒加载 chunk）被装配层静态引用拖回主包。
@@ -108,6 +114,43 @@ export function normalizeFilePath(raw: string): string {
   return path.replace(/\\/g, '/').trim()
 }
 
+/** worktree 段还原：proj__wt_9 → proj（仅目录段整段命中，文件名不受影响） */
+function stripWorktreeSeg(p: string): string {
+  return p.replace(/(^|\/)([^/]+)__wt_\d+(?=\/)/g, '$1$2')
+}
+
+function isAbsolutePathForm(p: string): boolean {
+  return p.startsWith('/') || /^[A-Za-z]:\//.test(p)
+}
+
+/** 段对齐尾链：abs 以 /rel 结尾即互认（rel 至少含一层目录，裸文件名不参与） */
+function hasPathSuffix(abs: string, rel: string): boolean {
+  return rel.includes('/') && (abs === rel || abs.endsWith(`/${rel}`))
+}
+
+/**
+ * 路径身份互认（同文件异形态判定）：逐字相等之外，再认两类实测形态差——
+ * ① worktree 段（proj__wt_9 ↔ 合并后 proj，双侧任一剥离后相等即同文件）；
+ * ② 相对 ↔ 绝对（相对侧作为绝对侧的段对齐尾链；两条绝对路径之间不做裸
+ * 尾链互认——不同根的同尾路径是不同文件，防止误合并）。
+ * 未覆盖（如实声明）：大小写差异（Windows 不敏感但前端不做大小写归一，
+ * 与 normalizeFilePath 既有口径一致）；符号链接真实等价（前端无宿主文件
+ * 系统视图无法解析）。
+ */
+function isSameFileIdentity(a: string, b: string): boolean {
+  const pa = normalizeFilePath(a)
+  const pb = normalizeFilePath(b)
+  if (!pa || !pb) return false
+  if (pa === pb) return true
+  if (stripWorktreeSeg(pa) === stripWorktreeSeg(pb)) return true
+  const aAbs = isAbsolutePathForm(pa)
+  const bAbs = isAbsolutePathForm(pb)
+  if (aAbs !== bAbs) {
+    return hasPathSuffix(aAbs ? pa : pb, aAbs ? pb : pa)
+  }
+  return false
+}
+
 /**
  * 打开目标描述（不执行打开，只解析）：给 UI 出提示/角标与测试断言用。
  *
@@ -173,12 +216,32 @@ export async function openFile(
       : `file-${cid}-${filePath.replace(/[/\\]/g, '_')}`
   const layoutStore = useLayoutModeStore.getState()
 
+  // 同文件页签查找（同 cid 前缀 = 同任务坐标范围，跨任务永不合并——
+  // 2026-11-22 tabId 任务坐标裁定保持）：先按确定性 tabId 严格命中；未命中
+  // 再按 isSameFileIdentity 认异形态（相对↔绝对↔worktree 段）。命中签沿用
+  // 其既有 id（异形态时 ≠ 本次重算 tabId），激活与后续重建都落同一签。
+  // 候选路径取 editorData.filePath，死页签（数据已丢）回退 tab.props.filePath。
+  const idPrefix = cid === '_local' ? 'file-local-' : `file-${cid}-`
+  const existingTab = layoutStore.workspaceTabs.find(
+    (t) =>
+      t.id === tabId ||
+      (t.id.startsWith(idPrefix) &&
+        t.moduleId === '__file_editor__' &&
+        isSameFileIdentity(
+          getFileEditorData(t.id)?.filePath ??
+            (t.props as { filePath?: string } | undefined)?.filePath ??
+            '',
+          filePath,
+        )),
+  )
+  const targetTabId = existingTab?.id ?? tabId
+
   // Tab 已存在且数据在 → 直接激活。数据已丢（持久化跳过大文件/配额溢出
-  // 的死页签）不短路——落到下方正常取流重建数据，否则「重新打开」激活的
-  // 仍是死页签（点击无效果的另一形态）
-  const existingTab = layoutStore.workspaceTabs.find((t) => t.id === tabId)
-  if (existingTab && getFileEditorData(tabId)) {
-    layoutStore.setActiveTab(tabId)
+  // 的死页签）不短路——落到下方正常取流重建数据（复用命中签既有 id，
+  // 容器层 upsert 保证不新增页签），否则「重新打开」激活的仍是死页签
+  // （点击无效果的另一形态）
+  if (existingTab && getFileEditorData(targetTabId)) {
+    layoutStore.setActiveTab(targetTabId)
     revealWorkspacePanel()
     return { success: true, editor: 'builtin' }
   }
@@ -189,7 +252,7 @@ export async function openFile(
   // 契约：优先于 containerTaskId 拼接的端点 URL，FilePreview 图片分支直用）。
   // 非图片响应（后端 JSON 错误信封）如实报错，不把 JSON 字节渲染成破图。
   if (resolved.viewer.id === 'image_viewer') {
-    const imgToastId = `open-file-${tabId}`
+    const imgToastId = `open-file-${targetTabId}`
     const imgName = filePath.split(/[/\\]/).pop() || filePath
     toast.loading(`正在打开 ${imgName}…`, { id: imgToastId })
     try {
@@ -205,7 +268,7 @@ export async function openFile(
         return { success: false, editor: 'builtin', message: '图片文件不存在或读取失败' }
       }
       const blobUrl = URL.createObjectURL(resp.data as Blob)
-      registerFileEditor(tabId, {
+      registerFileEditor(targetTabId, {
         filePath,
         fileName: imgName,
         content: '',
@@ -213,7 +276,7 @@ export async function openFile(
         url: blobUrl,
       })
       layoutStore.addWorkspaceTab({
-        id: tabId,
+        id: targetTabId,
         title: imgName,
         icon: '🖼️',
         moduleId: '__file_editor__',
@@ -239,7 +302,7 @@ export async function openFile(
   const fileName = filePath.split(/[/\\]/).pop() || filePath
   // 点击即时反馈：state 解析 + 取流在大库/慢盘上可达 10s+（装机实测 13.3s），
   // 无反馈窗口内用户感知「点了没反应」——loading 先行，成功/失败都收口
-  const toastId = `open-file-${tabId}`
+  const toastId = `open-file-${targetTabId}`
   toast.loading(`正在打开 ${fileName}…`, { id: toastId })
   try {
     const { resp, fellBack } = await fetchFileWindow(
@@ -254,7 +317,7 @@ export async function openFile(
     } else {
       toast.dismiss(toastId)
     }
-    registerFileEditor(tabId, {
+    registerFileEditor(targetTabId, {
       filePath,
       fileName,
       content: resp.content ?? '',
@@ -264,7 +327,7 @@ export async function openFile(
       loadedBytes: resp.has_more === false ? undefined : resp.loaded,
     })
     layoutStore.addWorkspaceTab({
-      id: tabId,
+      id: targetTabId,
       title: fileName,
       icon: '📄',
       moduleId: '__file_editor__',
@@ -293,9 +356,63 @@ export async function openFile(
 }
 
 /**
+ * 插件查看器字节下行（20MB 上限）：经 workspace 插件 file-content 的
+ * ``binary=1`` 真字节面取流（带宿主 Bearer，归属闸天然生效；任务空间未命中
+ * 回退 ``_local``，与内置链路 fetchFileWindow 同口径）。非白名单 MIME（JSON
+ * 错误信封）如实转 error；超大文件不克隆进沙箱，载荷带显式 error 引导下载。
+ *
+ * 为什么由宿主取而不是插件后端：沙箱页 opaque origin 拿不到宿主 token、
+ * CSP 禁外联（connect-src 'none'）；插件 sidecar 亦无内核 URL/token。
+ * 宿主 postMessage structured clone 是唯一已鉴权的内容通道。
+ */
+async function fetchPluginViewerBytes(
+  filePath: string,
+  cid: string,
+): Promise<{ bytes?: ArrayBuffer; size?: number; error?: string }> {
+  const request = (c: string) =>
+    apiClient.get<Blob>(
+      WORKSPACE_SERVICE_ENDPOINTS.workspaces_file_content_get.replace('{container_task_id}', c),
+      { params: { path: filePath, binary: 1 }, responseType: 'blob', silent: true },
+    )
+  const contentTypeOf = (r: { headers?: unknown }) =>
+    String((r.headers as Record<string, unknown> | undefined)?.['content-type'] ?? '')
+  const isBinary = (ct: string) =>
+    ct.startsWith('application/pdf') ||
+    ct.startsWith('application/vnd.') ||
+    ct.includes('octet-stream')
+  try {
+    let resp = await request(cid)
+    // JSON 错误信封（文件不存在）→ 任务空间回退项目根（回退事实并入 error 文案）
+    let fellBack = false
+    if (!isBinary(contentTypeOf(resp)) && cid !== '_local') {
+      resp = await request('_local')
+      fellBack = true
+    }
+    const ct = contentTypeOf(resp)
+    if (!isBinary(ct)) {
+      return { error: fellBack ? '任务工作空间与项目根均未找到该文件' : '文件不存在或读取失败' }
+    }
+    const blob = resp.data as Blob
+    if (blob.size > PLUGIN_VIEWER_MAX_BYTES) {
+      return {
+        error: `文件 ${(blob.size / 1024 / 1024).toFixed(1)}MB 超过查看器 ${PLUGIN_VIEWER_MAX_BYTES / 1024 / 1024}MB 预览上限`,
+      }
+    }
+    return { bytes: await blob.arrayBuffer(), size: blob.size }
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : '取流失败' }
+  }
+}
+
+/**
  * 打开插件查看器页签（webview 沙箱）：props 来自声明 render.props（透传
  * WebviewWidgetProps 形态），文件坐标经 widgetEventStore 'file.open' 下行
- * 事件注入页面（含延迟重推覆盖页面加载窗口）。同文件重复打开去重激活。
+ * 事件注入页面（含延迟重推覆盖页面加载窗口），真字节异步取流完成后补推。
+ * 同文件重复打开去重激活。
+ *
+ * widgetId 派生规则：声明显式 widgetId 尊重声明（既有契约，如 file_viewer_table）；
+ * 未声明时按 tabId 派生唯一值——latest 事件 store 按 widget_id 单槽覆盖，
+ * 同类型两个页签共享固定 id 会互相串扰（A 页签的字节推给 B 页签）。
  */
 export function openPluginViewerTab(
   filePath: string,
@@ -312,31 +429,60 @@ export function openPluginViewerTab(
       ? `file-view-${viewer.id}-${filePath.replace(/[/\\]/g, '_')}`
       : `file-view-${viewer.id}-${cid}-${filePath.replace(/[/\\]/g, '_')}`
   const widgetId =
-    (viewer.render.props?.widgetId as string | undefined) ?? `file-viewer-${viewer.id}`
+    (viewer.render.props?.widgetId as string | undefined) ?? `wv-${tabId}`
+  // 异形态互认的候选范围前缀（与内置链路 idPrefix 同口径：同查看器 + 同任务坐标）
+  const viewerPrefix =
+    cid === '_local' ? `file-view-${viewer.id}-` : `file-view-${viewer.id}-${cid}-`
   const layoutStore = useLayoutModeStore.getState()
 
-  const existingTab = layoutStore.workspaceTabs.find((t) => t.id === tabId)
+  const existingTab = layoutStore.workspaceTabs.find(
+    (t) =>
+      t.id === tabId ||
+      (t.id.startsWith(viewerPrefix) &&
+        t.moduleId === '__file_viewer__' &&
+        isSameFileIdentity(
+          (t.props as { filePath?: string } | undefined)?.filePath ?? '',
+          filePath,
+        )),
+  )
+  const targetTabId = existingTab?.id ?? tabId
   if (existingTab) {
-    layoutStore.setActiveTab(tabId)
+    layoutStore.setActiveTab(targetTabId)
   } else {
     layoutStore.addWorkspaceTab({
-      id: tabId,
+      id: targetTabId,
       title: filePath.split(/[/\\]/).pop() || filePath,
       icon: '📄',
       moduleId: '__file_viewer__',
       component: 'webview',
-      props: { ...(viewer.render.props ?? {}), widgetId },
+      props: { ...(viewer.render.props ?? {}), widgetId, filePath },
       ...(ownerSessionId ? { ownerSessionId } : {}),
       isActive: true,
       isPinned: false,
     })
   }
+  // 字节载荷槽（推送时取值）：字节未就绪时只推坐标（页面呈等待态），
+  // 就绪后补推完整载荷；1500ms 延迟重推自动携带届时值（三处投递页面侧按
+  // 载荷指纹幂等，字节版覆盖坐标版）。
+  const bytePayload: { bytes?: ArrayBuffer; size?: number; error?: string } = {}
+  let bytesReady = false
   dispatchFileOpenEvent(
     (ev) => useWidgetEventStore.getState().dispatchWidgetEvent(ev),
     widgetId,
     filePath,
     containerTaskId,
+    () => (bytesReady ? bytePayload : {}),
   )
+  // 字节下行：真字节异步取流，完成后补推（覆盖 1500ms 重推之后才就绪的窗口）
+  void fetchPluginViewerBytes(filePath, cid).then((payload) => {
+    bytesReady = true
+    Object.assign(bytePayload, payload)
+    useWidgetEventStore.getState().dispatchWidgetEvent({
+      widget_id: widgetId,
+      event: 'file.open',
+      data: { path: filePath, container_task_id: containerTaskId, ...payload },
+    })
+  })
   return tabId
 }
 

@@ -179,7 +179,22 @@ _THINKING_SOFT_REASONS = (
   hamming=0.56`` 杀断，原文是 ``deploy/build_mobile.sh`` 的 for 循环片段。
 
 思考面不面向用户，这些非复读统计信号单独出现时降级 suspect；复读/词汇崩塌/
-同字符长串仍按原判据杀断（正文通道不豁免）。
+同字符长串仍按原判据杀断。
+"""
+_TEXT_SOFT_REASONS = ("semantic drift", "structural artifacts", "surprise collapse")
+"""正文通道只标记不杀的非复读统计信号（须另过 ``_TEXT_SOFT_ZLIB_BAR`` 尾部门槛）。
+
+正文通道此前对软信号一律不豁免：两路软信号同时过 0.5 即凑成「双路独立佐证」
+（+0.12）越线判杀，而这两路在正常的技术内容上会一起亮——
+
+- 2026-12-08 装机 11:24（``7fb38fe89e82``）：压缩输出被 ``structural artifacts
+  density=3.3; semantic drift hamming=0.58`` 杀断（p=0.87），无重复单元、尾部
+  压缩比 0.42。``structural artifacts`` 数的是 ``.py``/``.json``/``https://``/
+  ``###`` 每百字符出现次数，快照实体清单本就是一串文件路径与 URL；
+  ``semantic drift`` 是尾部与开头基线的词汇差异，输出从中文叙述转到路径清单
+  自然就大。
+
+数字倾倒不在其内：正文数字倾倒是真退化形态（回归矩阵正例），保持判杀。
 """
 _THINKING_HARD_REPEAT_MARKS = (
     "repetition loop",
@@ -201,6 +216,13 @@ _THINKING_SKETCH_ZLIB_BAR = 0.25
 枚举流 kill 点 0.357）。0.25 居中：漏放真退化余量 ~0.07，误杀枚举余量
 ~0.067。判据语义与 rules 硬复读线的 ``zlib < 0.32`` 佐证同构——sketch
 检测器缺这层佐证是本次误判根因。"""
+_TEXT_SOFT_ZLIB_BAR = 0.25
+"""正文通道软信号判杀豁免的尾部压缩比下限。
+
+软信号本身不证明原地打转，只有尾部确实低熵（真有重复）才保留判杀。取值与
+``_THINKING_SKETCH_ZLIB_BAR`` 同口径：真退化环 0.03~0.18，路径清单等正常技术
+内容 0.32 以上（2026-12-08 装机现场 0.42）。两个门槛各管一个通道的裁决，
+调其中一个不应带动另一个。"""
 _VETO_THRESHOLD = 0.10
 """重复单元结构符号占比的豁免线（可调）。实测分开线：schema 单元 ~0.19 /
 代码单元 ~0.13 要放，模板 ~0.05 / 块复读 ~0.02 / emoji 0.000 要拦。"""
@@ -261,11 +283,19 @@ def _repetition_unit(tail: str) -> tuple[str | None, int | None, float]:
     return tail[best_j : best_j + p], p, best_matches / p
 
 
+def _soft_verdict(reasons: list[str], tags: tuple[str, ...]) -> bool:
+    """判定是否只由给定的非复读统计软信号构成（不含复读/词汇崩塌等硬信号）。"""
+    return bool(reasons) and all(any(tag in reason for tag in tags) for reason in reasons)
+
+
 def _thinking_soft_verdict(reasons: list[str]) -> bool:
     """思考通道判定是否只由非复读统计信号构成（不含复读/词汇崩塌）。"""
-    return bool(reasons) and all(
-        any(tag in reason for tag in _THINKING_SOFT_REASONS) for reason in reasons
-    )
+    return _soft_verdict(reasons, _THINKING_SOFT_REASONS)
+
+
+def _text_soft_verdict(reasons: list[str]) -> bool:
+    """正文通道判定是否只由非复读、非数字倾倒的统计软信号构成。"""
+    return _soft_verdict(reasons, _TEXT_SOFT_REASONS)
 
 
 def _thinking_stat_soft_verdict(reasons: list[str]) -> bool:
@@ -400,7 +430,12 @@ class DegenerationDetector:
     思考通道软信号豁免：corrupt 原因仅由非复读统计信号（numeric dump /
     semantic drift / structural artifacts / surprise collapse）构成 → 降级
     suspect 放行（编号清单/哈希/技术英文/构建脚本属合法思考内容，2026-11-12
-    装机误杀现场）；复读/词汇崩塌/同字符长串仍杀，正文通道保留原判据。
+    装机误杀现场）；复读/词汇崩塌/同字符长串仍杀。
+
+    正文通道软信号豁免：corrupt 原因仅由 semantic drift / structural artifacts /
+    surprise collapse 构成、且尾部压缩比 ≥ ``_TEXT_SOFT_ZLIB_BAR`` → 降级
+    suspect 放行（路径密集的技术内容会被这两路统计信号同时点亮，2026-12-08
+    装机压缩输出误杀现场）；尾部低熵、数字倾倒、复读/词汇崩塌/同字符长串仍杀。
 
     思考通道 sketch 累计豁免：corrupt 原因只含 sketch 计数信号（maxcount）
     与软信号、且尾部压缩比 ≥ ``_THINKING_SKETCH_ZLIB_BAR`` → 降级 suspect
@@ -511,6 +546,11 @@ class DegenerationDetector:
         repetition_driven = any("repetition" in r for r in reasons)
         soft_thinking = channel == "thinking" and _thinking_soft_verdict(reasons)
         tail_ratio = _effective_tail_zlib(buf)
+        soft_text = (
+            channel == "text"
+            and _text_soft_verdict(reasons)
+            and tail_ratio >= _TEXT_SOFT_ZLIB_BAR
+        )
         stat_soft_thinking = (
             channel == "thinking"
             and _thinking_stat_soft_verdict(reasons)
@@ -532,7 +572,14 @@ class DegenerationDetector:
         # 持续确认：0.10..0.23 区间复读需流中连续两次命中（跨 +400 新字符仍重复）才确认。
         pending_confirm = False
         if (
-            not (struct_exempt or soft_thinking or stat_soft_thinking or entropy_exempt or finish_exempt)
+            not (
+                struct_exempt
+                or soft_thinking
+                or soft_text
+                or stat_soft_thinking
+                or entropy_exempt
+                or finish_exempt
+            )
             and not from_finish
             and repetition_driven
             and tail_ratio >= _REPEAT_ZLIB_INSTANT_BAR
@@ -544,6 +591,7 @@ class DegenerationDetector:
         exempted = bool(
             struct_exempt
             or soft_thinking
+            or soft_text
             or stat_soft_thinking
             or entropy_exempt
             or finish_exempt

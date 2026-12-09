@@ -1303,11 +1303,14 @@ async fn state_handler_backfills_export_declared_keys_from_store() {
 }
 
 #[tokio::test]
-async fn state_handler_cold_rows_from_checkpoint_and_orphans_skipped() {
+async fn state_handler_cold_rows_from_table_and_orphans_skipped() {
     let db = sqlite();
     let dyn_store: Arc<dyn StorageBackend> = db.clone();
 
-    // 冷行：运行簿记（state 运行键）+ checkpoint → source=checkpoint 出口
+    // 冷行：仅运行簿记表行（2026-12-04 口径：查询面不读 checkpoint，来源标
+    // table）。checkpoint 行保留为「不被读」的对照物——真值面统一后（ADR
+    // 2026-12-04-state-single-truth-checkpoint-demote）快照 = 表行同源视图，
+    // checkpoint-only 键（current_phase/raw_result）在表行无写面即无处产生
     db.record_run_start(
         "pipe_st_cold",
         "default",
@@ -1316,18 +1319,9 @@ async fn state_handler_cold_rows_from_checkpoint_and_orphans_skipped() {
         "2026-10-15T00:00:00+00:00",
     )
     .unwrap();
-    StorageBackend::save_checkpoint(
-        dyn_store.as_ref(),
-        "pipe_st_cold",
-        "default",
-        2,
-        // 基线键（current_phase/raw_result）随摘要直接出口；run_status/ended
-        // 属易变 per-run 键，checkpoint 落档即剥离（引擎语义）；插件域键需
-        // export_fields 声明（声明化语义由 summarize/export 单测覆盖）
-        &json!({"current_phase": "post", "raw_result": "复盘结论"}),
-    )
-    .await
-    .unwrap();
+    StorageBackend::save_checkpoint(dyn_store.as_ref(), "pipe_st_cold", "default", 2)
+        .await
+        .unwrap();
 
     // 孤儿：只有消息槽行、无运行簿记（state 无运行键）无 checkpoint → 不出口
     let mut st2 = json!({"pipeline_id": "pipe_st_orphan", "messages": []});
@@ -1349,12 +1343,13 @@ async fn state_handler_cold_rows_from_checkpoint_and_orphans_skipped() {
     let cold = items
         .iter()
         .find(|i| i["pipeline_id"] == "pipe_st_cold")
-        .expect("checkpoint 冷行应出口");
-    assert_eq!(cold["source"], "checkpoint");
-    assert_eq!(cold["state"]["raw_result"], "复盘结论", "基线键随摘要出口");
-    assert_eq!(cold["state"]["current_phase"], "post");
-    // 运行状态随 state 运行键（run_status='running'）出口；收束投影缺失时
-    // 才以投影状态 fill-if-absent 补齐（BUG-2 幽灵 running 契约）。
+        .expect("表行冷行应出口");
+    assert_eq!(cold["source"], "table");
+    assert!(
+        cold["state"].get("raw_result").is_none() && cold["state"].get("current_phase").is_none(),
+        "checkpoint-only 键不出口——查询面与 checkpoint 解耦的直接证据"
+    );
+    // 运行状态随表行簿记键（run_status='running'，record_run_start 落表）出口。
     assert_eq!(
         cold["state"]["run_status"],
         json!("running"),

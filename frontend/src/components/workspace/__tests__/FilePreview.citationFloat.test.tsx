@@ -19,6 +19,7 @@ import { FilePreview } from '@/components/workspace/FilePreview'
 import { useChatInputStore } from '@/stores/chatInputStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { mockSelection } from '@/test/fakeSelection'
+import { parseCitationBlocks } from '@/utils/citationBlocks'
 
 vi.mock('@/components/shared/markdown/MarkdownRenderer', () => ({
   MarkdownRenderer: ({ content }: { content: string }) => <div>{content}</div>,
@@ -29,7 +30,7 @@ const MD_PATH = 'docs/评审报告.md'
 const MD_CONTENT = '# 评审目标\n\n这一段需要被评审和引用'
 const NEEDLE = '这一段需要被评审和引用'
 
-const citationsOf = () => useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY] ?? []
+const citationsOf = () => parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')
 
 const mdContainer = () =>
   document.querySelector('[data-testid="file-preview-markdown"]') as HTMLElement
@@ -44,7 +45,7 @@ function renderMd() {
 
 beforeEach(() => {
   useSessionStore.setState({ activeSessionId: DRAFT_KEY })
-  useChatInputStore.setState({ pendingInsert: null, drafts: {}, citationsByDraftKey: {} })
+  useChatInputStore.setState({ pendingInsert: null, drafts: {} })
 })
 
 afterEach(() => {
@@ -68,7 +69,7 @@ describe('文件预览（markdown）选中文字 → 引用/评审浮条（与�
     const items = citationsOf()
     expect(items).toHaveLength(1)
     expect(items[0].kind).toBe('doc')
-    expect(items[0].title).toBe(MD_PATH)
+    expect(items[0].sourceLabel).toBe(MD_PATH)
     expect(items[0].excerpt).toBe(NEEDLE)
     expect(screen.queryByTestId('citation-float-bar')).toBeNull()
   })

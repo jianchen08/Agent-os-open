@@ -4,7 +4,7 @@
     "packaging"
   ],
   "name": "Isolation Service",
-  "version": "1.0.18",
+  "version": "1.0.19",
   "plugin_type": "system",
   "language": "python",
   "host_type": "sidecar",
@@ -60,6 +60,14 @@
                 "non_isolated"
               ],
               "description": "隔离级别（默认 isolated）"
+            },
+            "execution_profile": {
+              "type": "string",
+              "enum": [
+                "linux-bash",
+                "native-win"
+              ],
+              "description": "执行档（可选，MXC 后端按 profile→backend 注册表选择；缺省 linux-bash。非 MXC 后端忽略此参数）"
             }
           },
           "required": [

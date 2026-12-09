@@ -260,11 +260,6 @@
             "new_str": {
               "type": "string",
               "description": "替换后的新文本（search_replace 使用）"
-            },
-            "create_backup": {
-              "type": "boolean",
-              "description": "是否创建 .bak 备份",
-              "default": true
             }
           },
           "required": [
@@ -300,12 +295,6 @@
             "delta_bytes": {
               "type": "integer",
               "description": "内容变化字节数（写后磁盘字节 − 写前磁盘字节；新建按写前 0 计）"
-            },
-            "backup": {
-              "type": [
-                "string",
-                "null"
-              ]
             },
             "created": {
               "type": "boolean",

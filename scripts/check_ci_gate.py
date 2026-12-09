@@ -340,11 +340,11 @@ def compute_package_filters(lanes: dict[str, bool], changed_files: list[str] | N
         else:
             parts.add(FULL_PREFIX_FILTERS[0][1])
         return ",".join(sorted(parts))
-    parts = [ALWAYS_FILTERS]
+    seq = [ALWAYS_FILTERS]
     for lane, filters in LANE_FILTERS.items():
         if lanes.get(lane):
-            parts.append(filters)
-    return ",".join(parts)
+            seq.append(filters)
+    return ",".join(seq)
 
 
 # ── 取证缓存（用户裁定 2026-11-06「跑过了就不要重复跑」）────────────────

@@ -1,5 +1,6 @@
 {
   "id": "plugin_verifier",
+  "host_group": "light",
   "name": "Plugin Verifier",
   "description": "宿主侧插件验证工具（plugin_verify）：固定脚本 + SHA-256 pin + scratch 内核三隔离装载断言，可选真前端 Playwright 截图；只接受工作空间相对插件路径，超时杀整棵进程树，证据/口令脱敏。",
   "version": "1.0.1",

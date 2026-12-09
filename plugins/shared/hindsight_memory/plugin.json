@@ -1,5 +1,6 @@
 {
   "id": "hindsight_memory_service",
+  "host_group": "light",
   "requires_services": [
     "packaging"
   ],

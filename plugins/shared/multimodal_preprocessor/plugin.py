@@ -1,29 +1,31 @@
 """多模态预处理 Input 插件。
 
-检测用户消息中的多模态内容（图片URL、本地文件路径），
-转换为 LLM API 要求的格式（如 OpenAI vision 格式）。
+检测用户消息中的文本类附件（markdown 链接），提取内容以 text 块注入；
+音频附件经 ASR 转写、文档附件经文本抽取。**图片链路已退役**
+（2026-12-04 ADR 就地投影）：历史消息里的图片标记由 llm_core 在请求
+装配时原位转 content blocks（视觉闸门 + 预算收口在其
+_project_history_images），本插件不再扫描图片引用。
 
 State 命名空间：
-    - multimodal_content : 本轮待发送的多模态内容块列表（每轮全量重建）
+    - multimodal_content : 本轮待发送的多模态内容块列表（每轮全量重建；
+      图片退役后只承载 text 块）
     - has_multimodal     : 本轮是否有待发送的多模态内容
-    - multimodal_seen    : 已检出的 (消息键, 引用) 登记集（防同图重发）
+    - multimodal_seen    : 已检出的 (消息键, 引用) 登记集（防文本附件重发）
 
 输入面（0.2）：引擎把用户输入 append 进 ``state["messages"]``（route_user_input
 只写 messages 键，``user_input`` 键在 0.2 无生产者）；本插件扫描其中
 role=user 的消息文本。
 
-引用语义（ADR 2026-08-21）：本地引用（``/uploads/...``、绝对路径）在
-multimodal_content 里**保持引用原样**（不转 base64）——state/trace 恒小；
-llm_core 在请求装配时读文件转 base64 data URL（发送前转换，二进制瞬态）。
-消息文本不改写：markdown 引用原样保留（前端渲染与历史回看依赖它），
-解析失败由 llm_core 产出占位块（禁静默丢内容）。
+引用语义（ADR 2026-08-21）：附件内容在 llm_core 请求装配时转换
+（发送前转换，二进制瞬态不落持久层）。消息文本不改写：markdown 引用
+原样保留（前端渲染与历史回看依赖它）。
 
 文本附件注入（BUG-52）：前端把文本类附件以 markdown 链接
 （``[name](/uploads/x.txt)``）并入消息正文，图片链路只认图片扩展名——
 文本附件内容对 LLM 不可见，且 /uploads/ 不在 file_read 可见范围，
 用户旅程「传文件问内容」断裂。本插件对用户消息里的 /uploads/ 文本类
 链接读出内容、以明确分隔的 text 块注入（任何模型都能接收文本），
-检出即登记（同图片防重发语义）；超过 256KB 不注入内容、产出引导走
+检出即登记（防工具循环每轮重发）；超过 256KB 不注入内容、产出引导走
 知识库的降级提示，读取失败产出显式占位块（禁静默丢内容）。
 """
 
@@ -46,16 +48,9 @@ if _SHARED_ROOT not in sys.path:
     sys.path.insert(0, _SHARED_ROOT)
 
 from _libs.pipeline_base.plugin import IInputPlugin, PluginContext, PluginResult  # noqa: E402
-from _root_api import (
-    multimodal_patterns,  # noqa: E402 — plugins/shared 平铺模块（正则词汇单源）
-    resolve_uploads_url,  # noqa: E402
-)
+from _root_api import resolve_uploads_url  # noqa: E402
 
 logger = logging.getLogger(__name__)
-
-# 图片检出三正则（md 引用/http URL/本地路径）单源在共享件
-# multimodal_patterns（pre/post 两插件共用词汇与模板）——调用点经模块属性
-# 取用，改共享件值两插件同变。
 
 # 文本类附件扩展名（与前端 files.ts TEXT_FILE_EXTENSIONS 集合对齐，对账测试
 # tests/plugins/shared/test_multimodal_patterns.py 执法；.svg 前端归文本集、
@@ -85,9 +80,9 @@ def _read_file_bytes(path: str) -> bytes:
 class MultimodalPreprocessor(IInputPlugin):
     """多模态预处理 Input 插件。
 
-    扫描对话历史中 role=user 的消息文本，识别其中的图片URL和本地文件路径，
-    将新检出的多模态内容以 OpenAI vision 格式 content blocks 写入管道状态，
-    供 llm_core 请求装配时合并。
+    扫描对话历史中 role=user 的消息文本，将新检出的文本类附件内容
+    以 text 块写入管道状态，供 llm_core 请求装配时合并（图片标记不在此
+    处理——2026-12-04 ADR 就地投影，归 llm_core 装配面）。
 
     优先级：40（预处理级，在参数注入之前）
     检测失败不影响管道执行。
@@ -126,8 +121,8 @@ class MultimodalPreprocessor(IInputPlugin):
     async def execute(self, ctx: PluginContext) -> PluginResult:
         """执行多模态预处理。
 
-        扫描对话历史中 role=user 的消息与附件列表，检出未登记过的多模态
-        内容并转换为 OpenAI vision 格式的 content blocks。
+        扫描对话历史中 role=user 的消息与附件列表，检出未登记过的文本类
+        附件内容并转换为 text 块（图片标记不在此处理，2026-12-04 ADR）。
 
         Args:
             ctx: 插件执行上下文
@@ -136,7 +131,7 @@ class MultimodalPreprocessor(IInputPlugin):
             包含多模态内容状态更新的插件执行结果。multimodal_content 每轮
             全量重建（prepare 在主循环里反复执行）：无新块也显式写空列表，
             清掉上一轮残留块——否则 llm_core 会把旧块再次合并进新的最后
-            一条用户消息，同一张图随每个工具循环重复进请求。
+            一条用户消息，同一附件随每个工具循环重复进请求。
         """
         state = ctx.state
         attachments = state.get("attachments", [])
@@ -144,14 +139,11 @@ class MultimodalPreprocessor(IInputPlugin):
         attachment_blocks = await self._process_attachments(attachments)
 
         seen = self._load_seen(state.get("multimodal_seen"))
-        message_blocks, seen = self._detect_messages_multimodal(
-            state.get("messages", []), seen
-        )
         text_blocks, seen = self._detect_message_text_attachments(
             state.get("messages", []), seen
         )
 
-        all_blocks = attachment_blocks + message_blocks + text_blocks
+        all_blocks = attachment_blocks + text_blocks
 
         return PluginResult(
             state_updates={
@@ -445,40 +437,6 @@ class MultimodalPreprocessor(IInputPlugin):
             logger.error("读取文件失败: %s, error=%s", resolved, e)
             return ""
 
-    def _detect_messages_multimodal(
-        self, messages: Any, seen: dict[tuple[str, str], None]
-    ) -> tuple[list[dict], dict[tuple[str, str], None]]:
-        """扫描对话历史里的用户消息，收集未登记过的图片引用块。
-
-        检出即登记 (消息键, 引用)：prepare 每轮重跑，不登记则同一条带图
-        消息在每次工具循环后都会重新合并进 LLM 请求（token 爆炸）。
-
-        Args:
-            messages: state["messages"] 对话历史
-            seen: 已登记集（插入序 dict，键 (msg_key, url)）
-
-        Returns:
-            (新增图片块列表, 更新后的登记集)
-        """
-        blocks: list[dict] = []
-        if not isinstance(messages, list):
-            return blocks, seen
-        for msg in messages:
-            if not isinstance(msg, dict) or msg.get("role") != "user":
-                continue
-            content = msg.get("content")
-            if not isinstance(content, str) or not content:
-                continue
-            msg_key = self._message_key(msg)
-            for url in self._extract_image_refs(content):
-                entry = (msg_key, url)
-                if entry in seen:
-                    continue
-                seen[entry] = None
-                blocks.append({"type": "image_url", "image_url": {"url": url}})
-
-        return blocks, self._cap_seen(seen)
-
     def _cap_seen(
         self, seen: dict[tuple[str, str], None]
     ) -> dict[tuple[str, str], None]:
@@ -606,47 +564,6 @@ class MultimodalPreprocessor(IInputPlugin):
             return f"id:{client_message_id}"
         content = msg.get("content") or ""
         return "sha1:" + hashlib.sha1(content.encode("utf-8")).hexdigest()[:16]
-
-    @staticmethod
-    def _extract_image_refs(text: str) -> list[str]:
-        """按优先级提取文本中的图片引用，同 span 不重复建块。
-
-        markdown 图片引用（![f](/uploads/x.png) 整 token）最先匹配——只认
-        /uploads/ 前缀（平台管理的引用），不劫持用户手打的任意 markdown；
-        http(s) 图片 URL 次之；本地图片/PDF 路径兜底（跳过已被前两类消费
-        的 span）。文件存在性/大小不在此预检——llm_core 装配时统一解析，
-        失败产出占位块（禁静默丢内容，2026-09-08 裁定）。
-        """
-        refs: list[str] = []
-        matched_spans: list[tuple[int, int]] = []
-
-        def _overlaps(start: int, end: int) -> bool:
-            return any(s < end and start < e for s, e in matched_spans)
-
-        for match in multimodal_patterns.MD_IMAGE_PATTERN.finditer(text):
-            matched_spans.append(match.span(0))
-            refs.append(match.group(1))
-
-        for match in multimodal_patterns.IMAGE_URL_PATTERN.finditer(text):
-            start, end = match.span(1)
-            if _overlaps(start, end):
-                continue
-            matched_spans.append((start, end))
-            refs.append(match.group(1))
-
-        for match in multimodal_patterns.LOCAL_FILE_PATTERN.finditer(text):
-            start, end = match.span(1)
-            if _overlaps(start, end):
-                continue
-            ref = match.group(1)
-            # 盘符分支会把 URL 的 "s:/" 当盘符（https:// → s://…）——含
-            # scheme 分隔符的引用不是本地路径（http 引用已由前两类处理）
-            if "://" in ref:
-                continue
-            matched_spans.append((start, end))
-            refs.append(ref)
-
-        return refs
 
     @staticmethod
     def _load_seen(raw: Any) -> dict[tuple[str, str], None]:

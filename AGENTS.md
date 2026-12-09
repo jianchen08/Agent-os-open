@@ -1,7 +1,7 @@
 # 灵汐 AgentOS — 项目记忆（供 AI 协作者）
 
 > 本文件是给在本仓库工作的 AI 代理（DSH 等）的项目上下文。读完它再动手；
-> 口径冲突时以本文件 + `docs/decisions/` + `config/rules/PRIORITY.md`
+> 口径冲突时以本文件 + `docs/req/` + `config/rules/PRIORITY.md`
 > （规则面跨文件优先级）为准（README / ARCHITECTURE / guides 已对齐 0.2 现状）。
 
 ## 项目是什么
@@ -21,7 +21,7 @@ React 前端。
 | `electron/` | 桌面装机壳（Electron 主进程 + NSIS 打包：内核拉起/托盘/窗口） |
 | `config/` | 运行配置（agents/tools/plugins/pipelines/isolation/storage.yaml 等） |
 | `deploy/` | Linux 服务器部署实物（systemd 单元/nginx 反代/构建启动脚本） |
-| `docs/` | 文档；`docs/decisions/` = ADR 决策记录；`docs/working/` = 工作文档与研究报告 |
+| `docs/` | 文档；`docs/req/` = 功能点文档（真值 `docs/req/M-ENGINE/FP-DOCS/FP-DOCS.md`）；`docs/decisions/` = 历史 ADR；`docs/working/` = 临时区 |
 | `tests/` | Python 测试（pytest）；`kernel/crates/*/tests/` Rust 测试 |
 | `scripts/` | 运维/清理脚本 |
 | `data/`、`logs/`、`reports/` | 运行时产物 |
@@ -55,10 +55,10 @@ AgentOS 侧任务勿假设其存在；需要时按工具插件立项补位。
 
 ### 用户裁定（纪律面，长期有效）
 
-- **全程委托=端到端**：用户说"给你做了/都你做"=ADR、文档同步一并做完一次性交账；仅真新范围才回问；directive 按原话量级取（"替换"=默认路径换血，非 opt-in）。
+- **全程委托=端到端**：用户说"给你做了/都你做"=功能点文档、文档同步一并做完一次性交账；仅真新范围才回问；directive 按原话量级取（"替换"=默认路径换血，非 opt-in）。
 - **不造轮子接成熟包**：能用成熟方案/外部包就接包不自实现，动手前先盘成熟件；配套口径=暴露≠使用，工具面一次加全。
 - **修复必监控拿数据**：修复只落 commit 不算完，须持续监控拿频率数据做修复前后对比；汇报分清"dev 已修未装机"与"修复无效"，指标量化。
-- **bug 直修不拿 ADR 挡**：明显错误是 bug 直修，真设计取舍才立 ADR（拿 ADR 流程挡 bug=逃避）；修前先查既有修复史防旧病复发。
+- **bug 直修不拿需求文档挡**：明显错误是 bug 直修，真设计取舍才写功能点文档（拿文档流程挡 bug=逃避）；修前先查既有修复史防旧病复发。
 - **装机侧动作先问用户**：拉起/重启装机应用等环境动作必须先确认，内核已崩也不许擅自拉；验证改走静态等价证据或用户自验。
 - **装机/开发版严禁运行时耦合**：装机版只 spawn 包内内核；开发目录=装机版的外部项目；任何"A 连 B 环境"提案先过此裁定。
 - **打包同名同址**：安装器产物名固定+安装目录固定，同址覆盖装；禁每轮版本化新目录（仅隔离诊断才许新目录并说明理由）。
@@ -73,6 +73,7 @@ AgentOS 侧任务勿假设其存在；需要时按工具插件立项补位。
 - **模块归属判据=通用潜力非导入数**（todo 设计裁定随附）；todo 用标记路线否工具版（省 LLM 推理调用），capabilities.steps 双步骤单插件。
 - **长跑直派契约**：title+description+`inherit_from=<源任务ID>` 接续（整份承接该任务工作空间的 worktree/分支/基座坐标，上下文重新开始）+plain 提示词；任务书禁宿主绝对路径。
 - **压缩即抽取，压缩后直存**：上下文压缩 LLM 是唯一抽取点——产物落记忆库直存（零 LLM，不二次抽取）；压缩读入面与执行请求走同一出站投影（fork=执行请求真前缀）。压缩期间前端看门狗不得撤「压缩中」（ADR 2026-11-24-compression-single-extraction-point）。
+- **接口间调用自动携带对应 user**：接口间调用的身份由基础设施保证——调用链有身份则随行，无身份时内核按目标管道坐标解析属主；不许要求调用方/注册面自己持有身份（"触发器注册为啥要自己写 userid 这才是问题"，2026-12-08）。属主的租户坐标取自目标管道映射行，不取调用上下文（后台调用回落 default 租户）；属主只读内核自有身份锚（会话属主 `sessions.metadata.user_id` / 管道身份键 `pipeline_state.user_id`），内核零业务域键知识（禁读 `task.submitted_by` 等插件键）。真值 = ADR 2026-12-08-interface-call-identity-from-target-pipeline。
 
 ### 环境与操作铁律（坑集）
 
@@ -86,6 +87,7 @@ AgentOS 侧任务勿假设其存在；需要时按工具插件立项补位。
 - **挂载盘提权盲区**：network-mode 挂载盘（WinFsp/rclone 的 V:）对 RL HIGHEST/提权上下文不可见（`Get-ChildItem V:\` 与 `Win32_LogicalDisk` 双空，UAC 会话隔离覆盖网络重定向器）——挂载健康检查只能用 rclone 进程活性；VBS/wscript 启动失败恒静默（Run 返回 False 无日志），排障先验 exe 路径存在；挂载自愈=幂等脚本（活实例早退永不杀）+计划任务重复触发（登录触发兜底重启）。
 - **fake clock**：时序打桩 `setattr(module, "_time", fake)` 于模块命名空间，不改全局 time.monotonic。
 - **重启=测试动作非止损**：统一重启顺序（Path 匹配杀到 0 再带参启动）；重启后 resume 端点一发即活进度无损；装机内核日志真身=`resources\kernel\logs\kernel.log.<启动日>`，部署状态须日志实证勿凭记忆。
+- **cargo 自锁死坑**：`native_serialization_test` 在 `cargo test --all` 内再起 `cargo build`，嵌套 cargo 等外层持有的 package cache 锁→整树挂死且同机其余 cargo 全部排队（2026-11-09 打包链三轮、2026-12-08 发版门禁轮复现）。症状=`cargo test --all` 长挂、子进程只剩测试 exe、别的 cargo 报 `Blocking waiting for file lock on package cache`；处置=杀挂死树后重跑（非持有者先问用户）；绕行=仓库外隔离检出+独立 `CARGO_HOME`（registry 目录联接共享）+独立 target 目录——**独立 cargo home 不得写共享 `kernel/target`**（依赖指纹路径随之改写，常规构建要重编一轮）。
 
 ## ⚠️ 工作区铁律（最重要）
 
@@ -138,10 +140,11 @@ commit**，不要留到"最后一起提交"。commit 前的调查/验证工作�
 
 ## 约定
 
-- **ADR 制度**：任何非平凡决策必须写 `docs/decisions/YYYY-MM-DD-<slug>.md`
-  （背景/决策/Alternatives Considered/影响/归档五段），**强制记录被否方案**。
-- **契约冻结**：0.2 定型后接口契约尽量冻结（能不动就不动）；动契约需 ADR + 兼容机制。
-- **被否方案**：记录在各 ADR 的 Alternatives Considered 节（`docs/decisions/`，按日期排序），动手前先查。
+- **功能点文档制度**：非平凡需求写 `docs/req/<模块>/FP-<名>/FP-<名>.md`（说明 + AC，AC 带
+  判定条件表：维度/契约/执行者/载体/阻断；draft→签发 active）；
+  **被否方案与取舍强制记**同目录 `design.md`；旧被否方案查 `docs/decisions/`
+  各 ADR 的 Alternatives Considered 节（2026-12-09 裁定冻结）。
+- **契约冻结**：0.2 定型后接口契约尽量冻结（能不动就不动）；动契约需功能点文档 + 兼容机制。
 - **门禁**：机械门禁优先（测试/格式/覆盖率）；改造后必须本地补跑全部可验证车道，
   并如实区分"门禁绿"与"测试绿"。
 - **触碰即清（治理债随模块清）**：改动触碰某模块（plugins/shared /
@@ -326,4 +329,3 @@ commit**，不要留到"最后一起提交"。commit 前的调查/验证工作�
   `docs/working/RP_真值索引.md`（主题→真值文档清单，先查索引再读文）。
 - DSH 适配器（源码零改动、插件装载、升级）：`plugins/shared/dsh_adapter/`，
   操作路径与决策见 `docs/working/dsh_decision_records.md`。
-- 本项目文档入口：`docs/` 下 ARCHITECTURE.md / vision.md / plugin-protocol.md 等。

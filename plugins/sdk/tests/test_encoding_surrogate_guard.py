@@ -49,9 +49,7 @@ def test_混合污染_代理占比低于阈值_出口无孤立代理且脏字节
     # （过滤词 sanitized：不与 _try_decode 分支的 surrogateescape 既有日志混淆）
     sanitize_records = [r for r in caplog.records if "sanitized" in r.getMessage()]
     assert len(sanitize_records) == 1
-    assert sanitize_records[0].getMessage() == (
-        "lone surrogates sanitized: 2 replaced with U+FFFD, input 30 bytes"
-    )
+    assert sanitize_records[0].getMessage() == ("lone surrogates sanitized: 2 replaced with U+FFFD, input 30 bytes")
 
 
 @pytest.mark.skipif(

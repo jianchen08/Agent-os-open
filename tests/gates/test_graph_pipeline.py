@@ -106,7 +106,7 @@ def _make_repo(root: Path) -> None:
     _write(
         root,
         "docs/req.md",
-        "---\ndoc_id: 20261028-req-doc\ntype: requirement\nstatus: active\n---\n"
+        "---\ndoc_id: 20261028-req-doc\ntype: feature\nstatus: active\n---\n"
         "# 需求\n\n设计契约见 [[20261028-design-doc|真值|设计真值]]。\n"
         "服务由 [[plugins/shared/beta/plugin.json|依赖|清单文件]] 提供。\n"
         "写法示例 [[目标|关系|说明]] 不算引用。\n",
@@ -114,18 +114,18 @@ def _make_repo(root: Path) -> None:
     _write(
         root,
         "docs/design.md",
-        "---\ndoc_id: 20261028-design-doc\ntype: design\nstatus: active\n---\n# 设计\n",
+        "---\ndoc_id: 20261028-design-doc\ntype: record\nstatus: active\n---\n# 设计\n",
     )
     _write(
         root,
         "docs/old_plan.md",
-        "---\ndoc_id: 20261028-old-plan\ntype: plan\nstatus: archived\n---\n"
+        "---\ndoc_id: 20261028-old-plan\ntype: record\nstatus: archived\n---\n"
         "被 [[20261028-new-plan|取代|新方案]] 取代。\n",
     )
     _write(
         root,
         "docs/new_plan.md",
-        "---\ndoc_id: 20261028-new-plan\ntype: plan\nstatus: draft\n---\n新方案\n",
+        "---\ndoc_id: 20261028-new-plan\ntype: record\nstatus: draft\n---\n新方案\n",
     )
     _write(root, "docs/legacy.md", "# 存量文档\n\n没有 frontmatter。\n")
 
@@ -251,7 +251,7 @@ class TestExtractSource:
 
     def test_doc_with_frontmatter_yields_node_link_meta(self):
         text = (
-            "---\ndoc_id: 20261028-req\ntype: requirement\nstatus: active\n---\n"
+            "---\ndoc_id: 20261028-req\ntype: feature\nstatus: active\n---\n"
             "见 [[20261028-design|真值|设计]]"
         )
         facts = graph_extract.extract_source("docs/req.md", text)
@@ -261,7 +261,7 @@ class TestExtractSource:
         assert facts.meta is not None
         assert (facts.meta.doc_id, facts.meta.type, facts.meta.status) == (
             "20261028-req",
-            "requirement",
+            "feature",
             "active",
         )
         assert [(l.target, l.relation) for l in facts.links] == [
@@ -366,7 +366,7 @@ class TestBuildGraph:
         _write(
             root,
             "docs/broken.md",
-            "---\ndoc_id: 20261028-broken\ntype: report\nstatus: active\n---\n"
+            "---\ndoc_id: 20261028-broken\ntype: record\nstatus: active\n---\n"
             "引用 [[20261028-missing|依赖|x]]。\n",
         )
         data, _, dangling = build_graph(root)
@@ -378,7 +378,7 @@ class TestBuildGraph:
         _write(
             root,
             "docs/broken2.md",
-            "---\ndoc_id: 20261028-broken2\ntype: ledger\nstatus: active\n---\n"
+            "---\ndoc_id: 20261028-broken2\ntype: record\nstatus: active\n---\n"
             "见 [[docs/nope/missing.md|依据|x]]。\n",
         )
         _, _, dangling = build_graph(root)
@@ -436,7 +436,7 @@ class TestAggregate:
         _write(
             root,
             "docs/design.md",
-            "---\ndoc_id: 20261028-design-doc\ntype: design\nstatus: active\n---\n"
+            "---\ndoc_id: 20261028-design-doc\ntype: record\nstatus: active\n---\n"
             "# 设计\n\n新增 [[20261028-req-doc|依赖|回链]]。\n",
         )
         assert aggregate(root, out, state) == 0
@@ -480,7 +480,7 @@ class TestAggregate:
         _write(
             root,
             "docs/bad.md",
-            "---\ndoc_id: bad_id\ntype: plan\nstatus: active\n---\n坏文档\n",
+            "---\ndoc_id: bad_id\ntype: record\nstatus: active\n---\n坏文档\n",
         )
         out = root / "g.js"
         state = root / "s.json"
@@ -515,10 +515,10 @@ class TestCheckGraph:
     @pytest.mark.parametrize(
         "meta,keyword",
         [
-            (_meta("bad_id", "plan", "draft"), "doc_id"),
-            (_meta("20261028-x", "rule", "draft"), "type"),
-            (_meta("20261028-x", "plan", "active"), "status"),
-            (_meta("20261028-x", "plan", "draft", extra=("domain",)), "domain"),
+            (_meta("bad_id", "record", "draft"), "doc_id"),
+            (_meta("20261028-x", "plan", "draft"), "type"),
+            (_meta("20261028-x", "record", "bogus"), "status"),
+            (_meta("20261028-x", "feature", "active", extra=("domain",)), "domain"),
         ],
     )
     def test_schema_violations(self, meta, keyword, tmp_path):
@@ -529,32 +529,29 @@ class TestCheckGraph:
     @pytest.mark.parametrize(
         "type_,status,ok",
         [
-            ("plan", "draft", True),
-            ("plan", "archived", True),
-            ("plan", "active", False),
-            ("plan", "superseded", False),
-            ("plan", "deprecated", True),  # 墓碑件：plan 型文档废弃后留指针
-            ("report", "deprecated", True),
-            ("report", "active", True),
-            ("report", "draft", False),
-            ("requirement", "active", True),
-            ("design", "superseded", True),
-            # 2026-11-14 枚举扩展（文档治理方案 D1/D5）后的矩阵口径。
-            # standard 的路径约束由 test_standard_must_live_in_standards_roots 单测
-            # （本 parametrize 共用 _meta 的 docs/x.md 路径，不在此重测归属）。
-            ("adr", "deprecated", False),  # ADR 退出语义 = superseded/archived
-            ("design", "deprecated", True),
-            # 2026-12-02 draft 立型（ADR 2026-12-02-draft-doc-type）：四态合法，
-            # deprecated 拒收（退出语义 = superseded 被采纳件取代 / archived 归档）
-            ("draft", "draft", True),
-            ("draft", "active", True),
-            ("draft", "archived", True),
-            ("draft", "superseded", True),
-            ("draft", "deprecated", False),
+            # 文档类型收敛为 {feature, record}：两类允许全部五态（superseded 需取代边）；
+            # 退役类型（plan/report/requirement/design/adr/standard/draft）全部拒收。
+            ("feature", "draft", True),
+            ("feature", "active", True),
+            ("feature", "superseded", True),
+            ("feature", "archived", True),
+            ("feature", "deprecated", True),
+            ("record", "draft", True),
+            ("record", "active", True),
+            ("record", "superseded", True),
+            ("record", "archived", True),
+            ("record", "deprecated", True),
+            ("plan", "draft", False),
+            ("report", "active", False),
+            ("requirement", "active", False),
+            ("design", "active", False),
+            ("adr", "active", False),
+            ("standard", "active", False),
+            ("draft", "draft", False),
         ],
     )
     def test_type_status_matrix(self, type_, status, ok, tmp_path):
-        # 类型规范 §六矩阵；superseded 的取代指向单独测
+        # 类型-状态矩阵（收敛后为 {feature, record} × DOC_STATUSES；superseded 取代指向单独测）
         meta = _meta("20261028-m", type_, status)
         edges = []
         if status == "superseded":
@@ -563,33 +560,7 @@ class TestCheckGraph:
         findings = graph_check.check_graph(data, [meta], [])
         assert (findings == []) is ok, findings
 
-    def test_standard_must_live_in_standards_roots(self):
-        """type=standard 的归宿只有 docs/guides/ 与 docs/schemas/（§二类型=链位）。"""
-        inside = gm.DocMeta(
-            doc_id="20261114-std", type="standard", status="active",
-            path="docs/schemas/文档治理标准.md",
-        )
-        outside = gm.DocMeta(
-            doc_id="20261114-std2", type="standard", status="active",
-            path="docs/working/错位标准.md",
-        )
-        assert graph_check.check_graph({"nodes": [], "edges": []}, [inside], []) == []
-        findings = graph_check.check_graph({"nodes": [], "edges": []}, [outside], [])
-        assert any("type=standard" in f for f in findings), findings
-
-    def test_adr_deprecated_rejected(self):
-        """ADR 不得用 deprecated：退出语义只有被推翻(superseded)或停用(archived)。"""
-        meta = _meta("20261028-old-adr", "adr", "deprecated")
-        findings = graph_check.check_graph({"nodes": [], "edges": []}, [meta], [])
-        assert any("deprecated" in f for f in findings), findings
-
-    def test_draft_deprecated_rejected(self):
-        """draft 不得用 deprecated：退出语义 = superseded（被采纳后的正式件取代）/ archived（废弃归档）。"""
-        meta = _meta("20261202-draft-doc", "draft", "deprecated")
-        findings = graph_check.check_graph({"nodes": [], "edges": []}, [meta], [])
-        assert any("deprecated" in f for f in findings), findings
-
-    @pytest.mark.parametrize("doc_type", ["plan", "draft"])
+    @pytest.mark.parametrize("doc_type", ["feature", "record"])
     def test_superseded_requires_supersedes_link(self, tmp_path, doc_type):
         meta = _meta("20261028-old", doc_type, "superseded")
         findings = graph_check.check_graph({"nodes": [], "edges": []}, [meta], [])
@@ -602,9 +573,9 @@ class TestCheckGraph:
         assert any("20261028-missing" in f for f in findings)
 
     def test_doc_id_conflict_reported(self, tmp_path):
-        m1 = gm.DocMeta(doc_id="20261028-dup", type="design", status="active",
+        m1 = gm.DocMeta(doc_id="20261028-dup", type="feature", status="active",
                         path="docs/a.md")
-        m2 = gm.DocMeta(doc_id="20261028-dup", type="design", status="active",
+        m2 = gm.DocMeta(doc_id="20261028-dup", type="feature", status="active",
                         path="docs/b.md")
         findings = graph_check.check_graph({"nodes": [], "edges": []}, [m1, m2], [])
         assert any("20261028-dup" in f and ("冲突" in f or "b.md" in f) for f in findings)

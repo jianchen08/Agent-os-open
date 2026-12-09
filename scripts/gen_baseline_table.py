@@ -39,7 +39,10 @@ LANES: list[tuple[str, str]] = [
     ("tool-contract-baseline.txt", "工具契约缺项基线（output_schema/render）"),
     ("pipeline-step-io-baseline.txt", "管道步骤插件每轮读存储的存量调用点条数（待改写为声明 + 投喂，只减不增）"),
     ("pipeline-step-io-exemptions.txt", "管道步骤插件存储读取豁免条数（设计上合法的非每轮路径 / 跨管道按 id 点查）"),
-    ("ref-closure-baseline.txt", "引用闭包：零引用孤儿数 / 决策点重复声明组数上限（只减不增；消费方 scripts/check_ref_closure.py 经 config/ref_closure.yaml 间接读取）"),
+    (
+        "ref-closure-baseline.txt",
+        "引用闭包：零引用孤儿数 / 决策点重复声明组数上限（只减不增；消费方 scripts/check_ref_closure.py 经 config/ref_closure.yaml 间接读取）",
+    ),
     ("bundle-size-baseline.txt", "前端 vendor 字节 + 无效动态导入计数"),
     ("gate-wiring-baseline.txt", "元门禁：观察型/missing 能力计数上限"),
     ("check_config_direct_reads_baseline.txt", "配置直读存量（文件:处数）"),

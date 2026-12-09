@@ -265,6 +265,20 @@ def _prune_task_done(task: "asyncio.Task[None]") -> None:
         logger.error("[IsolationManager] 镜像清理后台任务异常退出: %s", exc, exc_info=exc)
 
 
+def _ws_basename(workspace: str) -> str:
+    """工作空间 basename（宿主无关单一出口）。
+
+    Windows 风格路径串（含反斜杠）在 POSIX 宿主上 PurePath 不切反斜杠，
+    取尾段退化成整串——按「ws_key 取 basename」契约统一按双分隔符切尾段，
+    保证同一 workspace 串在任一宿主解析出同一 ws_key。
+    """
+    if not workspace:
+        return ""
+    if chr(92) in workspace:
+        return workspace.replace("/", chr(92)).rstrip(chr(92)).rsplit(chr(92), 1)[-1]
+    return PurePath(workspace).name
+
+
 class IsolationManager:
     """隔离环境管理器
 
@@ -669,7 +683,7 @@ class IsolationManager:
                 ws_meta = (t.metadata or {}).get("ws_meta") or {}
                 workspace = ws_meta.get("path")
                 if workspace:
-                    key = PurePath(workspace).name
+                    key = _ws_basename(workspace)
                     if key:
                         active_ws_keys.add(key)
             return active_ws_keys
@@ -753,7 +767,7 @@ class IsolationManager:
     ) -> IsolationEnvironment:
         """获取或创建隔离环境"""
         # 1. 按 workspace 生成容器名（同 workspace 共享一个容器）
-        ws_key = PurePath(workspace).name if workspace else task_id
+        ws_key = _ws_basename(workspace) if workspace else task_id
         container_name = self._workspace_to_container_name(workspace, task_id)
         # 1.1 后端声明的环境名作用域后缀：同一 workspace 在不同
         # execution_profile（如 linux-bash / native-win）下必须落到不同环境，
@@ -1009,7 +1023,7 @@ class IsolationManager:
         provider = ExternalDockerProvider(resolved_name or container, workdir=workdir)
         self._external_providers[container] = provider
         self._external_providers[resolved_name or container] = provider
-        ws_key = PurePath(workspace).name if workspace else task_id
+        ws_key = _ws_basename(workspace) if workspace else task_id
         canonical_workspace = self._materialize_workspace_anchor(workspace, ws_key, task_id)
         record = {
             "task_id": task_id,
@@ -1084,7 +1098,7 @@ class IsolationManager:
             解除的绑定记录数（同一记录可能同时占 task_id/ws_key 两键）。
         """
         removed: set[int] = set()
-        for key in (PurePath(workspace).name if workspace else None, task_id):
+        for key in (_ws_basename(workspace) if workspace else None, task_id):
             if not key:
                 continue
             record = self._external_bindings.pop(key, None)
@@ -1108,7 +1122,7 @@ class IsolationManager:
             时后两键为空。guard 据此把 fs 族工具重分类进容器路径并注入
             锚定工作目录（相对路径锚 bound workdir）。
         """
-        ws_key = PurePath(workspace).name if workspace else ""
+        ws_key = _ws_basename(workspace) if workspace else ""
         record = self._external_binding_for(task_id or "", ws_key)
         if record is None:
             if self._load_external_bindings_from_disk():
@@ -1368,7 +1382,7 @@ class IsolationManager:
         if workspace:
             from pathlib import PurePath  # noqa: PLC0415
 
-            name = PurePath(workspace).name or task_id
+            name = _ws_basename(workspace) or task_id
         else:
             name = task_id
         import re  # noqa: PLC0415
@@ -1690,7 +1704,7 @@ class IsolationManager:
                 ws_meta = self._coerce_ws_meta(row.get("task.ws_meta"))
                 workspace = str(ws_meta.get("path") or "")
                 if workspace:
-                    return PurePath(workspace).name or None
+                    return _ws_basename(workspace) or None
                 # 子任务行无坐标：沿血缘向上找祖先行
                 current_id = str(row.get("lineage.parent_pipeline_id") or "")
         except Exception as e:
@@ -1833,7 +1847,7 @@ class IsolationManager:
         except IsolationUnrecoverableError:
             raise  # 熔断信号原样上抛，engine_chain 收到后 ENDED
         except Exception as build_exc:
-            ws_key = PurePath(workspace).name if workspace else (task_id or "unknown")
+            ws_key = _ws_basename(workspace) if workspace else (task_id or "unknown")
             count = self._ws_env_fail_counts.get(ws_key, 0) + 1
 
             if count >= self._MAX_ENV_FAILURES:

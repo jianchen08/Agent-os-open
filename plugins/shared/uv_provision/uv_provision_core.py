@@ -8,9 +8,15 @@
   （`AGENTOS_UV_WHEELHOUSE`，与内核 autoprovision / electron uvSyncRunner 同键）。
 - 缓存键化（D3）：登记处 `<USER_ROOT>/plugin-venvs/<插件id>/<sha256(uv.lock)>`
   （`AGENTOS_PLUGIN_VENVS_DIR` 可覆盖，与内核 user_space 同键序、零回落）；命中=
-  实体拷贝复用零构建；未命中= `uv sync --frozen` 构建入册再拷出；hash 漂移=重建
-  新键+旧键清理。全程零 junction（实体 copytree），venv 产物经配方 §4⑥ 口径
-  自包含校验（pyvenv.cfg home / SDK editable 指向 / junction 归零）。
+  **整树物理搬入**（禁 junction，缓存键出清，2026-12-08 用户裁定）零构建；
+  未命中= `uv sync --frozen` 构建入册（=回写缓存）再拷出；hash 漂移=重建
+  新键+旧键清理。增量判定（2026-12-08 用户裁定）：已装 venv 健康（解释器在位）
+  且指纹 marker（`.provision-fingerprint`，pyproject+uv.lock 内容 hash）一致 →
+  skip 零动作，不全盘重建。venv 本体落位（刀3 迁移，2026-12-08 用户裁定）=
+  登记处 active 位 `<registry>/<id>/.venv`（用户空间，NSIS 升级卸载器只删
+  安装目录 → venv 免删除税），安装目录零 venv 残留。全程零 junction（实体
+  copytree），venv 产物经配方 §4⑥ 口径自包含校验（pyvenv.cfg home /
+  SDK editable 指向 / junction 归零）。
 - 合宿免建：目标 manifest 声明 `provision: shared-host` → 只校验 `_host` 共享
   venv 在位，**永不单独建**；`provision: uv` → 缓存键化构建；缺省=零动作。
 - 失败语义：任何失败=结构化结果（含插件 id 与原因），构建失败走指数退避
@@ -48,6 +54,8 @@ __all__ = [
     "PYTHON_ENV",
     "SYNC_TIMEOUT_SECS",
     "HOST_DIR_NAME",
+    "ACTIVE_VENV_NAME",
+    "FINGERPRINT_MARKER_NAME",
     "UvBuildError",
     "BuildRequest",
     "build_sync_args",
@@ -58,6 +66,7 @@ __all__ = [
     "interpreter_layout",
     "make_fake_interpreter",
     "lock_sha256",
+    "provision_fingerprint",
     "registry_root_from_env",
     "ProvisionService",
     "ProvisionLedger",
@@ -77,6 +86,18 @@ USER_ROOT_ENV = "AGENTOS_USER_ROOT"
 WHEELHOUSE_ENV = "AGENTOS_UV_WHEELHOUSE"
 PYTHON_ENV = "UV_PYTHON"
 
+# 增量判定指纹 marker（venv 根内随树走）：内容=供给指纹 hex。venv 在位且
+# marker 与现指纹一致 → skip（2026-12-08 用户裁定：不全盘重建）。
+FINGERPRINT_MARKER_NAME = ".provision-fingerprint"
+
+# venv 本体落位（刀3 迁移，2026-12-08 用户裁定）：装机 venv 不再落安装目录
+# （NSIS 升级覆盖装先跑旧卸载器删整树=每次升级全量重建税），落用户空间登记处
+# active 位 `<registry>/<id>/.venv`——与缓存键 `<registry>/<id>/<hash>` 同居
+# 一个 `<id>/` 命名空间。内核 spawn 兜底解析（find_user_space_venv_interpreter）
+# 同步认该形态。自包含口径演进：venv 本体与缓存在用户空间自包含（不寄生主仓
+# 语义不变，安装目录只读性反获保障）。
+ACTIVE_VENV_NAME = ".venv"
+
 # 单次 uv sync 上限：对齐内核 autoprovision SYNC_TIMEOUT_SECS（冷缓存装
 # litellm 级依赖分钟级；超时按失败降级，绝不无限挂住）。
 SYNC_TIMEOUT_SECS = 300
@@ -90,6 +111,7 @@ _LEDGER_STATE_LEVEL = {
     "building": logging.INFO,
     "copying": logging.INFO,
     "hit": logging.INFO,
+    "skip": logging.INFO,
     "failed": logging.WARNING,
 }
 
@@ -121,6 +143,24 @@ def make_fake_interpreter(venv_dir: Path) -> Path:
 def lock_sha256(data: bytes) -> str:
     """缓存键：uv.lock 字节级 sha256（hex）。"""
     return hashlib.sha256(data).hexdigest()
+
+
+def provision_fingerprint(plugin_dir: Path) -> str:
+    """增量判定指纹：pyproject.toml + uv.lock 内容字节 sha256（hex）。
+
+    文件名标签拼接（防两文件内容位移互串）；缺文件=空内容参与（指纹仍随
+    另一文件变化）。与缓存键（`lock_sha256`，D3=uv.lock 单文件）分工：指纹
+    管 skip 判定（覆盖 pyproject 面），缓存键管构建产物复用。
+    """
+    plugin_dir = Path(plugin_dir)
+    digest = hashlib.sha256()
+    for name in ("pyproject.toml", "uv.lock"):
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        p = plugin_dir / name
+        digest.update(p.read_bytes() if p.is_file() else b"")
+        digest.update(b"\0")
+    return digest.hexdigest()
 
 
 def registry_root_from_env(env: Mapping[str, str]) -> Path | None:
@@ -292,6 +332,13 @@ def _site_packages_dirs(venv_dir: Path) -> list[Path]:
     return found
 
 
+def _report_posix(p: str) -> str:
+    """报告形态统一 posix：pth 行在非 Windows 宿主上读到的 Windows 形态串
+    （如 "D:" + 反斜杠路径）不经过 PureWindowsPath 语义（PurePosixPath 视
+    反斜杠为普通字符），直接字符级替换，保证报告跨宿主形态稳定。"""
+    return Path(p.replace(chr(92), "/")).as_posix()
+
+
 def containment_report(
     venv_dir: Path,
     *,
@@ -356,15 +403,15 @@ def containment_report(
         editable_refs = {
             "checked": True,
             "ok": not offenders,
-            "refs": [Path(r).as_posix() for r in refs],
-            "offenders": [Path(r).as_posix() for r in offenders],
+            "refs": [_report_posix(r) for r in refs],
+            "offenders": [_report_posix(r) for r in offenders],
             "reason": None if not offenders else "SDK editable 引用越界（禁主仓路径）",
         }
     elif refs:
         editable_refs = {
             "checked": False,
             "ok": None,
-            "refs": [Path(r).as_posix() for r in refs],
+            "refs": [_report_posix(r) for r in refs],
             "offenders": [],
             "reason": "editable_roots 未提供，无法判定引用归属",
         }
@@ -634,37 +681,42 @@ class ProvisionService:
     # ── 合宿免建（契约3）────────────────────────────────────────
 
     def _provision_shared_host(self, plugin_id: str, plugin_dir: Path) -> dict:
+        """共享 venv 在位校验（成员永不单独建）。探测序与内核 spawn 解析序同源：
+        ①插件树 `_host/.venv`（dev 形态）→ ②登记处 `<registry>/_host/.venv`
+        （刀3 装机落位形态）。"""
+        candidates: list[Path] = []
         host = find_host_dir(plugin_dir)
-        if host is None:
-            return self._fail(
-                plugin_id,
-                f"插件 {plugin_id} 声明 shared-host 但未找到 _host 共享宿主目录（合宿成员永不单独建 venv）",
-            )
-        host_venv = host / ".venv"
-        if not interpreter_layout(host_venv).is_file():
-            return self._fail(
-                plugin_id,
-                f"插件 {plugin_id} 声明 shared-host 但共享宿主 venv 不在位: {host_venv}"
-                "（HOST_VENV_MISSING；合宿成员永不单独建 venv）",
-            )
-        logger.info("uv_provision: %s 合宿成员免建（共享 venv 在位 %s）", plugin_id, host)
-        return {
-            "outcome": "shared_host_ok",
-            "plugin_id": plugin_id,
-            "host_dir": str(host),
-        }
+        if host is not None:
+            candidates.append(host)
+        registry = registry_root_from_env(self._env)
+        if registry is not None:
+            candidates.append(registry / HOST_DIR_NAME)
+        for candidate in candidates:
+            if interpreter_layout(candidate / ACTIVE_VENV_NAME).is_file():
+                logger.info("uv_provision: %s 合宿成员免建（共享 venv 在位 %s）", plugin_id, candidate)
+                return {
+                    "outcome": "shared_host_ok",
+                    "plugin_id": plugin_id,
+                    "host_dir": str(candidate),
+                }
+        probed = ", ".join(str(c / ACTIVE_VENV_NAME) for c in candidates) or "无候选路径"
+        return self._fail(
+            plugin_id,
+            f"插件 {plugin_id} 声明 shared-host 但共享宿主 venv 不在位"
+            f"（探测 {probed} 均缺解释器；HOST_VENV_MISSING；合宿成员永不单独建 venv）",
+        )
 
     # ── 缓存键化供给（契约2/4）──────────────────────────────────
 
     def _provision_uv(self, plugin_id: str, plugin_dir: Path) -> dict:
-        target = plugin_dir / ".venv"
-
         registry = registry_root_from_env(self._env)
         if registry is None:
             return self._fail(
                 plugin_id,
                 f"插件 {plugin_id} 供给失败：用户空间登记处不可用（{REGISTRY_DIR_ENV}/{USER_ROOT_ENV} 均未设，零回落）",
             )
+        # venv 本体落位=登记处 active 位（刀3 迁移，消升级删除税）；安装目录零残留
+        target = registry / plugin_id / ACTIVE_VENV_NAME
 
         lock = plugin_dir / "uv.lock"
         if not lock.is_file():
@@ -674,17 +726,27 @@ class ProvisionService:
             )
         cache_key = lock_sha256(lock.read_bytes())
         key_dir = registry / plugin_id / cache_key
+        fingerprint = provision_fingerprint(plugin_dir)
 
-        # 幂等短路：venv 在位且无漂移证据 → 零动作。漂移证据=登记处有本插件
-        # 历史键而现键不在册（lock 变更后重建是契约要求，不得被短路吞掉）。
-        if interpreter_layout(target).is_file() and not self._drift_proven(registry, plugin_id, cache_key):
-            logger.info("uv_provision: %s venv 已在（幂等零动作）", plugin_id)
-            return {"outcome": "present", "plugin_id": plugin_id, "venv_dir": str(target)}
+        # 增量判定（2026-12-08 用户裁定）：已装 venv 健康（解释器在位）且指纹
+        # marker 与现指纹一致 → skip 零动作（不全盘重建）。指纹=pyproject+
+        # uv.lock 内容 hash，随 venv 树走的 marker 承载——不依赖登记处历史键
+        # （空登记处/缓存被搬空时漂移检测不失效）。
+        if self._venv_matches_fingerprint(target, fingerprint):
+            self.ledger.record(plugin_id, "skip", fingerprint=fingerprint)
+            return {
+                "outcome": "skip",
+                "plugin_id": plugin_id,
+                "venv_dir": str(target),
+                "fingerprint": fingerprint,
+            }
 
         if interpreter_layout(key_dir).is_file():
             self.ledger.record(plugin_id, "hit", cache_key=cache_key, source=str(key_dir))
-            copy_report = self._copy_out(plugin_id, plugin_dir, key_dir, cache_key)
-            if copy_report is None:
+            move_report = self._move_cache_in(
+                plugin_id, plugin_dir, key_dir, target, cache_key, fingerprint
+            )
+            if move_report is None:
                 return self._last_failure(plugin_id)
             return {
                 "outcome": "hit",
@@ -692,7 +754,7 @@ class ProvisionService:
                 "cache_key": cache_key,
                 "venv_dir": str(target),
                 "source": str(key_dir),
-                "containment": copy_report,
+                "containment": move_report,
             }
 
         if not self._backoff.can_retry(plugin_id):
@@ -724,7 +786,7 @@ class ProvisionService:
 
         self._cleanup_stale_keys(registry, plugin_id, cache_key)
         self.ledger.record(plugin_id, "copying", source=str(key_dir), target=str(target))
-        copy_report = self._copy_out(plugin_id, plugin_dir, key_dir, cache_key)
+        copy_report = self._copy_out(plugin_id, plugin_dir, key_dir, target, cache_key, fingerprint)
         if copy_report is None:
             return self._last_failure(plugin_id)
         return {
@@ -747,13 +809,52 @@ class ProvisionService:
                 }
         return {"outcome": "failed", "plugin_id": plugin_id, "error": "供给失败"}
 
-    def _copy_out(self, plugin_id: str, plugin_dir: Path, key_dir: Path, cache_key: str) -> dict | None:
-        """登记处 → 安装目录实体拷贝 + §4⑥ 自包含校验。违例=清目标+失败结果
-        （返回 None），零 junction 保证在拷贝语义内天然成立。"""
-        target = plugin_dir / ".venv"
+    def _copy_out(
+        self,
+        plugin_id: str,
+        plugin_dir: Path,
+        key_dir: Path,
+        target: Path,
+        cache_key: str,
+        fingerprint: str,
+    ) -> dict | None:
+        """登记处缓存键 → active 位实体拷贝（重建路径；缓存键保留=回写缓存）+
+        §4⑥ 自包含校验 + 指纹 marker 落位。违例=清目标+清缓存+失败（返回
+        None）；校验过了才写 marker（marker=skip 判定的信任锚，半成品不留）。"""
         if target.exists():
             _remove_venv_path(target)
         shutil.copytree(key_dir, target)
+        return self._containment_gate(plugin_id, plugin_dir, target, key_dir, cache_key, fingerprint)
+
+    def _move_cache_in(
+        self,
+        plugin_id: str,
+        plugin_dir: Path,
+        key_dir: Path,
+        target: Path,
+        cache_key: str,
+        fingerprint: str,
+    ) -> dict | None:
+        """缓存命中：整树**物理搬入** active 位（同卷 rename 瞬时，跨卷
+        shutil.move 自动 copy+delete 回落；禁 junction 口径不变——搬入的是实体
+        树）。搬入即缓存键出清（consumed）；后续 skip 由指纹 marker 承载，不
+        依赖缓存存续。违例=清目标+退避+失败（None）。"""
+        if target.exists():
+            _remove_venv_path(target)
+        shutil.move(str(key_dir), str(target))
+        return self._containment_gate(plugin_id, plugin_dir, target, key_dir, cache_key, fingerprint)
+
+    def _containment_gate(
+        self,
+        plugin_id: str,
+        plugin_dir: Path,
+        target: Path,
+        key_dir: Path,
+        cache_key: str,
+        fingerprint: str,
+    ) -> dict | None:
+        """落位后 §4⑥ 自包含校验 + 指纹 marker 落位（built/hit 两路共用）。
+        违例=清目标（缓存侧若仍在同清，毒化产物不得留）+退避+失败。"""
         report = containment_report(
             target,
             python_roots=self._resolve_python_roots(),
@@ -762,8 +863,8 @@ class ProvisionService:
         violation = containment_violation(report)
         if violation is not None:
             _remove_venv_path(target)
-            # 违例产物不得留缓存（毒化后续命中）；同构建失败语义计入退避。
-            _remove_venv_path(key_dir)
+            if key_dir.exists():
+                _remove_venv_path(key_dir)
             self._backoff.record_failure(plugin_id)
             self._fail(
                 plugin_id,
@@ -772,24 +873,38 @@ class ProvisionService:
                 containment=report,
             )
             return None
+        self._write_fingerprint_marker(target, fingerprint)
         return report
 
-    def _drift_proven(self, registry: Path, plugin_id: str, current_key: str) -> bool:
-        """登记处有本插件历史键而现键不在册 = lock 已变更（漂移已证实）。"""
-        base = registry / plugin_id
-        if not base.is_dir():
+    # ── 增量判定指纹 marker（skip 判定信任锚）────────────────────
+
+    def _venv_matches_fingerprint(self, target: Path, fingerprint: str) -> bool:
+        """venv 健康（解释器在位）且指纹 marker 与现指纹一致。marker 缺失/
+        不可读/不一致一律 False（外来/陈旧 venv 走重建，不判 skip）。"""
+        if not interpreter_layout(target).is_file():
             return False
-        names = {child.name for child in base.iterdir()}
-        return bool(names) and current_key not in names
+        marker = Path(target) / FINGERPRINT_MARKER_NAME
+        if not marker.is_file():
+            return False
+        try:
+            return marker.read_text(encoding="utf-8").strip() == fingerprint
+        except OSError:
+            return False
+
+    def _write_fingerprint_marker(self, target: Path, fingerprint: str) -> None:
+        (Path(target) / FINGERPRINT_MARKER_NAME).write_text(fingerprint, encoding="utf-8")
 
     def _cleanup_stale_keys(self, registry: Path, plugin_id: str, current: str) -> None:
         base = registry / plugin_id
         if not base.is_dir():
             return
         for child in base.iterdir():
-            if child.name != current:
-                logger.info("uv_provision: %s 旧缓存键清理: %s", plugin_id, child)
-                _remove_venv_path(child)
+            if child.name == current:
+                continue
+            if child.name == ACTIVE_VENV_NAME:
+                continue  # active 位 venv 本体（刀3 落位），非缓存键，清理永不及它
+            logger.info("uv_provision: %s 旧缓存键清理: %s", plugin_id, child)
+            _remove_venv_path(child)
 
     # ── §4⑥ 根集推导（部署形态缺省，可注入覆盖）────────────────
 

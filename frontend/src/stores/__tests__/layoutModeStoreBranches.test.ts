@@ -164,6 +164,22 @@ describe('layoutModeStore — 工作区 Tab', () => {
     expect(useLayoutModeStore.getState().visitedTabIds).toEqual(['a'])
   })
 
+  it('addWorkspaceTab 同 id 重复添加：upsert 合并，不产生第二个页签（并发双开兜底）', () => {
+    useLayoutModeStore.getState().addWorkspaceTab(makeTab('dup', { isActive: true, title: '第一' }))
+    useLayoutModeStore.getState().addWorkspaceTab(makeTab('dup', { isActive: true, title: '第二' }))
+    const tabs = useLayoutModeStore.getState().workspaceTabs
+    expect(tabs.filter((t) => t.id === 'dup')).toHaveLength(1)
+    // 合并语义：新值字段覆盖（title 取最近一次），激活态保持
+    expect(tabs.find((t) => t.id === 'dup')?.title).toBe('第二')
+    expect(tabs.find((t) => t.id === 'dup')?.isActive).toBe(true)
+  })
+
+  it('addWorkspaceTab 同 id 重入带 isActive=false：不摘既有激活态', () => {
+    useLayoutModeStore.getState().addWorkspaceTab(makeTab('keep', { isActive: true }))
+    useLayoutModeStore.getState().addWorkspaceTab(makeTab('keep', { isActive: false }))
+    expect(useLayoutModeStore.getState().workspaceTabs.find((t) => t.id === 'keep')?.isActive).toBe(true)
+  })
+
   it('setActiveTab 只激活目标且并入 visitedTabIds', () => {
     useLayoutModeStore.getState().addWorkspaceTab(makeTab('a'))
     useLayoutModeStore.getState().addWorkspaceTab(makeTab('b'))

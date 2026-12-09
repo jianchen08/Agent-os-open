@@ -71,7 +71,9 @@ WILDCARD_HEAD_PATTERN = r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*"
 _WILDCARD_ENTRY_RE = re.compile(rf"^(?P<head>{WILDCARD_HEAD_PATTERN})\.\*$")
 
 #: 允许在 `state.reads` 里声明前缀通配的插件（显式允许清单，等值判定）。
-WILDCARD_READS_ALLOWED: frozenset[str] = frozenset({"human"})
+#: 现无插件声明前缀通配；新增通配声明须在此登记（准入契约见 ADR
+#: 2026-11-26-state-reads-wildcard-contract）。
+WILDCARD_READS_ALLOWED: frozenset[str] = frozenset()
 
 
 def load_control_keys(path: Path | None = None) -> set[str]:

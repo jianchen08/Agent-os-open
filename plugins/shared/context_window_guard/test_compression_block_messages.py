@@ -99,36 +99,44 @@ def _run(coro: Any) -> Any:
 
 
 def _valid_compress_json() -> str:
-    """合法五段 JSON 压缩响应（l1/l2/keywords/state_snapshot/memory_items）。"""
-    return """{
-  "l1": {
-    "session_title": "测试会话",
-    "workflow": "完成了 X 任务",
-    "errors_and_corrections": null,
-    "decisions": null,
-    "key_results": null
-  },
-  "l2": {
-    "intent": "做 X",
-    "process": "步骤 A 然后 B",
-    "results": "产出 X | 待办 Y"
-  },
-  "keywords": ["关键词1", "关键词2"],
-  "state_snapshot": {
-    "current_state": "进行中",
-    "task_specification": "测试任务",
-    "pending": "收尾",
-    "key_entities": "entity_a",
-    "domain_knowledge": "约束 Z",
-    "user_feedback": "",
-    "attention_hints": "注意 Q"
-  },
-  "memory_items": {
-    "user_profile_updates": "偏好 P",
-    "project_knowledge_updates": "决策 D",
-    "experience_updates": null
-  }
-}"""
+    """合法的标签分块压缩响应（五段各在一个同名标签里，段内 JSON）。"""
+    return """<l1>
+{
+  "session_title": "测试会话",
+  "workflow": "完成了 X 任务",
+  "errors_and_corrections": null,
+  "decisions": null,
+  "key_results": null
+}
+</l1>
+<l2>
+{
+  "intent": "做 X",
+  "process": "步骤 A 然后 B",
+  "results": "产出 X | 待办 Y"
+}
+</l2>
+<keywords>
+["关键词1", "关键词2"]
+</keywords>
+<state_snapshot>
+{
+  "current_state": "进行中",
+  "task_specification": "测试任务",
+  "pending": "收尾",
+  "key_entities": "entity_a",
+  "domain_knowledge": "约束 Z",
+  "user_feedback": "",
+  "attention_hints": "注意 Q"
+}
+</state_snapshot>
+<memory_items>
+{
+  "user_profile_updates": "偏好 P",
+  "project_knowledge_updates": "决策 D",
+  "experience_updates": null
+}
+</memory_items>"""
 
 
 class FakeBackend:
@@ -744,3 +752,153 @@ class TestSnapshotConvergesToSingleLatest:
         snaps = _snaps_of(compressed)
         assert len(snaps) == 1
         assert "<current_state>" in snaps[0]["content"]
+
+
+# ═══════════════════════════════════════════════════════════
+# 读面状态单件回填：存量多份快照块在守卫执行时淘汰（不依赖压缩成功）
+# ═══════════════════════════════════════════════════════════
+
+
+def _plain(seq: int, role: str = "user") -> dict[str, Any]:
+    return {"role": role, "content": "A" * 400, "seq": seq}
+
+
+def _slot_ops(updates: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    return {
+        op["seq"]: op
+        for op in updates.get("messages", {}).get("_ops", [])
+        if isinstance(op, dict) and "seq" in op
+    }
+
+
+class TestLegacySnapshotsConvergeOnRead:
+    """设计真相：状态快照只有一份且是最新——写面收敛之外，读面回填同一不变量。
+
+    写面收敛（converge_snapshot_singleton）只在新快照产出时执行；收敛上线前
+    压出的存量快照，以及压缩持续失败的管道里的过期快照，由守卫每次执行时的
+    读面回填淘汰（2026-12-08 装机实证：主会话 7fb38fe89e82 并存 9 份快照块）。
+    """
+
+    @pytest.mark.parametrize("count", [0, 1], ids=["none", "single"])
+    def test_converge_legacy_snapshots_noop_below_two(self, count: int) -> None:
+        """快照不足两份时原样返回（同一列表对象），零淘汰。"""
+        mod = _load_guard_module()
+        msgs = [*_round_msgs(3), *(_snapshot_msg(10 + i) for i in range(count))]
+
+        kept, stale = mod.converge_legacy_snapshots(msgs)
+
+        assert kept is msgs
+        assert stale == []
+
+    def test_converge_legacy_snapshots_keeps_max_seq(self) -> None:
+        """多份快照只留 seq 最大的一份（与列表次序无关）；过程块与普通消息保序不动。"""
+        mod = _load_guard_module()
+        msgs = [
+            _process_block_fixture(),  # seq 1 过程块
+            _snapshot_msg(9, "最新"),
+            _plain(3),
+            _snapshot_msg(2, "最旧"),
+            _plain(4, "assistant"),
+            _snapshot_msg(5, "次新"),
+        ]
+
+        kept, stale = mod.converge_legacy_snapshots(msgs)
+
+        assert [m["seq"] for m in kept] == [1, 9, 3, 4]
+        assert [m["seq"] for m in _snaps_of(kept)] == [9]
+        assert [m["seq"] for m in stale] == [2, 5]
+
+    def test_execute_prunes_stale_snapshots_without_compressing(self) -> None:
+        """存量快照淘汰以 set(seq,null) 上报（派生物，不冻结段），不触发压缩、
+        零落库写，并推 compression_applied 让前端按新指纹对账。"""
+        mod = _load_guard_module()
+        backend = FakeBackend()
+        mod.set_memory_backend(backend)
+        svc = _make_service(mod, backend)
+        plugin = mod.ContextWindowGuardPlugin({"trigger_ratio": 0.55})
+        emitted: list[str] = []
+
+        async def fake_emit(event: str, payload: dict[str, Any], thread_id: str) -> None:
+            emitted.append(event)
+
+        mod.set_frontend_emit(fake_emit)
+        msgs = [
+            _process_block_fixture(),
+            _snapshot_msg(2, "最旧"),
+            _plain(3),
+            _snapshot_msg(4, "较旧"),
+            _plain(5, "assistant"),
+            _snapshot_msg(6, "最新"),
+            _plain(7),
+        ]
+        ctx = mod._make_minimal_ctx(state={"context_window": 2000, "messages": msgs}, pipeline_id="pipe-bm")
+        ctx._services["context_service"] = svc
+
+        result = _run(plugin.execute(ctx))
+        updates = result.state_updates
+
+        assert _slot_ops(updates) == {
+            2: {"op": "set", "seq": 2, "msg": None},
+            4: {"op": "set", "seq": 4, "msg": None},
+        }
+        assert all(op.get("op") != "freeze_segment" for op in updates["messages"]["_ops"])
+        assert backend.add_calls == []
+        assert "context.compression" not in updates
+        assert updates["_tracked_msg_count"] == 3
+        assert emitted == ["compression_applied"]
+
+    def test_execute_stale_snapshot_removal_lowers_prev_baseline(self) -> None:
+        """上一轮真实 input_tokens 含旧快照：读面淘汰后基线同步扣除，原本过线的
+        估算回落到触发线以下，不再触发压缩。"""
+        mod = _load_guard_module()
+        backend = FakeBackend()
+        mod.set_memory_backend(backend)
+        svc = _make_service(mod, backend)
+        plugin = mod.ContextWindowGuardPlugin({"trigger_ratio": 0.5})
+        stale = _snapshot_msg(1, "旧" * 1600)
+        msgs = [stale, _plain(2), _plain(3, "assistant"), _snapshot_msg(4, "新" * 1600), _plain(5)]
+        ctx = mod._make_minimal_ctx(
+            state={"context_window": 2000, "messages": msgs, "llm_usage": {"input_tokens": 800}},
+            pipeline_id="pipe-bm",
+        )
+        ctx._services["context_service"] = svc
+        trigger = 2000 * 0.5
+        delta = sum(mod.ContextWindowGuardPlugin._estimate_msg_tokens(m) for m in msgs if m["role"] != "system")
+
+        result = _run(plugin.execute(ctx))
+
+        # 用例自检：不扣基线必然过线，扣除量足以跨回线内
+        assert trigger <= 800 + delta
+        assert 800 - mod.ContextWindowGuardPlugin._estimate_msg_tokens(stale) + delta < trigger
+        assert "context.compression" not in result.state_updates
+        assert backend.add_calls == []
+        assert _slot_ops(result.state_updates) == {1: {"op": "set", "seq": 1, "msg": None}}
+
+    def test_stale_snapshot_pruned_before_compression_fork(self) -> None:
+        """压缩仍然触发时：旧快照先在读面淘汰——不进压缩读入面（prior_blocks），
+        其删除 op 排在块 op 之前。"""
+        mod = _load_guard_module()
+        backend = FakeBackend()
+        mod.set_memory_backend(backend)
+        svc = _make_service(mod, backend)
+        read_face: list[list[dict[str, Any]]] = []
+        original = svc.compress_messages
+
+        async def spy(messages: list[dict[str, Any]], **kwargs: Any) -> Any:
+            read_face.append(messages)
+            return await original(messages, **kwargs)
+
+        svc.compress_messages = spy  # type: ignore[method-assign]
+        plugin = mod.ContextWindowGuardPlugin({"trigger_ratio": 0.5})
+        msgs = [_snapshot_msg(1, "最旧"), *(_plain(n) for n in range(2, 7)), _snapshot_msg(7, "最新")]
+        ctx = mod._make_minimal_ctx(state={"context_window": 1000, "messages": msgs}, pipeline_id="pipe-bm")
+        ctx._services["context_service"] = svc
+
+        result = _run(plugin.execute(ctx))
+
+        assert len(read_face) == 1, "压缩必须被触发（用例自检）"
+        assert [m["seq"] for m in _snaps_of(read_face[0])] == [7], "旧快照不得进入压缩读入面"
+        ops = result.state_updates["messages"]["_ops"]
+        stale_idx = ops.index({"op": "set", "seq": 1, "msg": None})
+        block_idx = next(i for i, op in enumerate(ops) if isinstance(op.get("msg"), dict))
+        assert stale_idx < block_idx

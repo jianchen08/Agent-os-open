@@ -68,9 +68,10 @@ fn router_with_metrics() -> (KernelCapabilityRouter, MetricsAggregator) {
     )
 }
 
-/// 每次调用记一个直方图样本；正常耗时不发慢调用告警。
+/// 直方图样本 = leader 真实聚合成本（2026-12-04 单飞+缓存口径）：两次调用一次
+/// 聚合，第二调用命中缓存只记缓存计数；正常耗时不发慢调用告警。
 #[tokio::test]
-async fn list_call_records_one_histogram_sample_per_call() {
+async fn list_leader_records_histogram_and_hit_records_counter() {
     let (router, agg) = router_with_metrics();
     let (buf, _guard) = capture_logs();
 
@@ -81,7 +82,22 @@ async fn list_call_records_one_histogram_sample_per_call() {
             .expect("list 应成功");
     }
 
-    assert_eq!(list_histogram_count(&agg), 2, "两次调用两个样本");
+    assert_eq!(
+        list_histogram_count(&agg),
+        1,
+        "两次调用一次聚合：直方图只记 leader 样本（命中不稀释聚合成本）"
+    );
+    let hits = agg
+        .query(
+            Some("kernel"),
+            Some(KernelCapabilityRouter::LIST_CACHE_HIT_METRIC),
+            None,
+            &Labels::new(),
+        )
+        .first()
+        .and_then(|v| v.latest)
+        .unwrap_or(0.0);
+    assert_eq!(hits, 1.0, "命中路径记缓存命中计数");
     let log = log_text(&buf);
     assert!(
         !log.contains("pipeline-state.list 慢调用"),

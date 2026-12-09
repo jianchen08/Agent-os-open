@@ -1,3 +1,4 @@
+// @feature: FP-0.2.〇 管道引擎 | @ci: rust-test
 //! 多轮历史恢复（registry 热路径 + checkpoint/traces/messages 冷路径）。
 
 use super::engine_dispatch::EngineOutcome;
@@ -109,13 +110,15 @@ pub(crate) async fn stage_recover_history(
     Ok(initial_state)
 }
 
-/// 冷路径恢复（registry 未命中时）：checkpoint/traces/pipeline_state/message_slots
-/// 四源装配标量基线与消息历史，返回（合并标量后的 state, messages 历史前缀）。
-/// ① checkpoint 只提供**标量基线**——messages 一律不消费（load 后剥离丢弃），
-///    无论新旧格式（任务 5 瘦身后新 checkpoint 本就不含 messages）；
-/// ② 无 checkpoint → traces 回放**标量字段**（merge_patch 跳过 messages）；
-/// ③ pipeline_state 表补充累计标量（每 step upsert 最新值）；
-/// ④ messages 从 message_slots 表直读（消息队列持久真值，零回放）。
+/// 冷路径恢复（registry 未命中时）：pipeline_state/message_slots/traces 三源
+/// 装配标量基线与消息历史，返回（合并标量后的 state, messages 历史前缀）。
+/// ① pipeline_state 表是主真值（每 step 随写投影）；
+/// ② messages 从 message_slots 表直读（消息队列持久真值，零回放）；
+/// ③ ①+② 双双为空（state 缺失/损坏）→ traces 回放标量字段兜底
+///    （merge_patch 跳过 messages）。
+/// checkpoint 不参与恢复（ADR 2026-12-04-state-single-truth-checkpoint-demote：
+/// resume 常规恢复零 checkpoint 读取；checkpoint 退役为回退/分支专用快照，
+/// 唯一读法 = load_checkpoint_before_seq）。
 pub(crate) async fn recover_cold_history(
     mut initial_state: serde_json::Value,
     store: &Arc<dyn StorageBackend>,
@@ -124,11 +127,6 @@ pub(crate) async fn recover_cold_history(
     declared_volatile: &std::collections::HashSet<String>,
 ) -> (serde_json::Value, Vec<serde_json::Value>) {
     let mut history_prefix: Vec<serde_json::Value> = Vec::new();
-    // 冷路径（ADR 2026-09-18：state 唯一真值，checkpoint 降级纯备份/DR）：
-    // ① pipeline_state 表是主真值——直接读累计标量（每 step upsert 最新值）。
-    // ② messages 从 message_slots 表直读（消息队列持久真值，零回放）。
-    // ③ DR 路径（仅当 ①+② 双双为空 = state 缺失/损坏）：checkpoint 标量基线 +
-    //    traces 回放重建。checkpoint/traces 不再参与常规恢复主路径。
     let mut recovered: serde_json::Value = serde_json::json!({});
     let mut state_hit = false;
     if !effective_pipeline_id.is_empty() {
@@ -175,66 +173,34 @@ pub(crate) async fn recover_cold_history(
             }
         }
     }
-    // DR 路径：state 与消息双双缺席（state 丢失/损坏/首次恢复旧库）——
-    // checkpoint 提供标量基线（messages 剥离丢弃），无 checkpoint 则 traces
-    // 回放标量字段（merge_patch 跳过 messages）。
+    // DR 兜底：state 与消息双双缺席（state 丢失/损坏）——只回放本管道自己的
+    // 轨迹（标量字段；merge_patch 跳过 messages）。checkpoint 不参与：resume
+    // 恢复面零 checkpoint 读取（ADR 2026-12-04-state-single-truth-checkpoint-demote）。
     if !state_hit && !effective_pipeline_id.is_empty() {
         warn!(
             pipeline_id = %effective_pipeline_id,
-            "state 与消息双空：走 DR 重建（checkpoint 基线 + traces 回放）"
+            "state 与消息双空：走 DR 重建（traces 回放）"
         );
-        let mut ckpt_hit = false;
+        // 只回放本管道自己的轨迹。thread 全量回放会把同会话其它管道
+        // （父会话/兄弟子任务）的控制态（conversation_mode/core_type/router.*）
+        // 种进本管道初始 state——曾致新子任务第 0 轮即被对话挂起路由误挂
+        // （2026-08-30 管道身份裁定：执行态恢复只认 pipeline_id）。
         match store
-            .load_latest_checkpoint(effective_pipeline_id, tenant_id)
+            .get_step_traces_by_pipeline(effective_pipeline_id, tenant_id)
             .await
         {
-            Ok(Some((_step_no, ckpt_state))) => {
-                recovered = ckpt_state;
-                // 队列真值在表：checkpoint 的 messages 剥离丢弃（新旧格式一律）
-                if let Some(rec_obj) = recovered.as_object_mut() {
-                    rec_obj.remove("messages");
+            Ok(step_traces) => {
+                for entry in &step_traces {
+                    merge_patch(&mut recovered, &entry.patch_data);
                 }
-                ckpt_hit = true;
-                debug!(
-                    pipeline_id = %effective_pipeline_id,
-                    "DR 重建从 checkpoint 取标量基线"
-                );
-            }
-            Ok(None) => {
-                // 无 checkpoint：继续 traces 回放
             }
             Err(e) => {
-                // checkpoint 读失败不等同无 checkpoint：降级走 traces 回放时留痕，
-                // 避免静默丢标量基线（错误是数据读失败，不是记录不存在）。
+                // 持久化恢复失败：bug 信号（内存丢 + DB 也读不到），显式 error 暴露。
                 error!(
                     pipeline_id = %effective_pipeline_id,
                     error = %e,
-                    "load_latest_checkpoint DR 重建失败，降级 traces 回放"
+                    "get_step_traces_by_pipeline 回放失败"
                 );
-            }
-        }
-        if !ckpt_hit {
-            // 只回放本管道自己的轨迹。thread 全量回放会把同会话其它管道
-            // （父会话/兄弟子任务）的控制态（conversation_mode/core_type/router.*）
-            // 种进本管道初始 state——曾致新子任务第 0 轮即被对话挂起路由误挂
-            // （2026-08-30 管道身份裁定：执行态恢复只认 pipeline_id）。
-            match store
-                .get_step_traces_by_pipeline(effective_pipeline_id, tenant_id)
-                .await
-            {
-                Ok(step_traces) => {
-                    for entry in &step_traces {
-                        merge_patch(&mut recovered, &entry.patch_data);
-                    }
-                }
-                Err(e) => {
-                    // 持久化恢复失败：bug 信号（内存丢 + DB 也读不到），显式 error 暴露。
-                    error!(
-                        pipeline_id = %effective_pipeline_id,
-                        error = %e,
-                        "get_step_traces_by_pipeline 回放失败"
-                    );
-                }
             }
         }
     }

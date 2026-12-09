@@ -75,53 +75,56 @@ async fn seed_crash_swept_row(store: &SqliteStore, pid: &str) -> BTreeMap<String
     prior
 }
 
-/// 冷读合并的等价读法（api merge_cold_state 的合并序）：最新 checkpoint 基线 +
-/// 表行逐键覆盖，两路输入都是公开读面。
+/// 冷读行 = 表行（真值面统一，ADR
+/// 2026-12-04-state-single-truth-checkpoint-demote：checkpoint 不参与恢复，
+/// 快照 ⊆ 表行由构造保证——恢复基线只剩表行一路输入）。
 async fn cold_read(store: &SqliteStore, pid: &str) -> BTreeMap<String, Value> {
-    let mut merged = StorageBackend::load_latest_checkpoint(store, pid, TENANT)
-        .await
-        .expect("读 checkpoint")
-        .and_then(|(_, state)| state.as_object().cloned())
-        .unwrap_or_default();
-    for (k, v) in table(store, pid).await {
-        merged.insert(k, v);
-    }
-    merged.into_iter().collect()
+    table(store, pid).await
 }
 
+/// 最新 checkpoint（回退专用读法的观察用法：seq_exclusive=i64::MAX 即取水位
+/// 最大的快照；load_latest_checkpoint 已随 resume 零 checkpoint 读退役）。
 async fn latest_checkpoint(store: &SqliteStore, pid: &str) -> Value {
-    StorageBackend::load_latest_checkpoint(store, pid, TENANT)
+    StorageBackend::load_checkpoint_before_seq(store, pid, TENANT, i64::MAX)
         .await
         .expect("读 checkpoint")
         .expect("checkpoint 在位")
         .1
 }
 
-/// checkpoint 不携带真删型簿记键（字符串与 null 两种值形态各验）。
+/// checkpoint 不携带真删型簿记键。
 /// 对照：run_stop_reason 随快照落档（表行起步空串压住它），插件域键与 ckpt
-/// 水位照常落档。
+/// 水位照常落档。快照源 = 表行（同源快照），fixture 先落表行再拍档。
 #[tokio::test]
 async fn checkpoint_strips_true_deleted_bookkeeping_keys_only() {
     let store = SqliteStore::open_memory().expect("open memory db");
-    // 输入 a：新 run 起步后仍带着起步前旧副本的 state
-    let prior = seed_crash_swept_row(&store, "pipe-rerun").await;
+    // 输入 a：crash-swept 行（真删型两键在行）→ 起新 run（清键 + 翻 running）
+    // → 拍快照：快照不得把上一轮终点/归因带进档。
+    seed_crash_swept_row(&store, "pipe-rerun").await;
     start_run(&store, "pipe-rerun", "run-2", "2026-11-25T01:10:00+00:00").await;
-    let stale_copy = Value::Object(prior.into_iter().collect());
-    StorageBackend::save_checkpoint(&store, "pipe-rerun", TENANT, 9, &stale_copy)
+    StorageBackend::save_checkpoint(&store, "pipe-rerun", TENANT, 9)
         .await
         .expect("落 checkpoint");
-    // 输入 b：首个 run 的 state，簿记键是任意标量（含 null 墓碑形态）
+    // 输入 b：首个 run 的行（簿记键是任意标量），快照同样不携带真删型两键
     let fresh = json!({
         "task.status": "running",
         "run_ended_at": "2026-11-25T02:00:00+00:00",
         "run_stop_reason": "",
         "suspended_reason": null,
     });
-    StorageBackend::save_checkpoint(&store, "pipe-fresh", TENANT, 4, &fresh)
+    StorageBackend::upsert_state_fields(
+        &store,
+        "pipe-fresh",
+        TENANT,
+        fresh.as_object().expect("对象"),
+    )
+    .await
+    .expect("落表行");
+    StorageBackend::save_checkpoint(&store, "pipe-fresh", TENANT, 4)
         .await
         .expect("落 checkpoint");
 
-    let kept_stop_reason = [("pipe-rerun", "crash_swept"), ("pipe-fresh", "")];
+    let kept_stop_reason = [("pipe-rerun", ""), ("pipe-fresh", "")];
     for (pid, stop_reason) in kept_stop_reason {
         let ckpt = latest_checkpoint(&store, pid).await;
         for key in TRUE_DELETED_KEYS {
@@ -141,16 +144,14 @@ async fn checkpoint_strips_true_deleted_bookkeeping_keys_only() {
     }
 }
 
-/// 新 run 起步后的冷读行只有本轮簿记：无终点、无挂起归因、停止原因未署名——
-/// 即便最新 checkpoint 是起步后落的那份（旧副本仍在）。
+/// 新 run 起步后的冷读行只有本轮簿记：无终点、无挂起归因、停止原因未署名。
 /// 对照：不起新 run 的同一行，冷读原值保持（清键只随本管道的新 run 起步发生）。
 #[tokio::test]
 async fn cold_read_after_new_run_start_carries_only_current_run_bookkeeping() {
     let rerun = SqliteStore::open_memory().expect("open memory db");
-    let prior = seed_crash_swept_row(&rerun, "pipe-cold").await;
+    seed_crash_swept_row(&rerun, "pipe-cold").await;
     start_run(&rerun, "pipe-cold", "run-2", "2026-11-25T04:20:00+00:00").await;
-    let stale_copy = Value::Object(prior.into_iter().collect());
-    StorageBackend::save_checkpoint(&rerun, "pipe-cold", TENANT, 9, &stale_copy)
+    StorageBackend::save_checkpoint(&rerun, "pipe-cold", TENANT, 9)
         .await
         .expect("落 checkpoint");
     let merged = cold_read(&rerun, "pipe-cold").await;
@@ -173,9 +174,8 @@ async fn cold_read_after_new_run_start_carries_only_current_run_bookkeeping() {
 
     // 对照另起一个库：排空/清扫是全库扫，不能与上一段的 running 行同库
     let untouched = SqliteStore::open_memory().expect("open memory db");
-    let kept_prior = seed_crash_swept_row(&untouched, "pipe-kept").await;
-    let kept_copy = Value::Object(kept_prior.into_iter().collect());
-    StorageBackend::save_checkpoint(&untouched, "pipe-kept", TENANT, 9, &kept_copy)
+    seed_crash_swept_row(&untouched, "pipe-kept").await;
+    StorageBackend::save_checkpoint(&untouched, "pipe-kept", TENANT, 9)
         .await
         .expect("落 checkpoint");
     let kept = cold_read(&untouched, "pipe-kept").await;

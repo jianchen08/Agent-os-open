@@ -130,11 +130,12 @@ def main(argv: list[str] | None = None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
-    parser = argparse.ArgumentParser(
-        description="包内插件种子新鲜度闸（种子版本 == 仓内 ref，ADR 2026-11-07 刀 4）"
-    )
+    parser = argparse.ArgumentParser(description="包内插件种子新鲜度闸（种子版本 == 仓内 ref，ADR 2026-11-07 刀 4）")
     parser.add_argument(
-        "--pack-root", type=Path, required=True, help="打包产物根（含 plugins/shared 子树：worktree 或已装 resources 根）"
+        "--pack-root",
+        type=Path,
+        required=True,
+        help="打包产物根（含 plugins/shared 子树：worktree 或已装 resources 根）",
     )
     parser.add_argument("--repo", type=Path, default=_REPO_DEFAULT, help="仓库根（默认脚本所在仓）")
     parser.add_argument("--ref", default="HEAD", help="仓内参照提交（默认 HEAD；release 链传 BUILD_HEAD）")
@@ -160,9 +161,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[plugin-freshness] FAIL 环境不可判：{exc}")
         return 2
 
-    print(
-        f"[plugin-freshness] 对账面：包内种子 {len(pack_versions)} 插件 ↔ 仓内 {args.ref} {len(ref_versions)} 插件"
-    )
+    print(f"[plugin-freshness] 对账面：包内种子 {len(pack_versions)} 插件 ↔ 仓内 {args.ref} {len(ref_versions)} 插件")
     diff = compare_versions(pack_versions, ref_versions, args.ref)
     errors = pack_errors + ref_errors
     if diff or errors:

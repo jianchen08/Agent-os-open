@@ -97,9 +97,7 @@ def _load_baseline() -> set[str]:
 
 def _strip_comments(text: str) -> str:
     """剥除以 # 开头的注释行（模板占位符只可能出现在值面，行注释即足够）。"""
-    return "\n".join(
-        line for line in text.splitlines() if not line.lstrip().startswith("#")
-    )
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
 
 
 def _has_task_id_state_item(data: object) -> bool:
@@ -125,8 +123,7 @@ def check(dump: bool) -> tuple[int, list[str], int, int]:
     violations: list[str] = []
     if not BASELINE_PATH.is_file():
         violations.append(
-            f"{BASELINE_PATH.relative_to(ROOT)}: 基线缺失——棘轮轨失效（fail-closed）；"
-            "先 --init 再生基线再执法"
+            f"{BASELINE_PATH.relative_to(ROOT)}: 基线缺失——棘轮轨失效（fail-closed）；先 --init 再生基线再执法"
         )
     baseline = _load_baseline()
     current_injected: set[str] = set()
@@ -152,16 +149,12 @@ def check(dump: bool) -> tuple[int, list[str], int, int]:
             ok_count += 1
             current_injected.add(rel)
         if uses_template and not has_inject:
-            violations.append(
-                f"{rel}: 文本含 {TASK_ID_TEMPLATE} 但 dynamic_vars 未声明 {TASK_ID_STATE_VAR}"
-            )
+            violations.append(f"{rel}: 文本含 {TASK_ID_TEMPLATE} 但 dynamic_vars 未声明 {TASK_ID_STATE_VAR}")
     for gone in sorted(baseline - current_injected):
         if not (ROOT / gone).is_file():
             # 配置整体已删除（agent 退役）不是声明回退，跳过；基线由 --init 收敛
             continue
-        violations.append(
-            f"{gone}: 基线内已声明 {TASK_ID_STATE_VAR} 的配置被移除声明（棘轮只减不增，禁回退）"
-        )
+        violations.append(f"{gone}: 基线内已声明 {TASK_ID_STATE_VAR} 的配置被移除声明（棘轮只减不增，禁回退）")
     return (1 if violations else 0), violations, ok_count, total
 
 

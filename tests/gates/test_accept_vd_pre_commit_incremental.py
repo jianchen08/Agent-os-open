@@ -275,9 +275,12 @@ def test_subset_test_file_rule_agrees_with_full_mode_for_embedded_rust_tests(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="该缺陷只在 POSIX 下成立：Windows 上选中 ruff.exe 是正确配对")
-@pytest.mark.xfail(strict=True, reason="V-D-09 ruff 自解析在 /mnt/* 文件系统上会选中异平台的 ruff.exe")
 def test_ruff_resolver_never_selects_a_foreign_platform_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """WSL 访问 /mnt/* 时存在的文件一律报可执行：.venv/Scripts/ruff.exe 排在 Linux ruff 之前被选中。"""
+    """WSL 访问 /mnt/* 时存在的文件一律报可执行：.venv/Scripts/ruff.exe 排在 Linux ruff 之前被选中。
+
+    V-D-09 已修（解析序平台匹配优先）：曾 xfail(strict) 记录缺陷，CI 实测 XPASS
+    后摘牌转正为防回潮守卫（基线只许收紧方向）。
+    """
     (tmp_path / ".venv" / "Scripts").mkdir(parents=True)
     (tmp_path / ".venv" / "Scripts" / "ruff.exe").write_bytes(b"MZ\x90\x00fake")
     linux = tmp_path / ".task_runtime" / "pyuser" / "bin" / "ruff"

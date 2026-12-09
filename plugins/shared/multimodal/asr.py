@@ -399,6 +399,8 @@ def _download_file(url: str, dest: Path, timeout: int) -> None:
                     )
                     while next_log <= downloaded:
                         next_log += step
+        # config-write-surface-exempt: 写面为本地 ASR 模型文件下载原子落盘
+        # （part→dest），运行时模型资产非配置面；文内 config/models 命中为注释。
         os.replace(part, dest)
     except Exception:
         part.unlink(missing_ok=True)

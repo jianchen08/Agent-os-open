@@ -214,8 +214,8 @@ async def test_write_io_error_is_clean_failure(tmp_path: Path, monkeypatch: pyte
     assert "IO error" in result.error
 
 
-async def test_backup_created_for_existing_file(tmp_path: Path) -> None:
-    """create_backup=True 且文件已存在：.bak 真实创建并回传路径（435-437 行）。"""
+async def test_no_backup_created_for_existing_file(tmp_path: Path) -> None:
+    """已存在文件改写：不生成 .bak，返回体无 backup 字段（备份能力已移除）。"""
     ws = _ws(tmp_path)
     target = ws / "f.txt"
     target.write_text("v1", encoding="utf-8")
@@ -223,20 +223,32 @@ async def test_backup_created_for_existing_file(tmp_path: Path) -> None:
     result = await file_write(path=str(target), action="write", content="v2", workspace=str(ws))
 
     assert result.success is True
-    backup = result.output["backup"]
-    assert backup is not None
-    assert Path(backup) == ws / "f.txt.bak"
-    assert Path(backup).read_text(encoding="utf-8") == "v1"
+    assert "backup" not in result.output
+    assert not (ws / "f.txt.bak").exists()
+    assert target.read_text(encoding="utf-8") == "v2"
 
 
-async def test_backup_skipped_for_new_file(tmp_path: Path) -> None:
-    """新文件无旧内容可备份：backup 为 None（性质对照）。"""
+async def test_no_bak_generated_for_all_actions(tmp_path: Path) -> None:
+    """五 action 写已存在文件均不产生 .bak 残留（备份能力退役的性质断言）。"""
     ws = _ws(tmp_path)
+    for name in ("w.txt", "a.txt", "r.txt", "i.txt", "d.txt"):
+        (ws / name).write_text("seed\n", encoding="utf-8")
 
-    result = await file_write(path=str(ws / "new.txt"), action="write", content="v1", workspace=str(ws))
+    await file_write(str(ws / "w.txt"), action="write", content="v2\n", workspace=str(ws))
+    await file_write(str(ws / "a.txt"), action="append", content="v2\n", workspace=str(ws))
+    await file_write(
+        str(ws / "r.txt"), action="search_replace", old_str="seed", new_str="v2", workspace=str(ws)
+    )
+    await file_write(str(ws / "i.txt"), action="insert", content="v2", line=1, workspace=str(ws))
+    await file_write(
+        str(ws / "d.txt"), action="delete_lines", start_line=1, end_line=1, workspace=str(ws)
+    )
 
-    assert result.success is True
-    assert result.output["backup"] is None
+    assert list(ws.glob("*.bak")) == []
+    for name in ("w.txt", "a.txt", "r.txt", "i.txt", "d.txt"):
+        assert not (ws / f"{name}.bak").exists()
+    final = await file_write(str(ws / "w.txt"), action="write", content="v3\n", workspace=str(ws))
+    assert "backup" not in final.output
 
 
 # ─────────────────────────── 目录模式回退锚定 ───────────────────────────

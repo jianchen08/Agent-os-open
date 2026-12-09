@@ -10,17 +10,19 @@
  */
 
 import { QueryClientProvider } from '@tanstack/react-query'
-import { act, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen } from '@testing-library/react'
 import React from 'react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SchemaFullscreenHost } from '@/components/schema/SchemaFullscreenHost'
 import {
   collectFullscreenEventDeclarations,
   parseEventTrigger,
   toSchemaEventItem,
 } from '@/components/schema/useApprovalQueue'
+import { INTERACTION_PENDING_POLL_INTERVAL_MS } from '@/hooks/useInteractionHandler'
 import { queryClient } from '@/services/query/queryClient'
 import { initializeWidgets } from '@/services/schema/registerWidgets'
+import { useUIStore } from '@/stores/uiStore'
 import type { WidgetDeclaration } from '@/services/schema/ContributionRegistry'
 
 // 副作用：把真实 widget 组件注册进 WidgetRegistry 单例（review_document 等），
@@ -51,7 +53,9 @@ vi.mock('@/stores/sessionStore', () => ({
 }))
 
 // apiClient：inbox 对账拉取 mock（默认空 inbox；用例内 mockResolvedValueOnce 注入存量）
-const { apiClientGet } = vi.hoisted(() => ({ apiClientGet: vi.fn(() => Promise.resolve({ data: { pipelines: [] } })) }))
+const { apiClientGet } = vi.hoisted(() => ({
+  apiClientGet: vi.fn(() => Promise.resolve({ data: { pipelines: [] } })),
+}))
 vi.mock('@/services/api/client', () => ({
   default: { get: apiClientGet },
   apiClient: { get: apiClientGet },
@@ -89,7 +93,12 @@ describe('trigger 求值与声明收集', () => {
   it('collectFullscreenEventDeclarations: 只收 fullscreen + on_event 声明', () => {
     const decls: WidgetDeclaration[] = [
       approvalDecl,
-      { id: 'workspace_panel', type: 'table', space: 'workspace', trigger: 'on_event:approval.created' },
+      {
+        id: 'workspace_panel',
+        type: 'table',
+        space: 'workspace',
+        trigger: 'on_event:approval.created',
+      },
       { id: 'no_trigger', type: 'table', space: 'fullscreen' },
     ]
     const collected = collectFullscreenEventDeclarations(decls)
@@ -185,9 +194,10 @@ describe('SchemaFullscreenHost 组件', () => {
     const approveBtn = await screen.findByRole('button', { name: '批准' })
     act(() => approveBtn.click())
 
-    // 提交契约（ADR 2026-10-01）：只提交选项 id（旧字符串 options 按 id=索引回退）
+    // 提交契约（ADR 2026-10-01）：只提交选项 id（旧字符串 options 按 id=索引回退）；
+    // 路由键只取条目自身坐标（可见性修复：与卡片通道 respondChoice 同契约）
     expect(sendInteractionResponseMock).toHaveBeenCalledWith(
-      'session-1',
+      'run-42',
       'req-1',
       expect.objectContaining({ response_type: 'answered', selected_option: '0' }),
     )
@@ -213,7 +223,7 @@ describe('SchemaFullscreenHost 组件', () => {
     act(() => yesBtn.click())
 
     expect(sendInteractionResponseMock).toHaveBeenCalledWith(
-      'session-1',
+      'run-8',
       'req-3',
       expect.objectContaining({ response_type: 'answered', selected_option: 'yes' }),
     )
@@ -237,7 +247,7 @@ describe('SchemaFullscreenHost 组件', () => {
     act(() => rejectBtn.click())
 
     expect(sendInteractionResponseMock).toHaveBeenCalledWith(
-      'session-1',
+      'run-7',
       'req-2',
       expect.objectContaining({ response_type: 'answered', selected_option: 'reject-opt' }),
     )
@@ -279,7 +289,9 @@ describe('SchemaFullscreenHost 组件', () => {
   it('无 fullscreen + on_event 声明时，不订阅事件、不弹浮层', () => {
     renderHost(
       <SchemaFullscreenHost
-        declarations={[{ id: 'p', type: 'table', space: 'workspace', trigger: 'on_event:approval.created' }]}
+        declarations={[
+          { id: 'p', type: 'table', space: 'workspace', trigger: 'on_event:approval.created' },
+        ]}
       />,
     )
     // 该声明 space=workspace，不满足 fullscreen 收集条件 → 不订阅 approval.created
@@ -300,8 +312,18 @@ describe('inbox 存量对账（两源合并，§5.7）', () => {
           {
             pipeline_id: 'p-9',
             tickets: [
-              { ticket_id: 'req-1', title: '存量重复', status: 'pending', options: [{ id: '0', label: 'a' }] },
-              { ticket_id: 't-inbox', title: '仅存量', status: 'pending', options: [{ id: '0', label: 'b' }] },
+              {
+                ticket_id: 'req-1',
+                title: '存量重复',
+                status: 'pending',
+                options: [{ id: '0', label: 'a' }],
+              },
+              {
+                ticket_id: 't-inbox',
+                title: '仅存量',
+                status: 'pending',
+                options: [{ id: '0', label: 'b' }],
+              },
             ],
           },
         ],
@@ -317,7 +339,12 @@ describe('inbox 存量对账（两源合并，§5.7）', () => {
   it('inbox 拉取失败降级：WS 实时通道不受影响', async () => {
     apiClientGet.mockRejectedValueOnce(new Error('network down'))
     renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
-    fireApprovalCreated({ request_id: 'req-deg', title: '降级可用', options: ['a'], mode: 'choice' })
+    fireApprovalCreated({
+      request_id: 'req-deg',
+      title: '降级可用',
+      options: ['a'],
+      mode: 'choice',
+    })
     expect(await screen.findByTestId('approval-item-req-deg')).toBeTruthy()
   })
 })
@@ -465,5 +492,161 @@ describe('MF-3 前端：approval_inbox_changed 触发重拉对账', () => {
     expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
     // 定点移除不整表重拉（设计 §5.8.4）：inbox 拉取次数不增
     expect(inboxCallsBefore()).toBe(callsAfterCreate)
+  })
+})
+
+describe('inbox 兜底轮询（列表可见性修复：approval_inbox_changed 后端无广播方）', () => {
+  beforeEach(() => {
+    handlers.clear()
+    apiClientGet.mockReset()
+    queryClient.clear()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('挂载后无事件到达，INTERACTION_PENDING_POLL_INTERVAL_MS 间隔仍重拉 inbox → 挂载后新建 permission ticket 入列可点', async () => {
+    let inboxPayload: unknown = { data: { pipelines: [] } }
+    apiClientGet.mockImplementation((url: unknown) => {
+      if (String(url).includes('/pipelines/state')) return Promise.resolve({ data: { items: [] } })
+      return Promise.resolve(inboxPayload)
+    })
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    // 首拉（挂载对账）发生
+    await act(async () => {
+      await Promise.resolve()
+    })
+    const inboxCalls = () =>
+      apiClientGet.mock.calls.filter(([u]) => !String(u).includes('/pipelines/state')).length
+    const callsAfterFirst = inboxCalls()
+    expect(callsAfterFirst).toBeGreaterThanOrEqual(1)
+
+    // 面板挂载后后端新建 permission ticket（非阻塞化后不经 approval.created 事件——
+    // 旧实现只依赖 approval_inbox_changed 重拉，而后端无该事件广播方 → 永不可见）
+    inboxPayload = {
+      data: {
+        pipelines: [
+          {
+            pipeline_id: 'p-1',
+            tickets: [
+              {
+                ticket_id: 't-perm',
+                title: '允许写入配置文件',
+                status: 'pending',
+                category: 'permission',
+                blocking: true,
+                options: [{ id: 'approve', label: '允许' }],
+              },
+            ],
+          },
+        ],
+      },
+    }
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(INTERACTION_PENDING_POLL_INTERVAL_MS)
+    })
+
+    // 轮询确实发生了第二次拉取（旧实现：无定时器 → 拉取数不变 → 本行红）
+    expect(inboxCalls()).toBeGreaterThan(callsAfterFirst)
+    // ticket 入列渲染（旧实现：getByTestId 找不到 → 红）。fake timers 下不能用
+    // findBy*（waitFor 依赖真实定时器会挂死），推进+act 已 flush → 同步断言
+    expect(screen.getByTestId('approval-item-t-perm')).toBeTruthy()
+    // 徽标「权限」：inbox 归一化带 category（徽标数据面随对账进来）
+    expect(screen.getByText('权限')).toBeTruthy()
+  })
+})
+
+describe('跨会话提交路由（可批正确性：条目自身坐标优先于 activeSessionId）', () => {
+  beforeEach(() => {
+    handlers.clear()
+    apiClientGet.mockReset()
+    apiClientGet.mockResolvedValue({ data: { pipelines: [] } })
+    sendInteractionResponseMock.mockClear()
+  })
+
+  it('payload 无坐标（防御形态）→ 回退 activeSessionId 兜底（既有行为保留）', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    fireApprovalCreated({
+      request_id: 'req-cross',
+      title: '跨会话条目',
+      options: ['批准', '拒绝'],
+      mode: 'choice',
+    })
+    const approveBtn = await screen.findByRole('button', { name: '批准' })
+    act(() => approveBtn.click())
+    // 兜底链末位仍是 activeSessionId（ticket 实际恒带 thread_id，此形态为防御）
+    expect(sendInteractionResponseMock).toHaveBeenCalledWith(
+      'session-1',
+      'req-cross',
+      expect.objectContaining({ response_type: 'answered', selected_option: '0' }),
+    )
+  })
+
+  it('payload 带 thread_id → 条目自身坐标优先（即使与 activeSessionId 不同）', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    fireApprovalCreated({
+      request_id: 'req-thread',
+      title: '带线程坐标',
+      options: ['批准', '拒绝'],
+      mode: 'choice',
+      thread_id: 'thread-xyz',
+    })
+    const approveBtn = await screen.findByRole('button', { name: '批准' })
+    act(() => approveBtn.click())
+    expect(sendInteractionResponseMock).toHaveBeenCalledWith(
+      'thread-xyz',
+      'req-thread',
+      expect.objectContaining({ selected_option: '0' }),
+    )
+  })
+})
+
+describe('审批分组列表入口（可见性修复：主动入口 + z 序互斥）', () => {
+  beforeEach(() => {
+    handlers.clear()
+    apiClientGet.mockReset()
+    apiClientGet.mockResolvedValue({ data: { pipelines: [] } })
+    useUIStore.setState({ approvalListOpen: false })
+  })
+
+  it('approvalListOpen=true 且队列空 → 全屏浮层渲染空态分组列表，退出按钮关闭入口态', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    // 初始：队列空且入口未开 → 不渲染（既有语义保留）
+    expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
+
+    act(() => useUIStore.getState().setApprovalListOpen(true))
+    // 空态也渲染全屏浮层（旧实现 `if (!current) return null` 短路 → 本行红）
+    expect(screen.getByTestId('fullscreen-toolbar')).toBeTruthy()
+    // 分组列表骨架在位（汇总条空态文案），无条目行
+    expect(screen.getByTestId('approval-summary')).toBeTruthy()
+    expect(screen.getByText('暂无待决策')).toBeTruthy()
+    expect(screen.queryByTestId('approval-item-*')).toBeNull()
+
+    // 退出全屏 → 仅关闭入口态（无 current 可移除），浮层消失
+    fireEvent.click(screen.getByRole('button', { name: /退出全屏/ }))
+    expect(useUIStore.getState().approvalListOpen).toBe(false)
+    expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
+  })
+
+  it('入口态下 WS 条目到达 → 照常渲染完整面板（入口不干扰既有链路）', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    act(() => useUIStore.getState().setApprovalListOpen(true))
+    fireApprovalCreated({
+      request_id: 'req-entry',
+      title: '入口态到达',
+      options: ['批准', '拒绝'],
+      mode: 'choice',
+    })
+    expect(await screen.findByTestId('approval-item-req-entry')).toBeTruthy()
+    // 操作栏在位（有 current → 可批）
+    expect(screen.getByRole('button', { name: '批准' })).toBeTruthy()
   })
 })

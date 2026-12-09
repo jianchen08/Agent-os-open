@@ -173,9 +173,7 @@ class BridgeClient:
         req.add_header("Authorization", f"Bearer {self._token}")
         req.add_header("X-Bridge-Session", self._session)
         req.add_header("X-Bridge-Caller", self._caller)
-        return self._send_with_connect_heal(
-            lambda: self._open_with_errors(req, timeout=min(self._timeout, 15.0))
-        )
+        return self._send_with_connect_heal(lambda: self._open_with_errors(req, timeout=min(self._timeout, 15.0)))
 
     def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": 1, "method": method}
@@ -478,6 +476,7 @@ class BridgeClient:
         from urllib.parse import urlparse
 
         return urlparse(self._base).port or 8765
+
 
 # "请求确定未送达"的连接错误（唯一允许重试的一类）：拒绝连接 / 域名解析失败。
 # URI 语义详见 _error_kind 的取舍说明。

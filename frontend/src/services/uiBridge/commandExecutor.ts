@@ -12,6 +12,7 @@
  */
 import { WS_SERVER_EVENTS } from '@/constants/websocket'
 import apiClient from '@/services/api/client'
+import { UI_BRIDGE_ENDPOINTS } from '@/services/api/endpoints.generated'
 import { contributionRegistry } from '@/services/schema/ContributionRegistry'
 import { globalWS } from '@/services/websocket/GlobalWebSocket'
 import { openPluginPage } from '@/services/workspacePanelOpener'
@@ -51,7 +52,7 @@ export type HighlightListener = (highlight: { itemId: string } | null) => void
 
 const DEFAULT_HIGHLIGHT_MS = 2000
 const MAX_HIGHLIGHT_MS = 5000
-const COMMAND_RESULT_URL = '/ext/ui_bridge/command_result'
+const COMMAND_RESULT_URL = UI_BRIDGE_ENDPOINTS.ui_command_result
 
 // ── highlight 高亮态广播（模块级：Sidebar 订阅面与执行器解耦）──────────
 

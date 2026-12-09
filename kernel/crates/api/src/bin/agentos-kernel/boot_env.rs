@@ -393,23 +393,40 @@ pub fn retention_breach(commit_mb: u64, working_set_mb: u64, ratio: f64, floor_m
     commit_mb > floor_mb && commit_mb as f64 > ratio * working_set_mb as f64
 }
 
-/// commit 相对保留闸倍率（ADR 2026-11-16）。**默认 1.5**（装机取样：滞留期
-/// commit/ws ≈ 2791/1997 尚在容忍带，突发 10G/数百 MB 必拦）。0 / 负值 /
-/// 非法值 = 禁用该闸（None）——负倍率恒真无意义，按非法同语义禁用；
-/// 关闭时 watch 循环不做第二口径补采。
+/// commit 相对保留闸倍率（ADR 2026-11-16）。**默认 1.8**（用户裁定
+/// 2026-12-04：优化目标 1.1~1.2、>1.5 告警由 WARN 指标承担，1.8 = 排空
+/// 保底红线）。0 / 负值 / 非法值 = 禁用该闸（None）——负倍率恒真无意义，
+/// 按非法同语义禁用；关闭时 watch 循环不做第二口径补采。
 pub fn resolve_commit_retention_ratio() -> Option<f64> {
-    const DEFAULT_COMMIT_RATIO: f64 = 1.5;
+    const DEFAULT_COMMIT_RATIO: f64 = 1.8;
     match std::env::var("AGENTOS_MEM_COMMIT_RATIO") {
         Ok(v) => v.trim().parse::<f64>().ok().filter(|&r| r > 0.0),
         Err(_) => Some(DEFAULT_COMMIT_RATIO),
     }
 }
 
+/// commit/RSS 比 WARN 阈值（KPI 契约②，用户裁定 2026-12-04；与执法键
+/// `AGENTOS_MEM_COMMIT_RATIO` 同族命名）。**默认 1.5**（常量默认 + env
+/// 覆盖惯例）：未设置 / 非法 / 非正值回落默认（fail-soft，与
+/// [`resolve_commit_retention_ratio`] 同型解析）；显式正值覆盖。env 只在
+/// 启动读，重启后生效。超阈值 WARN 由内存维护采样循环打（只观测——≥1.8
+/// 保底红线的自动重启执法属后续 ADR 任务）。
+pub fn resolve_commit_rss_warn_ratio() -> f64 {
+    const DEFAULT_COMMIT_RSS_WARN_RATIO: f64 = 1.5;
+    std::env::var("AGENTOS_MEM_COMMIT_RATIO_WARN")
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|&r| r > 0.0)
+        .unwrap_or(DEFAULT_COMMIT_RSS_WARN_RATIO)
+}
+
 /// commit 相对保留闸绝对下限（MB，ADR 2026-11-16）：防小工作集倍率噪声。
-/// **默认 1024**；配置项非开关（闸的开关语义由 ratio 承载）——0 / 非法值
-/// 回落默认（与 [`resolve_host_est_commit_mb`] 同构）。
+/// **默认 500**（用户裁定 2026-12-04：下限只防小进程误触发，不得高到压死
+/// ratio 判定——装机实证旧默认 1024 / 装机 .env 2048 曾把闸锁死）。配置项
+/// 非开关（闸的开关语义由 ratio 承载）——0 / 非法值回落默认（与
+/// [`resolve_host_est_commit_mb`] 同构）。
 pub fn resolve_retention_floor_mb() -> u64 {
-    const DEFAULT_RETENTION_FLOOR_MB: u64 = 1024;
+    const DEFAULT_RETENTION_FLOOR_MB: u64 = 500;
     std::env::var("AGENTOS_MEM_RETENTION_FLOOR_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())

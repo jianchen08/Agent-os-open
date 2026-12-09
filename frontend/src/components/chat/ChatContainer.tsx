@@ -277,9 +277,10 @@ export const ChatContainer = ({
   const generationSettled = usePipelineMessageStore((s) =>
     currentTabPipelineId ? (s.settledByPipeline?.[currentTabPipelineId] ?? false) : false,
   )
-  // 停止受理中：点停即置位（router.handleStopGenerate），run 级终止事件/下一轮
-  // stream_start 清除；护栏 TTL（streaming handlers utils STOP_REQUEST_TTL_MS）
-  // 过期仍无终态事件时由其定时翻转解除。
+  // 停止受理中：点停即置位（router.handleStopGenerate），run 级终止事件/新 run
+  // 首轮 stream_start 清除（同 run 的停止尾轮 round_index≥2 不清除——清除即点停后
+  // 生成态复亮几秒）；护栏 TTL（streaming handlers utils STOP_REQUEST_TTL_MS）
+  // 过期触发对账取数。
   const stoppingActive = usePipelineMessageStore((s) =>
     currentTabPipelineId ? (s.stoppingByPipeline?.[currentTabPipelineId] ?? false) : false,
   )
@@ -480,6 +481,7 @@ export const ChatContainer = ({
       // 皮肤垂坠带让位（skinRuntime 写列级变量）：图形花边悬在让位留白上，
       // 不压顶带标签行/消息列顶/输入卡底；无皮肤时变量恒 0 零影响
       data-skin-inset-target="chat"
+      // eslint-disable-next-line no-restricted-syntax -- 让位量取自运行时 CSS 变量，静态 Tailwind 类无法承载
       style={{
         paddingTop: 'var(--skin-chat-inset-top, 0px)',
         paddingBottom: 'var(--skin-chat-inset-bottom, 0px)',
@@ -506,6 +508,7 @@ export const ChatContainer = ({
       {showTabBar && !tabsSlot && (
         <div
           className="flex shrink-0 items-center justify-center"
+          // eslint-disable-next-line no-restricted-syntax -- 安全区高度/内边距取自运行时 CSS 变量，静态 Tailwind 类无法承载
           style={{
             // 高度=内容行 40px + 安全区：固定 h-10 配 border-box 时状态栏
             // 内边距会吃掉内容盒（负高度），flex 居中把标签 chip 顶进状态栏带
@@ -554,6 +557,7 @@ export const ChatContainer = ({
       {/* 输入区域 · Deep Space v2: 上边框 + 12px 内边距（P5: 通知中心已移至侧边栏唯一入口） */}
       <div
         className="relative shrink-0 border-t px-3 py-3"
+        // eslint-disable-next-line no-restricted-syntax -- 边框色与手势条避让量取自运行时 CSS 变量，静态 Tailwind 类无法承载
         style={{
           borderColor: 'var(--ds-border-subtle)',
           // 全屏沉浸下内容铺到手势条底下，输入区自行避让（桌面变量=0 不变）
@@ -570,23 +574,25 @@ export const ChatContainer = ({
               （sendActiveThread），用 activeTabId（main-<sessionId>）订阅会导致
               事件单播查无绑定被丢弃——引用只随刷新显示。 */}
           <ReferenceSelectionRow threadId={sessionId} />
-          {/* 待处理输入队列条（ADR-2026-08-26）：执行中发送的消息在此排队，
-              点击条目退回输入框/删除/清空/立即发送；消费激活后进主消息流 */}
-          {currentTabPipelineId && (
-            <PendingInputQueueBar
-              pipelineId={currentTabPipelineId}
-              onForceSend={
-                onForceSendPending
-                  ? (inputId) => onForceSendPending(currentTabPipelineId, inputId)
-                  : undefined
-              }
-            />
-          )}
           {/* key 强制切换标签时重建 ChatInput，使每个标签的输入状态（text/attachments/pendingFiles）独立 */}
           <ChatInput
             key={`input-${activeTabId || sessionId}`}
             draftKey={activeTabId || sessionId}
             disabled={isSubTabFinished}
+            // 待处理输入队列行（ADR-2026-08-26）：执行中发送的消息在输入框容器内
+            // 顶部排队——立即发送/回到输入框/删除；消费激活后进主消息流
+            topSlot={
+              currentTabPipelineId ? (
+                <PendingInputQueueBar
+                  pipelineId={currentTabPipelineId}
+                  onForceSend={
+                    onForceSendPending
+                      ? (inputId) => onForceSendPending(currentTabPipelineId, inputId)
+                      : undefined
+                  }
+                />
+              ) : undefined
+            }
             isGenerating={effectiveIsGenerating}
             sendInFlight={sendInFlight}
             onSendMessage={(params) => {

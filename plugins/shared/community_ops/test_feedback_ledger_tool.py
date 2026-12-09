@@ -265,4 +265,3 @@ def test_list_filter_by_id_and_no_action_field(tmp_path: Path) -> None:
     assert "action" not in miss.output
     assert miss.output["total"] == 0
     assert miss.output["entries"] == []
-

@@ -18,6 +18,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useChatInputStore } from '@/stores/chatInputStore'
 import { mockSelection } from '@/test/fakeSelection'
 import { renderWithProviders } from '@/test/renderWithProviders'
+import { parseCitationBlocks } from '@/utils/citationBlocks'
 import { MessageItem } from '../MessageItem'
 import type { Message } from '@/types/models'
 
@@ -66,10 +67,10 @@ function bubbleContainer(role: 'user' | 'ai'): HTMLElement {
  *  本套件 agentTabStore 走真实模块 activeTabId=null → draftKey=mock 会话） */
 const DRAFT_KEY = 'session-1'
 
-const citationsOf = () => useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY] ?? []
+const citationsOf = () => parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')
 
 beforeEach(() => {
-  useChatInputStore.setState({ pendingInsert: null, drafts: {}, citationsByDraftKey: {} })
+  useChatInputStore.setState({ pendingInsert: null, drafts: {} })
 })
 
 describe('消息气泡选中文字 → 引用/评审浮层（用户气泡）', () => {
@@ -85,7 +86,7 @@ describe('消息气泡选中文字 → 引用/评审浮层（用户气泡）', (
 
     const list = citationsOf()
     expect(list).toHaveLength(1)
-    expect(list[0]).toMatchObject({ kind: 'message', title: '用户', excerpt: '评审这一段' })
+    expect(list[0]).toMatchObject({ kind: 'message', sourceLabel: expect.stringContaining('用户'), excerpt: '评审这一段' })
     // 旧通道退役：引用文本不再进 pendingInsert
     expect(useChatInputStore.getState().pendingInsert).toBeNull()
     // 动作后浮层收起
@@ -106,7 +107,7 @@ describe('消息气泡选中文字 → 引用/评审浮层（用户气泡）', (
     expect(list).toHaveLength(1)
     expect(list[0]).toMatchObject({
       kind: 'message',
-      title: '用户',
+      sourceLabel: expect.stringContaining('用户'),
       excerpt: '评审这一段',
       comment: '措辞再收敛些',
     })
@@ -192,7 +193,7 @@ describe('消息气泡选中文字 → 引用浮层（助手气泡）', () => {
 
     const list = citationsOf()
     expect(list).toHaveLength(1)
-    expect(list[0]).toMatchObject({ kind: 'message', title: '助手', excerpt: ASSISTANT_TEXT })
+    expect(list[0]).toMatchObject({ kind: 'message', sourceLabel: expect.stringContaining('助手'), excerpt: ASSISTANT_TEXT })
   })
 })
 
@@ -234,7 +235,7 @@ describe('输入框统一语义（R7 Bug①：浮条活跃期点输入框保选�
 
     const list = citationsOf()
     expect(list).toHaveLength(1)
-    expect(list[0]).toMatchObject({ kind: 'message', title: '用户', excerpt: '评审这一段' })
+    expect(list[0]).toMatchObject({ kind: 'message', sourceLabel: expect.stringContaining('用户'), excerpt: '评审这一段' })
     // 动作后浮层照常收起
     expect(screen.queryByTestId('citation-float-bar')).not.toBeInTheDocument()
   })

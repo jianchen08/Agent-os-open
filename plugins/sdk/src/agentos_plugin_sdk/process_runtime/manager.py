@@ -60,7 +60,7 @@ class ProcessLogCreateError(RuntimeError):
 
     一条命令的日志文件必须独占新建：拿不到独占路径 = 该命令的输出无处安放
     且会与别的命令共写，spawn 收尾终止进程后向上抛出。
-"""
+    """
 
 
 class ProcessLogReadError(RuntimeError):
@@ -92,9 +92,7 @@ class SpawnFirstLineTimeoutError(RuntimeError):
         self.timeout = timeout
         self.host_pid = host_pid
         self.log_file = log_file
-        super().__init__(
-            f"spawn 首行超时（attempt {attempt}/{max_attempts}, {timeout:.1f}s, host_pid={host_pid}）"
-        )
+        super().__init__(f"spawn 首行超时（attempt {attempt}/{max_attempts}, {timeout:.1f}s, host_pid={host_pid}）")
 
 
 class BackendUnhealthyError(RuntimeError):
@@ -168,11 +166,7 @@ class ProcessManager:
         )
         self._spawn_max_attempts: int = max(
             1,
-            int(
-                os.environ.get("AO_SPAWN_MAX_ATTEMPTS", "2")
-                if spawn_max_attempts is None
-                else spawn_max_attempts
-            ),
+            int(os.environ.get("AO_SPAWN_MAX_ATTEMPTS", "2") if spawn_max_attempts is None else spawn_max_attempts),
         )
         self._backend_unhealthy_cooldown: float = float(
             os.environ.get("AO_BACKEND_UNHEALTHY_COOLDOWN_SECS", "60")
@@ -323,6 +317,8 @@ class ProcessManager:
                 logger.warning(f"日志目录创建失败（不影响命令执行） | dir={log_file.parent} | error={e}")
             else:
                 try:
+                    # config-write-surface-exempt: 写面为 bash 命令运行日志（运行时
+                    # 产物非配置面），目录由 AGENTOS_PROJECT_ROOT 注入的 data/bash_logs。
                     with open(log_file, "x", encoding="utf-8"):
                         pass
                 except FileExistsError:
@@ -600,12 +596,9 @@ class ProcessManager:
                 backend = self._backend_for_spawn(container_id, exec_backend)
                 healthy = await backend.probe_health()
                 if healthy is not True:
-                    self._backend_unhealthy_until[backend_key] = (
-                        time.time() + self._backend_unhealthy_cooldown
-                    )
+                    self._backend_unhealthy_until[backend_key] = time.time() + self._backend_unhealthy_cooldown
                     logger.error(
-                        "[Spawn] 首行超时且后端探测未通过（attempt %d/%d host_pid=%s "
-                        "probe=%s）→ 快速失败，熔断 %.0fs",
+                        "[Spawn] 首行超时且后端探测未通过（attempt %d/%d host_pid=%s probe=%s）→ 快速失败，熔断 %.0fs",
                         exc.attempt,
                         exc.max_attempts,
                         exc.host_pid,
@@ -613,10 +606,7 @@ class ProcessManager:
                         self._backend_unhealthy_cooldown,
                     )
                     raise BackendUnhealthyError(
-                        reason=(
-                            f"spawn 首行超时（{exc.timeout:.1f}s）且后端健康探测未通过"
-                            f"（probe={healthy}）"
-                        ),
+                        reason=(f"spawn 首行超时（{exc.timeout:.1f}s）且后端健康探测未通过（probe={healthy}）"),
                         backend_key=backend_key,
                     ) from exc
                 logger.warning(
@@ -688,9 +678,7 @@ class ProcessManager:
             return f"{exec_backend.get('backend')}:{pairs}"
         return f"container:{container_id}"
 
-    def _backend_for_spawn(
-        self, container_id: str, exec_backend: dict[str, Any] | None
-    ) -> ProcessBackend:
+    def _backend_for_spawn(self, container_id: str, exec_backend: dict[str, Any] | None) -> ProcessBackend:
         """spawn 阶段使用的后端实例（与注册收尾同一单例缓存）。"""
         if exec_backend and exec_backend.get("backend") == "wsl_native":
             return _get_wsl_native_backend(exec_backend)
@@ -708,9 +696,7 @@ class ProcessManager:
                 backend_key=backend_key,
             )
 
-    async def _kill_host_spawn(
-        self, process: asyncio.subprocess.Process, backend: ProcessBackend
-    ) -> None:
+    async def _kill_host_spawn(self, process: asyncio.subprocess.Process, backend: ProcessBackend) -> None:
         """spawn 失败收尾：宿主级杀整棵客户端树（绝不经后端传输通道）。
 
         先走 backend.kill_host_tree（宿主 psutil/taskkill），再兜底 asyncio
@@ -937,9 +923,7 @@ class ProcessManager:
         request_dir = Path(tempfile.gettempdir()) / "agentos_mxc_requests"
         await asyncio.to_thread(request_dir.mkdir, parents=True, exist_ok=True)
         request_path = request_dir / f"mxc-{container_id}-{time.time_ns()}.json"
-        await asyncio.to_thread(
-            request_path.write_text, _json.dumps(request, ensure_ascii=False), encoding="utf-8"
-        )
+        await asyncio.to_thread(request_path.write_text, _json.dumps(request, ensure_ascii=False), encoding="utf-8")
         argv = _mxc_executor_argv(exec_backend, str(request_path))
         logger.info("[MxcNative] exec argv=%r", argv)
         try:
@@ -1040,9 +1024,7 @@ class ProcessManager:
         决定探测门控重试或快速失败。
         """
         host_pid = process.pid
-        container_pid = await self._read_container_pid(
-            process, timeout=self._spawn_first_line_timeout
-        )
+        container_pid = await self._read_container_pid(process, timeout=self._spawn_first_line_timeout)
         if container_pid is None:
             # 先收尾再留痕：宿主级杀树不依赖日志；留痕日志独占新建（不覆盖
             # 同 host pid 的其他命令日志）。
@@ -1138,9 +1120,7 @@ class ProcessManager:
         return ref, log_file
 
     @staticmethod
-    async def _read_container_pid(
-        process: asyncio.subprocess.Process, *, timeout: float = 5.0
-    ) -> int | None:
+    async def _read_container_pid(process: asyncio.subprocess.Process, *, timeout: float = 5.0) -> int | None:
         """从 docker/wsl exec 子进程 stdout 第一行读执行环境内 pid。
 
         命令被包装成 `echo $$; exec <cmd>`，第一行即执行环境内 shell 的 pid。
@@ -1399,9 +1379,7 @@ class ProcessManager:
                 # 一个数字相同、完全无关的进程（误杀面）。
                 await backend.kill_host_tree(proc_info.process.pid)
             else:
-                target_pid = (
-                    container_pid if container_pid is not None else proc_info.process.pid
-                )
+                target_pid = container_pid if container_pid is not None else proc_info.process.pid
                 unit = WorkUnit(
                     pid=target_pid,
                     command=proc_info.command,
@@ -1417,17 +1395,20 @@ class ProcessManager:
                     await proc_info.process.wait()
 
             proc_info.status = "terminated"
+            # 终止原因驻内存（memory 读面 terminated_by 同源磁盘终止行）。
+            proc_info.terminated_by = self._sanitize_reason(reason)
             # 击杀后先排空已捕获输出（EOF 驱动，有界），再写终止行：
             # 日志序 = 已产生输出在前、终止行收尾（53288 场景根修）。
             await self._drain_output_before_terminate_line(proc_info)
             self._append_to_log(
                 proc_info.log_file,
-                f"\n# Process terminated by {self._sanitize_reason(reason)}\n",
+                f"\n# Process terminated by {proc_info.terminated_by}\n",
             )
             return True, None
 
         except ProcessLookupError:
             proc_info.status = "terminated"
+            proc_info.terminated_by = self._sanitize_reason(reason)
             return True, None
         except Exception as e:
             return False, f"终止进程失败: {str(e)}"

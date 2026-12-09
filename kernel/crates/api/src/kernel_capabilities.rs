@@ -1,3 +1,4 @@
+// @feature: FP-0.2.一 插件协议 | @ci: rust-test
 //! 内核能力契约（kernel capability contracts）——声明式配置文件 + 定义驱动校验执行器。
 //!
 //! 三层校验器（G2 / provides / 前端）
@@ -705,6 +706,17 @@ mod tests {
             }),
         )
         .expect("合法注入应通过");
+        // 触发器注入的无身份形态（user_id 可选：缺省 / 空串 = 调用方未持有身份，
+        // 内核按目标管道解析属主——ADR
+        // 2026-12-08-interface-call-identity-from-target-pipeline）
+        for user_id in [None, Some("")] {
+            let mut params = json!({"pipeline_id": "a1b2c3d4e5f6", "message": "触发提醒"});
+            if let Some(u) = user_id {
+                params["user_id"] = json!(u);
+            }
+            validate_params(&contracts, "chat", "send_message", &params)
+                .expect("无身份注入形态应通过入口校验");
+        }
         // 创建分支（task_submit 真实形态）
         validate_params(
             &contracts,
@@ -757,7 +769,6 @@ mod tests {
         let contracts = chat_contracts();
         let cases: Vec<(Value, &str)> = vec![
             (json!({"user_id": "u1"}), "缺 message（required）"),
-            (json!({"message": "m"}), "缺 user_id（required）"),
             (json!({"message": 42, "user_id": "u1"}), "message 类型错"),
             (
                 json!({"message": "m", "user_id": "u1", "create": "yes"}),
@@ -816,14 +827,15 @@ mod tests {
             "契约参数面与 HANDLED_PARAM_NAMES 漂移：配置↔代码必有一侧过时"
         );
 
-        // 必填面：代码无条件读取的参数（缺即协议错误）
+        // 必填面：代码无条件读取的参数（缺即协议错误）。user_id 不在其中：
+        // 调用链无身份时由内核按目标管道解析属主，调用方不必持有身份。
         let required: Vec<&str> = spec.input_schema["required"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert_eq!(required, vec!["message", "user_id"], "必填参数面漂移");
+        assert_eq!(required, vec!["message"], "必填参数面漂移");
 
         // 保留字：state.propertyNames.not.enum == 代码侧 RESERVED_STATE_KEYS
         let reserved: std::collections::BTreeSet<&str> = spec.input_schema["properties"]["state"]

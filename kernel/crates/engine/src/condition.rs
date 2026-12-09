@@ -1208,6 +1208,23 @@ mod tests {
             !eval_condition(guard, &task),
             "任务管道必须被 task.id==none 守卫排除"
         );
+        let chat_null = json!({
+            "task.id": null,
+            "conversation_mode": true,
+            "raw_tool_calls": []
+        });
+        assert!(
+            eval_condition(guard, &chat_null),
+            "显式 null task.id 等价于会话管道，挂起路由必须命中"
+        );
+        // DSL 侧空串 task.id 被 task.id==none 守卫排除（仅缺失/Null 判会话）；
+        // 插件侧空串归会话保守回落。生产形态中 agent_config_load 仅在血缘键
+        // 存在时投影且值取自引擎管道 id。
+        let task_empty = json!({ "task.id": "", "conversation_mode": true, "raw_tool_calls": [] });
+        assert!(
+            !eval_condition(guard, &task_empty),
+            "空串 task.id 必须被守卫排除（DSL 侧口径锁）"
+        );
     }
 
     #[test]

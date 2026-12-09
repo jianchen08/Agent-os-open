@@ -82,7 +82,15 @@ python skills/skill-dev-toolkit/scripts/scaffold_project.py <target_dir> \
   - `python scripts/gen_frontend_endpoints.py` → `check_frontend_endpoints_sync.py`
   - `python scripts/gen_frontend_plugin_pages.py` → `check_frontend_plugin_pages_sync.py`
   - `python scripts/generate_render_card_vocabulary.py` → `check_render_card_vocabulary_sync.py`
-  - `python scripts/check_tool_schema_contracts.py`（声明↔实现对照）
+  - **权威漂移检测 = g2check**（内核检测模块的裁剪编译出料：verify.rs 真函数
+    + McpClient stdio spawn 实测 tools/list 对照，零复刻零漂移——2026-12-04
+    isolation.create_env 带病进包两周事故刀③）：
+    `cargo run -p agentos-invoker --bin g2check -- --plugin <目录|id>`（开发期
+    单插件随手验）；打包链首 release_all.sh preflight 对 plugins/ 全量跑。
+    VIOLATION=装机 G2 必拒注册；OBSERVE-FAIL=spawn 环境问题非判定失败（修 venv）。
+  - `python scripts/check_tool_schema_contracts.py`（静态近似面：tools+services
+    双声明面 vs 代码注册锚 AST 提取对照，秒级零 spawn；动态构造锚够不着
+    （unparsed 计数留痕），权威以 g2check 为准）
 - **依赖变动**：`python scripts/audit_plugin_deps.py`（依赖审计），共享根 import 用
   `python scripts/check_shared_root_imports.py`（播种型插件禁裸名跨包 import）。
 - **dev 用户空间同步**：`python scripts/sync_user_root.py --user-root <user_root> --dry-run`

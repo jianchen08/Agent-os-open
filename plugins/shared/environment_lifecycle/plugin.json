@@ -21,6 +21,9 @@
   },
   "permissions": {},
   "priority": 6,
+  "persistent_fields": [
+    "environment_basis"
+  ],
   "state": {
     "reads": [
       "current_phase",

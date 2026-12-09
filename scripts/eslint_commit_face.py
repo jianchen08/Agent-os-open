@@ -60,9 +60,7 @@ EXIT_FATAL = 2
 
 
 def _git_bytes(*args: str) -> bytes | None:
-    proc = subprocess.run(
-        ["git", *args], capture_output=True, check=False
-    )
+    proc = subprocess.run(["git", *args], capture_output=True, check=False)
     return proc.stdout if proc.returncode == 0 else None
 
 
@@ -96,7 +94,7 @@ def select_targets(
             continue
         if not repo_rel.endswith(LINT_SUFFIXES):
             continue
-        rel = repo_rel[len(FRONTEND_PREFIX):]
+        rel = repo_rel[len(FRONTEND_PREFIX) :]
         if repo_rel in excluded:
             skipped.append(f"{repo_rel}（未跟踪，不属任何提交）")
             continue
@@ -172,8 +170,7 @@ def main(argv: list[str] | None = None) -> int:
     check_set = gn.load_check_set()
     if check_set is None:
         print(
-            "eslint-commit-face: 未设检查集旋钮（全量模式）——全量车道由门禁 shell 承载，"
-            "本脚本不代跑（执行口径单源）",
+            "eslint-commit-face: 未设检查集旋钮（全量模式）——全量车道由门禁 shell 承载，本脚本不代跑（执行口径单源）",
             file=sys.stderr,
         )
         return FULL_MODE_EXIT

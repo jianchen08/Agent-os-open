@@ -57,13 +57,16 @@ export interface PipelineMessageState {
   /** 输出收敛标记：pipelineId → boolean（generation_settled 事件写入）。
    *  权威契约：置真 = llm_core 会话纯文本轮有文本产出；清除 = run 终态三出口
    *  （round_finished/stream_error/run_failed）+ 新 run 起点对账（user_message_
-   *  confirmed 直跑 / 队列消费）。stream_start 不清除（单次体幽灵轮防复亮）。
+   *  confirmed 直跑 / 队列消费）+ 带轮次序号的 stream_start（同 run 续轮 = 收敛后
+   *  仍在产出，不让位则后续轮出字期间发送键停在空闲灰态）。旧内核载荷无
+   *  round_index 的 stream_start 不清除（单次体幽灵轮防复亮）。
    *  运行时态，不持久化。 */
   settledByPipeline: Record<string, boolean>
   /** 停止受理中：pipelineId → boolean（点停止 → run 级终止事件之间）。
-   *  运行时态，终止事件/新 stream_start 清除；护栏 TTL（streaming handlers
-   *  utils STOP_REQUEST_TTL_MS）过期仍无终态事件时由其定时翻转解除
-   *  （生成观感回落 runs 真值，停止未生效可辨别）。 */
+   *  运行时态，终止事件/新 run 首轮 stream_start 清除；同 run 的停止尾轮
+   *  （stream_start.round_index ≥ 2：点停在工具步后 DSL 回环补跑的收束轮）不清除
+   *  ——清除即生成态在停止后复亮几秒。护栏 TTL（streaming handlers utils
+   *  STOP_REQUEST_TTL_MS）过期触发对账取数，由终态收口解除。 */
   stoppingByPipeline: Record<string, boolean>
   /** 等待 AI 响应壳：pipelineId → user 消息落定时刻（Date.now()）。
    *  直跑认领（claimUserMessage）→ stream_start 之间的窗口观感（ADR
@@ -174,7 +177,7 @@ export interface PipelineMessageState {
   setRoundQueueDepth: (pipelineId: string, depth: number) => void
   /** 输出收敛标记置位/清除（写面挂本契约文件同源 setGenerationSettledFlag） */
   setGenerationSettled: (pipelineId: string, settled: boolean) => void
-  /** 停止受理中标记（点停止 → run 级终止事件/新 stream_start） */
+  /** 停止受理中标记（点停止 → run 级终止事件/新 run 首轮 stream_start） */
   setStopping: (pipelineId: string, stopping: boolean) => void
   /** 等待 AI 响应壳置位（user 消息落定 → stream_start 窗口；流式中幂等零动作） */
   markAwaitingReply: (pipelineId: string) => void

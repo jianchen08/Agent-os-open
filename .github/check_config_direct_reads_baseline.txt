@@ -299,3 +299,8 @@ plugins/shared/llm_provider_gateway/tests/test_server_wiring.py: 3
 # 同款合法布局探测通道。
 plugins/shared/_libs/verification_tier_gate.py: 2
 
+# 2026-12-09 归因（CI 门禁修复轮）：test_approval_m1 退役守卫 = 逐管道 yaml 断言
+# approval.fold 不再挂载（de38e281e fold 注入退役的回归守卫），测试以仓内
+# config/pipelines 真文件为断言对象，与 test_grants_action_default（6bc64e7b3）
+# 同型：静态守卫消费仓配置真源，非插件运行时直读语义。
+plugins/shared/human/test_approval_m1.py: 2

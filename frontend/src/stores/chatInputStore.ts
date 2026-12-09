@@ -32,6 +32,12 @@
 
 import { create } from 'zustand'
 import { persist } from 'zustand/middleware'
+import {
+  appendCitationBlock,
+  parseCitationBlocks,
+  removeCitationBlock,
+  splitContentCitations,
+} from '@/utils/citationBlocks'
 import { truncateCitationExcerpt } from '@/utils/citationCompose'
 import { createTolerantStorage } from '@/utils/tolerantStorage'
 import type { CitationKind } from '@/utils/citationKind'
@@ -93,6 +99,20 @@ export interface CitationItem {
   createdAt: number
 }
 
+/**
+ * 消息编辑态（消息重编辑回退输入框）：按 draftKey 隔离，与 drafts/citations
+ * 同键域同机制。编辑 = 消息从列表移出、内容回退到输入框；取消恢复原草稿，
+ * 提交经既有编辑重发链路（sendRegenerate 截断重跑）替换原消息。
+ */
+export interface MessageEditState {
+  /** 被编辑的消息 id（提交时定位编辑重发目标） */
+  messageId: string
+  /** 进入编辑时的消息原文（输入框初值） */
+  originalContent: string
+  /** 进入编辑前的输入框草稿（取消时恢复） */
+  prevDraft: string
+}
+
 interface ChatInputState {
   /** 待插入的文本（ChatInput 消费后清空） */
   pendingInsert: string | null
@@ -103,13 +123,11 @@ interface ChatInputState {
    * 浮窗只触发不拼参）。消费即清空。
    */
   pendingRemoteSend: boolean
-  /** 按 tabId/sessionId 存储的草稿文本 */
+  /** 按 tabId/sessionId 存储的草稿文本。引用/评审卡片（现象4 单源数据模型，
+   *  用户裁定：卡片内容本质就是输入框的文本）并入同一份状态——块引用单元
+   *  （utils/citationBlocks 形态）内嵌在文本中，卡片只是渲染形态；同源同持久，
+   *  切会话/刷新不丢。 */
   drafts: Record<string, string>
-  /**
-   * 已入列引用条目（R5 卡片化，按 draftKey 与 drafts 同键域隔离、同机制持久化）。
-   * 发送装配期按序拼 markdown 块引用进正文尾部，落定清列（超时/失败保留）。
-   */
-  citationsByDraftKey: Record<string, CitationItem[]>
   /**
    * 远程发送同步拒绝反馈（handleSend 拒绝分支：禁用/在途附件/未受理，浮窗
    * 显示用；seq 保证同因多次拒绝也可见）。发送终局（落定/超时/失败）走
@@ -171,7 +189,6 @@ export const CHAT_INPUT_ACCOUNT_RESET = {
   pendingRemoteSend: false,
   remoteSendRefusal: null,
   drafts: {},
-  citationsByDraftKey: {},
   sendInFlightByPipeline: {},
   sendOutcomes: [],
 }
@@ -181,9 +198,6 @@ let sendOutcomeSeq = 0
 
 /** 远程发送拒绝序号（单调递增：同因多次拒绝也驱动浮窗更新） */
 let remoteSendRefusalSeq = 0
-
-/** 引用条目缺省 id 序号（显式 id 优先；模块级单调解碰撞） */
-let citationSeq = 0
 
 /** outcome 序列封顶：ChatInput 消费后即失去价值，只留最近段防无界增长 */
 const SEND_OUTCOMES_CAP = 50
@@ -285,49 +299,52 @@ export const useChatInputStore = create<ChatInputState>()(
         })
       },
 
-      /** 入列引用条目：excerpt 入口统一截断（与发送装配真源同阈值，卡片摘录
-       *  即发送摘录，发送产物与旧 requestInsert 通道等价）；comment 空白规范化
-       *  掉（评审空意见=纯引用）；id/createdAt 缺省补齐 */
+      /** 入列引用条目（现象4 单源数据模型）：引用/评审内容本质就是输入框的
+       *  文本——按 citationCompose 形态组装块引用单元追加进 drafts[draftKey]，
+       *  卡片只是文本的渲染形态（CitationCardRow 经 parseCitationBlocks 解析）。
+       *  excerpt 入口统一截断（与发送真源同阈值）；comment 空白规范化掉
+       *  （评审空意见=纯引用）。切会话/刷新持久随 drafts 同一份状态——卡片
+       *  与正文同源同存，重放误清（空文本快照守卫失效）随文本化根治。 */
       addCitation: (draftKey, item) => {
         if (!draftKey) return
-        const { comment: rawComment, ...itemRest } = item
-        const comment = rawComment?.trim()
-        const stamped: CitationItem = {
-          ...itemRest,
+        const comment = item.comment?.trim()
+        const unit = appendCitationBlock(get().drafts[draftKey] ?? '', {
+          content: truncateCitationExcerpt(item.excerpt),
+          sourceLabel: item.title,
+          ...(item.kind === 'message'
+            ? { timestamp: new Date(item.createdAt || Date.now()).toISOString() }
+            : {}),
           ...(comment ? { comment } : {}),
-          id: item.id || `cit-${++citationSeq}`,
-          createdAt: item.createdAt || Date.now(),
-          excerpt: truncateCitationExcerpt(item.excerpt),
-        }
+        })
         set((state) => ({
-          citationsByDraftKey: {
-            ...state.citationsByDraftKey,
-            [draftKey]: [...(state.citationsByDraftKey[draftKey] ?? []), stamped],
-          },
+          drafts: { ...state.drafts, [draftKey]: unit },
         }))
       },
 
-      /** 移除指定引用条目；列空后键删除（与 clearDraft 同净态语义） */
+      /** 移除指定引用条目（卡片 × 语义）：按 id 解析定位文本中的对应块单元切除，
+       *  其余文本（正文/其他引用块）原样保留；无命中零动作 */
       removeCitation: (draftKey, id) => {
-        set((state) => {
-          const list = state.citationsByDraftKey[draftKey]
-          if (!list) return state
-          const next = list.filter((c) => c.id !== id)
-          if (next.length === list.length) return state
-          const { [draftKey]: _, ...rest } = state.citationsByDraftKey
-          return {
-            citationsByDraftKey: next.length > 0 ? { ...rest, [draftKey]: next } : rest,
-          }
-        })
+        const text = get().drafts[draftKey]
+        if (text === undefined) return
+        const blocks = parseCitationBlocks(text)
+        const target = blocks.find((b) => b.id === id)
+        if (!target) return
+        const next = removeCitationBlock(text, target)
+        set((state) => ({
+          drafts: { ...state.drafts, [draftKey]: next },
+        }))
       },
 
-      /** 清空指定 key 引用列（发送落定后清，超时/失败保留） */
+      /** 清空指定 key 引用列（发送落定后清，超时/失败保留）：按解析定位切除
+       *  全部引用块单元，正文保留 */
       clearCitations: (draftKey) => {
-        set((state) => {
-          if (!state.citationsByDraftKey[draftKey]) return state
-          const { [draftKey]: _, ...rest } = state.citationsByDraftKey
-          return { citationsByDraftKey: rest }
-        })
+        const text = get().drafts[draftKey]
+        if (text === undefined) return
+        const { cards, rest } = splitContentCitations(text)
+        if (cards.length === 0) return
+        set((state) => ({
+          drafts: { ...state.drafts, [draftKey]: rest },
+        }))
       },
 
       beginSend: (pipelineId, clientMessageId, content = '', draftKey) => {
@@ -452,11 +469,38 @@ export const useChatInputStore = create<ChatInputState>()(
       name: 'chat-input-drafts',
       // 草稿是纯文本小块，localStorage 足够；容错包装防配额满/禁用时崩溃
       storage: createTolerantStorage(),
-      // 仅持久化 drafts 与 citationsByDraftKey（pendingInsert 是瞬态桥接；
+      version: 1,
+      // 现象4 单源迁移：v0 的 citationsByDraftKey 独立卡片列 → 块引用文本并入
+      // drafts（卡片=渲染形态，数据不丢）；v1 起仅持久化 drafts
+      migrate: (persisted) => {
+        const legacy = (persisted ?? {}) as {
+          drafts?: Record<string, string>
+          citationsByDraftKey?: Record<string, CitationItem[]>
+        }
+        const legacyCitations = legacy.citationsByDraftKey
+        if (!legacyCitations) return legacy as ChatInputState
+        const drafts = { ...(legacy.drafts ?? {}) }
+        for (const [key, items] of Object.entries(legacyCitations)) {
+          let text = drafts[key] ?? ''
+          for (const item of items) {
+            text = appendCitationBlock(text, {
+              content: item.excerpt,
+              sourceLabel: item.title,
+              ...(item.kind === 'message'
+                ? { timestamp: new Date(item.createdAt).toISOString() }
+                : {}),
+              ...(item.comment ? { comment: item.comment } : {}),
+            })
+          }
+          drafts[key] = text
+        }
+        const { citationsByDraftKey: _legacy, ...rest } = legacy
+        return { ...rest, drafts } as ChatInputState
+      },
+      // 仅持久化 drafts（pendingInsert 是瞬态桥接；引用卡片已并入文本；
       // 发送态字段为瞬态运行态，不落盘）
       partialize: (state) => ({
         drafts: state.drafts,
-        citationsByDraftKey: state.citationsByDraftKey,
       }),
     },
   ),

@@ -66,15 +66,18 @@ fn is_valid_venv_key(key: &str) -> bool {
 /// （`<USER_ROOT>/plugin-venvs/<key>`，[`agentos_core::user_space::user_plugin_venvs_dir`]）。
 ///
 /// 插件目录 `.venv` 恒优先——纯 dev 路径零变化；登记处仅在插件目录解释器
-/// 缺席时兜底（装机态插件目录只读、`.venv` 被打包排除，ADR
-/// 2026-09-28-venv-user-space-provisioning）。用户空间不可用或键非法 → None
-/// （调用方沿 fail-closed 报错）。
+/// 缺席时兜底。登记项探测两形态（2026-12-08 落位迁移）：① `<key>/.venv`
+/// 中间层（装机现役：uv_provision 插件把 venv 本体落登记处 active 位，NSIS
+/// 升级卸载器只删安装目录 → venv 免删除税）；② 登记项本身即 venv 根（移动端
+/// 预烤布局，回退兼容）。用户空间不可用或键非法 → None（调用方沿 fail-closed
+/// 报错）。
 pub fn find_user_space_venv_interpreter(key: &str) -> Option<std::path::PathBuf> {
     if !is_valid_venv_key(key) {
         return None;
     }
-    let venv_dir = agentos_core::user_space::user_plugin_venvs_dir()?.join(key);
-    find_registered_venv_interpreter(&venv_dir)
+    let entry = agentos_core::user_space::user_plugin_venvs_dir()?.join(key);
+    find_registered_venv_interpreter(&entry.join(".venv"))
+        .or_else(|| find_registered_venv_interpreter(&entry))
 }
 
 /// 判定 entry 首词是否 PATH 裸 python 命令（`python` / `python3`，含 Windows
@@ -140,8 +143,8 @@ mod tests {
     }
 
     /// 登记处解析端到端：`AGENTOS_PLUGIN_VENVS_DIR` 覆盖后，spawn 期按 manifest id
-    /// 键在 env 指向的登记处取解释器（移动端种子预烤布局的消费面）；键非法仍
-    /// fail-closed。
+    /// 键在 env 指向的登记处取解释器（移动端种子预烤布局的消费面——登记项本身
+    /// 即 venv 根的回退形态）；键非法仍 fail-closed。
     #[test]
     fn user_space_venv_lookup_honors_dir_override() {
         let _lock = tests_guard();
@@ -169,5 +172,59 @@ mod tests {
             None,
             "登记键合法性不随登记处根变化（路径注入恒拒）"
         );
+    }
+
+    /// 装机现役形态（2026-12-08 落位迁移）：登记项下 `.venv` 中间层
+    /// （`<key>/.venv/Scripts/python.exe`）被探测命中——uv_provision 插件把
+    /// venv 本体落登记处 active 位，spawn 兜底解析认同一形态。
+    #[test]
+    fn user_space_lookup_probes_active_venv_middle_layer() {
+        let _lock = tests_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = tmp.path().join("plugin-venvs");
+        let active = registry.join("bash_tool").join(".venv");
+        let interp = interpreter_layout(&active, cfg!(windows));
+        std::fs::create_dir_all(interp.parent().unwrap()).unwrap();
+        std::fs::write(&interp, b"#!venv").unwrap();
+
+        let original = std::env::var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV).ok();
+        std::env::set_var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV, &registry);
+        let found = find_user_space_venv_interpreter("bash_tool");
+        match original {
+            Some(v) => std::env::set_var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV, v),
+            None => std::env::remove_var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV),
+        }
+
+        assert_eq!(
+            found.unwrap(),
+            interp,
+            "登记项 .venv 中间层=active 位探测形态"
+        );
+    }
+
+    /// 探测优先级：登记项同时存在 `.venv` 中间层与根形态时，中间层（现役）
+    /// 优先——保证迁移后的落位形态不被陈旧根形态抢占。
+    #[test]
+    fn active_venv_middle_layer_wins_over_legacy_root_form() {
+        let _lock = tests_guard();
+        let tmp = tempfile::tempdir().unwrap();
+        let registry = tmp.path().join("plugin-venvs");
+        let entry = registry.join("bash_tool");
+        let active_interp = interpreter_layout(&entry.join(".venv"), cfg!(windows));
+        std::fs::create_dir_all(active_interp.parent().unwrap()).unwrap();
+        std::fs::write(&active_interp, b"#!venv-active").unwrap();
+        let legacy_interp = interpreter_layout(&entry, cfg!(windows));
+        std::fs::create_dir_all(legacy_interp.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_interp, b"#!venv-legacy").unwrap();
+
+        let original = std::env::var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV).ok();
+        std::env::set_var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV, &registry);
+        let found = find_user_space_venv_interpreter("bash_tool");
+        match original {
+            Some(v) => std::env::set_var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV, v),
+            None => std::env::remove_var(agentos_core::user_space::PLUGIN_VENVS_DIR_ENV),
+        }
+
+        assert_eq!(found.unwrap(), active_interp, "中间层现役形态优先");
     }
 }

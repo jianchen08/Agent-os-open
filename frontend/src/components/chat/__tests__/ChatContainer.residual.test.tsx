@@ -53,6 +53,7 @@ vi.mock('../ChatInput', () => ({
     stubs.chatInput = props
     return (
       <div data-testid="stub-chat-input">
+        {props.topSlot}
         <button
           data-testid="stub-model-change"
           onClick={() => props.onModelIdChange?.('provider/model-z')}

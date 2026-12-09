@@ -6,7 +6,7 @@
   ],
   "name": "Trigger Setup Tool",
   "description": "触发器配置 MCP 工具",
-  "version": "1.2.0",
+  "version": "1.3.1",
   "plugin_type": "tool",
   "language": "python",
   "host_type": "sidecar",
@@ -685,11 +685,11 @@
         "slot": "activity-bar",
         "order": 15,
         "path": "/triggers",
-        "widget": "widget_stage",
+        "widget": "triggers_card_list",
         "props": {
           "space": "triggers"
         },
-        "description": "触发器管理（widget 化声明页：列表+行操作+创建，channel_api 退役后随域迁入 trigger_setup_tool）"
+        "description": "触发器管理（卡片化声明页：卡片列表+后端排序+创建/编辑子页面，channel_api 退役后随域迁入 trigger_setup_tool）"
       }
     ]
   },

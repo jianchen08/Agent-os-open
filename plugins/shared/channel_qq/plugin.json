@@ -1,5 +1,6 @@
 {
   "id": "channel_qq",
+  "host_group": "light",
   "requires_services": [
     "packaging",
     "human-interaction"

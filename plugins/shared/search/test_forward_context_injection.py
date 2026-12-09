@@ -81,7 +81,13 @@ def _clear_channels():
 
 
 def _capture_invoker(captured: dict[str, Any]) -> Any:
-    async def invoker(name: str, args: dict[str, Any], _plugin: str) -> dict[str, Any]:
+    async def invoker(
+        name: str,
+        args: dict[str, Any],
+        _plugin: str,
+        *,
+        call_context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         captured.update(args)
         return {"ok": True}
 
@@ -180,3 +186,85 @@ class TestPurePassthrough:
         )
         assert res.success
         assert captured == {"url": "https://example.invalid"}
+
+
+_CTX = {"call_id": "call-1", "pipeline_id": "pipe-1", "message_id": "msg-1", "thread_id": "sess-1"}
+
+
+class TestCallContextRelay:
+    """内核路由信封（``_call_context``）随转发到达执行面。
+
+    2026-12-08 装机实证：信封缺席则 bash 等长任务工具装不上 run 中止看门狗，
+    停止/立即发送切不断在途命令，在途 run 拖到命令自然结束——期间新消息只能
+    排队。信封走执行面入参的 params 级（与 tool_core 原生调用同位，内核以自身
+    params 权威值合入被调工具 args），不混进 ``args``。
+    """
+
+    def test_call_context_relayed_outside_args(self) -> None:
+        seen: dict[str, Any] = {}
+
+        async def invoker(
+            name: str,
+            args: dict[str, Any],
+            _plugin: str,
+            *,
+            call_context: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            seen.update(name=name, args=args, ctx=call_context)
+            return {"ok": True}
+
+        ct.set_tool_invoker(invoker)
+        res = _run(
+            ct.CallTool().execute(
+                {
+                    "tool": "enhanced_search",
+                    "arguments": {"query": "q"},
+                    "_dynamic_tools": [_SEARCH_DEF],
+                    "_call_context": _CTX,
+                }
+            )
+        )
+        assert res.success, res.error
+        assert seen["ctx"] == _CTX, "路由信封必须原样到达执行面"
+        assert seen["args"] == {"query": "q"}, "路由信封不得混进目标参数"
+
+    def test_call_context_absent_or_malformed_passes_none(self) -> None:
+        """信封缺席/非对象 → ``None``（执行面按无上下文处理，与转发前行为一致）。"""
+        seen: list[dict[str, Any] | None] = []
+
+        async def invoker(
+            name: str,
+            args: dict[str, Any],
+            _plugin: str,
+            *,
+            call_context: dict[str, Any] | None = None,
+        ) -> dict[str, Any]:
+            seen.append(call_context)
+            return {"ok": True}
+
+        ct.set_tool_invoker(invoker)
+        base = {"tool": "enhanced_search", "arguments": {"query": "q"}, "_dynamic_tools": [_SEARCH_DEF]}
+        for inputs in (base, {**base, "_call_context": "pipe-1"}, {**base, "_call_context": ["pipe-1"]}):
+            res = _run(ct.CallTool().execute(inputs))
+            assert res.success, res.error
+        assert seen == [None, None, None]
+
+
+class TestInvokePayload:
+    """执行面入参形状：路由信封在 params 级，不在 ``args`` 里。"""
+
+    def test_call_context_sits_at_params_level(self) -> None:
+        payload = ct.build_invoke_payload("bash", {"command": "ls"}, "bash_tool", _CTX)
+        assert payload == {
+            "tool_name": "bash",
+            "args": {"command": "ls"},
+            "plugin_id": "bash_tool",
+            "_call_context": _CTX,
+        }
+
+    def test_without_context_payload_matches_legacy_shape(self) -> None:
+        """信封缺席/非对象、plugin_id 为空 → 不带对应键（旧形状逐键不变）。"""
+        legacy = {"tool_name": "bash", "args": {"command": "ls"}, "plugin_id": "bash_tool"}
+        for ctx in (None, "pipe-1", ["pipe-1"]):
+            assert ct.build_invoke_payload("bash", {"command": "ls"}, "bash_tool", ctx) == legacy
+        assert ct.build_invoke_payload("bash", {}, "", None) == {"tool_name": "bash", "args": {}}

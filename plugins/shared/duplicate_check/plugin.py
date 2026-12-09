@@ -638,11 +638,20 @@ class DuplicateCheckPlugin(IOutputPlugin):
         same_run = isinstance(streak, dict) and str(streak.get("run_id") or "") == run_id
         fingerprint = str(streak.get("fingerprint") or "") if same_run else ""
         count = int(streak.get("count") or 0) if same_run else 0
+        # 跨 run 残留：上一 run 连败熔断收场，state 留下 count>0 的连击。本 run
+        # 计数从 0 起，但残留值必须写回清零——DSL 回环路由只看 count 不看
+        # run_id，残留即会话管道（无 task.id）每个纯文本轮恒回环、run 永不
+        # 收尾（2026-12-08 装机实证：熔断后的会话单 run 连跑 30 轮 LLM）。
+        stale_streak = (
+            isinstance(streak, dict)
+            and not same_run
+            and int(streak.get("count") or 0) > 0
+        )
 
         if not errors or total <= seen_total:
             # 本轮无新增 LLM 错误（成功轮）→ 连击清零（自愈不误伤）；
             # 保留 stable_counts 游标，防后续孤立失败跨成功轮累加（2026-12-02 实证）。
-            if count <= 0:
+            if count <= 0 and not stale_streak:
                 return {}, False
             return {
                 "router.llm_error_cursor": {

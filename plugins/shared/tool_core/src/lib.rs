@@ -2061,6 +2061,10 @@ mod tests {
         let content = user_msg["content"].as_str().unwrap();
         assert!(content.contains("不支持图片分析"), "{content}");
         assert!(content.contains("/s/b.png"), "{content}");
+        assert!(
+            !content.contains("analyze_image"),
+            "不得引用不存在的工具（死指针回归闸）: {content}"
+        );
     }
 }
 

@@ -24,6 +24,7 @@ import {
   useCitationBarCloseGuards,
   type CitationBarSnapshot,
 } from '@/components/chat/hooks/useBubbleCitationBar'
+import { useSelectionChangeTrigger } from '@/components/chat/hooks/useSelectionChangeTrigger'
 import {
   FileCitationEnhancerRegistryContext,
   type FileCitationEnhancement,
@@ -76,38 +77,47 @@ export function FileCitationContainer({ filePath, children }: FileCitationContai
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
   const citationDraftKey = activeTabId || activeSessionId || ''
 
+  /** 选区检测共用入口：快照提取 + enhancer 增强（桌面 mouseup 委托与移动端
+   *  selectionchange 稳定回调同路，现象3） */
+  const detectSelection = useCallback(() => {
+    const container = containerRef.current
+    if (!container) return
+    const snapshot = extractSelectionSnapshot(container)
+    if (!snapshot) {
+      setBar(null)
+      return
+    }
+    // mouseup 与选区同帧同步：此刻的 Range 即选区定格（enhancer 行号回算输入）
+    const selection = window.getSelection()
+    const range =
+      selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : undefined
+    let enhanced: FileCitationEnhancement | null = null
+    const enhancer = firstActiveEnhancer(enhancerRegistry)
+    if (enhancer && range) {
+      try {
+        enhanced = enhancer.enhance({ selectedText: snapshot.selectedText, range })
+      } catch (error) {
+        // 增强=非核心 best-effort（默认快照兜底），失败不阻断浮条：日志带上下文
+        console.warn('[FileCitationContainer] citation enhancer failed, fallback to default', {
+          filePath,
+          error,
+        })
+      }
+    }
+    setBar({ snapshot, enhanced })
+  }, [filePath, enhancerRegistry])
+
   /** 容器级选区检测（事件委托）：子编辑器 mouseup 冒泡至此统一处理 */
   const handleContainerMouseUp = useCallback(
     (e: React.MouseEvent) => {
       if (isEditableEventTarget(e.nativeEvent)) return
-      const container = containerRef.current
-      if (!container) return
-      const snapshot = extractSelectionSnapshot(container)
-      if (!snapshot) {
-        setBar(null)
-        return
-      }
-      // mouseup 与选区同帧同步：此刻的 Range 即选区定格（enhancer 行号回算输入）
-      const selection = window.getSelection()
-      const range =
-        selection && selection.rangeCount > 0 ? selection.getRangeAt(0) : undefined
-      let enhanced: FileCitationEnhancement | null = null
-      const enhancer = firstActiveEnhancer(enhancerRegistry)
-      if (enhancer && range) {
-        try {
-          enhanced = enhancer.enhance({ selectedText: snapshot.selectedText, range })
-        } catch (error) {
-          // 增强=非核心 best-effort（默认快照兜底），失败不阻断浮条：日志带上下文
-          console.warn('[FileCitationContainer] citation enhancer failed, fallback to default', {
-            filePath,
-            error,
-          })
-        }
-      }
-      setBar({ snapshot, enhanced })
+      detectSelection()
     },
-    [filePath, enhancerRegistry],
+    [detectSelection],
   )
+
+  // 现象3：移动端触摸选区无 mouseup——coarse 指针下 selectionchange 稳定后走同一检测入口
+  useSelectionChangeTrigger(true, detectSelection)
 
   const closeBar = useCallback(() => setBar(null), [])
 

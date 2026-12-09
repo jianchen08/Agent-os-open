@@ -17,6 +17,7 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { closestInputBoxFromEvent } from '@/utils/inputBoxTarget'
+import { useSelectionChangeTrigger } from './useSelectionChangeTrigger'
 import type { RefObject } from 'react'
 
 /** 浮层快照：选区文本定格 + 视口坐标（fixed 定位） */
@@ -110,6 +111,13 @@ export function useBubbleCitationBar(
   const closeBar = useCallback(() => setBar(null), [])
 
   useCitationBarCloseGuards(bar, closeBar)
+
+  // 现象3：移动端触摸选区无 mouseup——coarse 指针下 selectionchange 稳定后同路弹条
+  useSelectionChangeTrigger(enabled, () => {
+    const container = containerRef.current
+    if (!container) return
+    setBar(extractSelectionSnapshot(container))
+  })
 
   return { bar, closeBar, handleBubbleMouseUp }
 }

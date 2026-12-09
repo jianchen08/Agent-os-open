@@ -183,9 +183,9 @@ class TestTrackedCountPerPipeline:
         captured: dict[str, int] = {}
         original = plugin._estimate_effective_tokens
 
-        async def spy(messages: Any, ctx: Any, tracked_msg_count: int) -> Any:
+        async def spy(messages: Any, ctx: Any, tracked_msg_count: int, **kwargs: Any) -> Any:
             captured[str(ctx.state.get("pipeline_id") or "")] = tracked_msg_count
-            return await original(messages, ctx, tracked_msg_count)
+            return await original(messages, ctx, tracked_msg_count, **kwargs)
 
         plugin._estimate_effective_tokens = spy  # type: ignore[method-assign]
         return captured

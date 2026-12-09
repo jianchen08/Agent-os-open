@@ -98,7 +98,11 @@
     "context_window",
     "track.messages_chars_at_llm",
     "track.model_context_window",
-    "thinking_strength"
+    "thinking_strength",
+    "llm_model_binding",
+    "llm_empty_streak",
+    "llm_loop_streak",
+    "llm_loop_last_hash"
   ],
   "state": {
     "volatile_keys": [

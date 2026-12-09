@@ -1401,51 +1401,28 @@ pub(crate) fn state_export_keys(export: &ExportFields) -> Vec<String> {
     keys
 }
 
-/// 冷读兜底：取最新 checkpoint，并把 `pipeline_state` 表最新标量覆盖上去。
+/// 查询面冷行 = 仅 `pipeline_state` 表行（键值行形态，逐字段点查——2026-12-04
+/// 口径：表行 = 唯一查询真值，checkpoint 仅存档供回退/分支/resume 恢复，查询面
+/// 一律不读）。运行状态 `run_status` 是表行簿记键，随表行如实出口；投影缺失即
+/// 如实缺键——读面不补写不伪造（谁终态谁随写，runs 退役收尾
+/// ADR 2026-10-08-runs-retire-completion，旧 runs 表权威 overlay 已废）。
 ///
-/// 顺序对齐 `stage_recover_history` 的冷恢复（checkpoint 标量 → pipeline_state 表
-/// 补充，表的最新值覆盖 checkpoint 里的出生/过期值，如 `task.status` pending →
-/// completed）。registry 未命中（重启后未再轮）时 `/pipelines/state` 与
-/// `pipeline-state.list` 的 DB 兜底共用；无 checkpoint 返回 None。读取失败
-/// 同样返回 None（任务树读面降级不崩，调用方跳过该行），但两类失败各留
-/// warn 痕迹——与「确实无档」的 Ok(None) 可区分，静默缺行可从日志定位。
+/// 消费键齐全性（2026-12-04 缺键验证结论）：列表消费字段（task.goal/task.status/
+/// lineage.*/agent.id/task.ws_meta/workspace/task.created_at/task.submitted_by 等）
+/// 全部有表行写面——出生键经 chat_send_handler 创建分支全量 upsert（B7 契约）、
+/// persistent_fields 引擎收尾随写、run 簿记 set_run_status_projection、任务域
+/// pipeline-state.update 写透。checkpoint-only 键（current_phase/raw_result 等
+/// 执行现场标量）不属列表消费面，缺键如实缺席。
 ///
-/// 无 checkpoint 但 `pipeline_state` 表有行时以表行为基线：running 中任务
-/// interval 未到不会有 checkpoint，整行丢弃会看不到刚提交的任务（出生字段
-/// 创建即落表，见 chat_send_handler 创建分支）。
-/// 冷读合并：最新 checkpoint 基线 + `pipeline_state` 表最新标量覆盖。
-///
-/// 顺序对齐 `stage_recover_history` 的冷恢复（checkpoint 标量 → pipeline_state
-/// 表补充，表的最新值覆盖 checkpoint 里的出生/过期值，如 `task.status` pending →
-/// completed）。registry 未命中（重启后未再轮）时 `/pipelines/state` 与
-/// `pipeline-state.list` 的 DB 兜底共用；无 checkpoint 且表行为空返回 None。
-/// 读取失败同样返回 None（任务树读面降级不崩，调用方跳过该行），但两类失败各留
-/// warn 痕迹——与「确实无档」的 Ok(None) 可区分，静默缺行可从日志定位。
-///
-/// 无 checkpoint 但 `pipeline_state` 表有行时以表行为基线：running 中任务
-/// interval 未到不会有 checkpoint，整行丢弃会看不到刚提交的任务（出生字段
-/// 创建即落表，见 chat_send_handler 创建分支）。
-pub(crate) async fn merge_cold_state(
+/// 表行空 = 真孤儿（无持久查询痕迹），返回 None（checkpoint-only 行不属查询面，
+/// 不出口）；读取失败同样 None（任务树读面降级不崩，调用方跳过该行），warn
+/// 留痕——与「确实无档」可区分，静默缺行可从日志定位。
+pub(crate) async fn table_state_row(
     store: &std::sync::Arc<dyn agentos_core::traits::StorageBackend>,
     pipeline_id: &str,
     tenant_id: &str,
     keys: &[String],
 ) -> Option<serde_json::Value> {
-    let ckpt_row = match store
-        .load_latest_checkpoint_keys(pipeline_id, tenant_id, keys)
-        .await
-    {
-        Ok(Some((_step, c))) => Some(c),
-        Ok(None) => None,
-        Err(e) => {
-            tracing::warn!(
-                pipeline_id = %pipeline_id,
-                error = %e,
-                "load_latest_checkpoint_keys 冷读失败，按无 checkpoint 处理（仅表行基线）"
-            );
-            None
-        }
-    };
     let fields = match store
         .load_pipeline_state_keys(pipeline_id, tenant_id, keys)
         .await
@@ -1460,34 +1437,10 @@ pub(crate) async fn merge_cold_state(
             return None;
         }
     };
-    let has_ckpt = ckpt_row.is_some();
-    let fields_nonempty = !fields.is_empty();
-    let mut merged = ckpt_row.unwrap_or_else(|| serde_json::json!({}));
-    if let Some(obj) = merged.as_object_mut() {
-        for (k, v) in fields {
-            obj.insert(k, v);
-        }
-    }
-    // checkpoint 与表行双空 = 真孤儿（无任何持久痕迹），不出口。列裁剪口径下
-    // 「checkpoint 行在场」即持久痕迹（行在但请求键全不在 → 空对象 ≠ 无行，
-    // 行数语义与全量版一致）；表行-only 基线按出口键过滤后的字段非空判定。
-    if !has_ckpt && !fields_nonempty {
+    if fields.is_empty() {
         return None;
     }
-    Some(merged)
-}
-
-/// 冷读行 = [`merge_cold_state`] 合并（checkpoint 基线 + pipeline_state 表最新
-/// 标量覆盖）。运行状态 `run_status` 是表行簿记键，随合并行如实出口；投影缺失
-/// 即如实缺键——读面不补写不伪造（谁终态谁随写，runs 退役收尾
-/// ADR 2026-10-08-runs-retire-completion，旧 runs 表权威 overlay 已废）。
-pub(crate) async fn cold_state_row(
-    store: &std::sync::Arc<dyn agentos_core::traits::StorageBackend>,
-    pipeline_id: &str,
-    tenant_id: &str,
-    keys: &[String],
-) -> Option<serde_json::Value> {
-    merge_cold_state(store, pipeline_id, tenant_id, keys).await
+    Some(serde_json::Value::Object(fields.into_iter().collect()))
 }
 
 /// GET /api/v1/pipelines/state — 管道 state 摘要列表（前端任务树数据源）。
@@ -1495,8 +1448,8 @@ pub(crate) async fn cold_state_row(
 /// 数据分层（state 是会话/任务/迭代的运行时真值，直接供前端消费）：
 /// - **内存热数据**：PipelineStateRegistry 全部常驻条目（当前会话管道的
 ///   final_state，含 current_phase / status / iteration 等实时字段）。
-/// - **DB 冷数据兜底**：registry 未覆盖的管道（重启后未再轮）从
-///   pipeline_checkpoints 最新一条提取同构摘要。
+/// - **DB 冷数据兜底**：registry 未覆盖的管道（重启后未再轮）仅用
+///   pipeline_state 表行组装（查询面不读 checkpoint，2026-12-04 口径）。
 ///
 /// messages 全文不出口（只给 message_count）；大字段按白名单裁剪。
 pub async fn pipelines_state_handler(
@@ -1587,20 +1540,20 @@ pub async fn pipelines_state_handler(
             // 运行簿记每管道恰一条当前运行投影——首个命中后登记去重（防同管道
             // 重复出口）。
             seen.insert(pid.clone());
-            // 冷兜底行 = 最新 checkpoint + pipeline_state 表最新标量覆盖（复用
-            // cold_state_row：checkpoint 拍在终态回写前 → task.status 等完成态以
-            // pipeline_state 表为准，重启后不再倒退回 pending）。运行状态
-            // run_status 同源（表行簿记键）随合并行如实出口，投影缺失即如实
+            // 冷兜底行 = 仅 pipeline_state 表行（复用 table_state_row：出生键创建
+            // 即落表 + persistent_fields 随写 + run 簿记随写，列表消费键齐全；
+            // 查询面不读 checkpoint——2026-12-04 口径，checkpoint 仅存档供恢复）。
+            // 运行状态 run_status（表行簿记键）随表行如实出口，投影缺失即如实
             // 缺键（谁终态谁随写，runs 退役收尾 ADR 2026-10-08）。
-            let summary = match cold_state_row(&store, &pid, &tenant_id, &export_keys).await {
+            let summary = match table_state_row(&store, &pid, &tenant_id, &export_keys).await {
                 Some(st) => summarize_state(&st, &export),
-                None => continue, // 无 checkpoint 的孤儿 run 不出口
+                None => continue, // 表行空 = 真孤儿不出口
             };
             items.push(json!({
                 "pipeline_id": pid,
                 "thread_id": row.thread_id.clone().unwrap_or_default(),
                 "agent_id": serde_json::Value::Null,
-                "source": "checkpoint",
+                "source": "table",
                 "state": summary,
             }));
         }
@@ -1980,9 +1933,6 @@ mod plugin_profile_write_tests;
 
 #[cfg(test)]
 mod pending_inputs_failure_tests;
-
-#[cfg(test)]
-mod cold_state_row_tests;
 
 #[cfg(test)]
 mod inline_field_updates_tests;

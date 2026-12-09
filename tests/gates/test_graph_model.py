@@ -23,16 +23,22 @@ class TestEnumContracts:
     """枚举与词表 = 文档类型规范 §一/§二/§六 的机械投影（真值锁定）。"""
 
     def test_doc_types_match_spec(self):
-        # 类型规范 §二：追溯链六种 + standard（文档治理方案 D1，Standards 层）
-        # + draft（过程层草案/提案，ADR 2026-12-02-draft-doc-type）
-        assert gm.DOC_TYPES == frozenset(
-            {"requirement", "plan", "adr", "design", "report", "ledger", "standard", "draft"}
-        )
-        assert "rule" not in gm.DOC_TYPES
-        assert "test" not in gm.DOC_TYPES
-        # record 合并仍在讨论（统一判断草案 §9.2），不得先行入库；req 非法缩写不入枚举
-        assert "record" not in gm.DOC_TYPES
-        assert "req" not in gm.DOC_TYPES
+        # 文档类型体系收敛为两类：feature（功能点）/ record（记录）
+        assert gm.DOC_TYPES == frozenset({"feature", "record"})
+        for retired in (
+            "requirement",
+            "plan",
+            "adr",
+            "design",
+            "report",
+            "ledger",
+            "standard",
+            "draft",
+            "rule",
+            "test",
+            "req",
+        ):
+            assert retired not in gm.DOC_TYPES
 
     def test_doc_statuses_match_spec(self):
         # 文档类型规范 §六：状态五值（deprecated = 废弃三处置落位）

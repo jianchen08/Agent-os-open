@@ -57,7 +57,11 @@ class ReplayStore:
 
     def _flush(self) -> None:
         """原子写（临时文件 + os.replace）；失败日志告警并抛出——落盘失败必须可感知，
-        不静默（调用方 create 失败即返回错误，用户明确知道记录未保存）。"""
+        不静默（调用方 create 失败即返回错误，用户明确知道记录未保存）。
+
+        config-write-surface-exempt: 密文回放记录仓（服务端不可解密，设计真值
+        dsh-go 调研 20261112 §四B），运行时用户密文资产非配置面。
+        """
         self._path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(dir=str(self._path.parent), suffix=".tmp")
         try:

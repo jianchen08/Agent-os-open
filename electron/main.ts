@@ -569,8 +569,9 @@ export async function bootPackagedKernelThenLoad(
     // venv 就绪之后，消灭刀4 实测的首启竞态窗（合宿双组熔断 + 13 件 awaiting
     // + 窗内 502 + 必须二次重启）。构建动作全在 uv_provision 插件内（electron
     // 零 uv/venv 构建逻辑）；失败/超时降级放行（插件走内核复验链 + boot 后
-    // 自愈巡检），不反噬启动。缓存键化（D3）：重装 uv.lock 未变 → 登记处命中
-    // 实体拷贝近零时长，屏障秒过。
+    // 自愈巡检），不反噬启动。增量判定（2026-12-08 用户裁定）：健康 venv+指纹
+    // 一致 → skip 零构建；缓存键命中整树搬入（D3）；venv 本体落用户空间
+    // plugin-venvs active 位——升级覆盖装 venv 免删除税，屏障秒过。
     let provisionPluginsDir = "";
     let provisionUserRoot = "";
     try {

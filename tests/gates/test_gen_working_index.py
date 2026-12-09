@@ -46,7 +46,7 @@ class TestFrontmatterContract:
         assert text.startswith("---\n"), "生成输出必须以 frontmatter 块开头"
         fields, _body = gm.parse_frontmatter(text)
         assert fields["doc_id"] == "20261030-working-index"
-        assert fields["type"] == "report"
+        assert fields["type"] == "record"
         assert fields["status"] == "active"
         # 值与 graph_model 词表对应（doc-frontmatter/graph 闸可解析）
         assert fields["type"] in gm.DOC_TYPES

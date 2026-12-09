@@ -122,36 +122,44 @@ def _run(coro: Any) -> Any:
 
 
 def _valid_compress_json() -> str:
-    """返回一份合法的 5 部分 JSON 压缩响应（供 mock LLM 返回）。"""
-    return """{
-  "l1": {
-    "session_title": "测试会话",
-    "workflow": "完成了 X 任务",
-    "errors_and_corrections": null,
-    "decisions": null,
-    "key_results": null
-  },
-  "l2": {
-    "intent": "做 X",
-    "process": "步骤 A 然后 B",
-    "results": "产出 X | 待办 Y"
-  },
-  "keywords": ["关键词1", "关键词2"],
-  "state_snapshot": {
-    "current_state": "进行中",
-    "task_specification": "测试任务",
-    "pending": "收尾",
-    "key_entities": "entity_a",
-    "domain_knowledge": "约束 Z",
-    "user_feedback": "",
-    "attention_hints": "注意 Q"
-  },
-  "memory_items": {
-    "user_profile_updates": "偏好 P",
-    "project_knowledge_updates": "决策 D",
-    "experience_updates": null
-  }
-}"""
+    """返回一份合法的标签分块压缩响应（五段各在一个同名标签里，供 mock LLM 返回）。"""
+    return """<l1>
+{
+  "session_title": "测试会话",
+  "workflow": "完成了 X 任务",
+  "errors_and_corrections": null,
+  "decisions": null,
+  "key_results": null
+}
+</l1>
+<l2>
+{
+  "intent": "做 X",
+  "process": "步骤 A 然后 B",
+  "results": "产出 X | 待办 Y"
+}
+</l2>
+<keywords>
+["关键词1", "关键词2"]
+</keywords>
+<state_snapshot>
+{
+  "current_state": "进行中",
+  "task_specification": "测试任务",
+  "pending": "收尾",
+  "key_entities": "entity_a",
+  "domain_knowledge": "约束 Z",
+  "user_feedback": "",
+  "attention_hints": "注意 Q"
+}
+</state_snapshot>
+<memory_items>
+{
+  "user_profile_updates": "偏好 P",
+  "project_knowledge_updates": "决策 D",
+  "experience_updates": null
+}
+</memory_items>"""
 
 
 class FakeBackend:
@@ -441,13 +449,15 @@ class TestForkCompressionCall:
 
 
 class TestCompactionInstruction:
-    def test_instruction_requires_five_part_json(self) -> None:
-        """COMPACTION_INSTRUCTION 要求五段 JSON；占位符 {messages}/{state_snapshot}/
-        {recent_process_blocks} 已删（信息改由 fork 消息流承载）。"""
+    def test_instruction_requires_five_tagged_blocks(self) -> None:
+        """COMPACTION_INSTRUCTION 要求五段各放在同名标签里（解析器按标签切块
+        的解析契约）；占位符 {messages}/{state_snapshot}/{recent_process_blocks}
+        已删（信息改由 fork 消息流承载）。"""
         mod = _load_cwg()
         instr = mod.ContextCompressor.COMPACTION_INSTRUCTION
         for key in ("l1", "l2", "keywords", "state_snapshot", "memory_items"):
-            assert f'"{key}"' in instr, f"指令应要求产出 {key}"
+            assert f"<{key}>" in instr, f"指令应要求产出 <{key}> 块"
+            assert f"</{key}>" in instr, f"指令应要求闭合 </{key}>"
         # 旧占位符已删（去冗余：内容已在 fork 消息流里）
         for ph in ("{messages}", "{state_snapshot}", "{recent_process_blocks}"):
             assert ph not in instr, f"占位符 {ph} 应已删除"

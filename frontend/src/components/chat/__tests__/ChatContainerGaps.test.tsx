@@ -104,7 +104,8 @@ vi.mock('../MessageList', () => ({
 vi.mock('../ChatInput', () => ({
   ChatInput: (props: NonNullable<typeof stubs.chatInput>) => {
     stubs.chatInput = props
-    return <div data-testid="stub-chat-input" />
+    // 队列行经 topSlot 挂进真实 ChatInput 的输入框容器：stub 同样透出插槽
+    return <div data-testid="stub-chat-input">{props.topSlot}</div>
   },
 }))
 vi.mock('../ReferenceSelectionRow', () => ({

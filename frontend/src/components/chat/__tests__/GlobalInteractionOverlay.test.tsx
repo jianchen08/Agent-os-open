@@ -18,9 +18,11 @@ import { updateSessionsCache } from '@/hooks/queries/useSessionsQuery'
 import { useInteractionStore } from '@/stores/interactionStore'
 import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
 import { useSessionStore } from '@/stores/sessionStore'
+import { useUIStore } from '@/stores/uiStore'
 import { GlobalInteractionOverlay } from '../GlobalInteractionOverlay'
 import type { PendingInteraction } from '@/stores/interactionStore'
 import type { Session } from '@/types/models'
+import type * as loggerModule from '@/utils/logger'
 
 // ---------------------------------------------------------------------------
 //  Mock：外部边界
@@ -41,7 +43,7 @@ vi.mock('@/components/ui/sonner', () => ({
 
 const loggerError = vi.hoisted(() => vi.fn())
 vi.mock('@/utils/logger', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/utils/logger')>()
+  const actual = await importOriginal<typeof loggerModule>()
   return {
     ...actual,
     logger: { module: () => ({ error: loggerError }) },
@@ -124,6 +126,7 @@ beforeEach(() => {
     globalOpenRequestId: null,
   })
   useSessionStore.setState({ activeSessionId: 'sess-1' })
+  useUIStore.setState({ approvalListOpen: false })
 })
 
 describe('GlobalInteractionOverlay 显隐', () => {
@@ -293,12 +296,7 @@ describe('GlobalInteractionOverlay 响应回调', () => {
     await act(async () => {
       fireEvent.click(screen.getByText('fire-navigate'))
     })
-    expect(handlers.navigateToTab).toHaveBeenCalledWith(
-      'req-1',
-      'pipeline-1',
-      '审批请求',
-      'L2',
-    )
+    expect(handlers.navigateToTab).toHaveBeenCalledWith('req-1', 'pipeline-1', '审批请求', 'L2')
 
     await act(async () => {
       setInteractions([
@@ -321,7 +319,10 @@ describe('GlobalInteractionOverlay 响应回调', () => {
   it('提交中状态透传 isSubmitting，完成后复位', async () => {
     let release!: (v: unknown) => void
     handlers.respondChoice.mockImplementationOnce(
-      () => new Promise((resolve) => { release = resolve }),
+      () =>
+        new Promise((resolve) => {
+          release = resolve
+        }),
     )
     render(<GlobalInteractionOverlay />)
     await act(async () => {
@@ -336,13 +337,13 @@ describe('GlobalInteractionOverlay 响应回调', () => {
   })
 
   it('跨卡片互斥：第一张卡提交未完成时，切到第二张卡的响应被忽略', async () => {
-    setInteractions([
-      makeInteraction(),
-      makeInteraction({ requestId: 'req-2', title: '第二张' }),
-    ])
+    setInteractions([makeInteraction(), makeInteraction({ requestId: 'req-2', title: '第二张' })])
     let release!: (v: unknown) => void
     handlers.respondChoice.mockImplementationOnce(
-      () => new Promise((resolve) => { release = resolve }),
+      () =>
+        new Promise((resolve) => {
+          release = resolve
+        }),
     )
     render(<GlobalInteractionOverlay />)
 
@@ -402,9 +403,7 @@ describe('浮层底部停靠（ADR 2026-09-29）', () => {
     setInteractions([makeInteraction()])
     render(<GlobalInteractionOverlay />)
 
-    const panel = document.querySelector(
-      '[data-testid="interaction-overlay-panel"]',
-    ) as HTMLElement
+    const panel = document.querySelector('[data-testid="interaction-overlay-panel"]') as HTMLElement
     expect(panel.className).toMatch(/w-full/)
     expect(panel.className).toMatch(/max-w-4xl/)
     expect(panel.className).toMatch(/pointer-events-auto/)
@@ -422,9 +421,7 @@ describe('浮层底部停靠（ADR 2026-09-29）', () => {
     setInteractions([makeInteraction()])
     render(<GlobalInteractionOverlay />)
 
-    const panel = document.querySelector(
-      '[data-testid="interaction-overlay-panel"]',
-    ) as HTMLElement
+    const panel = document.querySelector('[data-testid="interaction-overlay-panel"]') as HTMLElement
     const mask = panel.previousElementSibling as HTMLElement
     expect(mask.className).toMatch(/pointer-events-none/)
     expect(mask.className).toMatch(/overlay-bg/)
@@ -594,8 +591,18 @@ describe('GlobalInteractionOverlay — 卡片来源标签', () => {
       { id: 'sess-b', title: '会话乙' } as unknown as Session,
     ])
     setInteractions([
-      makeInteraction({ requestId: 'req-a', sessionId: 'sess-a', threadId: 'sess-a', pipelineId: undefined }),
-      makeInteraction({ requestId: 'req-b', sessionId: 'sess-b', threadId: 'sess-b', pipelineId: undefined }),
+      makeInteraction({
+        requestId: 'req-a',
+        sessionId: 'sess-a',
+        threadId: 'sess-a',
+        pipelineId: undefined,
+      }),
+      makeInteraction({
+        requestId: 'req-b',
+        sessionId: 'sess-b',
+        threadId: 'sess-b',
+        pipelineId: undefined,
+      }),
     ])
     render(<GlobalInteractionOverlay />)
 
@@ -608,5 +615,36 @@ describe('GlobalInteractionOverlay — 卡片来源标签', () => {
     })
     expect(card().getAttribute('data-request-id')).toBe('req-b')
     expect(card().getAttribute('data-origin-label')).toBe('agent-1（L2） · 会话乙')
+  })
+})
+
+describe('审批分组列表入口（可见性修复）', () => {
+  it('控制栏渲染「审批列表」按钮 → 点击置 approvalListOpen=true（主动入口）', () => {
+    setInteractions([makeInteraction()])
+    render(<GlobalInteractionOverlay />)
+    fireEvent.click(screen.getByTitle('审批列表'))
+    expect(useUIStore.getState().approvalListOpen).toBe(true)
+  })
+
+  it('z 序互斥：approvalListOpen=true → 卡片让位为收起徽标（全屏列表不再被卡片盖住）', () => {
+    setInteractions([makeInteraction()])
+    useUIStore.setState({ approvalListOpen: true })
+    render(<GlobalInteractionOverlay />)
+    // 卡片正常态让位：交互卡不渲染（旧实现 z-[10000] 恒盖 z-[100] 列表 → 本行红）
+    expect(screen.queryByTestId('interaction-card')).toBeNull()
+    // 徽标在位（点击可回到卡片）
+    expect(screen.getByText('1 个待处理交互')).toBeInTheDocument()
+    // 互斥可逆：徽标点击恢复卡片并复位入口态
+    fireEvent.click(screen.getByText('1 个待处理交互'))
+    expect(useUIStore.getState().approvalListOpen).toBe(false)
+    expect(card()).toBeInTheDocument()
+  })
+
+  it('入口关闭后卡片恢复（互斥可逆）', () => {
+    setInteractions([makeInteraction()])
+    useUIStore.setState({ approvalListOpen: true })
+    render(<GlobalInteractionOverlay />)
+    act(() => useUIStore.getState().setApprovalListOpen(false))
+    expect(card()).toBeInTheDocument()
   })
 })

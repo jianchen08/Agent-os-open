@@ -32,9 +32,6 @@
               "description": "Skill id (directory name)"
             }
           },
-          "required": [
-            "skill_id"
-          ],
           "type": "object"
         }
       }

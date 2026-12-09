@@ -29,6 +29,9 @@ if str(_DIR) not in sys.path:
     sys.path.insert(0, str(_DIR))
 
 from uv_provision_core import (  # noqa: E402
+    ACTIVE_VENV_NAME,
+    FINGERPRINT_MARKER_NAME,
+    HOST_DIR_NAME,
     PROVISION_FIELD,
     REGISTRY_DIR_NAME,
     ProvisionService,
@@ -43,6 +46,7 @@ from uv_provision_core import (  # noqa: E402
     interpreter_layout,
     lock_sha256,
     make_fake_interpreter,
+    provision_fingerprint,
     registry_root_from_env,
 )
 from uv_provision_batch import main as cli_main  # noqa: E402
@@ -153,6 +157,12 @@ def key_dir_of(user_root: Path, plugin_id: str, lock_text: str) -> Path:
     return user_root / REGISTRY_DIR_NAME / plugin_id / digest
 
 
+def active_venv_of(user_root: Path, plugin_id: str) -> Path:
+    """active venv 落位（刀3 迁移后）= `<registry>/<id>/.venv`（用户空间，
+    旧卸载器只删安装目录 → venv 本体免删除税）。"""
+    return user_root / REGISTRY_DIR_NAME / plugin_id / ACTIVE_VENV_NAME
+
+
 # ── 契约1：manifest 声明面 ────────────────────────────────────────────
 
 
@@ -230,8 +240,10 @@ class TestCacheKeying:
         result = workspace["service"].provision("fresh_a", pdir)
         assert result["outcome"] == "built"
         kdir = key_dir_of(workspace["user_root"], "fresh_a", LOCK_V1)
-        assert interpreter_layout(kdir).is_file(), "构建产物入登记处"
-        assert interpreter_layout(pdir / ".venv").is_file(), "实体拷贝落安装目录"
+        assert interpreter_layout(kdir).is_file(), "构建产物入登记处（缓存回写）"
+        active = active_venv_of(workspace["user_root"], "fresh_a")
+        assert interpreter_layout(active).is_file(), "venv 本体落用户空间登记处 active 位"
+        assert not (pdir / ".venv").exists(), "安装目录零 venv 残留（升级删除税退役）"
         # 构建契约性质：重定向登记处 + frozen + uv 可执行注入点（包内 uv.exe）
         req = workspace["runner"].requests[0]
         assert req.program == "uv", "缺省从 PATH 取 uv（electron 前置包内副本）"
@@ -242,31 +254,100 @@ class TestCacheKeying:
     def test_same_lock_second_call_hits_cache_zero_build(self, workspace) -> None:
         pdir = make_plugin(workspace["plugins_root"], "cache_a", provision="uv", lock_content=LOCK_V1)
         assert workspace["service"].provision("cache_a", pdir)["outcome"] == "built"
-        # 摧毁安装目录副本，模拟重装后首启
-        shutil.rmtree(pdir / ".venv")
+        # 摧毁 active 位副本，模拟重装后首启（用户空间 venv 缺失形态）
+        shutil.rmtree(active_venv_of(workspace["user_root"], "cache_a"))
+        kdir = key_dir_of(workspace["user_root"], "cache_a", LOCK_V1)
         result = workspace["service"].provision("cache_a", pdir)
         assert result["outcome"] == "hit"
-        assert len(workspace["runner"].requests) == 1, "命中=零构建"
-        assert interpreter_layout(pdir / ".venv").is_file(), "命中后实体拷贝复用"
+        assert len(workspace["runner"].requests) == 1, "命中=零 uv sync 调用"
+        assert interpreter_layout(active_venv_of(workspace["user_root"], "cache_a")).is_file(), "命中后实体在位"
+        assert not kdir.exists(), "整树物理搬入：缓存键目录迁移出清（非拷贝残留）"
         assert "hit" in workspace["service"].status("cache_a")["states"]
 
+    def test_cache_consumed_by_hit_then_rebuild_restores_cache(self, workspace) -> None:
+        """搬入出清缓存后 venv 再损 → 重建回写缓存（缓存键复位）。"""
+        pdir = make_plugin(workspace["plugins_root"], "rebuy_a", provision="uv", lock_content=LOCK_V1)
+        assert workspace["service"].provision("rebuy_a", pdir)["outcome"] == "built"
+        shutil.rmtree(active_venv_of(workspace["user_root"], "rebuy_a"))
+        assert workspace["service"].provision("rebuy_a", pdir)["outcome"] == "hit", "命中搬入"
+        kdir = key_dir_of(workspace["user_root"], "rebuy_a", LOCK_V1)
+        assert not kdir.exists(), "搬入即缓存出清"
+        shutil.rmtree(active_venv_of(workspace["user_root"], "rebuy_a"))
+        result = workspace["service"].provision("rebuy_a", pdir)
+        assert result["outcome"] == "built"
+        assert len(workspace["runner"].requests) == 2, "缓存空 → 重建"
+        assert interpreter_layout(kdir).is_file(), "重建成功回写缓存"
+
     def test_broken_local_venv_self_heals_from_cache(self, workspace) -> None:
-        """残缺 .venv（目录在解释器缺）≠可用：走缓存复愈（装机半供给实证形态）。"""
+        """残缺 active venv（目录在解释器缺）≠可用：走缓存复愈（装机半供给实证形态）。"""
         pdir = make_plugin(workspace["plugins_root"], "half_a", provision="uv", lock_content=LOCK_V1)
         assert workspace["service"].provision("half_a", pdir)["outcome"] == "built"
-        interpreter_layout(pdir / ".venv").unlink()
+        interpreter_layout(active_venv_of(workspace["user_root"], "half_a")).unlink()
         result = workspace["service"].provision("half_a", pdir)
         assert result["outcome"] == "hit"
-        assert interpreter_layout(pdir / ".venv").is_file()
+        assert interpreter_layout(active_venv_of(workspace["user_root"], "half_a")).is_file()
 
-    def test_present_venv_is_idempotent_skip(self, workspace) -> None:
-        """venv 已在=幂等零动作（venv_available 同源口径）。对照面：残缺 .venv
-        不判 present（见 test_broken_local_venv_self_heals_from_cache）。"""
-        pdir = make_plugin(workspace["plugins_root"], "have_a", provision="uv", lock_content=LOCK_V1)
-        make_fake_interpreter(pdir / ".venv")
-        result = workspace["service"].provision("have_a", pdir)
-        assert result["outcome"] == "present"
-        assert workspace["runner"].requests == []
+    def test_stale_venv_without_marker_never_skips(self, workspace) -> None:
+        """外来/陈旧 venv（解释器在位但无指纹 marker）≠可信任对账面：绝不判
+        skip，走重建路径（增量判定的防假阳对照面——装机目录级安装后 venv 全缺
+        或半残的实证形态，presence-only 短路正是被否的旧病）。"""
+        pdir = make_plugin(workspace["plugins_root"], "stale_a", provision="uv", lock_content=LOCK_V1)
+        make_fake_interpreter(active_venv_of(workspace["user_root"], "stale_a"))
+        result = workspace["service"].provision("stale_a", pdir)
+        assert result["outcome"] != "skip"
+        assert result["outcome"] == "built"
+        assert len(workspace["runner"].requests) == 1, "漂移/外来 venv 必走构建"
+
+
+class TestIncrementalSkip:
+    """刀1 增量判定：健康 .venv + 指纹（pyproject+uv.lock 内容 hash）一致 →
+    skip 零动作；指纹变/不健康/缺失 → 重建（2026-12-08 用户裁定）。"""
+
+    def test_healthy_venv_matching_fingerprint_skips_zero_build(self, workspace) -> None:
+        pdir = make_plugin(workspace["plugins_root"], "skip_a", provision="uv", lock_content=LOCK_V1)
+        assert workspace["service"].provision("skip_a", pdir)["outcome"] == "built"
+        built_count = len(workspace["runner"].requests)
+        result = workspace["service"].provision("skip_a", pdir)
+        assert result["outcome"] == "skip"
+        assert len(workspace["runner"].requests) == built_count, "skip=零 uv sync 调用"
+        assert workspace["service"].status("skip_a")["states"][-1] == "skip"
+        assert result["venv_dir"] == str(active_venv_of(workspace["user_root"], "skip_a"))
+
+    def test_pyproject_change_with_same_lock_rehits_cache_and_restamps(self, workspace) -> None:
+        """指纹覆盖 pyproject：lock 不变而 pyproject 变 → 指纹漂移不 skip，
+        但缓存键（lock hash）未变 → 命中复用零构建 + marker 换新指纹（下一轮
+        恢复 skip）。"""
+        pdir = make_plugin(workspace["plugins_root"], "ppdrift_a", provision="uv", lock_content=LOCK_V1)
+        assert workspace["service"].provision("ppdrift_a", pdir)["outcome"] == "built"
+        (pdir / "pyproject.toml").write_text('[project]\nname = "ppdrift-a-x"\n', encoding="utf-8", newline="")
+        result = workspace["service"].provision("ppdrift_a", pdir)
+        assert result["outcome"] != "skip"
+        assert result["outcome"] == "hit", "lock 未变 → 缓存复用，不重建"
+        assert len(workspace["runner"].requests) == 1, "pyproject 单独漂移=零 uv sync"
+        assert workspace["service"].provision("ppdrift_a", pdir)["outcome"] == "skip", "marker 已换新指纹"
+
+    def test_fingerprint_covers_both_files_bytewise(self, tmp_path: Path) -> None:
+        """指纹性质：任一文件字节变化 → 指纹变；双文件不变 → 指纹稳定。"""
+        a = tmp_path / "a"
+        a.mkdir()
+        (a / "pyproject.toml").write_text("[project]\n", encoding="utf-8", newline="")
+        (a / "uv.lock").write_text(LOCK_V1, encoding="utf-8", newline="")
+        base = provision_fingerprint(a)
+        assert provision_fingerprint(a) == base, "同字节面指纹稳定"
+        (a / "uv.lock").write_text(LOCK_V2, encoding="utf-8", newline="")
+        assert provision_fingerprint(a) != base, "lock 变 → 指纹变"
+        b = tmp_path / "b"
+        b.mkdir()
+        (b / "pyproject.toml").write_text("[project]\n", encoding="utf-8", newline="")
+        (b / "uv.lock").write_text(LOCK_V1, encoding="utf-8", newline="")
+        assert provision_fingerprint(b) == base, "同内容异目录指纹一致"
+        assert provision_fingerprint(tmp_path / "empty") != base, "双缺≠有契约（防跨态碰撞）"
+
+    def test_skip_result_reports_fingerprint(self, workspace) -> None:
+        pdir = make_plugin(workspace["plugins_root"], "skipfp_a", provision="uv", lock_content=LOCK_V1)
+        workspace["service"].provision("skipfp_a", pdir)
+        result = workspace["service"].provision("skipfp_a", pdir)
+        assert result["fingerprint"] == provision_fingerprint(pdir)
 
     def test_hash_drift_rebuilds_new_key_and_cleans_old(self, workspace) -> None:
         pdir = make_plugin(workspace["plugins_root"], "drift_a", provision="uv", lock_content=LOCK_V1)
@@ -280,8 +361,10 @@ class TestCacheKeying:
         new_key = key_dir_of(workspace["user_root"], "drift_a", LOCK_V2)
         assert interpreter_layout(new_key).is_file(), "新键入册"
         assert not old_key.exists(), "旧键清理"
-        siblings = list((workspace["user_root"] / REGISTRY_DIR_NAME / "drift_a").iterdir())
-        assert siblings == [new_key], "登记处只留现役键"
+        siblings = {child.name for child in (workspace["user_root"] / REGISTRY_DIR_NAME / "drift_a").iterdir()}
+        assert siblings == {new_key.name, ACTIVE_VENV_NAME}, "登记处只留现役键+active 位"
+        assert interpreter_layout(active_venv_of(workspace["user_root"], "drift_a")).is_file(), \
+            "旧键清理不得误删 active 位 venv"
 
     def test_registry_env_resolution(self, tmp_path) -> None:
         """登记处落点双源：AGENTOS_PLUGIN_VENVS_DIR 显式覆盖 > USER_ROOT/plugin-venvs；
@@ -326,6 +409,21 @@ class TestSharedHost:
         assert workspace["runner"].requests == [], "免建=零构建"
         assert not (pdir / ".venv").exists(), "合宿成员永不单独建 venv"
 
+    def test_member_with_registry_host_venv_verifies(self, workspace) -> None:
+        """装机态（刀3 迁移后）：`_host` 共享 venv 落用户空间登记处
+        `<registry>/_host/.venv`，成员校验认它（插件树 `_host` 缺 .venv 不再
+        判 HOST_VENV_MISSING 形失败）。"""
+        root = workspace["plugins_root"]
+        host = root / "_host"
+        host.mkdir()
+        reg_host_venv = workspace["user_root"] / REGISTRY_DIR_NAME / HOST_DIR_NAME / ACTIVE_VENV_NAME
+        make_fake_interpreter(reg_host_venv)
+        pdir = make_plugin(root, "member_reg", provision="shared-host")
+        result = workspace["service"].provision("member_reg", pdir)
+        assert result["outcome"] == "shared_host_ok", result
+        assert result["host_dir"] == str(reg_host_venv.parent), "校验落到登记处共享 venv"
+        assert workspace["runner"].requests == []
+
     def test_member_without_host_venv_fails_without_build(self, workspace) -> None:
         root = workspace["plugins_root"]
         (root / "_host").mkdir()
@@ -345,12 +443,12 @@ class TestSharedHost:
         assert find_host_dir(member) == base / "_host"
 
     def test_member_without_any_host_dir_fails(self, workspace) -> None:
-        """_host 目录整体缺席（对照面：目录在但 venv 缺）。"""
+        """双源全缺（对照面：插件树无 `_host` 目录、登记处亦无 `_host/.venv`）。"""
         root = workspace["plugins_root"]
         pdir = make_plugin(root, "member_nohost", provision="shared-host")
         result = workspace["service"].provision("member_nohost", pdir)
         assert result["outcome"] == "failed"
-        assert "未找到 _host" in result["error"]
+        assert "共享宿主 venv 不在位" in result["error"]
 
     def test_explicit_roots_happy_path(self, workspace) -> None:
         """构造注入 python_roots：fake venv home（=登记处键目录）在登记处根下
@@ -505,8 +603,8 @@ class TestSelfContainment:
     def test_service_flow_produces_junction_free_real_dir(self, workspace) -> None:
         pdir = make_plugin(workspace["plugins_root"], "real_a", provision="uv", lock_content=LOCK_V1)
         assert workspace["service"].provision("real_a", pdir)["outcome"] == "built"
-        report = containment_report(pdir / ".venv")
-        assert report["junction_free"]["ok"] is True, "实体拷贝=零 junction"
+        report = containment_report(active_venv_of(workspace["user_root"], "real_a"))
+        assert report["junction_free"]["ok"] is True, "实体落位=零 junction"
 
 
 # ── 契约5：四态可观测 ────────────────────────────────────────────────
@@ -523,7 +621,7 @@ class TestObservability:
         runner.fail_projects = set()
         clock.advance(workspace["backoff"].seconds_until_retry("obs_a") + 1.0)
         assert svc.provision("obs_a", pdir)["outcome"] == "built"
-        shutil.rmtree(pdir / ".venv")
+        shutil.rmtree(active_venv_of(workspace["user_root"], "obs_a"))
         assert svc.provision("obs_a", pdir)["outcome"] == "hit"
         st = svc.status("obs_a")
         for state in ("building", "copying", "hit", "failed"):
@@ -733,6 +831,7 @@ class TestRemoveVenvPath:
         uvc._remove_venv_path(f)
         assert not f.exists()
 
+    @pytest.mark.skipif(os.name != "nt", reason="junction 为 Windows NTFS 概念（mklink /J），POSIX 无此形态")
     def test_removes_junction_link_only(self, tmp_path) -> None:
         """junction 只解链不穿透：目标目录原样保留（§4⑥ 红线行为）。"""
         import uv_provision_core as uvc
@@ -861,13 +960,13 @@ class TestContainmentEnforcementInFlow:
         result = svc.provision("enforce_a", pdir)
         assert result["outcome"] == "failed"
         assert "§4⑥" in result["error"] or "自包含" in result["error"]
-        assert not (pdir / ".venv").exists(), "违例目标已清"
+        assert not active_venv_of(workspace["user_root"], "enforce_a").exists(), "违例目标已清"
         key = key_dir_of(workspace["user_root"], "enforce_a", LOCK_V1)
         assert not key.exists(), "违例缓存键已清（防毒化命中）"
         assert workspace["backoff"].seconds_until_retry("enforce_a") > 0, "计退避"
 
     def test_hit_path_violation_fails_with_editable_offender(self, workspace) -> None:
-        """命中后拷出校验揪出 editable 越界：失败点名 offenders。"""
+        """命中搬入校验揪出 editable 越界：失败点名 offenders。"""
         root = workspace["plugins_root"]
         pdir = make_plugin(root, "enforce_b", provision="uv", lock_content=LOCK_V1)
         assert workspace["service"].provision("enforce_b", pdir)["outcome"] == "built"
@@ -877,7 +976,7 @@ class TestContainmentEnforcementInFlow:
         (sp / "__editable__.agentos_plugin_sdk-0.2.2.pth").write_text(
             "D:\\main_repo_checkout\\plugins\\sdk\\src\n", encoding="utf-8", newline=""
         )
-        shutil.rmtree(pdir / ".venv")
+        shutil.rmtree(active_venv_of(workspace["user_root"], "enforce_b"))
         svc = ProvisionService(
             env=workspace["env"],
             runner=workspace["runner"],
@@ -888,7 +987,7 @@ class TestContainmentEnforcementInFlow:
         result = svc.provision("enforce_b", pdir)
         assert result["outcome"] == "failed"
         assert "main_repo_checkout" in result["error"], "越界引用点名"
-        assert not (pdir / ".venv").exists()
+        assert not active_venv_of(workspace["user_root"], "enforce_b").exists()
         assert not key.exists(), "毒化缓存已清"
 
 
@@ -928,23 +1027,23 @@ class TestRealUvChain:
         svc = ProvisionService(env={**os.environ, "AGENTOS_USER_ROOT": str(user_root)})
         result = svc.provision("real_probe", pdir)
         assert result["outcome"] == "built", result
-        assert interpreter_layout(pdir / ".venv").is_file()
+        assert interpreter_layout(active_venv_of(user_root, "real_probe")).is_file()
         lock_text = (pdir / "uv.lock").read_text(encoding="utf-8")
         kdir = key_dir_of(user_root, "real_probe", lock_text)
-        assert interpreter_layout(kdir).is_file(), "登记处入册"
+        assert interpreter_layout(kdir).is_file(), "登记处缓存键在位"
 
         # §4⑥ 口径：junction 归零 + pyvenv.cfg home 真实在位（真实 uv 产物）
-        report = containment_report(pdir / ".venv")
+        report = containment_report(active_venv_of(user_root, "real_probe"))
         assert report["junction_free"]["ok"] is True
         home = report["python_home"]["home"]
         assert home, "pyvenv.cfg home 必有值"
         assert Path(home).exists(), f"真实 pyvenv.cfg home 在位: {home}"
 
-        # 命中：清掉本地副本再供给，零构建复用
-        shutil.rmtree(pdir / ".venv")
+        # 命中：清掉 active 位副本再供给，零构建复用（搬入出清缓存键）
+        shutil.rmtree(active_venv_of(user_root, "real_probe"))
         assert svc.provision("real_probe", pdir)["outcome"] == "hit"
 
-        # 漂移：requires-python 变更 → 重锁 → 新键旧键清理（离线可解）
+        # 漂移：requires-python 变更 → 重锁 → 指纹漂移重建（离线可解）
         pp = pdir / "pyproject.toml"
         pp.write_text(
             pp.read_text(encoding="utf-8").replace('requires-python = ">=3.11"', 'requires-python = ">=3.12"'),
@@ -956,8 +1055,8 @@ class TestRealUvChain:
         new_lock_text = (pdir / "uv.lock").read_text(encoding="utf-8")
         new_key = key_dir_of(user_root, "real_probe", new_lock_text)
         assert interpreter_layout(new_key).is_file()
-        siblings = list((user_root / REGISTRY_DIR_NAME / "real_probe").iterdir())
-        assert siblings == [new_key], "漂移后只留现役键"
+        siblings = {child.name for child in (user_root / REGISTRY_DIR_NAME / "real_probe").iterdir()}
+        assert siblings == {new_key.name, ACTIVE_VENV_NAME}, "漂移后只留现役键+active 位"
 
 
 # ── 刀5：目标清单派生（供给归一+启动屏障的触发面）────────────────────
@@ -1068,7 +1167,9 @@ class TestHostWithoutManifestProvision:
         (host / "uv.lock").write_text(LOCK_V1, encoding="utf-8", newline="")
         result = workspace["service"].provision("_host", host)
         assert result["outcome"] == "built", result
-        assert interpreter_layout(host / ".venv").is_file()
+        assert interpreter_layout(
+            workspace["user_root"] / REGISTRY_DIR_NAME / HOST_DIR_NAME / ACTIVE_VENV_NAME
+        ).is_file(), "_host 共享 venv 同样落登记处 active 位"
 
     def test_host_without_lock_rejected(self, workspace) -> None:
         host = workspace["plugins_root"] / "_host"
@@ -1137,6 +1238,20 @@ class TestBatchRunner:
         assert report["summary"]["failed"] == 1
         assert report["failed"][0]["plugin_id"] == "indep"
 
+    def test_second_round_skips_all_and_counts(self, workspace) -> None:
+        """增量判定批量面：第二轮健康同指纹目标全 skip、零构建；汇总面 skip
+        计数成立（2026-12-08 用户裁定：不全盘重建）。"""
+        root = self._mixed_tree(workspace["plugins_root"])
+        svc = workspace["service"]
+        first = run_batch(root, service=svc, clock=workspace["clock"])
+        assert first["summary"]["built"] == 2, "首轮照常构建"
+        second = run_batch(root, service=svc, clock=workspace["clock"])
+        assert second["summary"]["skip"] == 2, "_host + indep 指纹一致 → skip"
+        assert second["summary"]["built"] == 0, "第二轮零构建"
+        assert second["summary"]["shared_host_ok"] == 1, "合宿成员仍走校验语义"
+        assert second["summary"]["noop"] == 1
+        assert second["failed"] == []
+
     def test_only_filter_keeps_host_first(self, workspace) -> None:
         root = self._mixed_tree(workspace["plugins_root"])
         recorder = RecordingService(workspace["service"])
@@ -1187,15 +1302,20 @@ class TestBatchCli:
         assert report["summary"]["noop"] == 1
         assert report["failed"] == []
 
-    def test_present_short_circuit_no_uv_needed(self, tmp_path: Path) -> None:
+    def test_skip_short_circuit_no_uv_needed(self, tmp_path: Path) -> None:
         plugins = tmp_path / "plugins"
         plugins.mkdir()
         pdir = make_plugin(plugins, "cached", provision="uv", lock_content=LOCK_V1)
-        make_fake_interpreter(pdir / ".venv")  # 幂等短路：venv 在位零构建
+        # active venv 在用户空间登记处（刀3 落位），指纹 marker 同指纹 → skip 零构建
+        active = tmp_path / "registry" / "cached" / ACTIVE_VENV_NAME
+        make_fake_interpreter(active)
+        (active / FINGERPRINT_MARKER_NAME).write_text(
+            provision_fingerprint(pdir), encoding="utf-8"
+        )
         proc = self._run(plugins)
         assert proc.returncode == 0, proc.stderr
         report = json.loads(proc.stdout)
-        assert report["summary"]["present"] == 1
+        assert report["summary"]["skip"] == 1
 
     def test_missing_lock_fail_exit_one(self, tmp_path: Path) -> None:
         plugins = tmp_path / "plugins"
@@ -1237,7 +1357,12 @@ class TestBatchCliInProcess:
         plugins = tmp_path / "plugins"
         plugins.mkdir()
         pdir = make_plugin(plugins, "cached", provision="uv", lock_content=LOCK_V1)
-        make_fake_interpreter(pdir / ".venv")  # 幂等短路，零构建零 uv
+        # active venv 在登记处（刀3 落位）+ 指纹 marker → 增量 skip 零构建零 uv
+        active = tmp_path / "registry" / "cached" / ACTIVE_VENV_NAME
+        make_fake_interpreter(active)
+        (active / FINGERPRINT_MARKER_NAME).write_text(
+            provision_fingerprint(pdir), encoding="utf-8"
+        )
         make_plugin(plugins, "other", provision=None)
         # 登记处显式给 env（进程内 main 继承真实 os.environ，无键=登记处不可用）
         monkeypatch.setenv("AGENTOS_PLUGIN_VENVS_DIR", str(tmp_path / "registry"))
@@ -1245,7 +1370,7 @@ class TestBatchCliInProcess:
         assert rc == 0
         report = json.loads(capsys.readouterr().out)
         assert report["target_count"] == 1
-        assert report["summary"]["present"] == 1
+        assert report["summary"]["skip"] == 1
 
 
 class TestBatchBootstrapGuard:
@@ -1302,4 +1427,3 @@ class TestEnumerateDefensiveBranches:
         (pdir / "uv.lock").write_text(LOCK_V1, encoding="utf-8", newline="")
         targets = enumerate_provision_targets(tmp_path)
         assert targets == [("broken", pdir, "uv")]  # manifest 不可读 → 事实派生
-

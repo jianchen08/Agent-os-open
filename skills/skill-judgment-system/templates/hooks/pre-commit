@@ -1,0 +1,27 @@
+#!/bin/sh
+# skill-judgment-system pre-commit：提交前以 --staged（暂存面=提交后状态）跑六检查器。
+# 退出码语义：绿=0 红=1（阻断提交）环境错=2（fail-closed，同样阻断）。
+# 安装：init.py --new / --adopt 自动写入 .git/hooks/pre-commit；
+#   手动装：cp scripts/hooks/pre-commit .git/hooks/pre-commit && chmod +x
+
+set -e
+
+echo "[judgment] 文档体系检查（暂存面）..."
+fail=0
+for checker in \
+    check_doc_types.py \
+    check_feature_doc_structure.py \
+    check_record_layout.py \
+    check_file_belonging.py \
+    check_working_ttl.py \
+    gen_doc_index.py; do
+    if [ -f "scripts/$checker" ]; then
+        python3 "scripts/$checker" --staged || fail=1
+    fi
+done
+
+if [ "$fail" -ne 0 ]; then
+    echo "[judgment] 检查未通过——暂存面违例须修复；索引过期跑 python3 scripts/gen_doc_index.py --write 后重新暂存。"
+    exit 1
+fi
+echo "[judgment] 通过。"

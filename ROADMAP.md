@@ -587,7 +587,7 @@ DSH 进程内的真实 service / 装载的第三方 cordis 插件
 
 **触发条件**：0.2 核心地基层定型（路由 DSL / capabilities 交互面 / contributes 定型）之后。当前契约已具备基础：`plugin.json` capabilities（tools/resources/route_signals/lifecycle_hooks/services）、工具契约（含 output_schema/render，消费端见 `task_dsh_plugin_adapter.md` 任务 1）、管道插件接口（Input/Core/Output + RouteSignal 四信号）、contributes 全景——**这些 0.2 定型后尽量不再动**。
 
-**核心原则（契约冻结）**：0.2 定型后，接口契约**能不动就不动**——版本更新必须考虑旧插件兼容，频繁改契约会让系统往更复杂方向走。动契约 = breaking change，必须走 ADR 记录 + 兼容机制（旧插件继续可用）。
+**核心原则（契约冻结）**：0.2 定型后，接口契约**能不动就不动**——版本更新必须考虑旧插件兼容，频繁改契约会让系统往更复杂方向走。动契约 = breaking change，必须走功能点文档记录 + 兼容机制（旧插件继续可用）。
 
 **0.2 后完善的索引**（到时机再展开，不做前置详细任务文档）：
 1. **插件契约设计指南**：契约三问（读什么 / 吐什么 / 挂哪）+ 各插件类型立契模板 + 表单级 / 条件循环级 / 任意语言级三个入口（同一契约，三种填写方式）
@@ -610,7 +610,7 @@ DSH 进程内的真实 service / 装载的第三方 cordis 插件
 4. 审批挂起 metadata（`pending_interaction_request_id` + `suspend_branch_id` + `suspend_seq`）迁入 state 键
 5. 迁移脚本：runs 行合并为管道级当前状态行；`runs`/`branches` 表退役（traces 保留）
 
-**优先级**：🟢 P2——0.2 定型后；动存储模型 = breaking change，需 ADR + 迁移脚本。
+**优先级**：🟢 P2——0.2 定型后；动存储模型 = breaking change，需功能点文档 + 迁移脚本。
 
 ### 插件包管理器与语言运行时插件（0.2 后）
 
@@ -673,13 +673,13 @@ DSH 进程内的真实 service / 装载的第三方 cordis 插件
 2. **核心深度 > 边缘广度** —— 把管道引擎、Agent 协作做透，比铺更多通道更重要
 3. **可演进性 > 一步到位** —— 优先选可扩展的方案，承认"完美设计"不存在
 4. **社区共识 > 个人偏好** —— 重大方向变更需在 Discussions 充分讨论
-5. **契约冻结 > 灵活演进** —— 0.2 定型后接口契约能不动就不动：版本更新必须兼容旧插件，频繁改契约的短期便利会被长期兼容性负担淹没；动契约 = breaking change，需 ADR + 兼容机制
+5. **契约冻结 > 灵活演进** —— 0.2 定型后接口契约能不动就不动：版本更新必须兼容旧插件，频繁改契约的短期便利会被长期兼容性负担淹没；动契约 = breaking change，需功能点文档 + 兼容机制
 
 ---
 
 ## 🚫 被否方案索引（动手前先查）
 
-> 任何非平凡决策都必须写 ADR（`docs/decisions/`，按日期排序），**被否掉的备选方案强制记录在各 ADR 的 Alternatives Considered 节**。下表只列最容易被人重新提出的架构级被否方向；提功能建议/PR 前请先对照，避免重复讨论已否决的路线。完整归档见 [docs/decisions/](docs/decisions/) 目录（制度说明：[docs/decisions/README.md](docs/decisions/README.md)；2026-08-15 前的 57 个决策点另有时间线索引 [docs/decisions-history.md](docs/decisions-history.md)）。
+> 任何非平凡需求与新能力都必须写功能点文档（`docs/req/<模块>/FP-<名>/`，体系真值 `docs/req/M-ENGINE/FP-DOCS/FP-DOCS.md`），**被否掉的备选方案强制记录在该功能点的设计补充说明**。2026-12-09 前的决策与被否方案归档在各 ADR 的 Alternatives Considered 节（`docs/decisions/`，已冻结不再新增）。下表只列最容易被人重新提出的架构级被否方向；提功能建议/PR 前请先对照，避免重复讨论已否决的路线。完整归档见 [docs/decisions/](docs/decisions/) 目录（制度说明：[docs/decisions/README.md](docs/decisions/README.md)；2026-08-15 前的 57 个决策点另有时间线索引 [docs/decisions-history.md](docs/decisions-history.md)）。
 
 | 被否方向 | 现行结论 | ADR |
 |---|---|---|

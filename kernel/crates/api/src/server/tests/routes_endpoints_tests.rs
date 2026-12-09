@@ -531,13 +531,10 @@ async fn pipelines_state_merges_memory_db_enrichment_and_cold_fallback() {
         serde_json::json!({"pipeline_id": "pipe_state_other_cov"}),
     );
 
-    // ④ DB 冷兜底行：checkpoint task.status=pending 被表行 completed 覆盖
+    // ④ DB 冷兜底行：仅表行组装（2026-12-04 口径：查询面不读 checkpoint）——
+    // 表行落真值后拍同源快照（快照在场但不被读）；checkpoint-only 键
+    // （current_phase）在新写面下无处产生，断言出口行无该键（解耦证据）
     let pid_cold = "pipe_state_cold_cov";
-    let ckpt = serde_json::json!({"task.status": "pending", "pipeline_id": pid_cold});
-    dyn_store
-        .save_checkpoint(pid_cold, "default", 3, &ckpt)
-        .await
-        .unwrap();
     dyn_store
         .upsert_state_field(
             pid_cold,
@@ -545,6 +542,10 @@ async fn pipelines_state_merges_memory_db_enrichment_and_cold_fallback() {
             "task.status",
             &serde_json::json!("completed"),
         )
+        .await
+        .unwrap();
+    dyn_store
+        .save_checkpoint(pid_cold, "default", 3)
         .await
         .unwrap();
     // 冷行需要 state 运行簿记键可见（runs 表退役，ADR 2026-09-18）
@@ -603,11 +604,15 @@ async fn pipelines_state_merges_memory_db_enrichment_and_cold_fallback() {
     assert!(mem["state"].get("secret_field").is_none(), "未声明键不出口");
 
     let cold = by_pid(pid_cold);
-    assert_eq!(cold["source"], "checkpoint");
+    assert_eq!(cold["source"], "table");
     assert_eq!(cold["thread_id"], "thread_cold");
     assert_eq!(
         cold["state"]["task.status"], "completed",
-        "表行最新值覆盖 checkpoint 过期值"
+        "表行真值出口；checkpoint 过期值不再参与"
+    );
+    assert!(
+        cold["state"].get("current_phase").is_none(),
+        "checkpoint-only 键不出口——查询面与 checkpoint 解耦"
     );
 
     assert!(

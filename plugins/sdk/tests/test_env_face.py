@@ -173,9 +173,7 @@ def test_enrich_plain_file_not_found_not_misdiagnosed() -> None:
         ("stat /mnt\\d\\env: not found", True),
     ],
 )
-def test_sandbox_masked_requires_both_symptom_and_mnt_path(
-    error_text: str, diagnosed: bool
-) -> None:
+def test_sandbox_masked_requires_both_symptom_and_mnt_path(error_text: str, diagnosed: bool) -> None:
     """沙箱遮蔽诊断须同时命中不可达症状与 /mnt 路径（两序兼容）。"""
     hints = fix_hints_for_error(error_text)
     if diagnosed:

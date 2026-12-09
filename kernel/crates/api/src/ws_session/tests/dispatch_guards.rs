@@ -1,3 +1,4 @@
+// @feature: FP-0.2.八 多租户 | @ci: rust-test
 use super::*;
 
 use agentos_session::EventSink;
@@ -1948,6 +1949,256 @@ async fn interaction_response_without_suspended_run_still_ok() {
     assert_eq!(handler.calls.lock().unwrap().len(), 1, "respond 照常路由");
 }
 
+// ── 应答转发的身份 scope（ADR 2026-11-02「入口单点执法」）──
+// WS 应答入口是反调链的身份原头：invoker 仅在租户 scope 在场时注入 `_identity`，
+// 插件反调（chat.send_message 等派发面）据此回带 `_user_id`。入口不建 scope =
+// 非阻塞审批决定回传（决定以消息发给 agent）被派发守卫以「调用链未携带用户
+// 身份」拒绝（装机 2026-12-08 实证）。探针 handler 读 task-local 身份三元组
+// （None = 无 scope）。
+
+type SeenIdentity = Option<(String, String, Option<String>)>;
+
+struct IdentityProbeHandler {
+    seen: Mutex<Vec<SeenIdentity>>,
+}
+
+#[async_trait]
+impl agentos_mcp::CapabilityHandler for IdentityProbeHandler {
+    fn namespace(&self) -> &str {
+        "interaction-test-ns"
+    }
+    async fn handle(
+        &self,
+        _method: &str,
+        _params: serde_json::Value,
+    ) -> Result<serde_json::Value, agentos_mcp::McpError> {
+        let seen = agentos_tenant::current().map(|c| (c.tenant_id, c.session_id, c.user_id));
+        self.seen.lock().unwrap().push(seen);
+        Ok(json!({"ok": true}))
+    }
+}
+
+/// 装配：interaction 声明 + 身份探针 handler + 会话协调器；返回 (探针, state)。
+fn identity_probe_state(
+    coord: Arc<agentos_session::SessionCoordinator>,
+) -> (Arc<IdentityProbeHandler>, crate::routes::AppState) {
+    let probe = Arc::new(IdentityProbeHandler {
+        seen: Mutex::new(Vec::new()),
+    });
+    let registry = agentos_mcp::CapabilityHandlerRegistry::new();
+    registry.register(probe.clone());
+    let mut state = crate::routes::AppState::new();
+    state.manifests = Arc::new(tokio::sync::RwLock::new(vec![interaction_manifest()]));
+    state.capability_handlers = Some(Arc::new(registry));
+    state.session = Some(coord);
+    (probe, state)
+}
+
+#[tokio::test]
+async fn interaction_response_runs_in_thread_owner_identity_scope() {
+    let store = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    seed_default_user(store.as_ref(), "u-own").await;
+    let coord = Arc::new(agentos_session::SessionCoordinator::new());
+    // thread→user 映射：handle_inbound 归属校验后以连接鉴权用户注册
+    coord.register_thread("T-own", "u-own");
+    let (probe, mut state) = identity_probe_state(coord);
+    state.store = Some(store);
+
+    EngineDispatcher::new(state)
+        .dispatch_interaction_response("T-own", "req-1", &json!({}))
+        .await
+        .expect("应答转发成功");
+
+    let seen = probe.seen.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![Some((
+            "default".to_string(),
+            "T-own".to_string(),
+            Some("u-own".to_string())
+        ))],
+        "应答必须在 thread 属主（tenant/thread/user 三元组）的 scope 内到达 responder"
+    );
+}
+
+#[tokio::test]
+async fn interaction_response_without_thread_owner_forwards_without_scope() {
+    // 属主映射缺席（未经 handle_inbound 注册）→ 不伪造身份：应答照常转发、无 scope
+    let (probe, state) = identity_probe_state(Arc::new(agentos_session::SessionCoordinator::new()));
+
+    EngineDispatcher::new(state)
+        .dispatch_interaction_response("T-unowned", "req-1", &json!({}))
+        .await
+        .expect("应答转发成功");
+
+    assert_eq!(
+        probe.seen.lock().unwrap().clone(),
+        vec![None],
+        "无属主映射不得建 scope"
+    );
+}
+
+#[tokio::test]
+async fn interaction_response_owner_unresolvable_forwards_without_scope() {
+    // 属主映射在但用户查无此人（已删用户残留映射）→ 租户解析失败不建 scope
+    let store = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    let coord = Arc::new(agentos_session::SessionCoordinator::new());
+    coord.register_thread("T-ghost", "u-ghost");
+    let (probe, mut state) = identity_probe_state(coord);
+    state.store = Some(store);
+
+    EngineDispatcher::new(state)
+        .dispatch_interaction_response("T-ghost", "req-1", &json!({}))
+        .await
+        .expect("应答转发成功");
+
+    assert_eq!(
+        probe.seen.lock().unwrap().clone(),
+        vec![None],
+        "租户解析失败不得建 scope（空身份留给派发面守卫显式拒绝）"
+    );
+}
+
+/// 装机回归锚（非阻塞审批决定回传被派发守卫以「调用链未携带用户身份」
+/// 拒绝）：应答转发 → 属主 scope → responder 内反调 chat.send_message（决定
+/// 以一条消息发给 agent，ADR 2026-12-08-approval-decision-delivered-as-message）
+/// → 派发请求的 user = thread 属主。跨进程两跳按契约形态复刻（invoker 仅在
+/// scope 在场时下发 `_identity`、SDK 据此回带三键；插件侧 `user_id` 形参镜像
+/// 注入身份、无注入即留空）；桥（PluginScopedRouter）、chat handler
+/// （ChatSendHandler 注入分支：pipeline→thread 反查 + 派发身份取注入面）与
+/// 会话坐标存储用真实件，派发器用记录桩。
+#[tokio::test]
+async fn interaction_response_reverse_call_send_message_dispatches_as_owner() {
+    use agentos_mcp::CapabilityRouter as _;
+    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    let store: Arc<dyn StorageBackend> = sqlite.clone();
+    seed_default_user(store.as_ref(), "u-own").await;
+    // 会话管道：挂 thread（非阻塞票决定时 agent 已收束，无在飞 run）
+    store
+        .link_pipeline_session("pipe_nb", "T-own", "default")
+        .await
+        .unwrap();
+
+    /// 记录型派发器：捕获 chat.send_message 组装的派发请求
+    struct RecordingDispatcher(Mutex<Vec<agentos_core::types::DispatchRequest>>);
+    #[async_trait]
+    impl agentos_session::router::PipelineDispatcher for RecordingDispatcher {
+        async fn dispatch_user_input(
+            &self,
+            request: agentos_core::types::DispatchRequest,
+        ) -> Result<(), String> {
+            self.0.lock().unwrap().push(request);
+            Ok(())
+        }
+        async fn dispatch_interaction_response(
+            &self,
+            _thread_id: &str,
+            _request_id: &str,
+            _response: &serde_json::Value,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+        async fn dispatch_stop(&self, _thread_id: &str, _pipeline_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let dispatched = Arc::new(RecordingDispatcher(Mutex::new(Vec::new())));
+    let handlers = agentos_mcp::CapabilityHandlerRegistry::new();
+    handlers.register(Arc::new(
+        crate::chat_send_handler::ChatSendHandler::with_store(
+            dispatched.clone(),
+            Some(store.clone()),
+        ),
+    ));
+    let inner: Arc<dyn agentos_mcp::CapabilityRouter> = Arc::new(handlers);
+
+    /// responder：按插件回传面形态反调 chat.send_message（经真实桥）
+    struct ReverseCallResponder {
+        bridge: Arc<agentos_invoker::PluginScopedRouter>,
+        last_error: Mutex<Option<String>>,
+    }
+    #[async_trait]
+    impl agentos_mcp::CapabilityHandler for ReverseCallResponder {
+        fn namespace(&self) -> &str {
+            "interaction-test-ns"
+        }
+        async fn handle(
+            &self,
+            _method: &str,
+            _params: serde_json::Value,
+        ) -> Result<serde_json::Value, agentos_mcp::McpError> {
+            // 形参 user_id 镜像注入身份（无注入留空）；SDK 回带形态：有身份 →
+            // `_tenant_id`/`_session_id`/`_user_id`；无 → 仅业务参数
+            let identity = agentos_tenant::current();
+            let user = identity
+                .as_ref()
+                .and_then(|c| c.user_id.clone())
+                .filter(|v| !v.is_empty());
+            let mut params = json!({
+                "message": "【审批决定】合并分支：已批准（选项：批准）",
+                "user_id": user.clone().unwrap_or_default(),
+                "pipeline_id": "pipe_nb",
+            });
+            if let Some(ctx) = identity {
+                for (key, value) in [
+                    ("_tenant_id", Some(ctx.tenant_id)),
+                    ("_session_id", Some(ctx.session_id)),
+                    ("_user_id", user),
+                ] {
+                    if let Some(v) = value.filter(|v| !v.is_empty()) {
+                        params[key] = serde_json::Value::String(v);
+                    }
+                }
+            }
+            let result = self.bridge.handle("chat", "send_message", params).await;
+            *self.last_error.lock().unwrap() = result.as_ref().err().map(|e| e.to_string());
+            result
+        }
+    }
+    let responder = Arc::new(ReverseCallResponder {
+        bridge: Arc::new(agentos_invoker::PluginScopedRouter::new(
+            "interaction_plugin",
+            inner,
+        )),
+        last_error: Mutex::new(None),
+    });
+    let registry = agentos_mcp::CapabilityHandlerRegistry::new();
+    registry.register(responder.clone());
+    let coord = Arc::new(agentos_session::SessionCoordinator::new());
+    coord.register_thread("T-own", "u-own");
+    let mut state = crate::routes::AppState::new();
+    state.manifests = Arc::new(tokio::sync::RwLock::new(vec![interaction_manifest()]));
+    state.capability_handlers = Some(Arc::new(registry));
+    state.session = Some(coord);
+    state.store = Some(store);
+
+    let outcome = EngineDispatcher::new(state)
+        .dispatch_interaction_response("T-own", "req-1", &json!({"response_type": "answered"}))
+        .await;
+
+    let guard_error = responder.last_error.lock().unwrap().clone();
+    assert!(
+        outcome.is_ok(),
+        "应答转发须成功（决定消息派发通过身份守卫）| outcome={outcome:?} | 守卫错误={guard_error:?}"
+    );
+    let requests = dispatched.0.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "决定消息恰好派发一次");
+    let request = &requests[0];
+    assert_eq!(
+        request.user_id, "u-own",
+        "派发身份 = thread 属主（经桥回带的注入身份），不回落、不伪造"
+    );
+    assert_eq!(
+        request.thread_id, "T-own",
+        "注入分支由 pipeline 反查会话坐标"
+    );
+    assert_eq!(request.pipeline_id, "pipe_nb");
+    assert_eq!(
+        request.content, "【审批决定】合并分支：已批准（选项：批准）",
+        "决定以消息正文送达"
+    );
+}
+
 // ── 补测：dispatch_stop 边界（无 store / 无管道 / 队列退回 / 列表故障）──
 
 #[tokio::test]
@@ -2583,6 +2834,59 @@ async fn stream_start_event_carries_reserved_sequence() {
         "入口保留 seq 直传（占位气泡权威排序坐标）: {start}"
     );
     assert_eq!(start["data"]["message_id"], "a_seq");
+}
+
+#[tokio::test]
+async fn stream_start_event_carries_round_index() {
+    // stream_start 增带 round_index（只增兼容）：per-run 轮次序号，首轮=1。
+    // 前端据此区分「同 run 的后续轮」与「新 run 首轮」——停止尾轮（点停在工具
+    // 步，工具被杀后 DSL 回环补跑的那轮 LLM）不得点亮生成态；输出收敛后的
+    // 同 run 后续轮必须撤销收敛（2026-12-08 装机实证两缺陷同源：载荷无 run 内
+    // 轮次坐标，前端只能对所有 stream_start 一视同仁）。
+    let coord = Arc::new(agentos_session::SessionCoordinator::new());
+    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
+    coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
+    let events = SessionRoundEvents::new(
+        coord.clone(),
+        "thread-ridx",
+        "pipe-ridx",
+        "u1",
+        test_store(),
+        "default",
+    );
+    for (round_index, message_id) in [(1, "a_first"), (2, "a_second"), (3, "a_third")] {
+        agentos_engine::RoundEvents::on_round_start(
+            &events,
+            agentos_engine::RoundStart {
+                round_index,
+                message_id: message_id.into(),
+                sequence: round_index,
+                pipeline_id: "pipe-ridx".into(),
+                thread_id: "thread-ridx".into(),
+            },
+        )
+        .await;
+    }
+    let all = frame_types(&frames).await;
+    let starts: Vec<&serde_json::Value> = all
+        .iter()
+        .filter(|(t, _)| t == "stream_start")
+        .map(|(_, v)| v)
+        .collect();
+    assert_eq!(starts.len(), 3, "三轮各发一条 stream_start: {all:?}");
+    let carried: Vec<i64> = starts
+        .iter()
+        .map(|v| v["data"]["round_index"].as_i64().unwrap_or(-1))
+        .collect();
+    assert_eq!(
+        carried,
+        vec![1, 2, 3],
+        "round_index 按引擎轮次序号逐轮直传（≥2 组有区分度输入）: {starts:?}"
+    );
+    assert_eq!(
+        starts[1]["data"]["message_id"], "a_second",
+        "message_id 与 round_index 同轮对应"
+    );
 }
 
 #[tokio::test]

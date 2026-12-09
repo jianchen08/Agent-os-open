@@ -1,6 +1,6 @@
 ---
 doc_id: 20261116-guide-ai-coding-spec
-type: standard
+type: record
 status: active
 ---
 

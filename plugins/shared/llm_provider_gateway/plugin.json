@@ -1,5 +1,6 @@
 {
   "id": "llm_provider_gateway",
+  "host_group": "light",
   "name": "LLM Provider Gateway",
   "description": "LLM 网关 provider 插件（CLIProxyAPI 随插件分发，ADR 2026-11-04 via=plugin 契约首个正式实例）：provides namespace llm_provider.gateway + 同名 service 背书；插件自包含拉起/管理捆绑网关进程（端口三态：外部探活命中复用不拉起/端口空闲拉起捆绑 exe 并健康等待+退避重启+树杀/第三方占口 fail-visible 不误杀）；complete_stream 聚合响应接 llm.yaml providers.cpa_gateway via=plugin（fallback_chain 首选出口即默认 provider）；config_files 播种网关配置命名空间（用户空间为真值，升级不丢用户配置）。llm_provider.<方言键> 契约：model_name/messages/tools/stream/params 入，聚合 {text,tool_calls,thinking_text,usage,finish_reason} 或 llm_failure{code,message} 出",
   "version": "0.1.0",

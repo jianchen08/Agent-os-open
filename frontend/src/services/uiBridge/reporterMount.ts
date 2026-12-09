@@ -11,6 +11,7 @@
  */
 import { WS_LOCAL_EVENTS } from '@/constants/websocket'
 import apiClient from '@/services/api/client'
+import { UI_BRIDGE_ENDPOINTS } from '@/services/api/endpoints.generated'
 import { queryClient } from '@/services/query/queryClient'
 import { queryKeys } from '@/services/query/queryKeys'
 import { contributionRegistry } from '@/services/schema/ContributionRegistry'
@@ -41,7 +42,7 @@ export interface ReporterMountOptions {
 }
 
 const CLIENT_ID_STORAGE_KEY = 'ui_bridge_client_id'
-const STATE_URL = '/ext/ui_bridge/state'
+const STATE_URL = UI_BRIDGE_ENDPOINTS.ui_state_report
 /** 与 FiveSpaceLayout panelWidth('sidebar', 248, ...) 同源的默认宽度（px） */
 const SIDEBAR_DEFAULT_WIDTH_PX = 248
 /** 与 panelWidth 容器宽度兜底同源（px） */

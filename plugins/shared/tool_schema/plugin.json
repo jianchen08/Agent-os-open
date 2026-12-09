@@ -33,6 +33,9 @@
   "export_fields": [
     "dynamic_tools"
   ],
+  "persistent_fields": [
+    "dynamic_tools"
+  ],
   "state": {
     "volatile_keys": [
       "tool_schemas",

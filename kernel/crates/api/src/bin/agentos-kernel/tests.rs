@@ -8,8 +8,8 @@ use agentos_core::traits::PluginLoader as _;
 use super::boot_env::{
     budget_exceeded, collect_fast_triggered, effective_sample_threshold_mb,
     hard_limit_drain_threshold_mb, resolve_admin_password, resolve_collect_fast_secs,
-    resolve_commit_retention_ratio, resolve_host_est_commit_mb, resolve_mem_budget_mb,
-    resolve_mem_hard_limit_mb, resolve_retention_floor_mb, retention_breach,
+    resolve_commit_retention_ratio, resolve_commit_rss_warn_ratio, resolve_host_est_commit_mb,
+    resolve_mem_budget_mb, resolve_mem_hard_limit_mb, resolve_retention_floor_mb, retention_breach,
     worker_threads_for_tier, worker_threads_from, PressureAlertEdge, RetentionAction,
     RetentionGuardState,
 };
@@ -973,15 +973,15 @@ fn retention_breach_ratio_floor_and_strictness() {
     assert!(!retention_breach(2000, 1000, 3.0, 0));
 }
 
-/// commit 保留闸倍率解析：未设置=默认 1.5 启用；显式正值生效；0/负/非法
+/// commit 保留闸倍率解析：未设置=默认 1.8 启用；显式正值生效；0/负/非法
 /// =禁用该闸（None）。环境变量进程全局态，分支串单测试执行（同文件约定）。
 #[test]
 fn commit_retention_ratio_env_defaults_and_overrides() {
     std::env::remove_var("AGENTOS_MEM_COMMIT_RATIO");
     assert_eq!(
         resolve_commit_retention_ratio(),
-        Some(1.5),
-        "未设置=默认 1.5 启用"
+        Some(1.8),
+        "未设置=默认 1.8 启用"
     );
 
     std::env::set_var("AGENTOS_MEM_COMMIT_RATIO", "2.0");
@@ -1007,22 +1007,54 @@ fn commit_retention_ratio_env_defaults_and_overrides() {
     std::env::remove_var("AGENTOS_MEM_COMMIT_RATIO");
 }
 
-/// 保留闸绝对下限解析：未设置=默认 1024；显式正值生效；0/非法回落默认
+/// commit/RSS 比 WARN 阈值解析（KPI 契约②）：未设置 = 默认 1.5（行为与
+/// 默认一致）；显式设 1.3 = warn 阈值取 1.3；0/负/非法回落默认（fail-soft，
+/// 与 resolve_commit_retention_ratio 同型）。环境变量进程全局态，分支串
+/// 单测试执行（同文件约定）。
+#[test]
+fn commit_rss_warn_ratio_env_defaults_and_overrides() {
+    std::env::remove_var("AGENTOS_MEM_COMMIT_RATIO_WARN");
+    assert_eq!(resolve_commit_rss_warn_ratio(), 1.5, "未设置 = 默认 1.5");
+
+    std::env::set_var("AGENTOS_MEM_COMMIT_RATIO_WARN", "1.3");
+    assert_eq!(
+        resolve_commit_rss_warn_ratio(),
+        1.3,
+        "显式设 1.3 = warn 阈值取 1.3"
+    );
+
+    std::env::set_var("AGENTOS_MEM_COMMIT_RATIO_WARN", "0");
+    assert_eq!(
+        resolve_commit_rss_warn_ratio(),
+        1.5,
+        "0 回落默认（fail-soft）"
+    );
+
+    std::env::set_var("AGENTOS_MEM_COMMIT_RATIO_WARN", "-2.0");
+    assert_eq!(resolve_commit_rss_warn_ratio(), 1.5, "负值回落默认");
+
+    std::env::set_var("AGENTOS_MEM_COMMIT_RATIO_WARN", "bogus");
+    assert_eq!(resolve_commit_rss_warn_ratio(), 1.5, "非法值回落默认");
+
+    std::env::remove_var("AGENTOS_MEM_COMMIT_RATIO_WARN");
+}
+
+/// 保留闸绝对下限解析：未设置=默认 500；显式正值生效；0/非法回落默认
 /// （配置项非开关，与 AGENTOS_HOST_EST_COMMIT_MB 同构——闸的开关语义由
 /// ratio 承载，floor 只调防线高度）。
 #[test]
 fn retention_floor_env_defaults_and_overrides() {
     std::env::remove_var("AGENTOS_MEM_RETENTION_FLOOR_MB");
-    assert_eq!(resolve_retention_floor_mb(), 1024, "未设置=默认 1024");
+    assert_eq!(resolve_retention_floor_mb(), 500, "未设置=默认 500");
 
     std::env::set_var("AGENTOS_MEM_RETENTION_FLOOR_MB", "2048");
     assert_eq!(resolve_retention_floor_mb(), 2048, "显式正值生效");
 
     std::env::set_var("AGENTOS_MEM_RETENTION_FLOOR_MB", "0");
-    assert_eq!(resolve_retention_floor_mb(), 1024, "0 非开关语义，回落默认");
+    assert_eq!(resolve_retention_floor_mb(), 500, "0 非开关语义，回落默认");
 
     std::env::set_var("AGENTOS_MEM_RETENTION_FLOOR_MB", "bogus");
-    assert_eq!(resolve_retention_floor_mb(), 1024, "非法值回落默认");
+    assert_eq!(resolve_retention_floor_mb(), 500, "非法值回落默认");
 
     std::env::remove_var("AGENTOS_MEM_RETENTION_FLOOR_MB");
 }

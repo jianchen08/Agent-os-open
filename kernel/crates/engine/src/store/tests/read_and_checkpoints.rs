@@ -227,33 +227,37 @@ fn with_conn_passes_through_results_and_errors() {
     assert_eq!(err, "injected", "闭包错误原样透传");
 }
 
-// ── save_checkpoint / load_latest_checkpoint 往返与损坏传播 ──
+// ── save_checkpoint（表行同源快照）/ load_checkpoint_before_seq 往返 ──
 
 /// 同一 step 重放幂等（INSERT OR REPLACE）；最新 step 胜出；他租户查不到。
+/// 快照 = 表行视图（同源），断言走回退专用读法的最新取法（i64::MAX）。
 #[tokio::test]
 async fn checkpoint_replace_idempotent_and_latest_wins() {
     let store = SqliteStore::open_memory().unwrap();
     store
-        .save_checkpoint("p_ck", "t1", 1, &json!({"v": "first"}))
+        .upsert_state_field("p_ck", "t1", "v", &json!("first"))
         .unwrap();
+    store.save_checkpoint("p_ck", "t1", 1).unwrap();
     store
-        .save_checkpoint("p_ck", "t1", 1, &json!({"v": "replayed"}))
+        .upsert_state_field("p_ck", "t1", "v", &json!("replayed"))
         .unwrap();
+    store.save_checkpoint("p_ck", "t1", 1).unwrap();
     store
-        .save_checkpoint("p_ck", "t1", 2, &json!({"v": "second"}))
+        .upsert_state_field("p_ck", "t1", "v", &json!("second"))
         .unwrap();
+    store.save_checkpoint("p_ck", "t1", 2).unwrap();
 
     let (step, state) = store
-        .load_latest_checkpoint("p_ck", "t1")
+        .load_checkpoint_before_seq("p_ck", "t1", i64::MAX)
         .unwrap()
         .expect("有档应出口");
     assert_eq!(step, 2, "取最大 step");
     assert_eq!(state["v"], "second");
-    assert_eq!(state["ckpt_max_seq"], json!(-1), "无 messages 时水位 -1");
+    assert_eq!(state["ckpt_max_seq"], json!(-1), "无消息时水位 -1");
 
     assert!(
         store
-            .load_latest_checkpoint("p_ck", "other_tenant")
+            .load_checkpoint_before_seq("p_ck", "other_tenant", i64::MAX)
             .unwrap()
             .is_none(),
         "租户隔离：他租户查不到"
@@ -261,25 +265,23 @@ async fn checkpoint_replace_idempotent_and_latest_wins() {
 }
 
 /// `_` 前缀引擎私有键不入档（ADR 2026-09-29-trace-mirror-dedup）：per-run
-/// staging（_full_tool_results 等）是 DR 零消费死重；非 `_` 合法键保留。
+/// staging（_full_tool_results 等）是恢复零消费死重；非 `_` 合法键保留。
+/// fixture 经表行播种（快照源 = 表行）。
 #[tokio::test]
 async fn checkpoint_strips_underscore_engine_private_keys() {
     let store = SqliteStore::open_memory().unwrap();
+    let row = json!({
+        "_full_tool_results": [{"tool_name": "bash_execute", "data": "X".repeat(128)}],
+        "_executed_tool_calls": [{"name": "bash_execute"}],
+        "task.status": "running",
+        "system_message": {"role": "system", "content": "keep"},
+    });
     store
-        .save_checkpoint(
-            "p_us",
-            "t1",
-            1,
-            &json!({
-                "_full_tool_results": [{"tool_name": "bash_execute", "data": "X".repeat(128)}],
-                "_executed_tool_calls": [{"name": "bash_execute"}],
-                "task.status": "running",
-                "system_message": {"role": "system", "content": "keep"},
-            }),
-        )
+        .upsert_state_fields("p_us", "t1", row.as_object().unwrap())
         .unwrap();
+    store.save_checkpoint("p_us", "t1", 1).unwrap();
     let (_, state) = store
-        .load_latest_checkpoint("p_us", "t1")
+        .load_checkpoint_before_seq("p_us", "t1", i64::MAX)
         .unwrap()
         .expect("有档应出口");
     assert!(
@@ -295,25 +297,26 @@ async fn checkpoint_strips_underscore_engine_private_keys() {
     assert_eq!(state["ckpt_max_seq"], json!(-1), "水位照常写入");
 }
 
-/// checkpoint 行损坏（非 JSON）：显式 Serialization 错误，不静默当无档
-/// （静默会让冷恢复丢标量基线且无痕迹）。
+/// checkpoint 行损坏（非 JSON）：显式报错，不静默当无档——回退基线选择查询
+/// 在 WHERE 的 json_extract 上撞坏行直接 Err（silent None 会把「无基线」伪装
+/// 成正常态，回退只截消息不回退状态且无痕迹）。
 #[tokio::test]
-async fn checkpoint_corrupt_row_surfaces_serialization_error() {
+async fn checkpoint_corrupt_row_surfaces_error_on_rollback_read() {
     let store = SqliteStore::open_memory().unwrap();
     store
-            .conn
-            .lock()
-            .execute(
-                "INSERT INTO pipeline_checkpoints                  (checkpoint_id, pipeline_id, step_no, state_json, tenant_id, created_at)                  VALUES ('cp_bad', 'p_bad', 0, '{not-json', 't1', '2026-01-01T00:00:00Z')",
-                [],
-            )
-            .unwrap();
+        .conn
+        .lock()
+        .execute(
+            "INSERT INTO pipeline_checkpoints (checkpoint_id, pipeline_id, step_no, state_json, tenant_id, created_at) VALUES ('cp_bad', 'p_bad', 0, '{not-json', 't1', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
     let err = store
-        .load_latest_checkpoint("p_bad", "t1")
+        .load_checkpoint_before_seq("p_bad", "t1", 99)
         .expect_err("损坏 checkpoint 应报错而非静默 None");
     assert!(
-        matches!(err, StorageError::Serialization(_)),
-        "应为 Serialization 变体，实际: {err:?}"
+        matches!(err, StorageError::Database(_)),
+        "json_extract 撞坏行应上抛 Database 错误（fail-loud），实际: {err:?}"
     );
 }
 
@@ -326,15 +329,11 @@ async fn list_state_pipeline_ids_merges_two_sources_and_sorts() {
     store
         .upsert_state_field("p_state_only", "t1", "k", &json!(1))
         .unwrap();
-    store
-        .save_checkpoint("p_ck_only", "t1", 0, &json!({"v": 1}))
-        .unwrap();
+    store.save_checkpoint("p_ck_only", "t1", 0).unwrap();
     store
         .upsert_state_field("p_both", "t1", "k", &json!(1))
         .unwrap();
-    store
-        .save_checkpoint("p_both", "t1", 0, &json!({"v": 1}))
-        .unwrap();
+    store.save_checkpoint("p_both", "t1", 0).unwrap();
     // 映射表登记 p_state_only；p_ck_only 无映射 → thread 回退 pipeline_id
     store
         .link_pipeline_session("p_state_only", "thread-mapped", "t1")
@@ -354,29 +353,68 @@ async fn list_state_pipeline_ids_merges_two_sources_and_sorts() {
     assert!(store.list_state_pipeline_ids("other").unwrap().is_empty());
 }
 
+/// get_pipeline_tenant_id：按管道唯一坐标反查映射行租户——后台发起的调用没有
+/// 调用上下文租户，管道数据须按映射行自身租户读；无映射即 None。
+#[tokio::test]
+async fn get_pipeline_tenant_id_returns_mapping_tenant_or_none() {
+    let store = SqliteStore::open_memory().unwrap();
+    // 两组有区分度的租户：default 与用户私有租户
+    store
+        .link_pipeline_session("p_default", "th_a", "default")
+        .await
+        .unwrap();
+    store
+        .link_pipeline_session("p_private", "th_b", "u-private-tenant")
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.get_pipeline_tenant_id("p_private").await.unwrap(),
+        Some("u-private-tenant".to_string()),
+        "私有租户管道按映射行租户返回"
+    );
+    assert_eq!(
+        store.get_pipeline_tenant_id("p_default").await.unwrap(),
+        Some("default".to_string())
+    );
+    assert_eq!(
+        store.get_pipeline_tenant_id("orphan").await.unwrap(),
+        None,
+        "无映射的 pipeline_id 应返回 None"
+    );
+    assert_eq!(
+        store.get_pipeline_tenant_id("").await.unwrap(),
+        None,
+        "空 pipeline_id 应返回 None"
+    );
+}
+
 // ── 重发状态回退读面：load_checkpoint_before_seq / replace_pipeline_state ──
 
 /// 按 `ckpt_max_seq < seq_exclusive` 取 step_no 最大的 checkpoint：
 /// 目标 user 消息所属轮次开始前的状态基线；无满足条件 → None。
+/// 水位 = 拍点时 message_slots 最大 seq（表行同源）——fixture 按时间序分批
+/// 落消息再拍档，水位随之阶梯上升。
 #[tokio::test]
 async fn load_checkpoint_before_seq_picks_latest_below_watermark() {
     let store = SqliteStore::open_memory().unwrap();
-    // 三份快照的水位分别 = 1 / 5 / 9（save_checkpoint 从 messages 最高 seq 写水位）
-    let state_with_seq = |max_seq: u64, tag: &str| {
-        let messages: Vec<serde_json::Value> = (0..=max_seq)
-            .map(|seq| json!({"seq": seq, "role": "user", "content": "m"}))
-            .collect();
-        json!({"v": tag, "messages": messages})
+    let mut msgs: Vec<serde_json::Value> = Vec::new();
+    let mut snap_with_watermark = |store: &SqliteStore, upto: u64, tag: &str, step_no: i64| {
+        while (msgs.len() as u64) <= upto {
+            let seq = msgs.len() as u64;
+            msgs.push(json!({"op": "set", "seq": seq, "msg": {"role": "user", "content": "m"}}));
+        }
+        store
+            .apply_messages_ops_to_table("p_rb", "t1", &msgs.clone())
+            .unwrap();
+        store
+            .upsert_state_field("p_rb", "t1", "v", &json!(tag))
+            .unwrap();
+        store.save_checkpoint("p_rb", "t1", step_no).unwrap();
     };
-    store
-        .save_checkpoint("p_rb", "t1", 1, &state_with_seq(1, "a"))
-        .unwrap();
-    store
-        .save_checkpoint("p_rb", "t1", 2, &state_with_seq(5, "b"))
-        .unwrap();
-    store
-        .save_checkpoint("p_rb", "t1", 3, &state_with_seq(9, "c"))
-        .unwrap();
+    snap_with_watermark(&store, 1, "a", 1); // step 1，水位 1
+    snap_with_watermark(&store, 5, "b", 2); // step 2，水位 5
+    snap_with_watermark(&store, 9, "c", 3); // step 3，水位 9
 
     let (step, state) = store
         .load_checkpoint_before_seq("p_rb", "t1", 5)
@@ -511,143 +549,7 @@ async fn load_pipeline_state_keys_filters_exact_and_prefix() {
         .is_empty());
 }
 
-/// load_latest_checkpoint_keys：SQL 层键裁剪——体积性质断言（裁剪后 ≪ 全量）；
-/// 请求键全不在 checkpoint → 行仍出口（空对象 ≠ None，冷兜底行数语义保持）；
-/// messages 数组不拉（严格白名单投影）；无档/他租户 → None。
-#[tokio::test]
-async fn load_latest_checkpoint_keys_prunes_columns_at_sql_layer() {
-    let store = SqliteStore::open_memory().unwrap();
-    let big = "B".repeat(64 * 1024);
-    store
-        .save_checkpoint(
-            "p_cp",
-            "t1",
-            3,
-            &json!({
-                "current_phase": "post",
-                "task.status": "completed",
-                "tool_output_contracts": big,
-                "system_message": {"role": "system", "content": "keep"},
-                "messages": [{"role": "user"}, {"role": "assistant"}],
-            }),
-        )
-        .unwrap();
-
-    // 全量基线：体积参照（全量版 messages 剥离，体积 ≈ 64KB 大键 + 水位）
-    let (_, full) = store
-        .load_latest_checkpoint("p_cp", "t1")
-        .unwrap()
-        .expect("有档应出口");
-    let full_len = serde_json::to_string(&full).unwrap().len();
-
-    // 键裁剪：只取两个小键
-    let (step, pruned) = store
-        .load_latest_checkpoint_keys(
-            "p_cp",
-            "t1",
-            &["current_phase".to_string(), "task.status".to_string()],
-        )
-        .unwrap()
-        .expect("有档应出口");
-    assert_eq!(step, 3, "取最大 step（同全量版）");
-    assert_eq!(pruned["current_phase"], "post");
-    assert_eq!(pruned["task.status"], "completed");
-    assert!(
-        pruned.get("tool_output_contracts").is_none(),
-        "未请求的大键不得出口"
-    );
-    assert!(pruned.get("messages").is_none(), "messages 数组不拉");
-    let pruned_len = serde_json::to_string(&pruned).unwrap().len();
-    assert!(
-        pruned_len * 8 < full_len,
-        "裁剪后体积应远小于全量（{pruned_len} vs {full_len}）"
-    );
-
-    // 请求键全不在 → 行仍出口（≠ None，冷兜底行数语义保持）
-    let (step2, pruned2) = store
-        .load_latest_checkpoint_keys("p_cp", "t1", &["no.such".to_string()])
-        .unwrap()
-        .expect("键全不在 ≠ 无行（行数语义保持）");
-    assert_eq!(step2, 3);
-    assert!(pruned2.get("no.such").is_none());
-
-    // 无档 → None
-    assert!(store
-        .load_latest_checkpoint_keys("p_none", "t1", &["a".to_string()])
-        .unwrap()
-        .is_none());
-
-    // 租户隔离
-    assert!(store
-        .load_latest_checkpoint_keys("p_cp", "other", &["current_phase".to_string()])
-        .unwrap()
-        .is_none());
-}
-
-/// load_latest_checkpoint_keys：全 JSON 值类型（含 null / integer / real /
-/// true / false / string / object / array）保真往返；null 值不得报错或丢行。
-#[tokio::test]
-async fn load_latest_checkpoint_keys_preserves_all_json_value_types_including_null() {
-    let store = SqliteStore::open_memory().unwrap();
-    store
-        .save_checkpoint(
-            "p_types",
-            "t1",
-            7,
-            &json!({
-                "k_null": null,
-                "k_int_pos": 42,
-                "k_int_neg": -9,
-                "k_int_zero": 0,
-                "k_real": 3.25,
-                "k_true": true,
-                "k_false": false,
-                "k_str": "hello",
-                "k_empty_str": "",
-                "k_obj": {"nested": [1, null, true]},
-                "k_arr": ["a", 2, false, null],
-                "unrequested_big": "Z".repeat(2048),
-            }),
-        )
-        .unwrap();
-
-    let requested: Vec<String> = [
-        "k_null",
-        "k_int_pos",
-        "k_int_neg",
-        "k_int_zero",
-        "k_real",
-        "k_true",
-        "k_false",
-        "k_str",
-        "k_empty_str",
-        "k_obj",
-        "k_arr",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-
-    let (step, pruned) = store
-        .load_latest_checkpoint_keys("p_types", "t1", &requested)
-        .unwrap()
-        .expect("含 null 键的 checkpoint 必须正常返回");
-    assert_eq!(step, 7);
-    assert_eq!(pruned.get("k_null"), Some(&serde_json::Value::Null));
-    assert_eq!(pruned["k_int_pos"], json!(42));
-    assert_eq!(pruned["k_int_neg"], json!(-9));
-    assert_eq!(pruned["k_int_zero"], json!(0));
-    assert_eq!(pruned["k_real"], json!(3.25));
-    assert_eq!(pruned["k_true"], json!(true));
-    assert_eq!(pruned["k_false"], json!(false));
-    assert_eq!(pruned["k_str"], json!("hello"));
-    assert_eq!(pruned["k_empty_str"], json!(""));
-    assert_eq!(pruned["k_obj"], json!({"nested": [1, null, true]}));
-    assert_eq!(pruned["k_arr"], json!(["a", 2, false, null]));
-    assert!(pruned.get("unrequested_big").is_none());
-}
-
-/// 尾点前缀契约（pipeline_state 与 checkpoint 双面一致）：
+/// 尾点前缀契约（pipeline_state 键裁剪读面）：
 /// - `task.owned.` 命中 `task.owned.a`，不命中 `task.ownership`（段边界）；
 /// - 不命中 `TASK.owned.a`（严格区分大小写）；
 /// - 裸 `"."` 忽略，不得演变为全表通配泄露；
@@ -666,13 +568,6 @@ async fn key_pruning_enforces_dot_prefix_boundary_case_and_rejects_bare_dot() {
     for (k, v) in &pairs {
         store.upsert_state_field("p_pfx", "t1", k, v).unwrap();
     }
-    let ckpt_obj: serde_json::Map<String, serde_json::Value> = pairs
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), v.clone()))
-        .collect();
-    store
-        .save_checkpoint("p_pfx", "t1", 5, &serde_json::Value::Object(ckpt_obj))
-        .unwrap();
 
     // 1) 前缀边界 + 大小写敏感 + 重复键去重
     let req = vec![
@@ -693,21 +588,7 @@ async fn key_pruning_enforces_dot_prefix_boundary_case_and_rejects_bare_dot() {
     assert!(!state_got.contains_key("task.owned"));
     assert!(!state_got.contains_key("TASK.owned.a"));
 
-    let (step, ckpt_got) = store
-        .load_latest_checkpoint_keys("p_pfx", "t1", &req)
-        .unwrap()
-        .expect("checkpoint 应存在");
-    assert_eq!(step, 5);
-    let obj = ckpt_got.as_object().unwrap();
-    assert_eq!(obj.len(), 3, "checkpoint 仅应命中两个子键 + exact_k");
-    assert_eq!(obj.get("task.owned.a"), Some(&json!("hit")));
-    assert_eq!(obj.get("task.owned.b.status"), Some(&json!("running")));
-    assert_eq!(obj.get("exact_k"), Some(&json!(123)));
-    assert!(!obj.contains_key("task.ownership"));
-    assert!(!obj.contains_key("task.owned"));
-    assert!(!obj.contains_key("TASK.owned.a"));
-
-    // 2) 裸 "." 单独请求：不得泄露任何键（checkpoint 仍维持行在场空对象）
+    // 2) 裸 "." 单独请求：不得泄露任何键
     let bare_dot = vec![".".to_string()];
     assert!(
         store
@@ -715,14 +596,5 @@ async fn key_pruning_enforces_dot_prefix_boundary_case_and_rejects_bare_dot() {
             .unwrap()
             .is_empty(),
         "裸 \".\" 不得匹配全量 state"
-    );
-    let (step2, ckpt_dot) = store
-        .load_latest_checkpoint_keys("p_pfx", "t1", &bare_dot)
-        .unwrap()
-        .expect("checkpoint 行在场仍返回空对象");
-    assert_eq!(step2, 5);
-    assert!(
-        ckpt_dot.as_object().unwrap().is_empty(),
-        "裸 \".\" 不得匹配全量 checkpoint"
     );
 }

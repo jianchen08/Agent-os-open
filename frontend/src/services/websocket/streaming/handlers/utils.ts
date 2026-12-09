@@ -4,7 +4,60 @@ import { queryKeys } from '@/services/query/queryKeys'
 import { usePipelineMessageStore as pipelineStore } from '@/stores/pipelineMessageStore'
 import { loggers } from '@/utils/logger'
 import { clearRunStartedAt, noteRunStartedAt } from '@/utils/streamRunAnchor'
+import type { MessagePart, TextPart, ThinkingPart, ToolCallPart } from '@/types/messageParts'
 import type { Message } from '@/types/models'
+
+/** 流式事件信封（内核 emit_event 形态 `{type, data, sequence}`，`_threadId` 为信封
+ *  转写）。只声明处理器实际读取的字段（契约
+ *  config/kernel/kernel_capabilities/streaming.json），可选键宽容；旧事件/插件
+ *  路径把字段放信封顶层，顶层同名键照读。 */
+export interface StreamEvent {
+  type?: string
+  data?: StreamEventData | null
+  sequence?: number
+  message_id?: string | null
+  ai_message_id?: string | null
+  final_sequence?: number | null
+  error?: unknown
+  usage?: unknown
+  plugin_id?: string
+  _threadId?: string
+}
+
+/** 流式事件载荷（`data`）：各处理器读取的字段并集，未列字段按 unknown。 */
+export interface StreamEventData {
+  message_id?: string | null
+  ai_message_id?: string | null
+  _threadId?: string
+  /** 入口占位保留槽位（stream_start） */
+  sequence?: number
+  /** run 内轮次序号（stream_start，旧内核缺省） */
+  round_index?: unknown
+  final_sequence?: number | null
+  /** parts 快照（stream_end 末轮快照） */
+  parts?: MessagePart[]
+  full_content?: string
+  usage?: unknown
+  error?: unknown
+  plugin_id?: string
+  failed?: unknown
+  cancelled?: unknown
+  queue_depth?: unknown
+  [key: string]: unknown
+}
+
+/** 错误载荷的对象形态读取面（信封契约 {code, message, source, retryable}，
+ *  统一错误信封 config/kernel/error_codes.json）；旧形态字符串/非对象 → undefined。 */
+interface ErrorObjectFields {
+  code?: unknown
+  message?: unknown
+  source?: unknown
+  retryable?: unknown
+}
+
+export function asErrorObject(value: unknown): ErrorObjectFields | undefined {
+  return typeof value === 'object' && value !== null ? (value as ErrorObjectFields) : undefined
+}
 
 /** 合并本地流式累积的 parts 与后端 stream_end/new_message 下发的 serverParts。
  *
@@ -22,12 +75,12 @@ import type { Message } from '@/types/models'
  * 两种模式都做：残留 streaming 态收敛为 done + tool_call 结果增量回填。
  */
 export function mergeStreamingParts(
-  localParts: any[] | undefined,
-  serverParts: any[] | undefined,
+  localParts: MessagePart[] | undefined,
+  serverParts: MessagePart[] | undefined,
   serverFullContent?: string,
   localContent?: string,
   opts?: { preferServer?: boolean },
-): { parts: any[]; content: string } {
+): { parts: MessagePart[]; content: string } {
   const local = localParts || []
   const server = serverParts || []
   const preferServer = opts?.preferServer ?? false
@@ -35,17 +88,17 @@ export function mergeStreamingParts(
   // 收敛残留 state='streaming' 的 text/thinking part 为 'done'：stream_end 已标志
   // 流终止，残留的 streaming 状态通常来自 block_end 丢失/乱序，不收尾会让卡片
   // 图标一直转圈（参见 streamTimingRepro 场景3）。
-  const finalize = (p: any) =>
+  const finalize = (p: MessagePart): MessagePart =>
     (p.type === 'text' || p.type === 'thinking') && p.state === 'streaming'
       ? { ...p, state: 'done' as const }
       : p
 
   // part 是否有实质内容（text/thinking 有内容、tool_call/system 存在即算）。
-  const hasSubstance = (p: any) =>
-    (p.type === 'text' && p.content) ||
-    (p.type === 'thinking' && p.content) ||
+  const hasSubstance = (p: MessagePart): boolean =>
+    (p.type === 'text' && Boolean(p.content)) ||
+    (p.type === 'thinking' && Boolean(p.content)) ||
     p.type === 'tool_call' ||
-    (p.type === 'system' && p.content)
+    (p.type === 'system' && Boolean(p.content))
 
   // 无 server parts（旧后端/未下发）→ 本地原样保留（仅收敛 streaming 态）。
   if (server.length === 0) {
@@ -76,7 +129,7 @@ export function mergeStreamingParts(
   }
 
   // 默认模式且本地全部无实质内容（空占位残留）→ 直接用 server（保持引用）。
-  if (!preferServer && local.every((p: any) => !hasSubstance(p))) {
+  if (!preferServer && local.every((p) => !hasSubstance(p))) {
     const needsFinalize = server.some(
       (p) => (p.type === 'text' || p.type === 'thinking') && p.state === 'streaming',
     )
@@ -103,26 +156,28 @@ export function mergeStreamingParts(
   // 增量补充（supplement 中基底缺失的 text/thinking/tool_call，按内容指纹去重）。
   const baseTexts = new Set(
     baseParts
-      .filter((p: any) => p.type === 'text' && p.content)
-      .map((p: any) => p.content),
+      .filter((p): p is TextPart => p.type === 'text' && Boolean(p.content))
+      .map((p) => p.content),
   )
   const baseThink = new Set(
     baseParts
-      .filter((p: any) => p.type === 'thinking' && p.content)
-      .map((p: any) => p.content),
+      .filter((p): p is ThinkingPart => p.type === 'thinking' && Boolean(p.content))
+      .map((p) => p.content),
   )
   const baseToolIds = new Set(
-    baseParts.filter((p: any) => p.type === 'tool_call').map((p: any) => p.callId),
+    baseParts
+      .filter((p): p is ToolCallPart => p.type === 'tool_call')
+      .map((p) => p.callId),
   )
 
   // tool_call 结果增量回填：supplement 中同名 tool_call 携带的
   // result/error/resultData/containerTaskId/durationMs/partialOutput，
   // 基底缺失时补入（不覆盖基底权威字段）。
   const hasToolEnrich = baseParts.some(
-    (p: any) =>
+    (p) =>
       p.type === 'tool_call' &&
       supplement.some(
-        (sp: any) =>
+        (sp) =>
           sp.type === 'tool_call' &&
           sp.callId === p.callId &&
           (sp.result !== undefined ||
@@ -133,26 +188,32 @@ export function mergeStreamingParts(
             sp.partialOutput !== undefined),
       ),
   )
+  const TOOL_CALL_ENRICH_KEYS = [
+    'result',
+    'error',
+    'resultData',
+    'containerTaskId',
+    'durationMs',
+    'partialOutput',
+  ] as const
   const enriched = hasToolEnrich
-    ? baseParts.map((p: any) => {
+    ? baseParts.map((p) => {
         if (p.type !== 'tool_call') return p
         const supMatch = supplement.find(
-          (sp: any) => sp.type === 'tool_call' && sp.callId === p.callId,
+          (sp): sp is ToolCallPart => sp.type === 'tool_call' && sp.callId === p.callId,
         )
         if (!supMatch) return p
-        const merged: any = { ...p }
-        for (const k of [
-          'result', 'error', 'resultData', 'containerTaskId', 'durationMs', 'partialOutput',
-        ]) {
-          if (supMatch[k] !== undefined && merged[k] === undefined) {
-            merged[k] = supMatch[k]
+        const merged: ToolCallPart = { ...p }
+        for (const key of TOOL_CALL_ENRICH_KEYS) {
+          if (supMatch[key] !== undefined && merged[key] === undefined) {
+            Object.assign(merged, { [key]: supMatch[key] })
           }
         }
         return merged
       })
     : baseParts
 
-  const extra: any[] = []
+  const extra: MessagePart[] = []
   for (const sp of supplement) {
     if (sp.type === 'text' && sp.content && !baseTexts.has(sp.content)) {
       extra.push(finalize(sp))
@@ -180,7 +241,7 @@ export function mergeStreamingParts(
 }
 
 /** 从事件数据中提取消息 ID 统一处理 message_id 的多种来源，避免各 handler 重复写 */
-export function extractMessageId(eventData: any): string | null {
+export function extractMessageId(eventData: StreamEvent | null | undefined): string | null {
   if (!eventData) return null
   return (
     eventData.message_id
@@ -261,6 +322,20 @@ export function noteFreshStreamStart(pipelineId: string, messageId: string): voi
   }
 }
 
+/** 停止尾轮开轮（stream_start.round_index ≥ 2 且停止受理中，见 extractRoundIndex）：
+ *  护栏改押到尾轮消息 id——尾轮迟到增量经 ensureStreamingPlaceholder 仍被压制，
+ *  不点亮生成态（护栏按消息 id 存续，不改押则尾轮新 id 落在压制面外）。 */
+export function noteStopTailRound(pipelineId: string, messageId: string): void {
+  stopRequestedByPipeline.set(pipelineId, { messageId, at: Date.now() })
+}
+
+/** stream_start 载荷的 run 内轮次序号（内核 per-run 从 1 递增）：1 = 新 run 首轮，
+ *  ≥2 = 同一 run 的后续轮。旧内核载荷无此字段 → undefined（调用方维持既有判定）。 */
+export function extractRoundIndex(eventData: StreamEvent | null | undefined): number | undefined {
+  const n = Number(eventData?.data?.round_index)
+  return Number.isInteger(n) && n > 0 ? n : undefined
+}
+
 /** run 收尾（pipeline_round_finished / stream_error）：护栏使命完成，清除。 */
 export function clearStopRequested(pipelineId: string): void {
   stopRequestedByPipeline.delete(pipelineId)
@@ -307,7 +382,7 @@ const compressionWatchdogTimers = new Map<string, ReturnType<typeof setTimeout>>
  */
 function enforceStreamWatchdog(pipelineId: string, turnMsgId: string): void {
   const ps = pipelineStore.getState()
-  const cur = (ps as any).streamingState?.[pipelineId]
+  const cur = ps.streamingState[pipelineId]
   if (!(cur?.isStreaming && cur?.messageId === turnMsgId)) return
   if (ps.isCompressing(pipelineId)) {
     if (compressionWatchdogTimers.has(pipelineId)) return
@@ -320,7 +395,7 @@ function enforceStreamWatchdog(pipelineId: string, turnMsgId: string): void {
     )
     return
   }
-  const msg = ps.getMessages(pipelineId).find((m: any) => m.id === turnMsgId)
+  const msg = ps.getMessages(pipelineId).find((m) => m.id === turnMsgId)
   if (!msg || msg.status !== 'streaming') {
     loggers.websocket.info(
       '[STREAM-TIMEOUT] 轮间生成态维持（消息已收尾，run 未结束）: pipeline=%s msg=%s',
@@ -344,7 +419,7 @@ export function rearmStreamWatchdog(pipelineId: string): void {
   const pending = compressionWatchdogTimers.get(pipelineId)
   if (pending !== undefined) clearTimeout(pending)
   compressionWatchdogTimers.delete(pipelineId)
-  const cur = (pipelineStore.getState() as any).streamingState?.[pipelineId]
+  const cur = pipelineStore.getState().streamingState[pipelineId]
   if (!cur?.isStreaming || !cur.messageId) return
   const turnMsgId: string = cur.messageId
   compressionWatchdogTimers.set(
@@ -448,17 +523,16 @@ export function ensureStreamingPlaceholder(
     if (msg.role === 'assistant' && msg.status === 'streaming' && msg.id !== messageId) {
       const parts = msg.parts || []
       const hasTextContent = (msg.content || '').length > 0
-      const finalizedParts = parts.map((p: any) => {
+      const finalizedParts = parts.map((p) => {
         if (p.type === 'tool_call') {
-          const partState = (p as { state?: string }).state
           // 未解析卡（仍在飞）→ error：让位给下一轮即视为中断；迟到结果覆盖
           // 为终态。已解析卡保持原终态。
-          if (partState === 'calling' || partState === 'streaming') {
+          if (p.state === 'calling' || p.state === 'streaming') {
             return { ...p, state: 'error' as const }
           }
           return p
         }
-        if ((p.type === 'text' || p.type === 'thinking') && (p as any).state === 'streaming') {
+        if ((p.type === 'text' || p.type === 'thinking') && p.state === 'streaming') {
           return { ...p, state: 'done' as const }
         }
         return p
@@ -468,7 +542,7 @@ export function ensureStreamingPlaceholder(
         store.updateMessage(pipelineId, msg.id, {
           status: 'completed',
           parts: finalizedParts.length > 0 ? finalizedParts : undefined,
-        } as any)
+        })
       } else {
         store.removeMessage(pipelineId, msg.id)
       }
@@ -479,6 +553,8 @@ export function ensureStreamingPlaceholder(
   // sequence 只认事件携带的权威槽位（stream_start 入口占位行 / 工具事件的宿主
   // 槽位）；旧内核/降级世界无 seq → 挂空，stream_end 的 final_sequence /
   // new_message 的权威 seq 到达后由对账纠正——绝不本地拼 localMax+1 冒充权威值。
+  // 命中停止护栏（同消息迟到增量/停止尾轮）不标 streaming：生成态被压制的
+  // 消息按中断语义建占位，空内容气泡不亮「思考中」。
   store.addMessage(pipelineId, {
     id: messageId,
     sessionId: threadId || '',
@@ -487,9 +563,9 @@ export function ensureStreamingPlaceholder(
     timestamp: new Date().toISOString(),
     parentId: null,
     sequence: placeholderSeq,
-    status: 'streaming',
+    status: isStopRequested(pipelineId, messageId) ? 'interrupted' : 'streaming',
     _lastUpdated: Date.now(),
-  } as any)
+  } as Message)
 }
 
 /** 结果侧宿主兜底：tool_result 先于一切占位到达（stream_start/tool_start 双丢）
@@ -520,12 +596,14 @@ export function ensureMessageSlot(
     sequence: sequence != null && sequence > 0 ? sequence : undefined,
     status: store.isStreaming(pipelineId) ? 'streaming' : 'interrupted',
     _lastUpdated: Date.now(),
-  } as any)
+  } as Message)
 }
 
 /** 从事件数据中提取 threadId 统一处理 `eventData.data?._threadId || eventData._threadId` 模式。 */
-export function extractThreadId(eventData: any): string | undefined {
-  return eventData.data?._threadId || eventData._threadId
+export function extractThreadId(
+  eventData: StreamEvent | null | undefined,
+): string | undefined {
+  return eventData?.data?._threadId || eventData?._threadId
 }
 
 /** 终止管道：清理 streamingState 仅在 stream_end / stream_error 等终止事件到达时调用。

@@ -1,3 +1,4 @@
+/* eslint-disable react-refresh/only-export-components -- HACK: 组合根注册清单（含非组件 const 适配器导出），启动时一次性 import 执行，非 fast-refresh 热更目标；存量形态拆文件收益低于豁免归因 */
 /** 组件注册初始化 将所有已实现的组件注册到两套 Widget Registry */
 
 import { ImageAnnotationView } from '@/components/approval/ImageAnnotationView'
@@ -34,6 +35,7 @@ import { SortableListWidget } from '@/components/schema/widgets/SortableListWidg
 import { StatusCardWidget } from '@/components/schema/widgets/StatusCardWidget'
 import { TableWidget } from '@/components/schema/widgets/TableWidget'
 import { TerminalWidget } from '@/components/schema/widgets/TerminalWidget'
+import { TriggersCardList } from '@/components/schema/widgets/TriggersCardList'
 import { WebviewWidget } from '@/components/schema/widgets/WebviewWidget'
 import { WidgetStage } from '@/components/schema/widgets/WidgetStage'
 import { WizardWidget } from '@/components/schema/widgets/WizardWidget'
@@ -118,6 +120,9 @@ const WIDGETS: WidgetEntry[] = [
   { name: 'chart', component: ChartWidget, spaces: ['chat', 'workspace', 'floating'] },
   { name: 'gallery', component: GalleryWidget, spaces: ['chat', 'workspace', 'floating'] },
   { name: 'table', component: TableWidget, spaces: ['chat', 'workspace'], fallback: 'status_card' },
+  // 触发器卡片列表（trigger_setup_tool /triggers 声明页承载：卡片形态+排序+创建/编辑子页面；
+  // 用户裁定 2026-12-04 列表改卡片、创建收子页面——widget_stage 平铺承载退役）
+  { name: 'triggers_card_list', component: TriggersCardList, spaces: ['workspace'] },
   // 卡片三形态统一组件（variant/props 推断：metric/progress/task；progress/task_card
   // 注册名别名已清理——零消费，声明确要旧名时用 status_card + variant 参数）
   { name: 'status_card', component: StatusCardWidget, spaces: ['chat', 'workspace', 'floating'] },

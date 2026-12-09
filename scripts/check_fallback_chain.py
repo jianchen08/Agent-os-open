@@ -487,8 +487,18 @@ def scan_python_source(
 # ── 树扫描 ───────────────────────────────────────────────────────────
 
 SKIP_DIR_NAMES = {
-    "__pycache__", "node_modules", "runtime", "target", ".venv", "venv",
-    ".venv-hindsight", ".ai_workspaces", "tests", "__tests__", "dist", "coverage",
+    "__pycache__",
+    "node_modules",
+    "runtime",
+    "target",
+    ".venv",
+    "venv",
+    ".venv-hindsight",
+    ".ai_workspaces",
+    "tests",
+    "__tests__",
+    "dist",
+    "coverage",
 }
 PY_SUFFIX = ".py"
 TS_SUFFIX = (".ts", ".tsx")
@@ -499,10 +509,7 @@ SCAN_SCOPES = ("plugins", "scripts", "frontend/src", "electron", "kernel/crates"
 def is_test_file(name: str) -> bool:
     """判断文件名是否属于测试文件（非生产码，树扫描跳过）。"""
     return (
-        name.startswith("test_")
-        or name.endswith("_test.py")
-        or name.endswith(".test.ts")
-        or name.endswith(".test.tsx")
+        name.startswith("test_") or name.endswith("_test.py") or name.endswith(".test.ts") or name.endswith(".test.tsx")
     )
 
 
@@ -694,10 +701,7 @@ def main(root: Path = ROOT, baseline_path: Path = BASELINE_PATH) -> int:
             print(f"  {path}: 基线 {baseline[path]} → 实测 {len(found.get(path, []))}")
 
     total = sum(len(v) for v in found.values())
-    print(
-        f"无意义回退链机械闸通过（在途回退链 {total} 处在基线内，"
-        f"违规文件 {len(found)} 个）。"
-    )
+    print(f"无意义回退链机械闸通过（在途回退链 {total} 处在基线内，违规文件 {len(found)} 个）。")
     return 0
 
 

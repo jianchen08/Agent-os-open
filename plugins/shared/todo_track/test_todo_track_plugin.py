@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -711,3 +712,117 @@ async def test_instructions_contract_new_keywords_and_no_legacy() -> None:
     )
     for legacy in legacy_phrases:
         assert legacy not in ins, f"旧表述残留：{legacy}"
+async def test_restart_zero_ops_rehydrates_latest_from_state() -> None:
+    # 现象1根修回归（2026-12-08 用户报告：有待办但角标不显示，间歇性）。
+    # _latest 是插件内存桶（__init__ 空 dict，重启即丢），context.todo_text
+    # 经 persistent_fields 落库（重启存活）。重启后零 ops 轮「状态停更零写入」
+    # 不再写桶 → 角标取数源空 → 隐藏；且 1.2.35 规则让模型进度汇报不重发
+    # checkbox 行，缺口窗口无限延长（间歇性来源）。行为契约：状态面在场时，
+    # 零 ops 轮 extract 须把面板桶镜像回状态面真值（状态面=面板不变量：1.2.31
+    # 只执法了清空方向，本刀补「重启丢桶」方向）。
+    mod = _mod()
+    plugin = mod.TodoTrackPlugin()  # 新实例 = 重启现场（内存桶空）
+    state = {
+        "messages": [_assistant_msg("纯文本进度汇报，无清单行")],
+        "pipeline_id": "pipe-restart",
+        "context.todo_state_v": mod._TODO_STATE_VERSION,
+        "context.todo_text": mod._TODO_HEADER + "\n- [ ] 写失败测试\n- [x] 定位根因\n- [ ] 修复回归",
+    }
+    updates = await plugin.extract(state)
+    assert updates == {}, "零 ops 停更契约不变（state_updates 仍为空）"
+    payload = plugin.latest_payload("pipe-restart")
+    assert payload is not None, "重启后零 ops 轮必须从状态面镜像恢复面板桶（角标取数源）"
+    assert [(i["text"], i["done"]) for i in payload["items"]] == [
+        ("写失败测试", False),
+        ("定位根因", True),
+        ("修复回归", False),
+    ]
+
+
+async def test_fold_mirrors_state_into_latest_for_next_round() -> None:
+    # fold（下一轮输入阶段）同刀镜像：重启后第一轮的轮内期间（extract 尚未跑）
+    # 角标即可恢复。pipeline_id 已在 manifest state.reads，无需改声明。
+    mod = _mod()
+    plugin = mod.TodoTrackPlugin()
+    state = {
+        "prompt.dynamic_vars": {"role": "user", "content": "动态变量基座"},
+        "pipeline_id": "pipe-fold",
+        "context.todo_text": mod._TODO_HEADER + "\n- [ ] 轮内即恢复",
+    }
+    updates = await plugin.fold(state)
+    assert "prompt.dynamic_vars" in updates, "fold 注入契约不受镜像副作用影响"
+    payload = plugin.latest_payload("pipe-fold")
+    assert payload is not None, "fold 须把状态面镜像进面板桶（轮内恢复）"
+    assert [(i["text"], i["done"]) for i in payload["items"]] == [("轮内即恢复", False)]
+
+
+async def test_restart_round_with_ops_merges_state_base() -> None:
+    # 防拟合第二组输入（重启现场 + 有 ops 轮）：桶 = 状态面基座 + 本轮 ops
+    # 合并结果（继承续接），不得只剩本轮增量（孤儿轮）——数量/条目一致性
+    # （现象2）的正面契约。
+    mod = _mod()
+    plugin = mod.TodoTrackPlugin()  # 新实例 = 重启现场（内存桶空）
+    state = {
+        "messages": [_assistant_msg("- [x] 写失败测试")],
+        "pipeline_id": "pipe-restart2",
+        "context.todo_state_v": mod._TODO_STATE_VERSION,
+        "context.todo_text": mod._TODO_HEADER + "\n- [ ] 写失败测试\n- [ ] 修复回归",
+    }
+    updates = await plugin.extract(state)
+    assert "- [x] 写失败测试" in updates["context.todo_text"]
+    payload = plugin.latest_payload("pipe-restart2")
+    assert payload is not None
+    assert [(i["text"], i["done"]) for i in payload["items"]] == [
+        ("写失败测试", True),
+        ("修复回归", False),
+    ]
+
+
+def test_badge_html_discards_stale_bucket_on_pipeline_switch() -> None:
+    # 现象2次生面（2026-12-08）：ctx.sync 换管道后若旧桶数据残留，新桶取数
+    # 失败/超时窗口内 A 管道待办显示在 B 管道会话上下文（跨桶串显，显示与
+    # 实际不符）。契约：检测到 pipelineId 变化即弃旧数据（lastTodo=null）
+    # 并立即隐藏，再取新桶——取数失败=隐藏（新上下文尚无数据），不串显。
+    html = (_DIR / "web" / "cards" / "todo_badge.html").read_text(encoding="utf-8")
+    m = re.search(r"d\.method !== 'ctx\.sync'.*?refresh\(\);", html, re.DOTALL)
+    assert m, "ctx.sync 下行桥分支在场"
+    body = m.group(0)
+    assert "pipelineId = pid" in body
+    assert "lastTodo = null" in body, "换管道即弃旧桶数据（串显防线）"
+
+
+def test_badge_html_transient_fetch_failure_keeps_last_bucket() -> None:
+    # 可用性契约：同管道瞬态取数失败（桥抖动/内核重启窗口）不清角标——
+    # 待办真值在状态面持久存活，桶缺数据期间保留上次渲染与真值一致；
+    # 换桶清数据由 ctx.sync 分支执法（上一用例），catch 分支不重复清
+    # （清了反而造成每次桥抖动的无谓闪烁）。
+    html = (_DIR / "web" / "cards" / "todo_badge.html").read_text(encoding="utf-8")
+    # 锚定纪律：先切出 refresh 函数体（至下一个宿主下行监听器），并自检片段
+    # 含取数调用——正则只允许锚到取数链自身的 catch，不得落在 fonts.ready
+    # 等无关 catch 上空转成立。
+    start = html.index("function refresh")
+    body = html[start : html.index("window.addEventListener", start)]
+    assert "agentosFetch" in body, "锚定自检：片段须含取数调用（refresh 取数链）"
+    m = re.search(r"\.catch\(function\s*\([^)]*\)\s*\{(.*?)\}\)", body, re.DOTALL)
+    assert m, "refresh 取数链带 catch 分支"
+    assert "lastTodo = null" not in m.group(1), "同管道瞬态失败保留上次数据（防无谓闪烁）"
+
+
+async def test_mirror_consistent_state_zero_churn() -> None:
+    # 一致零动作契约：状态面与桶一致时镜像零动作（updated_at 不推进）——
+    # 推进会破坏 latest_any「最近更新=当前活动管道」判定与角标渲染指纹缓存。
+    mod = _mod()
+    plugin = mod.TodoTrackPlugin()
+    state = {
+        "messages": [_assistant_msg("纯文本汇报，无清单行")],
+        "pipeline_id": "pipe-churn",
+        "context.todo_state_v": mod._TODO_STATE_VERSION,
+        "context.todo_text": mod._TODO_HEADER + "\n- [ ] 稳态条目",
+    }
+    await plugin.extract(state)
+    first = plugin.latest_payload("pipe-churn")
+    await plugin.extract(state)
+    second = plugin.latest_payload("pipe-churn")
+    assert second is not None
+    assert second["updated_at"] == first["updated_at"], "一致态镜像零动作（updated_at 不推进）"
+    assert [(i["text"], i["done"]) for i in second["items"]] == [("稳态条目", False)]

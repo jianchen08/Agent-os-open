@@ -258,19 +258,39 @@ export const useLayoutModeStore = create<LayoutModeState & LayoutModeActions>()(
 
       // 内容区渲染旧 tab 内容而新 tab 样式显示为选中。
       // 保证懒挂载策略下激活 Tab 立即可见（首屏渲染的关键来源）。
+      // 同 id 幂等（upsert）：异步取流窗口内的重复打开/并发竞态不允许产生
+      // 第二个同 id 页签——命中即合并激活，容器层兜底去重（调用方 fileOpener
+      // 虽有先查逻辑，两次进入取流窗口仍可能双双走到建签分支）。
       addWorkspaceTab: (tab) =>
-        set((state) => ({
-          workspaceTabs: [
-            ...state.workspaceTabs.map((t) =>
-              tab.isActive ? { ...t, isActive: false } : t,
+        set((state) => {
+          const existing = state.workspaceTabs.find((t) => t.id === tab.id)
+          if (!existing) {
+            return {
+              workspaceTabs: [
+                ...state.workspaceTabs.map((t) =>
+                  tab.isActive ? { ...t, isActive: false } : t,
+                ),
+                tab,
+              ],
+              visitedTabIds:
+                tab.isActive && !state.visitedTabIds.includes(tab.id)
+                  ? [...state.visitedTabIds, tab.id]
+                  : state.visitedTabIds,
+            }
+          }
+          // isActive 不回退：重入带 isActive=false 不摘既有激活态；其余字段
+          // 以新值覆盖（title/props 随最近一次打开语义刷新）
+          const merged = { ...existing, ...tab, isActive: tab.isActive || existing.isActive } // no-fallback-exempt: isActive 粘滞语义（重入不摘激活态），tab/existing 同属工作区页签状态域非跨数据源回退
+          return {
+            workspaceTabs: state.workspaceTabs.map((t) =>
+              t.id === tab.id ? merged : tab.isActive ? { ...t, isActive: false } : t,
             ),
-            tab,
-          ],
-          visitedTabIds:
-            tab.isActive && !state.visitedTabIds.includes(tab.id)
-              ? [...state.visitedTabIds, tab.id]
-              : state.visitedTabIds,
-        })),
+            visitedTabIds:
+              merged.isActive && !state.visitedTabIds.includes(tab.id)
+                ? [...state.visitedTabIds, tab.id]
+                : state.visitedTabIds,
+          }
+        }),
  // PERF 激活 Tab 并入 visitedTabIds，
       // 使其真实内容被渲染（首次访问触发懒挂载）。
       setActiveTab: (tabId) =>

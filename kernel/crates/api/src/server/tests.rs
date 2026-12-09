@@ -604,12 +604,16 @@ async fn test_chat_agent_id_guard_drops_malformed_and_keeps_valid() {
 }
 
 /// 上一个 run 的 checkpoint 起点时间戳（无 checkpoint → None）。
+///
+/// 观察面走回退专用读法（load_checkpoint_before_seq，seq_exclusive=i64::MAX
+/// 即取水位最大的快照）——load_latest_checkpoint 已随「resume 零 checkpoint
+/// 读」退役（ADR 2026-12-04-state-single-truth-checkpoint-demote）。
 async fn latest_run_started(
     sqlite: &agentos_engine::SqliteStore,
     pipeline_id: &str,
 ) -> Option<String> {
     sqlite
-        .load_latest_checkpoint(pipeline_id, "default")
+        .load_checkpoint_before_seq(pipeline_id, "default", i64::MAX)
         .ok()
         .flatten()
         .and_then(|(_, ckpt)| {
@@ -623,7 +627,8 @@ async fn latest_run_started(
 ///
 /// HTTP outcome 通知与收尾 checkpoint 写入无先后契约（checkpoint 是尽力备份），
 /// 响应返回即读最新快照可能仍是上一轮——用 `run_started_at` 变化识别新一轮，
-/// 轮询到落库（3s 上限，超时即失败而非静默读旧值）。
+/// 轮询到落库（3s 上限，超时即失败而非静默读旧值）。读法同
+/// [`latest_run_started`]（回退专用读法的测试观察面用法）。
 async fn wait_next_run_checkpoint(
     sqlite: &agentos_engine::SqliteStore,
     pipeline_id: &str,
@@ -631,7 +636,7 @@ async fn wait_next_run_checkpoint(
 ) -> serde_json::Value {
     for _ in 0..300 {
         if let Some((_, ckpt)) = sqlite
-            .load_latest_checkpoint(pipeline_id, "default")
+            .load_checkpoint_before_seq(pipeline_id, "default", i64::MAX)
             .ok()
             .flatten()
         {
@@ -1633,45 +1638,47 @@ async fn test_multi_turn_cold_start_recovers_from_store() {
 
 #[tokio::test]
 async fn test_cold_recovery_ignores_stale_ended_flag() {
-    // 回归锚：冷恢复（registry 丢失）时，旧 checkpoint 的
-    // `ended=true`（post 阶段 pipeline_track 每轮写入）若残留进本轮 initial_state，
-    // 引擎 execute_steps/execute_body 见 ended 即短路——run 秒终 completed、
+    // 回归锚：冷恢复（registry 丢失）时，恢复源里的 `ended=true`（post 阶段
+    // pipeline_track 每轮写入）若残留进本轮 initial_state，引擎
+    // execute_steps/execute_body 见 ended 即短路——run 秒终 completed、
     // LLM 一次请求都不发（真机：主管道 38ms 秒终 + 两个任务管道 1-2s 秒终，
     // 仅 1 条 user_input trace）。ended 属 per-run 易变键（VOLATILE_RUN_KEYS），
-    // 冷恢复必须跳过，本轮以 stage_build_initial_state 的 ended=false 起跑。
-    let (state, invoker, store, sqlite, _user_space_guard) = make_engine_state();
+    // 恢复合并必须跳过，本轮以 stage_build_initial_state 的 ended=false 起跑。
+    // 真值面统一后（ADR 2026-12-04-state-single-truth-checkpoint-demote）恢复源
+    // = 表行 / message_slots / DR traces 回放（checkpoint 不参与恢复）——
+    // fixture 走 DR 形态：表行与消息双空、仅轨迹带 ended 残留。
+    let (state, invoker, store, _sqlite, _user_space_guard) = make_engine_state();
     let tenant = TenantContext::new("tenant_ended", "thread_ended");
     let pipe = "pipe_ended";
     let thread = "thread_ended";
 
-    // 模拟上一轮已持久化（registry 无该管道 = 冷启动），且旧 checkpoint 带
-    // ended=true（修复前版本落档形态）。
+    // 模拟 state 丢失后的 DR 形态（registry 无该管道 = 冷启动）：唯一恢复源
+    // 是轨迹，且轨迹 patch 带 ended=true 残留（修复前 post 阶段落档形态）。
     let store_ref = store.clone();
     agentos_tenant::scope(tenant.clone(), async {
-            store_ref
-                .record_run_start(pipe, "tenant_ended", "run_ended", "", "2026-10-15T00:00:00+00:00")
-                .await
-                .unwrap();
-            store_ref.link_pipeline_session(pipe, thread, "tenant_ended").await.unwrap();
-            sqlite
-                .apply_messages_ops_to_table(pipe, "tenant_ended", &[
-                    serde_json::json!({"op": "set", "seq": 0, "msg": {"role": "user", "content": "上一轮"}}),
-                    serde_json::json!({"op": "set", "seq": 1, "msg": {"role": "assistant", "content": "上一轮回复"}}),
-                ])
-                .unwrap();
-            // 旧 checkpoint：ended=true + 其它标量（模拟修复前 save_checkpoint 落档）
-            let stale = serde_json::json!({
-                "ended": true,
-                "current_phase": "exit",
-                "core_plugin": "pipeline_llm_core",
-                "track.total_tokens": 130433,
-            });
-            store_ref
-                .save_checkpoint(pipe, "tenant_ended", 1, &stale)
-                .await
-                .unwrap();
-        })
-        .await;
+        store_ref
+            .link_pipeline_session(pipe, thread, "tenant_ended")
+            .await
+            .unwrap();
+        store_ref
+            .append_trace(agentos_core::types::TraceEntry {
+                trace_id: "t_stale_ended".to_string(),
+                pipeline_id: pipe.to_string(),
+                seq: 1,
+                plugin_id: "run_finalize".to_string(),
+                patch_type: agentos_core::types::PatchType::StateUpdate,
+                patch_data: serde_json::json!({
+                    "ended": true,
+                    "current_phase": "exit",
+                    "core_plugin": "pipeline_llm_core",
+                    "track.total_tokens": 130433,
+                }),
+                created_at: "2026-10-15T00:00:00+00:00".to_string(),
+            })
+            .await
+            .unwrap();
+    })
+    .await;
 
     let r = agentos_tenant::scope(
         tenant,
@@ -1679,10 +1686,10 @@ async fn test_cold_recovery_ignores_stale_ended_flag() {
             &state,
             &agentos_core::types::DispatchRequest {
                 thread_id: (thread).to_string(),
-                user_id: ("").to_string(),
+                user_id: ("".to_string()),
                 pipeline_id: (pipe).to_string(),
-                content: ("冷启动第二轮").to_string(),
-                client_message_id: ("").to_string(),
+                content: ("冷启动第二轮".to_string()),
+                client_message_id: ("".to_string()),
                 source: agentos_core::types::PendingInputSource::System,
                 execution_context: None,
                 state_overlay: None,
@@ -1695,12 +1702,13 @@ async fn test_cold_recovery_ignores_stale_ended_flag() {
     .await;
     assert!(!r.content.is_empty(), "冷启动第二轮应返回 assistant 回复");
 
-    // ★ 回归锚：LLM 必须被调用（ended=true 残留时引擎短路，seen 为空）
+    // ★ 回归锚：LLM 必须被调用（ended=true 残留时引擎短路，seen 为空）；
+    // DR 形态无历史消息，恢复后的对话 = 当前 user 一条。
     let seen = invoker.seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "ended 残留不得让 run 秒终——LLM 应被调用");
     let msgs = seen[0].as_array().unwrap();
-    assert_eq!(msgs.len(), 3, "应恢复上一轮 user+assistant + 当前 user");
-    assert_eq!(msgs[2]["content"], "冷启动第二轮");
+    assert_eq!(msgs.len(), 1, "DR 形态无历史消息，仅当前 user 入列");
+    assert_eq!(msgs[0]["content"], "冷启动第二轮");
 }
 
 // ── 多用户持久化 + 数据隔离端到端测试（0.5.0 最小持久化地基）──
@@ -4053,6 +4061,301 @@ async fn cold_recovery_replays_only_own_pipeline_traces() {
 // 必须在恢复合并之后应用——显式派发指令 > 持久化基线。残留终态键
 // （task.status=failed）不得覆盖任务域 resume 链的复位 overlay。 ──
 
+/// 计数桩：resume 冷恢复只允许表行 / message_slots / traces 读——checkpoint
+/// 专用读法一旦被 resume 路径调用即计数暴露（ADR
+/// 2026-12-04-state-single-truth-checkpoint-demote：resume 零 checkpoint 读）。
+struct ResumeCheckpointCountingStore {
+    inner: Arc<agentos_engine::SqliteStore>,
+    checkpoint_reads: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl StorageBackend for ResumeCheckpointCountingStore {
+    async fn load_checkpoint_before_seq(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+        seq_exclusive: i64,
+    ) -> Result<Option<(i64, serde_json::Value)>, agentos_core::types::StorageError> {
+        self.checkpoint_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        StorageBackend::load_checkpoint_before_seq(
+            self.inner.as_ref(),
+            pipeline_id,
+            tenant_id,
+            seq_exclusive,
+        )
+        .await
+    }
+    async fn load_pipeline_state(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+    ) -> Result<
+        std::collections::HashMap<String, serde_json::Value>,
+        agentos_core::types::StorageError,
+    > {
+        StorageBackend::load_pipeline_state(self.inner.as_ref(), pipeline_id, tenant_id).await
+    }
+    async fn load_message_history(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+    ) -> Result<Vec<serde_json::Value>, agentos_core::types::StorageError> {
+        StorageBackend::load_message_history(self.inner.as_ref(), pipeline_id, tenant_id).await
+    }
+    async fn get_step_traces_by_pipeline(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+    ) -> Result<Vec<agentos_core::types::TraceEntry>, agentos_core::types::StorageError> {
+        StorageBackend::get_step_traces_by_pipeline(self.inner.as_ref(), pipeline_id, tenant_id)
+            .await
+    }
+    async fn upsert_state_fields(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Result<(), agentos_core::types::StorageError> {
+        StorageBackend::upsert_state_fields(self.inner.as_ref(), pipeline_id, tenant_id, fields)
+            .await
+    }
+    async fn save_checkpoint(
+        &self,
+        pipeline_id: &str,
+        tenant_id: &str,
+        step_no: i64,
+    ) -> Result<(), agentos_core::types::StorageError> {
+        StorageBackend::save_checkpoint(self.inner.as_ref(), pipeline_id, tenant_id, step_no).await
+    }
+    async fn get_run(
+        &self,
+        _run_id: &str,
+    ) -> Result<agentos_core::types::RunRecord, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn get_messages_by_pipeline(
+        &self,
+        _pipeline_id: &str,
+        _opts: agentos_core::traits::MessageQueryOpts,
+    ) -> Result<Vec<agentos_core::types::MessageRecord>, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn get_blob(&self, _blob_id: &str) -> Result<Vec<u8>, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn append_trace(
+        &self,
+        _entry: agentos_core::types::TraceEntry,
+    ) -> Result<(), agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn store_blob(
+        &self,
+        _data: &[u8],
+        _mime_type: &str,
+    ) -> Result<String, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn create_session(
+        &self,
+        _session: &agentos_core::types::SessionRecord,
+    ) -> Result<(), agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn get_session(
+        &self,
+        _thread_id: &str,
+    ) -> Result<Option<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn list_sessions(
+        &self,
+        _filter: agentos_core::traits::SessionListFilter,
+    ) -> Result<Vec<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn update_session(
+        &self,
+        _session: &agentos_core::types::SessionRecord,
+    ) -> Result<(), agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn delete_session(
+        &self,
+        _thread_id: &str,
+    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn link_pipeline_session(
+        &self,
+        _pipeline_id: &str,
+        _thread_id: &str,
+        _tenant_id: &str,
+    ) -> Result<(), agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn list_pipeline_ids_by_thread(
+        &self,
+        _thread_id: &str,
+        _tenant_id: &str,
+    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn get_step_traces_by_thread(
+        &self,
+        _thread_id: &str,
+        _tenant_id: &str,
+    ) -> Result<Vec<agentos_core::types::TraceEntry>, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn create_user(
+        &self,
+        _user: &agentos_core::types::UserRecord,
+    ) -> Result<(), agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn get_user_by_id(
+        &self,
+        _user_id: &str,
+    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn get_user_by_username(
+        &self,
+        _username: &str,
+    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn list_users(
+        &self,
+    ) -> Result<Vec<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn update_last_login(
+        &self,
+        _user_id: &str,
+    ) -> Result<(), agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn update_user_password(
+        &self,
+        _user_id: &str,
+        _password_hash: &str,
+        _must_change_password: bool,
+    ) -> Result<bool, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+    async fn delete_user(&self, _user_id: &str) -> Result<bool, agentos_core::types::StorageError> {
+        unreachable!("resume 冷恢复测试不触达")
+    }
+}
+
+/// resume 冷恢复（registry 未命中）零 checkpoint 读 + 表行承载恢复基线：
+/// - checkpoint 行在场（回退/分支专用存档在库）→ resume 读计数恒 0；
+/// - 表行的身份键 / 执行上下文 / 累计执行态（router 家族等，投影面随写）
+///   完整回到恢复现场（与中断前一致）。
+#[tokio::test]
+async fn resume_cold_recovery_reads_zero_checkpoints_and_restores_table_row() {
+    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    let counting = Arc::new(ResumeCheckpointCountingStore {
+        inner: sqlite,
+        checkpoint_reads: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let store: Arc<dyn StorageBackend> = counting.clone();
+    let pipeline = format!("pipe_resume_zero_{}", uuid::Uuid::new_v4().simple());
+
+    // 表行播种：身份锚 + 内核自有跨 run 键 + 投影面随写的累计执行态。
+    let row = json!({
+        "pipeline_id": pipeline,
+        "session_id": "th_resume_zero",
+        "user_id": "u1",
+        "execution_context": {"mode": "task", "workspace": {"path": "/ws/x"}},
+        "router.recent_tool_sigs": ["bash_execute:a1", "file_write:a2"],
+        "router.last_response_text": "上一轮回复",
+        "llm_model_binding": {"model_id": "glm-5.3-flash", "tier": "chat"},
+        "llm_usage": {"prompt_tokens": 10, "completion_tokens": 20},
+        "tool_action_stats": {"bash_execute": {"ok": 3}},
+        "environment_basis": {"level": "non_isolated"},
+        "task.id": pipeline,
+        "task.status": "running",
+    });
+    store
+        .upsert_state_fields(&pipeline, "default", row.as_object().unwrap())
+        .await
+        .unwrap();
+    // checkpoint 存档在场（新写面快照）：resume 不得读它
+    store
+        .save_checkpoint(&pipeline, "default", 4)
+        .await
+        .unwrap();
+
+    let st = super::stage_recover_history(
+        json!({"pipeline_id": pipeline, "message": "继续"}),
+        &store,
+        "继续",
+        &pipeline,
+        "default",
+        "",
+        true,
+        None,
+        &Default::default(),
+        "",
+    )
+    .await
+    .expect("stage_recover_history 应成功（本测试注入无故障）");
+
+    // ★ resume 路径 checkpoint 读计数 = 0（checkpoint 行在场仍不读）
+    assert_eq!(
+        counting
+            .checkpoint_reads
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "resume 冷恢复零 checkpoint 读（存档退役为回退/分支专用）"
+    );
+
+    // 恢复现场与中断前一致（表行关键键断言）
+    for (key, expect) in [
+        ("session_id", &json!("th_resume_zero")),
+        ("user_id", &json!("u1")),
+        ("router.last_response_text", &json!("上一轮回复")),
+        ("task.status", &json!("running")),
+    ] {
+        assert_eq!(st.get(key), Some(expect), "resume 恢复现场须含表行键 {key}");
+    }
+    assert_eq!(
+        st.get("execution_context"),
+        Some(&json!({"mode": "task", "workspace": {"path": "/ws/x"}})),
+        "内核自有跨 run 键（execution_context）随表行恢复"
+    );
+    assert_eq!(
+        st.get("llm_model_binding"),
+        Some(&json!({"model_id": "glm-5.3-flash", "tier": "chat"})),
+        "管线级模型绑定随表行恢复（换绑裁定续跑不漂移）"
+    );
+    assert_eq!(
+        st.get("router.recent_tool_sigs"),
+        Some(&json!(["bash_execute:a1", "file_write:a2"])),
+        "累计执行态（去重窗口）随表行恢复"
+    );
+
+    // 对照：回退/分支专用读法仍被使用且计数可见（同一桩，专用读一次计数 +1）
+    let baseline = store
+        .load_checkpoint_before_seq(&pipeline, "default", i64::MAX)
+        .await
+        .unwrap()
+        .expect("回退专用读法应取到快照");
+    assert_eq!(baseline.0, 4);
+    assert_eq!(
+        counting
+            .checkpoint_reads
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "回退/分支路径 checkpoint 读计数 > 0（专用读法仍被使用）"
+    );
+}
+
 /// 构造带终态残留的 registry 热路径快照（上一 run final_state 形态）。
 fn overlay_test_registry_snapshot() -> serde_json::Value {
     json!({
@@ -4107,22 +4410,18 @@ async fn resume_overlay_reset_survives_hot_path_recovery() {
 
 #[tokio::test]
 async fn resume_overlay_reset_survives_cold_path_recovery() {
-    // 冷路径（真实 SQLite）：checkpoint 残留 task.status=failed（save_checkpoint
-    // 只剥 messages/VOLATILE_RUN_KEYS，task.* 照落），overlay 复位同样必须赢。
+    // 冷路径（真实 SQLite）：表行残留 task.status=failed（表行 = 恢复基线唯一
+    // 真值，ADR 2026-12-04-state-single-truth-checkpoint-demote），overlay 复位
+    // 必须赢。
     let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
     let store: Arc<dyn StorageBackend> = sqlite;
     let pipeline = format!("pipe_ov_cold_{}", uuid::Uuid::new_v4().simple());
     store
-        .save_checkpoint(
-            &pipeline,
-            "default",
-            7,
-            &json!({
-                "messages": [],
-                "task.id": pipeline,
-                "task.status": "failed",
-            }),
-        )
+        .upsert_state_field(&pipeline, "default", "task.id", &json!(pipeline))
+        .await
+        .unwrap();
+    store
+        .upsert_state_field(&pipeline, "default", "task.status", &json!("failed"))
         .await
         .unwrap();
     let overlay = json!({"task.status": "running", "task_status": "running"});
@@ -4142,24 +4441,23 @@ async fn resume_overlay_reset_survives_cold_path_recovery() {
     .expect("stage_recover_history 应成功（本测试注入无故障）");
     assert_eq!(
         st["task.status"], "running",
-        "冷路径 checkpoint 终态残留同样不得覆盖复位 overlay"
+        "冷路径表行终态残留同样不得覆盖复位 overlay"
     );
 }
 
 #[tokio::test]
 async fn recovery_without_overlay_still_restores_persisted_scalars() {
     // 防过度修复：无 overlay 的普通续跑（resume 按钮不传复位/正常多轮对话）
-    // 恢复合并行为必须原样——持久标量（含终态）照常恢复。
+    // 恢复合并行为必须原样——表行持久标量（含终态）照常恢复。
     let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
     let store: Arc<dyn StorageBackend> = sqlite;
     let pipeline = format!("pipe_ov_plain_{}", uuid::Uuid::new_v4().simple());
     store
-        .save_checkpoint(
-            &pipeline,
-            "default",
-            3,
-            &json!({"messages": [], "task.id": pipeline, "task.status": "failed"}),
-        )
+        .upsert_state_field(&pipeline, "default", "task.id", &json!(pipeline))
+        .await
+        .unwrap();
+    store
+        .upsert_state_field(&pipeline, "default", "task.status", &json!("failed"))
         .await
         .unwrap();
     let st = super::stage_recover_history(

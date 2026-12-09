@@ -707,6 +707,140 @@ def test_thinking_stat_verdict_only_allows_statistical_and_soft_signals() -> Non
     assert not _llm_streaming._thinking_stat_soft_verdict([])
 
 
+_SUMMARY_PROSE = "\n".join(
+    f"{i}. {sentence}"
+    for i, sentence in enumerate(
+        (
+            "压缩失败的提示原来是一条八秒就自动消失的浮条，既不进通知中心，也没有写出真实原因。",
+            "压缩本身要跑一分半以上，用户只要离开屏幕就永远看不到那条提示，所以失败必须改成常驻报错。",
+            "解析器原先把五段产物当成一个整体解析，任何一处坏了就整轮作废，现在改成按标签分块。",
+            "过程块与快照块是必需块，缺失、被截断或者解析失败都算这一批压缩失败。",
+            "其余三块属于附加产物，坏了只丢掉对应的那一块，压缩本身照常进行。",
+            "逐块解析只做无损修复，包括外层的代码围栏、字符串里的裸换行、未转义的英文双引号和尾逗号。",
+            "被截断的块不做修补，因为半截内容当成摘要等于悄悄丢信息，宁可报错让用户看到。",
+            "修不好的块也不能把两个成员并成一个值蒙混过去，否则看起来是修好了，实际是数据损坏。",
+            "压缩服务在每一处无产出的地方都留下具体原因，通知、状态留痕和结束事件用的是同一段文字。",
+            "前端收到失败事件后展开通知面板，用户关闭才消失，同一故障周期之内只推送一次。",
+            "快照块是整份替换的，消息列表那一层只改槽位的指向，不需要按字段打补丁的协议。",
+            "实体清单随着会话不断累积，路径与配置项越列越长，这是正常内容而不是模型在原地打转。",
+        ),
+        1,
+    )
+)
+"""压缩输出的叙述段（中文，词形各异——引擎的干净前缀基线）。"""
+
+_SUMMARY_ENTITY_DIRS = (
+    "plugins/shared/context_window_guard",
+    "plugins/shared/llm",
+    "kernel/crates/engine/src",
+    "frontend/src/hooks",
+    "scripts",
+    "config/kernel",
+    "docs/decisions",
+    "deploy",
+)
+_SUMMARY_ENTITY_NAMES = (
+    "compress_support",
+    "streaming_guard",
+    "notification_store",
+    "gate_runner",
+    "storage_pool",
+    "session_router",
+    "pipeline_state",
+    "kernel_env_registry",
+    "coverage_baseline",
+    "diff_report",
+)
+
+
+def _compression_summary_with_dense_entities() -> str:
+    """压缩摘要输出形态：中文叙述开头 + 快照实体清单（随会话累积的文件路径串）。"""
+    entities = ", ".join(
+        f"{_SUMMARY_ENTITY_DIRS[i % 8]}/{_SUMMARY_ENTITY_NAMES[(i * 3) % 10]}_{i}.py"
+        for i in range(60)
+    )
+    return (
+        '{\n  "l1": {\n    "workflow": "'
+        + _SUMMARY_PROSE
+        + '"\n  },\n  "state_snapshot": {\n    "key_entities": "'
+        + entities
+        + '"\n  }\n}'
+    )
+
+
+def test_degeneration_guard_exempts_text_soft_pair_on_healthy_tail() -> None:
+    """正文通道两路统计软信号同时过线、但尾部没有重复 → 只标 suspect 不杀。
+
+    装机留证（2026-12-08 11:24，``7fb38fe89e82``）：压缩输出在 9220 字符处被
+    ``structural artifacts density=3.3; semantic drift hamming=0.58`` 杀断
+    （p=0.87），无重复单元、尾部压缩比 0.42。``structural artifacts`` 数的是
+    ``.py``/``.json``/``https://`` 每百字符出现次数——快照实体清单本就是一串
+    路径；``semantic drift`` 是尾部与开头基线的词汇差异——叙述转到路径清单
+    自然就大。两者都不是原地打转。本夹具复现同一形态：p=0.87、同一对原因、
+    尾部压缩比 0.45、无重复单元。
+    """
+    guard = DegenerationDetector()
+    text = _compression_summary_with_dense_entities()
+    exempted_seen = False
+    for i in range(0, len(text), 20):
+        assert guard.feed("text", text[i : i + 20]) is False
+        info = guard.verdict("text")
+        if info and info.exempted and any("structural artifacts" in r for r in info.reasons):
+            exempted_seen = True
+    assert guard.finish("text") is False
+
+    assert exempted_seen, "软信号对须走豁免降级（留痕 exempted=True），不是没触发"
+    assert "text" in guard.suspect_channels()
+
+    # 翻译器面：流照常走完、不判停，suspect 留痕可查
+    translator = StreamTranslator()
+    _feed_stream(translator, text, channel="text")
+    translator.finish("stop")
+    assert translator.stopped is False
+    assert "text" in translator.suspect_channels
+
+
+@pytest.mark.whitebox
+def test_text_soft_pair_still_kills_on_low_entropy_tail() -> None:
+    """白盒：同一对软信号落在低熵尾部（真有重复）时不豁免，照常判杀。"""
+    import _llm_streaming  # noqa: PLC0415 —— 白盒直探内部实现（共享根裸模块）
+    from simurg import CORRUPT  # noqa: PLC0415 —— 引擎三态常量
+
+    def _verdict() -> SimpleNamespace:
+        return SimpleNamespace(
+            state=CORRUPT,
+            p_corrupt=0.87,
+            reasons=["structural artifacts density=3.3", "semantic drift hamming=0.58"],
+            onset_char=0,
+        )
+
+    guard = DegenerationDetector()
+    guard._buffers["text"] = "本轮一条链完成收紧与提交：" * 40
+    assert _llm_streaming._tail_compress_ratio(guard._buffers["text"]) < 0.25
+    assert guard._arbitrate("text", _verdict()) is True
+
+    guard._buffers["text"] = _SUMMARY_PROSE
+    assert guard._arbitrate("text", _verdict()) is False
+
+
+@pytest.mark.whitebox
+def test_text_soft_verdict_excludes_numeric_dump_and_repetition() -> None:
+    """白盒：正文软信号 = 语义漂移 / 结构伪迹 / 惊讶坍塌；数字倾倒与复读不算。"""
+    import _llm_streaming  # noqa: PLC0415 —— 白盒直探内部实现（共享根裸模块）
+
+    assert _llm_streaming._text_soft_verdict(
+        ["structural artifacts density=3.3", "semantic drift hamming=0.58"]
+    )
+    assert _llm_streaming._text_soft_verdict(["surprise collapse low_frac=0.96"])
+    assert not _llm_streaming._text_soft_verdict(
+        ["numeric dump digit_frac=0.50", "semantic drift hamming=0.58"]
+    )
+    assert not _llm_streaming._text_soft_verdict(
+        ["structural artifacts density=3.3", "repetition loop rate=0.64 zlib=0.27"]
+    )
+    assert not _llm_streaming._text_soft_verdict([])
+
+
 @pytest.mark.whitebox
 def test_tail_compress_ratio_separates_loop_from_enumeration() -> None:
     """白盒：尾部压缩比区分低熵逐字环（<0.2）与枚举型长思考（>0.3）；短文本按 0。"""

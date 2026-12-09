@@ -5,7 +5,8 @@
 //! 复用前端同一条 WS 派发路径（`dispatch_user_input` → `process_via_engine`）：
 //! 以触发消息为新一轮用户消息投给该会话 agent，agent 处理后流式回复前端。
 //!
-//! 坐标语义：对外契约只含 `pipeline_id + message + user_id`，
+//! 坐标语义：对外契约只含 `pipeline_id + message`（`user_id` 可选——调用链无身份
+//! 时内核按目标管道坐标解析属主，见 [`capability_router::pipeline_owner`](crate::capability_router::pipeline_owner)），
 //! thread 是由坐标推导的派生物——注入分支在接口内部用 `pipeline_id` 反查
 //! `pipeline_sessions` 解析真实会话 thread（黑盒），解析失败即协议错误；
 //! 两个 id 形态不同（12hex vs `thread-` 前缀），绝不互填、不做参数搬运。
@@ -122,7 +123,9 @@ impl CapabilityHandler for ChatSendHandler {
 /// [`validate_state_overlay`] 校验的 state 注入副本，出生固化后随派发透传。
 struct SendParams<'a> {
     message: &'a str,
-    user_id: &'a str,
+    /// 调用方显式携带的身份（外部调用面的真实用户）。缺省/空串 = 调用方未持有
+    /// 身份：注入分支由内核按目标管道坐标解析属主后回填。
+    user_id: String,
     create: bool,
     background: bool,
     no_dispatch: bool,
@@ -141,6 +144,13 @@ struct SendParams<'a> {
     /// 强制发送（可选，默认 false）：先引擎层停当前 run，再投递本条并触发
     /// 新一轮（不等当前 run 的自然边界）。任务管理「送消息给下级」用它。
     force: bool,
+}
+
+/// 执行上下文注入的用户身份（非空才算）。
+fn injected_user() -> Option<String> {
+    agentos_tenant::current()
+        .and_then(|c| c.user_id)
+        .filter(|u| !u.is_empty())
 }
 
 impl ChatSendHandler {
@@ -162,6 +172,34 @@ impl ChatSendHandler {
 
         // 阶段二：创建/注入双分支坐标解析（见 resolve_send_targets）。
         let (pipeline_id, thread_id, created) = self.resolve_send_targets(&mut p).await?;
+
+        // 调用链完全无身份（无注入身份、user_id 缺省/空串）且目标为既有管道：内核按
+        // 目标管道坐标解析属主——触发器到期注入等后台发起面不在任何执行上下文里，
+        // 身份是基础设施职责，不由调用方持有。解析不到属主即 fail-fast：空身份不
+        // 透传到分发层（契约放宽 user_id 后的拒绝面）。
+        if !created && p.user_id.is_empty() && injected_user().is_none() {
+            let owner = match self.store.as_ref() {
+                Some(store) => crate::capability_router::pipeline_owner::resolve(
+                    store.as_ref(),
+                    &pipeline_id,
+                    &thread_id,
+                )
+                .await
+                .map_err(|e| McpError::Protocol {
+                    message: format!("chat.send_message 解析目标管道属主失败: {e}"),
+                })?,
+                None => None,
+            };
+            let Some(owner) = owner else {
+                return Err(McpError::Protocol {
+                    message: format!(
+                        "chat.send_message 拒绝派发：调用链未携带用户身份且目标管道无可解析\
+                         属主（会话属主 / 管道身份键）pipeline={pipeline_id}"
+                    ),
+                });
+            };
+            p.user_id = owner;
+        }
 
         if created {
             // 阶段三（仅创建分支）：pipeline↔thread 映射落库 + 出生字段
@@ -243,7 +281,7 @@ impl ChatSendHandler {
 
     /// 注入分支坐标解析（接口内部黑盒）：用 pipeline_id 查所属会话的真实 thread_id。
     ///
-    /// 对外契约只含 `pipeline_id + message + user_id`——thread 是由坐标推导的
+    /// 对外契约只含 `pipeline_id + message`（`user_id` 可选）——thread 是由坐标推导的
     /// 派生物，不该让调用方传（传了反而要被造伪）。解析失败 → [`McpError::Protocol`]：
     /// 宁可接口消费方报错，也不静默跑完把回复发到无人订阅的频道。
     /// 无 store 构造（with_store 传 None，单测/兼容路径）回退现状：
@@ -277,12 +315,16 @@ impl ChatSendHandler {
             .ok_or_else(|| McpError::Protocol {
                 message: "chat.send_message 缺少 message 参数".to_string(),
             })?;
-        // user_id：身份形参在反调注入面可省略（刀2，ADR
-        // docs/decisions/2026-10-17-reverse-call-user-identity-injection.md）——
-        // 插件经桥 scope 携带内核下发的执行上下文身份，user 以注入身份为准，
-        // 形参不可指派。空 user_id + 无注入身份 → 派发前预检同步拒绝
-        // （spawn_background_dispatch / 前台 dispatch 的 user→tenant 解析）。
-        let user_id = params.get("user_id").and_then(|v| v.as_str()).unwrap_or("");
+        // user_id：可选形参——外部调用面显式携带真实用户；反调注入面以执行
+        // 上下文注入身份为准（刀2，ADR
+        // docs/decisions/2026-10-17-reverse-call-user-identity-injection.md），形参
+        // 不可指派。缺省/空串 = 调用方未持有身份：注入分支按目标管道解析属主，
+        // 解析不到即拒绝（见 send_message）。
+        let user_id = params
+            .get("user_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let create = params
             .get("create")
             .and_then(|v| v.as_bool())
@@ -433,7 +475,7 @@ impl ChatSendHandler {
     /// 必失败——每次任务派发刷一条“前端传来的 pipeline_id 不属于该 thread”误告警；
     /// 映射幂等（INSERT OR IGNORE）。出生即落表：引擎 persistent_fields 投影只覆盖
     /// 插件 manifest 声明键（track.* 等），任务域/血缘键不属于任何插件——不在此
-    /// 落库则冷读（cold_state_row）无基线、registry 内存丢失后任务面板归属链整行
+    /// 落库则冷读（table_state_row）无基线、registry 内存丢失后任务面板归属链整行
     /// 缺失（任务 running 但 state 聚合不出口）。映射失败 warn 不阻断（引擎路径
     /// 补写）；出生字段批量 upsert（单事务 all-or-nothing）任一失败整体返回能力
     /// 调用错误（B7，对齐 task_birth「禁止部分成功」契约）；无 store 构造整体跳过。
@@ -504,8 +546,10 @@ impl ChatSendHandler {
         }
         // 租户解析失败拒继续（K8 修订 ADR 2026-10-10）：出生字段落库/映射
         // 落库都带租户坐标，解析不出真租户就写 = 数据串入 default 租户。
+        let injected = injected_user();
+        let creator_uid = injected.as_deref().unwrap_or(p.user_id.as_str());
         let tenant_id =
-            match agentos_http::auth::resolve_tenant_id_by_user(Some(store), p.user_id).await {
+            match agentos_http::auth::resolve_tenant_id_by_user(Some(store), creator_uid).await {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::error!(
@@ -531,28 +575,28 @@ impl ChatSendHandler {
                 "chat.send_message 创建分支 pipeline↔thread 映射落库失败（引擎路径将补写）"
             );
         }
-        // 出生字段持久化：overlay 全量批量 upsert（幂等，单事务 all-or-nothing）
-        // ——调用方经 state 透传的出生键（task.*/lineage.*/agent.id）创建即落表，
-        // 冷读归属链与续跑身份解析有基线。内核对键语义零知识，只做透传持久化。
-        // B7：任一失败即整体返回能力调用错误（本段先于引擎执行，失败返回即安全
-        // 终止）——对齐 plugins/shared/task_birth.py「禁止部分成功」契约，禁止
-        // 吞掉后按部分成功继续（冷读丢基线 = 任务面板归属链整行缺失）。
-        if let Some(overlay_obj) = p.overlay.as_ref().and_then(|o| o.as_object()) {
-            store
-                .upsert_state_fields(pipeline_id, &tenant_id, overlay_obj)
-                .await
-                .map_err(|e| {
-                    tracing::error!(
-                        target: "capability:chat",
-                        pipeline = %pipeline_id,
-                        error = %e.to_string(),
-                        "chat.send_message 出生字段落库失败（终止本次发送，不进入引擎执行）"
-                    );
-                    McpError::Protocol {
-                        message: format!("chat.send_message 出生字段落库失败: {e}"),
-                    }
-                })?;
-        }
+        // 出生字段持久化：内核身份锚 `user_id`（与 pipeline_loop/persist.rs 同源）
+        // 随出生一并落表，保证创建即停泊（no_dispatch / 首 run 前重启）的孤立管道也
+        // 有内核自有属主可解析，不依赖插件业务域键；调用方经 state 透传的出生键同
+        // 事务原子写入（B7：任一失败整体返回能力调用错误，禁止部分成功）。内核对
+        // 业务键语义零知识，只做透传持久化。
+        let mut birth_fields = p
+            .overlay
+            .as_ref()
+            .and_then(|o| o.as_object())
+            .cloned()
+            .unwrap_or_default();
+        birth_fields.insert("user_id".to_string(), json!(creator_uid));
+        store
+            .upsert_state_fields(pipeline_id, &tenant_id, &birth_fields)
+            .await
+            .map_err(|e| {
+                // 单行宏（rustfmt 不改写宏内排布）：保证改动行与宏执行区一致可度量。
+                tracing::error!(target: "capability:chat", pipeline = %pipeline_id, error = %e, "chat.send_message 出生字段落库失败（终止本次发送，不进入引擎执行）");
+                McpError::Protocol {
+                    message: format!("chat.send_message 出生字段落库失败: {e}"),
+                }
+            })?;
         // 归属锚点创建的收尾：切线程活跃管道。置于出生键落库之后——B7 中止
         // （出生字段落库失败）时指针不得已被切走（管道未出生即死，切了=悬空）。
         if let Some(thread) = p.ownership_thread {
@@ -641,7 +685,7 @@ impl ChatSendHandler {
         // 租户解析失败拒登记（K8 修订 ADR 2026-10-10）：no_dispatch 的 state
         // 落库带租户坐标，解析不出真租户就写 = 数据串入 default 租户。
         let tenant_id =
-            match agentos_http::auth::resolve_tenant_id_by_user(self.store.as_ref(), p.user_id)
+            match agentos_http::auth::resolve_tenant_id_by_user(self.store.as_ref(), &p.user_id)
                 .await
             {
                 Ok(t) => t,
@@ -747,7 +791,7 @@ impl ChatSendHandler {
         let injected_identity = agentos_tenant::current()
             .filter(|c| c.user_id.as_deref().is_some_and(|u| !u.is_empty()));
         if injected_identity.is_none() {
-            agentos_http::auth::resolve_tenant_id_by_user(self.store.as_ref(), p.user_id)
+            agentos_http::auth::resolve_tenant_id_by_user(self.store.as_ref(), p.user_id.as_str())
                 .await
                 .map_err(|e| {
                     tracing::error!(
@@ -771,7 +815,7 @@ impl ChatSendHandler {
             .as_ref()
             .and_then(|c| c.user_id.as_deref())
             .filter(|u| !u.is_empty())
-            .unwrap_or(p.user_id);
+            .unwrap_or(p.user_id.as_str());
         let dispatcher = self.dispatcher.clone();
         let pid = pipeline_id.to_string();
         let tid = thread_id.to_string();

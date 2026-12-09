@@ -334,6 +334,34 @@ def _image_mime_of(file_name: str) -> str | None:
     """按文件名扩展名判图片 MIME（大小写不敏感；非图片返回 None）。"""
     return _IMAGE_MIME_BY_EXT.get(Path(file_name).suffix.lower())
 
+# 文档/表格类真字节面（查看器插件 file_viewer_docs 消费）：与图片不同，**opt-in**——
+# 仅请求带 ``binary=1`` query 时生效。原因：文档扩展名在既有文本面有消费方
+# （插件查看器禁用时落默认文本编辑器），自动二进制面会把 JSON 信封顶掉、
+# 破坏既有契约（图片自动面无此冲突：图片从无文本面消费方）。
+_DOC_BINARY_MIME_BY_EXT: dict[str, str] = {
+    ".pdf": "application/pdf",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.12",
+    ".xls": "application/vnd.ms-excel",
+}
+
+
+def _binary_mime_of(file_name: str, binary_requested: bool) -> str | None:
+    """按扩展名判真字节面 MIME。
+
+    图片扩展名自动生效（既有契约，缺陷C 面）；文档/表格扩展名仅
+    ``binary_requested``（请求带 ``binary=1``）时生效；其余返回 None（回落文本面）。
+    """
+    ext = Path(file_name).suffix.lower()
+    if ext in _IMAGE_MIME_BY_EXT:
+        return _IMAGE_MIME_BY_EXT[ext]
+    if binary_requested:
+        return _DOC_BINARY_MIME_BY_EXT.get(ext)
+    return None
+
+
 
 def _resolve_read_target_sync(path: str, workspace_path_str: str | None) -> Path:
     """二进制面路径解析同步体（由 ``to_thread`` 承载，同 ``_read_to_end`` 口径）。
@@ -354,6 +382,7 @@ async def get_file_content_binary(
     container_task_id: str,
     path: str,
     caller: dict[str, Any] | None = None,
+    binary_requested: bool = False,
 ) -> dict[str, Any] | None:
     """图片文件 → HttpHandleResponse 二进制体（base64 body + image/*）。
 
@@ -366,7 +395,7 @@ async def get_file_content_binary(
     路径解析与文本面同源（``_resolve_container_path`` + worktree 死路径重定位），
     两种形态读到同一文件不漂移；读字节出事件循环（与文本面 P2-2 同口径）。
     """
-    mime = _image_mime_of(Path(path).name)
+    mime = _binary_mime_of(Path(path).name, binary_requested)
     if mime is None:
         return None
 
@@ -993,7 +1022,8 @@ async def http_handle(
                     # None（非图片/文件不存在/读取失败）回落下方 JSON 文本面，
                     # 既有分页与错误契约不变
                     binary = await get_file_content_binary(
-                        cid, path=q.get("path", ""), caller=caller
+                        cid, path=q.get("path", ""), caller=caller,
+                        binary_requested=q.get("binary") == "1"
                     )
                     if binary is not None:
                         return _ok(binary)

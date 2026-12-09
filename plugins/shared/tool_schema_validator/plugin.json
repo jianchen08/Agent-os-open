@@ -22,6 +22,9 @@
   },
   "permissions": {},
   "priority": 50,
+  "persistent_fields": [
+    "tool_action_stats"
+  ],
   "state": {
     "reads": [
       "_tool_definitions",

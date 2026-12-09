@@ -25,6 +25,7 @@ import { usePersonaPossessStore } from '@/stores/personaPossessStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useUIStore } from '@/stores/uiStore'
 import { type ThinkingStrength } from '@/types/thinkingMode'
+import { parseCitationBlocks, replaceBodyKeepingCitations, splitContentCitations } from '@/utils/citationBlocks'
 import { ChatInputActions } from './ChatInputActions'
 import { ChatInputErrorAlert } from './ChatInputErrorAlert'
 import { ChatInputPossessChip } from './ChatInputPossessChip'
@@ -58,6 +59,7 @@ export const ChatInput = ({
   onModelIdChange,
   className = '',
   draftKey,
+  topSlot,
 }: ChatInputProps) => {
   /** 获取模型能力配置 */
   const { inputCapabilities } = useModelCapabilities(modelName)
@@ -65,7 +67,8 @@ export const ChatInput = ({
   /** 初始化时从草稿 store 加载文本 */
   const [text, setText] = useState(() => {
     if (draftKey) {
-      return useChatInputStore.getState().loadDraft(draftKey)
+      // 现象4 单源：textarea 展示正文投影（rest），引用块单元由 CitationCardRow 渲染
+      return splitContentCitations(useChatInputStore.getState().loadDraft(draftKey)).rest
     }
     return ''
   })
@@ -292,7 +295,7 @@ export const ChatInput = ({
           interimVoiceStartRef.current = -1
           textRef.current = newText
           if (draftKey) {
-            useChatInputStore.getState().saveDraft(draftKey, newText)
+            useChatInputStore.getState().saveDraft(draftKey, replaceBodyKeepingCitations(useChatInputStore.getState().drafts[draftKey] ?? '', newText))
           }
           return newText
         })
@@ -343,7 +346,7 @@ export const ChatInput = ({
     textRef.current = newText
     adjustTextareaHeight()
     if (draftKey) {
-      useChatInputStore.getState().saveDraft(draftKey, newText)
+      useChatInputStore.getState().saveDraft(draftKey, replaceBodyKeepingCitations(useChatInputStore.getState().drafts[draftKey] ?? '', newText))
     }
   }
 
@@ -473,12 +476,12 @@ export const ChatInput = ({
    *  ref 读取保证取到浮窗刚写入的文本 */
   const handleSend = useCallback(() => {
     const trimmedText = textRef.current.trim()
-    // 本输入器已入列引用条目（R5 卡片通道）：发送装配期按序拼块引用进正文尾部
-    const draftCitations = draftKey
-      ? useChatInputStore.getState().citationsByDraftKey[draftKey]
-      : undefined
 
-    const hasContent = trimmedText.length > 0 || (draftCitations?.length ?? 0) > 0
+    // 现象4 单源：引用块单元内嵌在草稿文本中（卡片=渲染形态），待发内容=草稿全文
+    const storedDraft = draftKey ? (useChatInputStore.getState().drafts[draftKey] ?? '') : trimmedText
+    const draftCards = parseCitationBlocks(storedDraft)
+
+    const hasContent = trimmedText.length > 0 || draftCards.length > 0
     const hasAttachments = attachments.length > 0
     const hasPendingFiles = pendingFiles.some((pf) => pf.status === 'success')
 
@@ -506,17 +509,15 @@ export const ChatInput = ({
       return
     }
 
-    /** 待发引用（卡片条目+provider 实时选中）并入正文、上传完成附件并入附件面：
-     *  装配见 composerSend */
+    /** 正文（含内嵌引用块单元）直传装配、上传完成附件并入附件面：装配见 composerSend */
     const params = composeSendParams({
-      trimmedText,
+      trimmedText: storedDraft.trim(),
       attachments,
       pendingFiles,
       thinkingStrength: currentThinkingStrength,
       modelId: currentModelId,
       composerText: textRef.current,
       draftKey,
-      citations: draftCitations,
     })
 
     // 受理协议：false = 未受理（无会话/令牌、管道未就绪、子标签不支持等），保留
@@ -630,7 +631,7 @@ export const ChatInput = ({
         setText(newText)
         textRef.current = newText
         if (draftKey) {
-          useChatInputStore.getState().saveDraft(draftKey, newText)
+          useChatInputStore.getState().saveDraft(draftKey, replaceBodyKeepingCitations(useChatInputStore.getState().drafts[draftKey] ?? '', newText))
         }
         setTimeout(() => {
           adjustTextareaHeight()
@@ -659,7 +660,7 @@ export const ChatInput = ({
       textRef.current = newText
       useChatInputStore.getState().consumeInsert()
       if (draftKey) {
-        useChatInputStore.getState().saveDraft(draftKey, newText)
+        useChatInputStore.getState().saveDraft(draftKey, replaceBodyKeepingCitations(useChatInputStore.getState().drafts[draftKey] ?? '', newText))
       }
       setTimeout(() => {
         adjustTextareaHeight()
@@ -683,7 +684,7 @@ export const ChatInput = ({
   useEffect(() => {
     return () => {
       if (draftKey) {
-        useChatInputStore.getState().saveDraft(draftKey, textRef.current)
+        useChatInputStore.getState().saveDraft(draftKey, replaceBodyKeepingCitations(useChatInputStore.getState().drafts[draftKey] ?? '', textRef.current))
       }
     }
   }, [draftKey])
@@ -696,9 +697,12 @@ export const ChatInput = ({
     if (!draftKey) return
     const syncFromDraft = (state: { drafts: Record<string, string> }) => {
       const draft = state.drafts[draftKey]
-      if (draft === undefined || draft === textRef.current) return
-      textRef.current = draft
-      setText(draft)
+      if (draft === undefined) return
+      // 现象4 单源：草稿全文 → 正文投影（引用块由卡片行渲染）
+      const body = splitContentCitations(draft).rest
+      if (body === textRef.current) return
+      textRef.current = body
+      setText(body)
       setTimeout(adjustTextareaHeight, 0)
     }
     syncFromDraft(useChatInputStore.getState())
@@ -754,16 +758,15 @@ export const ChatInput = ({
   // 393px 视口下必然折两行撑高输入区——移动端占位只保留输入语义
   const isMobile = useIsMobileViewport()
 
-  /** 本输入器已入列引用条目数（R5 卡片通道，发送按钮可用性与发送许可计入——
-   *  旧通道引用文本即正文可发，卡片化后仅条目无正文保持同等能力） */
-  const draftCitationsCount = useChatInputStore((s) =>
-    draftKey ? (s.citationsByDraftKey[draftKey]?.length ?? 0) : 0,
-  )
+    /** 草稿内嵌引用块数（现象4 单源：发送按钮可用性与发送许可计入——仅卡片无正文保持同等能力） */
+    const draftCardsCount = useChatInputStore((s) =>
+      draftKey ? parseCitationBlocks(s.drafts[draftKey] ?? '').length : 0,
+    )
 
   const hasInputContent =
     text.trim().length > 0 ||
     attachments.length > 0 ||
-    draftCitationsCount > 0 ||
+    draftCardsCount > 0 ||
     pendingFiles.some((pf) => pf.status === 'success')
 
   const canSend = hasInputContent && !disabled && !isUploading
@@ -799,6 +802,9 @@ export const ChatInput = ({
           'bg-[var(--chat-input-bg,var(--hover-overlay))]',
         )}
       >
+        {/* 宿主注入的容器内条目行（当前=待发送队列行）：挂在容器最顶部——
+            先于草稿引用卡片行出现（排队中的消息先于正在编辑的内容） */}
+        {topSlot}
         {/* 已入列引用卡片行（R5 卡片化/R6 容器内顶部）：挂在输入框容器本体内部
             （邮件客户端收件人 chips 形态）；pr-10 让出右上角展开/收起悬浮钮位
             （与 textarea 同款预留，保证卡片 × 可点）。ReferenceSelectionRow

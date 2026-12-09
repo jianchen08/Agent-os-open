@@ -1,3 +1,4 @@
+// @feature: FP-0.2.〇 管道引擎 | @ci: rust-test
 use super::*;
 use crate::ws_session::{resolve_regenerate_target, RegenTarget};
 
@@ -909,6 +910,9 @@ async fn regenerate_rolls_pipeline_state_back_to_target_step_baseline() {
     // （thinking_strength/model_id）保留当前值；回退 trace 记录基线锚点。
     let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
     let store: Arc<dyn StorageBackend> = sqlite.clone();
+    // 基线轮消息（seq 0..=1）先行落槽——快照的消息水位 = 拍点时 message_slots
+    // 最大 seq（表行同源，ADR 2026-12-04-state-single-truth-checkpoint-demote），
+    // 目标轮（seq 2）的消息在快照之后才入列，水位 1 < 2 选中本基线。
     store
         .apply_messages_ops_to_table(
             "regRollback",
@@ -916,8 +920,6 @@ async fn regenerate_rolls_pipeline_state_back_to_target_step_baseline() {
             &[
                 json!({"op": "set", "seq": 0, "msg": {"role": "user", "content": "第一问"}, "_run_id": "run-old"}),
                 json!({"op": "set", "seq": 1, "msg": {"role": "assistant", "content": "旧回复"}, "_run_id": "run-old"}),
-                json!({"op": "set", "seq": 2, "msg": {"role": "user", "content": "第二问"}, "_run_id": "run-old"}),
-                json!({"op": "set", "seq": 3, "msg": {"role": "assistant", "content": "旧回复二"}, "_run_id": "run-old"}),
             ],
         )
         .await
@@ -941,24 +943,33 @@ async fn regenerate_rolls_pipeline_state_back_to_target_step_baseline() {
         .await
         .unwrap();
 
-    // 目标轮次开始前的状态基线：水位 1（< 目标 user seq 2）。基线里带**旧**
-    // 的选择值——证明选择键随状态一起回退，之后再由用户设置写回操作覆盖。
-    sqlite
-        .save_checkpoint(
+    // 目标轮次开始前的状态基线：先把**旧**值落表行（证明选择键随状态一起回退，
+    // 之后再由用户设置写回操作覆盖），再拍表行同源快照。
+    for (key, value) in [
+        ("business", &json!("before")),
+        (
+            "thinking_strength",
+            &json!("{\"reasoning_effort\":\"max\"}"),
+        ),
+        ("model_id", &json!("old-model")),
+    ] {
+        store
+            .upsert_state_field("regRollback", "default", key, value)
+            .await
+            .unwrap();
+    }
+    sqlite.save_checkpoint("regRollback", "default", 7).unwrap();
+    // 目标轮消息在基线快照之后入列（水位 1 保持 < 目标 user seq 2）。
+    store
+        .apply_messages_ops_to_table(
             "regRollback",
             "default",
-            7,
-            &json!({
-                "pipeline_id": "regRollback",
-                "business": "before",
-                "thinking_strength": "{\"reasoning_effort\":\"max\"}",
-                "model_id": "old-model",
-                "messages": [
-                    {"seq": 0, "role": "user", "content": "第一问"},
-                    {"seq": 1, "role": "assistant", "content": "旧回复"},
-                ],
-            }),
+            &[
+                json!({"op": "set", "seq": 2, "msg": {"role": "user", "content": "第二问"}, "_run_id": "run-old"}),
+                json!({"op": "set", "seq": 3, "msg": {"role": "assistant", "content": "旧回复二"}, "_run_id": "run-old"}),
+            ],
         )
+        .await
         .unwrap();
     // 当前运行态：后续轮次产生的业务键 + 当前用户设置（声明面 = widget
     // frame_field；写回应是普遍操作，当前值应实时生效）。

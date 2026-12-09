@@ -1,6 +1,6 @@
 ---
 doc_id: 20261116-guide-ci-cd
-type: standard
+type: record
 status: active
 ---
 

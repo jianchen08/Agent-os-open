@@ -212,12 +212,16 @@ async def _on_load(_params: dict[str, Any]) -> None:
             handle = plugin.get_capability("pipeline-state")
             return await handle.call("list", {})
 
-        async def _invoke_dynamic(tool_name: str, args: dict[str, Any], plugin_id: str) -> Any:
+        async def _invoke_dynamic(
+            tool_name: str,
+            args: dict[str, Any],
+            plugin_id: str,
+            *,
+            call_context: dict[str, Any] | None = None,
+        ) -> Any:
             handle = plugin.get_capability("tool-executor")
             invoke = bind_capability_caller(handle, "tool-executor")
-            payload: dict[str, Any] = {"tool_name": tool_name, "args": args}
-            if plugin_id:
-                payload["plugin_id"] = plugin_id
+            payload = ct.build_invoke_payload(tool_name, args, plugin_id, call_context)
             return await invoke("tool-executor.invoke", payload)
 
         ct.set_state_reader(_state_rows)

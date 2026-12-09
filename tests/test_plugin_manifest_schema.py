@@ -128,4 +128,3 @@ def test_schema_accepts_valid_permission_forms(schema):
         {"env_vars": ["TOKEN"], "system_calls": ["exec"]},
     ]:
         jsonschema.validate(_manifest_with_permissions(good), schema)  # 不抛即过
-

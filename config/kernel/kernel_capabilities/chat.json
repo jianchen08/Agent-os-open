@@ -15,8 +15,7 @@
           },
           "user_id": {
             "type": "string",
-            "minLength": 1,
-            "description": "发起用户 id（tenant 解析锚点；系统发起用 task_system/review_system 等）"
+            "description": "发起用户 id（tenant 解析锚点；系统发起用 task_system/review_system 等）。可选：缺省或空串 = 调用方未持有身份，注入分支（带 pipeline_id）由内核按目标管道坐标解析属主（执行上下文注入身份 > 本参数 > 目标管道属主：task.submitted_by / 会话属主 / 身份键），解析不到即拒绝；创建分支仍须显式携带"
           },
           "thread_id": {
             "type": "string",
@@ -81,8 +80,7 @@
           }
         },
         "required": [
-          "message",
-          "user_id"
+          "message"
         ],
         "additionalProperties": false
       },

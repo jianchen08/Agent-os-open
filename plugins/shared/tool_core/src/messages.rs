@@ -280,7 +280,8 @@ fn multimodal_message(state: &Value, pending: &[PendingImage]) -> Value {
             paths.join(", ")
         };
         let content = format!(
-            "[工具截图] 已保存 {} 张截图（{}）。当前模型不支持图片分析，请使用 mcp__4_5v_mcp__analyze_image 工具分析截图内容，获取文本描述后继续验证。",
+            "[工具截图] 已保存 {} 张截图（{}）。当前模型不支持图片分析，截图像素未注入上下文；\
+             如需分析图片，请换用声明 multimodal.supports_image 的模型。",
             pending.len(),
             paths_str
         );
@@ -518,6 +519,10 @@ mod tests {
         let content = msg["content"].as_str().unwrap();
         assert!(content.contains("不支持图片分析"), "{content}");
         assert!(content.contains("/s/b.png"), "{content}");
+        assert!(
+            !content.contains("analyze_image"),
+            "不得引用不存在的工具（死指针回归闸）: {content}"
+        );
     }
 
     /// 契约夹具一致性（ADR 2026-09-28）：与 SDK Python `build_tool_result_ops`

@@ -79,6 +79,13 @@ jobs:
     timeout-minutes: 90
     env:
       AGENTOS_CI_GATE_IN_RUN: "1"
+      # preflight CI 面（ADR 2026-12-04-envgate-preflight-ci-scope）：本车道只跑
+      # electron:build 安装器链，该链不消费 mobile-cache/win32-jdk（消费方=
+      # deploy/build_mobile.sh 与 release_all.sh 的本机发布面）——CI runner 净树
+      # 铺件属仪式性供给（输入件无人读取）。收窄面保留 node_modules/kernel-exe/
+      # cargo-target-dir/mirrors 四项安装器链真实输入检查，被收窄项 OK-NOTE 留痕
+      # 不静默；本机（含 release_all.sh）不设此变量，全量面语义不变。
+      AGENTOS_PREFLIGHT_CI: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 

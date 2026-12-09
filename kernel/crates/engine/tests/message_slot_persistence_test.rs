@@ -505,6 +505,10 @@ fn test_apply_ops_all_slots_have_blob() {
 /// "本轮运行"而非"管道累计状态"，写进 checkpoint 只会在恢复时覆盖下一轮的
 /// 新输入（重启后旧 user 消息被重放消费）。累计标量（track.*/task.* 等）保留。
 ///
+/// 真值面统一后快照源 = 表行（ADR
+/// 2026-12-04-state-single-truth-checkpoint-demote）：fixture 经 upsert 写表行、
+/// 经 message_slots 落消息，拍快照后 SQL 直读持久形态验证剥离与水位。
+///
 /// 剥离集 = 内核自有键（store 内置表）∪ 插件声明键（P1-4 声明化）：本测试按
 /// 生产接线注入声明键并集（thinking_strength 由 llm_core manifest 声明、api
 /// 经 StorageBackend::set_declared_volatile_keys 注入），在落档点单点验证。
@@ -512,7 +516,9 @@ fn test_apply_ops_all_slots_have_blob() {
 fn test_save_checkpoint_strips_volatile_run_keys() {
     let store = agentos_engine::SqliteStore::open_memory().unwrap();
     store.set_declared_volatile_keys(&["thinking_strength".to_string()]);
-    let state = serde_json::json!({
+    // 表行播种：易变键 + 累计标量同域在位（易变键在生产由恢复合并/投影
+    // 剥离面拦在 state 层，测试直接落行验证落档点剥离仍在位）。
+    let fields = serde_json::json!({
         "pipeline_id": "p1",
         "message": "旧轮消息",
         "input": "旧轮输入",
@@ -523,13 +529,33 @@ fn test_save_checkpoint_strips_volatile_run_keys() {
         "_pending_message_ops": [{"op": "set"}],
         "track.total_tokens": 1234,
         "task.status": "running",
-        "messages": [
-            {"role": "user", "content": "u1", "seq": 1},
-            {"role": "assistant", "content": "a1", "seq": 2},
-        ],
-    });
-    store.save_checkpoint("p1", "t1", 3, &state).unwrap();
-    let (_, slim) = store.load_latest_checkpoint("p1", "t1").unwrap().unwrap();
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    store.upsert_state_fields("p1", "t1", &fields).unwrap();
+    store
+        .apply_messages_ops_to_table(
+            "p1",
+            "t1",
+            &[
+                serde_json::json!({"op": "set", "seq": 1, "msg": {"role": "user", "content": "u1"}}),
+                serde_json::json!({"op": "set", "seq": 2, "msg": {"role": "assistant", "content": "a1"}}),
+            ],
+        )
+        .unwrap();
+    store.save_checkpoint("p1", "t1", 3).unwrap();
+    let raw = store
+        .with_conn(|c| -> Result<String, rusqlite::Error> {
+            c.query_row(
+                "SELECT state_json FROM pipeline_checkpoints \
+                 WHERE pipeline_id='p1' AND tenant_id='t1' ORDER BY step_no DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+        })
+        .unwrap();
+    let slim: serde_json::Value = serde_json::from_str(&raw).unwrap();
 
     for k in [
         "message",
@@ -546,8 +572,9 @@ fn test_save_checkpoint_strips_volatile_run_keys() {
             "易变键 {k} 不应进 checkpoint: {slim}"
         );
     }
-    // 累计标量保留 + 水位
+    // 累计标量保留 + 水位（message_slots 最大 seq）+ 来源标记
     assert_eq!(slim["track.total_tokens"], 1234);
     assert_eq!(slim["task.status"], "running");
     assert_eq!(slim["ckpt_max_seq"], 2);
+    assert_eq!(slim["ckpt_truth_src"], "table_row");
 }

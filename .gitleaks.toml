@@ -21,6 +21,12 @@ useDefault = true
 
 # ── 精确放行清单（paths + regexes 同时满足才放行）────────────────────
 [[allowlists]]
+description = "基线文件自指（机械产物非泄露面）：gitleaks-baseline.json 本体只含 --redact 后的 REDACTED 证据串，全历史扫描时该文件自身必中规则；放行终结「每次重生成基线→自指指纹换 commit→再变新增」死循环（先例 d088986f91 即修此自指错位）"
+paths = [
+  '''^\.github/gitleaks-baseline\.json$''',
+]
+
+[[allowlists]]
 description = "环境变量占位符：${VAR} 字面引用不构成可用密钥（config/tests/文档通用写法，实证样本 config/models/llm.yaml api_key: ${DEEPSEEK_API_KEY}）"
 regexes = [
   '''\$\{[A-Z][A-Z0-9_]*\}''',

@@ -220,10 +220,11 @@ async fn test_memory_key_not_overwritten_by_table() {
 }
 
 #[tokio::test]
-async fn test_cold_checkpoint_row_carries_latest_run_status() {
+async fn test_cold_table_row_carries_latest_run_status() {
     // BUG-2 幽灵 running：重启后 registry 为空，冷兜底行若缺 run_status
     // （崩溃 run 收束投影未落），前端三源推断把死管道猜成「执行中」。
-    // 契约：冷行以 runs 表最新 run 的权威状态补齐 run_status（fill-if-absent）。
+    // 契约：冷行仅用 pipeline_state 表行组装（2026-12-04 口径：查询面不读
+    // checkpoint，来源标 table）——run_status 是表行簿记键，随行如实出口。
     let store = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
     let tenant = "default";
     let pid = format!("cold_ghost_{}", std::process::id());
@@ -284,7 +285,7 @@ async fn test_cold_checkpoint_row_carries_latest_run_status() {
         .find(|i| i["pipeline_id"] == pid.as_str())
         .expect("冷兜底行必须出口")
         .clone();
-    assert_eq!(item["source"], "checkpoint");
+    assert_eq!(item["source"], "table");
     // 权威运行状态在冷行可见：死管道不再被推断成 running
     assert_eq!(item["state"]["run_status"], "failed");
 }

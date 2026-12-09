@@ -9,8 +9,9 @@
  * WebviewWidgetProps：pluginId/htmlPath/widgetId...）；文件坐标（path/
  * container_task_id）经 widgetEventStore 下行 'file.open' 事件注入页面——与
  * open_page 的 locate 定位同款先例（立即推 + 延迟重推覆盖页面加载窗口）。
- * 内置查看器（文本/图片/PDF/HTML）渲染组件路径不变：本刀只声明化**路由判定**，
- * 内置组件 widget 化留后续（见 ADR 影响节）。
+ * 内置查看器（文本/图片/媒体/二进制/HTML）保留渲染组件（widget 化留后续，
+ * 见 ADR 影响节）；文档/表格（pdf/docx/pptx/xlsx）渲染已退役至 file_viewer_docs
+ * 插件（用户裁定 2026-12-04：渲染不硬编码进 host）——内置表不再认领这些扩展名。
  *
  * 坏声明 fail-closed：id/label/render.widget 非字符串、extensions 非 . 前缀
  * 数组等结构违规整条丢弃（console.warn 可观察），防坏声明崩注册表——对齐
@@ -43,7 +44,7 @@ export interface ResolvedFileViewer {
   source: 'builtin' | string
 }
 
-/** 内置声明表：显式三条 + 默认文本兜底（行为等价旧 fileEditors.fileTypeMap——
+/** 内置声明表：显式五条 + 默认文本兜底（行为等价旧 fileEditors.fileTypeMap——
  * 其 70+ 显式文本扩展名最终都落 text_editor，未列出项同样落默认） */
 const BUILTIN_VIEWERS: FileViewerDeclaration[] = [
   {
@@ -85,36 +86,10 @@ const BUILTIN_VIEWERS: FileViewerDeclaration[] = [
     render: { widget: 'binary_notice' },
   },
   {
-    id: 'pdf_viewer',
-    label: 'PDF 预览',
-    extensions: ['.pdf'],
-    render: { widget: 'pdf_preview' },
-  },
-  {
     id: 'html_preview',
     label: 'HTML 预览',
     extensions: ['.html', '.htm'],
     render: { widget: 'html_preview' },
-  },
-  // 文档查看器（任务现场批 5）：PDF/Word/PPT 走统一「文档查看器」渲染件
-  // （pdfjs-dist / docx-preview / pptx-preview 接入 + 批注层），渲染件本体在
-  // components/workspace/docViewer/DocumentViewer.tsx，装配层按 widget 名分派。
-  // 声明化保留：插件后续可声明同名扩展覆盖（路由优先级 插件 > 内置）。
-  {
-    id: 'document_viewer',
-    label: '文档查看器（可批注）',
-    extensions: ['.pdf', '.docx', '.pptx'],
-    render: { widget: 'document_viewer' },
-  },
-  // Excel 查看器（选型接入，真值 = docs/working/971600b7ff1e_查看器选型与双链方案.md
-  // §1.2 Excel 节）：解析 @e965/xlsx（Apache-2.0，SheetJS 社区镜像——官方 npm
-  // `xlsx` 停更 4 年不采用）+ FilePreview 自绘只读表格（前 N 行）。.xlsb 未声明
-  // （BIFF 二进制变体 @e965/xlsx 支持度弱，宁缺勿滥落默认文本编辑器）。
-  {
-    id: 'excel_viewer',
-    label: 'Excel 预览',
-    extensions: ['.xlsx', '.xlsm', '.xls'],
-    render: { widget: 'excel_preview' },
   },
 ]
 
@@ -245,12 +220,15 @@ export function dispatchFileOpenEvent(
   widgetId: string,
   filePath: string,
   containerTaskId: string | undefined,
+  /** 额外载荷（推送时取值）：字节下行等异步补齐的字段——立即推与延迟重推
+   * 各取当时值，重推自动携带补齐后的载荷（页面侧按载荷指纹幂等去重）。 */
+  extraPayload?: () => Record<string, unknown>,
 ): void {
   const push = (): void =>
     dispatch({
       widget_id: widgetId,
       event: 'file.open',
-      data: { path: filePath, container_task_id: containerTaskId },
+      data: { path: filePath, container_task_id: containerTaskId, ...(extraPayload?.() ?? {}) },
     })
   push()
   window.setTimeout(push, 1500)

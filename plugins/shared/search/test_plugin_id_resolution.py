@@ -230,7 +230,13 @@ class TestCallToolForwardingWithRealPlugins:
         ct_mod = sys.modules["call_tool_impl"]
         calls: list[tuple[str, dict[str, Any], str]] = []
 
-        async def recorder(tool: str, args: dict[str, Any], plugin_id: str) -> Any:
+        async def recorder(
+            tool: str,
+            args: dict[str, Any],
+            plugin_id: str,
+            *,
+            call_context: dict[str, Any] | None = None,
+        ) -> Any:
             calls.append((tool, args, plugin_id))
             return {"success": True, "output": {"ok": True}}
 

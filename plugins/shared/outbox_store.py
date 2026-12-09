@@ -160,4 +160,3 @@ class OutboxStore:
 
 def _serialize(pending: deque[dict[str, Any]]) -> str:
     return "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in pending)
-

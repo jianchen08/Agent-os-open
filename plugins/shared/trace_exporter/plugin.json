@@ -1,5 +1,6 @@
 {
   "id": "trace_exporter",
+  "host_group": "light",
   "requires_services": [
     "packaging"
   ],

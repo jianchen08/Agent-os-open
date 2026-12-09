@@ -331,7 +331,7 @@ def test_create_with_bearer_token_records_user() -> None:
 
 
 def test_create_without_credentials_401() -> None:
-    """缺 Bearer/过期 token → 401 协议信封（注册到期必投递失败的触发器是静默债）。
+    """缺 Bearer/过期 token → 401 协议信封（触发器归属不可判：对非 admin 不可见不可操作）。
 
     BUG-22：拒绝必须走 protocol_error（success:true + data 携真实状态）——
     success:false 信封会被内核 SidecarHttpHandler 统一映射 502，前端按可重试

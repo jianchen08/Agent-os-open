@@ -278,8 +278,7 @@ class TestSessionKeyLayout:
         """
         mgr = ProcessManager(log_dir=tmp_path / "root")
         (tmp_path / "root" / "bash_8101.log").write_text(
-            "# Bash Command Log\n# Command: ls\n# PID: 8101\n"
-            f"# {'=' * 50}\nflat-out\n",
+            f"# Bash Command Log\n# Command: ls\n# PID: 8101\n# {'=' * 50}\nflat-out\n",
             encoding="utf-8",
         )
         sess = tmp_path / "root" / "sessB"
@@ -304,14 +303,20 @@ class TestNormalExitPersistence:
         """正常退出（rc==0）日志持久保留——宽限删除机制退役，看门狗 tick 不删。"""
         mgr = ProcessManager(log_dir=tmp_path / "root")
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", "print('done-output')",
+            sys.executable,
+            "-c",
+            "print('done-output')",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.PIPE,
         )
         ref, log_file = mgr._register_process(
-            command="echo done", process=proc, session_log_dir=mgr.log_dir,
-            on_output=None, backend=_get_local_backend(), metadata={},
+            command="echo done",
+            process=proc,
+            session_log_dir=mgr.log_dir,
+            on_output=None,
+            backend=_get_local_backend(),
+            metadata={},
         )
         await _wait_until(lambda: ref not in mgr.active_processes)
         assert log_file.exists(), "正常退出日志必须保留（capture 契约底线：任何时候都能读）"
@@ -365,9 +370,7 @@ class TestKillFlushAndReason:
         backend = _KillEofBackend(proc)
         ref, log_file = _register(mgr, proc, backend=backend)
         proc.emit(b"captured-1\ncaptured-2\n")
-        assert await _wait_until(
-            lambda: "captured-2" in log_file.read_text(encoding="utf-8")
-        ), "前置：已捕获输出先落盘"
+        assert await _wait_until(lambda: "captured-2" in log_file.read_text(encoding="utf-8")), "前置：已捕获输出先落盘"
 
         ok, err = await mgr.terminate_process(ref)
 
@@ -539,21 +542,22 @@ class Test53288Regression:
         全部落盘 + 终止行如实，read_log（磁盘真理源）完整可取。
         """
         mgr = ProcessManager(log_dir=tmp_path / "root")
-        child = (
-            "import time\n"
-            "for i in range(1000):\n"
-            "    print(f'compile-line-{i}', flush=True)\n"
-            "    time.sleep(0.01)\n"
-        )
+        child = "import time\nfor i in range(1000):\n    print(f'compile-line-{i}', flush=True)\n    time.sleep(0.01)\n"
         proc = await asyncio.create_subprocess_exec(
-            sys.executable, "-c", child,
+            sys.executable,
+            "-c",
+            child,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.PIPE,
         )
         ref, log_file = mgr._register_process(
-            command="cargo build (simulated)", process=proc, session_log_dir=mgr.log_dir,
-            on_output=None, backend=_get_local_backend(), metadata={},
+            command="cargo build (simulated)",
+            process=proc,
+            session_log_dir=mgr.log_dir,
+            on_output=None,
+            backend=_get_local_backend(),
+            metadata={},
         )
         # 前置：被杀前已产生输出并落盘（capture 契约的半程）
         pre_kill: list[str] = []

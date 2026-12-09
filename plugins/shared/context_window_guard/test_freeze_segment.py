@@ -70,22 +70,23 @@ def _run(coro: Any) -> Any:
 
 
 def _compact_compress_json() -> str:
-    """紧凑五段 JSON 压缩响应（块开销小，保证 token 收缩判据稳定成立）。"""
-    return json.dumps(
-        {
-            "l1": {
-                "session_title": "测试会话",
-                "workflow": "完成了 X 任务",
-                "errors_and_corrections": None,
-                "decisions": None,
-                "key_results": None,
-            },
-            "l2": {"intent": "做 X", "process": "步骤 A 然后 B", "results": "产出 X"},
-            "keywords": ["关键词1"],
-            "state_snapshot": {"current_state": "进行中"},
-            "memory_items": {},
+    """紧凑的标签分块压缩响应（块开销小，保证 token 收缩判据稳定成立）。"""
+    blocks = {
+        "l1": {
+            "session_title": "测试会话",
+            "workflow": "完成了 X 任务",
+            "errors_and_corrections": None,
+            "decisions": None,
+            "key_results": None,
         },
-        ensure_ascii=False,
+        "l2": {"intent": "做 X", "process": "步骤 A 然后 B", "results": "产出 X"},
+        "keywords": ["关键词1"],
+        "state_snapshot": {"current_state": "进行中"},
+        "memory_items": {},
+    }
+    return "\n".join(
+        f"<{tag}>{json.dumps(body, ensure_ascii=False)}</{tag}>"
+        for tag, body in blocks.items()
     )
 
 

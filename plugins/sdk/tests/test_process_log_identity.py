@@ -116,9 +116,9 @@ class TestMissingOwnerDirectory:
         assert log_file.is_file(), "日志必须落盘（留痕不得以丢日志为代价）"
         assert "NO-OWNER-OUTPUT" in log_file.read_text(encoding="utf-8")
         assert not list(manager.log_dir.glob("bash_*.log")), "日志根目录下不得出现平铺的命令日志"
-        assert any(
-            r.levelno == logging.WARNING and "会话身份" in r.getMessage() for r in caplog.records
-        ), "owner 缺失必须如实留痕"
+        assert any(r.levelno == logging.WARNING and "会话身份" in r.getMessage() for r in caplog.records), (
+            "owner 缺失必须如实留痕"
+        )
 
     async def test_owned_command_log_lands_under_session_dir(
         self, manager: ProcessManager, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -143,9 +143,7 @@ class TestMissingOwnerDirectory:
             "agentos_plugin_sdk.process_runtime.manager.spawn_local_process",
             _SpawnQueue(_Proc(51005, "NO-OWNER-PERSISTED")),
         )
-        key, _ = await manager.start_process(
-            "echo NO-OWNER-PERSISTED", working_dir=str(tmp_path), owner=None
-        )
+        key, _ = await manager.start_process("echo NO-OWNER-PERSISTED", working_dir=str(tmp_path), owner=None)
         await _wait_table_empty(manager)
 
         restarted = ProcessManager(log_dir=manager.log_dir)  # 全新实例：进程表与登记皆空
@@ -215,9 +213,7 @@ class TestExclusiveLogCreation:
         proc = _Proc(51006, "NEVER-LOGGED")
         monkeypatch.setattr("agentos_plugin_sdk.process_runtime.manager.spawn_local_process", _SpawnQueue(proc))
         fixed = SimpleNamespace(hex="e" * 32)  # 让每次重试都撞同一个身份
-        monkeypatch.setattr(
-            "agentos_plugin_sdk.process_runtime.manager.uuid", SimpleNamespace(uuid4=lambda: fixed)
-        )
+        monkeypatch.setattr("agentos_plugin_sdk.process_runtime.manager.uuid", SimpleNamespace(uuid4=lambda: fixed))
         taken = manager.log_dir / "sess-x" / f"bash_51006_{'e' * 32}.log"
         taken.parent.mkdir(parents=True)
         taken.write_text("OTHER-COMMAND-OUTPUT\n", encoding="utf-8")

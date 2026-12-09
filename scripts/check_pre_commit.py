@@ -179,13 +179,21 @@ def main(argv: list[str] | None = None) -> int:
 
     # ② 车道快检：提交通道 = 车道映射 − 必须全量件；检查集 = 暂存 ∪ 邻域
     lanes = classify_lanes(paths)["gates"]
+    moved: tuple[str, ...]
     if ns.full:
         gates, moved = list(lanes), ()
         check_set: set[str] | None = None
     else:
         moved = tuple(g for g in lanes if g in FULL_ONLY_GATES)
         gates = [g for g in lanes if g not in FULL_ONLY_GATES]
-        check_set = gn.neighborhood(repo, paths, hops=ns.hops)
+        # 纯文档提交不做邻域扩展：文档检查器（frontmatter / 路径 / @feature / 索引）
+        # 均为单文件独立判定，改 a.md 不影响 b.md 的检查结论；文档间引用完整性
+        # 由 graph-check 全量车道承载（本就不在提交时跑）。邻域扩展的意义在代码
+        # import 依赖，而 build_doc_link_graph 要读全仓 1660 份 md 全文（挂载盘 7s+）。
+        if all(p.endswith(".md") for p in paths):
+            check_set = set(paths)
+        else:
+            check_set = gn.neighborhood(repo, paths, hops=ns.hops)
     if moved:
         print(f"[pre-commit] 必须全量件不占提交时间（CI 车道 / --full / nightly 承载）: {','.join(moved)}")
     if ns.dry_run:

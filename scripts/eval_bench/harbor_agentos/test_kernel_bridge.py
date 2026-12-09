@@ -166,9 +166,7 @@ class TestSessionAndBind:
 
     def test_bind_4xx_translated_to_bridge_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = FakeKernelClient()
-        client.raise_on["/ext/isolation_service/external/bind"] = (
-            "POST ... -> 422: 外部容器不可达: no such object"
-        )
+        client.raise_on["/ext/isolation_service/external/bind"] = "POST ... -> 422: 外部容器不可达: no such object"
         bridge = _make_bridge(client, monkeypatch)
         with pytest.raises(KernelBridgeError, match="fail-loud"):
             bridge.bind_external_container("t-1", "D:\\ws", "ghost")
@@ -222,9 +220,7 @@ class TestHarnessTimeBudgetNote:
 
 
 class TestRunTask:
-    def test_stream_end_running_polls_to_completed(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_stream_end_running_polls_to_completed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """R8 判据①：stream_end 早到（管道仍 running）→ 轮询到 completed 才收敛。
 
         真实形态（宿主 30 分钟真题实证）：长 bash 命令期间 WS 流空闲超时把流
@@ -240,20 +236,24 @@ class TestRunTask:
             {"items": [{"pipeline_id": "p-1", "state": {"run_status": "completed"}}]},
         ]
 
-        def _stateful_read(
-            self_client: Any, method: str, url: str, body: Any = None, timeout: float = 30
-        ) -> Any:
+        def _stateful_read(self_client: Any, method: str, url: str, body: Any = None, timeout: float = 30) -> Any:
             if url.endswith("/api/v1/pipelines/state"):
                 self_client.calls.append((method, url, body))
-                return reads.pop(0) if reads else {"items": [{"pipeline_id": "p-1", "state": {"run_status": "running"}}]}
+                return (
+                    reads.pop(0) if reads else {"items": [{"pipeline_id": "p-1", "state": {"run_status": "running"}}]}
+                )
             return FakeKernelClient._authed_json(self_client, method, url, body, timeout)
 
         client._authed_json = _stateful_read.__get__(client)  # type: ignore[method-assign]
         self._patch_dispatch(monkeypatch, "stream_end")
         outcome = _run(
             bridge.run_task(
-                "x", workspace=r"D:\ws", container_name="tb-box",
-                agent_id="tb_eval_agent", title="t", poll_timeout_s=5.0,
+                "x",
+                workspace=r"D:\ws",
+                container_name="tb-box",
+                agent_id="tb_eval_agent",
+                title="t",
+                poll_timeout_s=5.0,
             )
         )
         assert outcome.stream_terminal == "stream_end"
@@ -268,9 +268,7 @@ class TestRunTask:
         bridge = _make_bridge(client, monkeypatch)
         bridge._poll_interval_s = 0.01
 
-        def _running_read(
-            self_client: Any, method: str, url: str, body: Any = None, timeout: float = 30
-        ) -> Any:
+        def _running_read(self_client: Any, method: str, url: str, body: Any = None, timeout: float = 30) -> Any:
             if url.endswith("/api/v1/pipelines/state"):
                 return {"items": [{"pipeline_id": "p-1", "state": {"run_status": "running"}}]}
             return FakeKernelClient._authed_json(self_client, method, url, body, timeout)
@@ -279,8 +277,12 @@ class TestRunTask:
         self._patch_dispatch(monkeypatch, "stream_end")
         outcome = _run(
             bridge.run_task(
-                "x", workspace=r"D:\ws", container_name="tb-box",
-                agent_id="tb_eval_agent", title="t", poll_timeout_s=0.3,
+                "x",
+                workspace=r"D:\ws",
+                container_name="tb-box",
+                agent_id="tb_eval_agent",
+                title="t",
+                poll_timeout_s=0.3,
             )
         )
         assert outcome.stream_terminal == "stream_end"
@@ -331,17 +333,19 @@ class TestRunTask:
         assert ec["workspace"]["source_path"] == "D:\\ws"
         assert ec["isolation"]["level"] == "isolated"
 
-    def test_dispatch_note_follows_poll_budget_override(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_dispatch_note_follows_poll_budget_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """R12：注记分钟数与 poll_timeout_s 覆盖值同源（option/env 链一致）。"""
         client = FakeKernelClient()
         bridge = _make_bridge(client, monkeypatch)
         captured = self._patch_dispatch(monkeypatch, "stream_end")
         _run(
             bridge.run_task(
-                "solve it", workspace="D:\\ws", container_name="tb-box",
-                agent_id="tb_eval_agent", title="t", poll_timeout_s=900.0,
+                "solve it",
+                workspace="D:\\ws",
+                container_name="tb-box",
+                agent_id="tb_eval_agent",
+                title="t",
+                poll_timeout_s=900.0,
             )
         )
         assert captured["content"].startswith("solve it\n\n")
@@ -353,8 +357,11 @@ class TestRunTask:
         self._patch_dispatch(monkeypatch, "stream_error")
         outcome = _run(
             bridge.run_task(
-                "x", workspace="D:\\ws", container_name="tb-box",
-                agent_id="tb_eval_agent", title="t",
+                "x",
+                workspace="D:\\ws",
+                container_name="tb-box",
+                agent_id="tb_eval_agent",
+                title="t",
             )
         )
         assert outcome.ok is False
@@ -374,8 +381,12 @@ class TestRunTask:
         self._patch_dispatch(monkeypatch, "deadline")
         outcome = _run(
             bridge.run_task(
-                "x", workspace="D:\\ws", container_name="tb-box",
-                agent_id="tb_eval_agent", title="t", poll_timeout_s=1.0,
+                "x",
+                workspace="D:\\ws",
+                container_name="tb-box",
+                agent_id="tb_eval_agent",
+                title="t",
+                poll_timeout_s=1.0,
             )
         )
         assert outcome.stream_terminal == "deadline"
@@ -397,8 +408,12 @@ class TestRunTask:
         bridge2._poll_interval_s = 0.01
         outcome2 = _run(
             bridge2.run_task(
-                "x", workspace="D:\\ws", container_name="tb-box",
-                agent_id="tb_eval_agent", title="t", poll_timeout_s=1.0,
+                "x",
+                workspace="D:\\ws",
+                container_name="tb-box",
+                agent_id="tb_eval_agent",
+                title="t",
+                poll_timeout_s=1.0,
             )
         )
         assert outcome2.run_status == "failed"
@@ -415,8 +430,12 @@ class TestPollRunStatus:
 
     def test_outcome_metadata_shape(self) -> None:
         outcome = RunOutcome(
-            session_id="th-1", pipeline_id="p-1", stream_terminal="stream_end",
-            run_status="completed", container_name="tb-box", workspace="D:\\ws",
+            session_id="th-1",
+            pipeline_id="p-1",
+            stream_terminal="stream_end",
+            run_status="completed",
+            container_name="tb-box",
+            workspace="D:\\ws",
             interactions=[{"request_id": "r1", "action": "approved"}],
         )
         meta = outcome_to_context_metadata(outcome)
@@ -461,9 +480,7 @@ class TestTaskDescription:
 
 
 class TestCreateTask:
-    def test_create_task_posts_root_with_explicit_workspace(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_create_task_posts_root_with_explicit_workspace(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = FakeKernelClient()
         bridge = _make_bridge(client, monkeypatch)
         task_id = bridge.create_task(
@@ -486,29 +503,19 @@ class TestCreateTask:
             "thread_id": "",
         }
 
-    def test_create_task_rejection_translated_to_bridge_error(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_create_task_rejection_translated_to_bridge_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = FakeKernelClient()
-        client.raise_on["/ext/task_service/tasks/root"] = (
-            "POST ... -> 400: 任务描述过长（2500字符，上限2000字符）"
-        )
+        client.raise_on["/ext/task_service/tasks/root"] = "POST ... -> 400: 任务描述过长（2500字符，上限2000字符）"
         bridge = _make_bridge(client, monkeypatch)
         with pytest.raises(KernelBridgeError, match="任务创建被拒"):
-            bridge.create_task(
-                title="t", description="d", agent_id="a", workspace="w"
-            )
+            bridge.create_task(title="t", description="d", agent_id="a", workspace="w")
 
-    def test_create_task_missing_id_explicit_error(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_create_task_missing_id_explicit_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = FakeKernelClient()
         client.task_create_response = {"unexpected_shape": True}
         bridge = _make_bridge(client, monkeypatch)
         with pytest.raises(KernelBridgeError, match="缺少 id"):
-            bridge.create_task(
-                title="t", description="d", agent_id="a", workspace="w"
-            )
+            bridge.create_task(title="t", description="d", agent_id="a", workspace="w")
 
 
 class TestTaskRunTask:
@@ -552,11 +559,7 @@ class TestTaskRunTask:
         assert outcome.ok is True
         # 不触会话面（无 WS/建会话调用），轮询走任务面（≥2 次读）
         assert not any(u.endswith("/api/v1/sessions") for _, u, _ in client.calls)
-        status_reads = [
-            1
-            for _, u, _ in client.calls
-            if "/ext/task_service/tasks/" in u and not u.endswith("/root")
-        ]
+        status_reads = [1 for _, u, _ in client.calls if "/ext/task_service/tasks/" in u and not u.endswith("/root")]
         assert len(status_reads) >= 2
         # 元数据分形：task 键在、session 键不出现
         meta = outcome_to_context_metadata(outcome)["agentos"]
@@ -567,13 +570,9 @@ class TestTaskRunTask:
         assert "session_id" not in meta
         assert "run_status" not in meta
 
-    def test_task_failed_verdict_passes_through(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_task_failed_verdict_passes_through(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """failed 是产品裁决（评估闸门/熔断署名），如实透传判失败不翻案。"""
-        bridge, _ = self._make_task_bridge(
-            monkeypatch, [{"status": "failed", "error": "提醒耗尽未评估"}]
-        )
+        bridge, _ = self._make_task_bridge(monkeypatch, [{"status": "failed", "error": "提醒耗尽未评估"}])
         outcome = _run(
             bridge.run_task(
                 "x",
@@ -589,9 +588,7 @@ class TestTaskRunTask:
         assert outcome.task_error == "提醒耗尽未评估"
         assert outcome.ok is False
 
-    def test_task_budget_exhausted_reports_snapshot(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_task_budget_exhausted_reports_snapshot(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """预算耗尽仍未终态 → 快照如实回报（running），ok=False。"""
         bridge, _ = self._make_task_bridge(monkeypatch, [{"status": "running"}])
         outcome = _run(
@@ -608,9 +605,7 @@ class TestTaskRunTask:
         assert outcome.task_status == "running"
         assert outcome.ok is False
 
-    def test_pointer_mode_description_uses_container_file(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_pointer_mode_description_uses_container_file(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """指针模式：描述 = 指针文案 + 预算注记，原题不内联；路径入 outcome。"""
         bridge, client = self._make_task_bridge(monkeypatch, [{"status": "completed"}])
         outcome = _run(
@@ -626,11 +621,7 @@ class TestTaskRunTask:
             )
         )
         assert outcome.instruction_file_path == CONTAINER_INSTRUCTION_PATH
-        posts = [
-            b
-            for m, u, b in client.calls
-            if m == "POST" and u.endswith("/ext/task_service/tasks/root")
-        ]
+        posts = [b for m, u, b in client.calls if m == "POST" and u.endswith("/ext/task_service/tasks/root")]
         assert posts, "任务创建 POST 必须发生"
         description = str(posts[0]["description"])
         assert CONTAINER_INSTRUCTION_PATH in description
@@ -663,9 +654,7 @@ class TestPollProgressLogging:
             status, _ = _run(bridge.poll_task_status("t-1", timeout_s=30.0))
         assert status == "completed"
         progress = [r for r in caplog.records if "task 轮询进行中" in r.message]
-        assert len(progress) == 2, (
-            f"两次非终态读应各记一条进度（实得 {[r.getMessage() for r in progress]}）"
-        )
+        assert len(progress) == 2, f"两次非终态读应各记一条进度（实得 {[r.getMessage() for r in progress]}）"
         assert all(r.levelno == logging.INFO for r in progress)
 
     def test_quick_poll_emits_no_progress_noise(

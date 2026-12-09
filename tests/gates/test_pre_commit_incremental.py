@@ -39,7 +39,7 @@ import ruff_commit_face as rcf  # noqa: E402
 
 _GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t.example"]
 _MARKED = "# @feature: FP-GATE 守卫 | @ci: python-coverage\n"
-_CLEAN_FRONTMATTER = "---\ndoc_id: 20261125-probe-clean\ntype: report\nstatus: active\n---\n\n# probe\n"
+_CLEAN_FRONTMATTER = "---\ndoc_id: 20261125-probe-clean\ntype: record\nstatus: active\n---\n\n# probe\n"
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -200,10 +200,13 @@ class TestRuffCommitFaceCheckSetMode:
 
     def test_ruff_found_in_a_known_location_is_used(self, monkeypatch, tmp_path):
         # 钩子环境（WSL 侧）不继承调用方 PATH：.venv 是 Windows 版时 bin/ 不存在，
-        # 任务运行时的 user base 才是 ruff 的实际安装位
+        # 任务运行时的 user base 才是 ruff 的实际安装位。
+        # V-D-09 收紧后解析器要求同平台可执行（os.access X_OK）：种的可执行文件
+        # 须带执行位，POSIX 上裸 write_text 不可执行会被正确跳过（防回潮语义）。
         ruff = tmp_path / ".venv" / "bin" / "ruff"
         ruff.parent.mkdir(parents=True)
         ruff.write_text("", encoding="utf-8")
+        ruff.chmod(0o755)
         monkeypatch.setattr(rcf.shutil, "which", lambda _n: None)
         monkeypatch.setattr(rcf, "ROOT", tmp_path)
         monkeypatch.setattr(rcf.Path, "home", lambda: tmp_path / "home")  # 不受调用方真实 home 影响
@@ -423,13 +426,18 @@ class TestDocFrontmatterStructure:
         monkeypatch.setattr(cdf, "ROOT", repo)
         assert cdf.check("docs/working/a.md") is None
 
-    def test_type_status_matrix_is_enforced_at_commit(self, tmp_path, monkeypatch):
+    def test_retired_type_and_decisions_type_enforced_at_commit(self, tmp_path, monkeypatch):
+        """文档类型收敛为 {feature, record} 后，退役类型（如 report）及 docs/decisions/ 非 record 均在提交期拦截。"""
         repo = _repo(tmp_path, {}, commit=False)
-        doc = repo / "docs" / "working" / "a.md"
-        doc.parent.mkdir(parents=True)
-        doc.write_text(_CLEAN_FRONTMATTER.replace("status: active", "status: draft"), encoding="utf-8")
+        working_doc = repo / "docs" / "working" / "a.md"
+        working_doc.parent.mkdir(parents=True)
+        working_doc.write_text(_CLEAN_FRONTMATTER.replace("type: record", "type: report"), encoding="utf-8")
+        decision_doc = repo / "docs" / "decisions" / "20261209-d.md"
+        decision_doc.parent.mkdir(parents=True)
+        decision_doc.write_text(_CLEAN_FRONTMATTER.replace("type: record", "type: feature"), encoding="utf-8")
         monkeypatch.setattr(cdf, "ROOT", repo)
-        assert "report 产出即终态，不得 draft" in cdf.check("docs/working/a.md")
+        assert "type 非法或缺失" in (cdf.check("docs/working/a.md") or "")
+        assert "type 必为 record" in (cdf.check("docs/decisions/20261209-d.md") or "")
 
     def test_modified_doc_without_frontmatter_is_progressive_not_red(self, tmp_path, monkeypatch):
         """V-D-12 口径边界：改存量无 fm 文档 = 渐进补齐中间态，不拦（与全量 graph-check 同一跳法）。"""

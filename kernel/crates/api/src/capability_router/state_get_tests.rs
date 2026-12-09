@@ -146,7 +146,8 @@ async fn get_leaves_keys_outside_the_state_export_absent_without_error() {
     );
 }
 
-/// 冷管道（registry 未命中）才落库：行来自冷读合并，来源标 checkpoint。
+/// 冷管道（registry 未命中）才落库：行来自 pipeline_state 表行（查询面不读
+/// checkpoint，2026-12-04 口径），来源标 table。
 #[tokio::test]
 async fn get_reads_the_table_for_cold_pipelines() {
     let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().expect("open_memory"));
@@ -178,7 +179,7 @@ async fn get_reads_the_table_for_cold_pipelines() {
         rows,
         json!([{
             "pipeline_id": pid,
-            "source": "checkpoint",
+            "source": "table",
             "task.status": "completed",
             "task.ws_meta": {"path": "/ws/cold"},
         }]),
@@ -381,8 +382,9 @@ fn too_many(n: usize) -> Vec<String> {
     (0..n).map(|i| format!("k{i}")).collect()
 }
 
-/// 计数型探针存储：只转发冷读触点（最新 checkpoint、pipeline_state 表）并计数，
-/// 其余方法以 unreachable! 桩实现——点查若触及其它存储面会在此炸出。
+/// 计数型探针存储：转发冷读触点（checkpoint 计数应恒 0——查询面不读；表行计数
+/// 为点查成本真值），其余方法以 unreachable! 桩实现——点查若触及其它存储面会
+/// 在此炸出。
 struct ReadCountingStore {
     inner: Arc<agentos_engine::SqliteStore>,
     checkpoint_reads: AtomicUsize,
@@ -391,13 +393,20 @@ struct ReadCountingStore {
 
 #[async_trait::async_trait]
 impl StorageBackend for ReadCountingStore {
-    async fn load_latest_checkpoint(
+    async fn load_checkpoint_before_seq(
         &self,
         pipeline_id: &str,
         tenant_id: &str,
+        seq_exclusive: i64,
     ) -> Result<Option<(i64, serde_json::Value)>, agentos_core::types::StorageError> {
         self.checkpoint_reads.fetch_add(1, Ordering::SeqCst);
-        StorageBackend::load_latest_checkpoint(self.inner.as_ref(), pipeline_id, tenant_id).await
+        StorageBackend::load_checkpoint_before_seq(
+            self.inner.as_ref(),
+            pipeline_id,
+            tenant_id,
+            seq_exclusive,
+        )
+        .await
     }
     async fn load_pipeline_state(
         &self,
@@ -422,60 +431,60 @@ impl StorageBackend for ReadCountingStore {
         &self,
         _run_id: &str,
     ) -> Result<agentos_core::types::RunRecord, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn get_messages_by_pipeline(
         &self,
         _pipeline_id: &str,
         _opts: agentos_core::traits::MessageQueryOpts,
     ) -> Result<Vec<agentos_core::types::MessageRecord>, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn get_blob(&self, _blob_id: &str) -> Result<Vec<u8>, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn append_trace(
         &self,
         _entry: agentos_core::types::TraceEntry,
     ) -> Result<(), agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn store_blob(
         &self,
         _data: &[u8],
         _mime_type: &str,
     ) -> Result<String, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn create_session(
         &self,
         _session: &agentos_core::types::SessionRecord,
     ) -> Result<(), agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn get_session(
         &self,
         _thread_id: &str,
     ) -> Result<Option<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn list_sessions(
         &self,
         _filter: agentos_core::traits::SessionListFilter,
     ) -> Result<Vec<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn update_session(
         &self,
         _session: &agentos_core::types::SessionRecord,
     ) -> Result<(), agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn delete_session(
         &self,
         _thread_id: &str,
     ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn link_pipeline_session(
         &self,
@@ -483,57 +492,57 @@ impl StorageBackend for ReadCountingStore {
         _thread_id: &str,
         _tenant_id: &str,
     ) -> Result<(), agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn list_pipeline_ids_by_thread(
         &self,
         _thread_id: &str,
         _tenant_id: &str,
     ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn get_step_traces_by_thread(
         &self,
         _thread_id: &str,
         _tenant_id: &str,
     ) -> Result<Vec<agentos_core::types::TraceEntry>, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn get_step_traces_by_pipeline(
         &self,
         _pipeline_id: &str,
         _tenant_id: &str,
     ) -> Result<Vec<agentos_core::types::TraceEntry>, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn create_user(
         &self,
         _user: &agentos_core::types::UserRecord,
     ) -> Result<(), agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn get_user_by_id(
         &self,
         _user_id: &str,
     ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn get_user_by_username(
         &self,
         _username: &str,
     ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn list_users(
         &self,
     ) -> Result<Vec<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn update_last_login(
         &self,
         _user_id: &str,
     ) -> Result<(), agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn update_user_password(
         &self,
@@ -541,22 +550,23 @@ impl StorageBackend for ReadCountingStore {
         _password_hash: &str,
         _must_change_password: bool,
     ) -> Result<bool, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
     async fn delete_user(&self, _user_id: &str) -> Result<bool, agentos_core::types::StorageError> {
-        unreachable!("pipeline-state.get 只读 checkpoint 与 pipeline_state 表")
+        unreachable!("pipeline-state.get 只读 pipeline_state 表（查询面不读 checkpoint）")
     }
 }
 
 /// 成本与库内管道总数无关：库里有 N 条冷管道时，取两个 id 的存储读取次数不随 N
 /// 变化，且钉住从实现推出的绝对上界——内存行缺键 ≤ 1 次表读 / id，冷管道恰好
-/// 2 次（checkpoint + 表）/ id，内存行键齐 0 次。
+/// 1 次表读 / id（2026-12-04 口径：查询面不读 checkpoint），内存行键齐 0 次。
 #[tokio::test]
 async fn get_storage_reads_do_not_scale_with_the_number_of_cold_pipelines() {
-    // 从实现推出的读取上界：冷管道每个至多 READS_PER_COLD_ID 次（checkpoint + 表）；
-    // 内存行缺请求键至多 1 次表读（PARTIAL_MEMORY_ROWS 条这样的行）；键齐的内存行 0 次。
+    // 从实现推出的读取上界：冷管道每个恰好 READS_PER_COLD_ID 次表读（checkpoint
+    // 不读，计数恒 0）；内存行缺请求键至多 1 次表读（PARTIAL_MEMORY_ROWS 条这样
+    // 的行）；键齐的内存行 0 次。
     const COLD_IDS: usize = 2;
-    const READS_PER_COLD_ID: usize = 2;
+    const READS_PER_COLD_ID: usize = 1;
     const PARTIAL_MEMORY_ROWS: usize = 1;
     for cold_population in [3usize, 40] {
         let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().expect("open_memory"));
@@ -611,8 +621,8 @@ async fn get_storage_reads_do_not_scale_with_the_number_of_cold_pipelines() {
         let checkpoint_reads = probe.checkpoint_reads.load(Ordering::SeqCst);
         let state_reads = probe.state_reads.load(Ordering::SeqCst);
         assert_eq!(
-            checkpoint_reads, COLD_IDS,
-            "库内 {cold_population} 条冷管道：只有请求的冷管道各读一次 checkpoint"
+            checkpoint_reads, 0,
+            "查询面不读 checkpoint（2026-12-04 口径，库内 {cold_population} 条冷管道也零读取）"
         );
         assert_eq!(
             state_reads,

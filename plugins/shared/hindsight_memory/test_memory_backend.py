@@ -637,4 +637,3 @@ class TestDirectStore:
 
         with pytest.raises(RuntimeError, match="未返回 memory id"):
             await backend.add(user_id="user-1", content="c", extract=False)
-

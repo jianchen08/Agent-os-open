@@ -76,10 +76,7 @@ def is_runtime_face_artifact(entry_name: str) -> bool:
     kernel 侧 walk_face 同规则）。"""
     if entry_name.rpartition("/")[2].endswith(PYC_SUFFIX):
         return True
-    return any(
-        seg in RUNTIME_FACE_DIRS or seg.startswith(VENV_DIR_PREFIX)
-        for seg in entry_name.split("/")
-    )
+    return any(seg in RUNTIME_FACE_DIRS or seg.startswith(VENV_DIR_PREFIX) for seg in entry_name.split("/"))
 
 
 def pyvenv_cfg() -> bytes:
@@ -484,12 +481,9 @@ def main():
     ap.add_argument(
         "--drop-snapshots",
         action="store_true",
-        help="丢弃 venv 快照条目（体积减半）：本遍发射烘焙位或输入已含烘焙位时生效，"
-        "由「快照有而烘焙缺」断言兜底",
+        help="丢弃 venv 快照条目（体积减半）：本遍发射烘焙位或输入已含烘焙位时生效，由「快照有而烘焙缺」断言兜底",
     )
-    ap.add_argument(
-        "--zstd-level", type=int, default=19, help="种子 zstd 压缩级别（默认 19；解压耗时基本不随级别变）"
-    )
+    ap.add_argument("--zstd-level", type=int, default=19, help="种子 zstd 压缩级别（默认 19；解压耗时基本不随级别变）")
     ap.add_argument(
         "--zstd-threads", type=int, default=4, help="种子 zstd 压缩线程数（默认 4；构建无多线程支持时回退 1）"
     )

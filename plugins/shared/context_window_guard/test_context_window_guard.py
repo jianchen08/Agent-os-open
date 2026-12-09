@@ -77,36 +77,44 @@ def _run(coro: Any) -> Any:
 
 
 def _valid_compress_json() -> str:
-    """返回一份合法的 5 部分 JSON 压缩响应（供 mock LLM 返回）。"""
-    return """{
-  "l1": {
-    "session_title": "测试会话",
-    "workflow": "完成了 X 任务",
-    "errors_and_corrections": null,
-    "decisions": null,
-    "key_results": null
-  },
-  "l2": {
-    "intent": "做 X",
-    "process": "步骤 A 然后 B",
-    "results": "产出 X | 待办 Y"
-  },
-  "keywords": ["关键词1", "关键词2"],
-  "state_snapshot": {
-    "current_state": "进行中",
-    "task_specification": "测试任务",
-    "pending": "收尾",
-    "key_entities": "entity_a",
-    "domain_knowledge": "约束 Z",
-    "user_feedback": "",
-    "attention_hints": "注意 Q"
-  },
-  "memory_items": {
-    "user_profile_updates": "偏好 P",
-    "project_knowledge_updates": "决策 D",
-    "experience_updates": null
-  }
-}"""
+    """返回一份合法的标签分块压缩响应（五段各在一个同名标签里，供 mock LLM 返回）。"""
+    return """<l1>
+{
+  "session_title": "测试会话",
+  "workflow": "完成了 X 任务",
+  "errors_and_corrections": null,
+  "decisions": null,
+  "key_results": null
+}
+</l1>
+<l2>
+{
+  "intent": "做 X",
+  "process": "步骤 A 然后 B",
+  "results": "产出 X | 待办 Y"
+}
+</l2>
+<keywords>
+["关键词1", "关键词2"]
+</keywords>
+<state_snapshot>
+{
+  "current_state": "进行中",
+  "task_specification": "测试任务",
+  "pending": "收尾",
+  "key_entities": "entity_a",
+  "domain_knowledge": "约束 Z",
+  "user_feedback": "",
+  "attention_hints": "注意 Q"
+}
+</state_snapshot>
+<memory_items>
+{
+  "user_profile_updates": "偏好 P",
+  "project_knowledge_updates": "决策 D",
+  "experience_updates": null
+}
+</memory_items>"""
 
 
 class FakeBackend:

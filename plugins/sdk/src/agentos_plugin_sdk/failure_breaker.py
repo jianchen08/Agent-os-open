@@ -64,11 +64,7 @@ class ToolFailureBreaker:
     """
 
     def __init__(self, threshold: int | None = None) -> None:
-        self.threshold = (
-            threshold
-            if threshold is not None and threshold > 0
-            else resolve_failure_breaker_threshold()
-        )
+        self.threshold = threshold if threshold is not None and threshold > 0 else resolve_failure_breaker_threshold()
         self._streaks: dict[str, int] = {}
         self._samples: dict[str, list[str]] = {}
 
@@ -96,9 +92,7 @@ class ToolFailureBreaker:
         """聚合诊断：连击数 + 阈值 + 最近失败样本摘要 + 熔断指令。"""
         streak = self.streak(tool_key)
         samples = self._samples.get(tool_key, [])
-        rendered = "; ".join(
-            f"[{i + 1}] {sample}" for i, sample in enumerate(samples)
-        ) or "(无样本)"
+        rendered = "; ".join(f"[{i + 1}] {sample}" for i, sample in enumerate(samples)) or "(无样本)"
         return (
             f"BREAKER: 工具 {tool_key} 已连续 {streak} 次同签名失败"
             f"（熔断阈值 {self.threshold}）——retryable=false，勿原地重试；"

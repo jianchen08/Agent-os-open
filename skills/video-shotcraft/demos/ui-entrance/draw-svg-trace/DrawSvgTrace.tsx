@@ -241,4 +241,3 @@ export const DrawSvgTrace: React.FC = () => {
     </AbsoluteFill>
   );
 };
-

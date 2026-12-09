@@ -38,6 +38,20 @@ class TestImageModalityRead:
         assert result.output["size"] == len(raw)
         assert Path(result.output["path"]) == f.resolve()
 
+    async def test_content_note_summarizes_without_base64(self, tmp_path: Path) -> None:
+        """content 注记键：文本直通通道只进摘要，base64 不进 tool 消息正文。"""
+        raw = _PNG_MAGIC + b"image-body"
+        f = tmp_path / "pic.png"
+        f.write_bytes(raw)
+
+        result = await file_read(path=str(f), workspace=str(tmp_path))
+        assert result.success
+        note = result.output["content"]
+        assert "pic.png" in note
+        assert "image/png" in note
+        assert str(len(raw)) in note
+        assert result.output["base64_data"] not in note, "注记不得携带 base64"
+
     async def test_jpeg_magic_also_routes_to_contract(self, tmp_path: Path) -> None:
         """JPEG 魔数同走模态契约（≥2 组有区分度输入）。"""
         raw = _JPEG_MAGIC + b"body"
@@ -248,7 +262,7 @@ class TestImageSplitInjection:
         )
         assert result.success
         out = result.output
-        assert set(out) == {"path", "mime_type", "base64_data", "size"}, "未切分=原样契约"
+        assert set(out) == {"path", "mime_type", "base64_data", "size", "content"}, "未切分=原样契约+注记"
         assert base64.b64decode(out["base64_data"]) == raw
         assert len(calls) == 1, "服务被调用但 tiled=false → 原样返回"
 
@@ -263,7 +277,7 @@ class TestImageSplitInjection:
 
         result = await file_read(path=str(f), workspace=str(tmp_path))
         assert result.success
-        assert set(result.output) == {"path", "mime_type", "base64_data", "size"}
+        assert set(result.output) == {"path", "mime_type", "base64_data", "size", "content"}
         assert calls == [], "无规格不得触达切分服务"
 
     @pytest.mark.parametrize("bad", [0, -3, "1568", True])
@@ -279,7 +293,7 @@ class TestImageSplitInjection:
             path=str(f), workspace=str(tmp_path), llm_vision_max_pixels=bad  # type: ignore[arg-type]
         )
         assert result.success
-        assert set(result.output) == {"path", "mime_type", "base64_data", "size"}
+        assert set(result.output) == {"path", "mime_type", "base64_data", "size", "content"}
         assert calls == []
 
     async def test_service_error_falls_back_to_original(
@@ -294,7 +308,7 @@ class TestImageSplitInjection:
             path=str(f), workspace=str(tmp_path), llm_vision_max_pixels=1048576
         )
         assert result.success, "切分失败不得拖垮读图主功能"
-        assert set(result.output) == {"path", "mime_type", "base64_data", "size"}
+        assert set(result.output) == {"path", "mime_type", "base64_data", "size", "content"}
 
     async def test_service_unavailable_falls_back_to_original(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -313,4 +327,4 @@ class TestImageSplitInjection:
             path=str(f), workspace=str(tmp_path), llm_vision_max_pixels=1048576
         )
         assert result.success, "服务不可用不得拖垮读图主功能"
-        assert set(result.output) == {"path", "mime_type", "base64_data", "size"}
+        assert set(result.output) == {"path", "mime_type", "base64_data", "size", "content"}

@@ -173,9 +173,6 @@
         "description": "actions target 面校验+归一（合法 {engine,game}、缺省补 engine、非法剔除 fail-soft）——装载侧 agent_config_load 消费",
         "input_schema": {
           "type": "object",
-          "required": [
-            "actions"
-          ],
           "properties": {
             "actions": {
               "type": [

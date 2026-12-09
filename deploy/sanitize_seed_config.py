@@ -206,9 +206,9 @@ def seed_config_violations(
                 continue
             payload = fh.read()
             # 第三路：出厂画像对账（users/**/profile.md ≡ 仓内出厂模板）。
-            rel = name[len(prefix):]
+            rel = name[len(prefix) :]
             if rel.startswith("users/") and rel.endswith("profile.md"):
-                factory = repo_users_dir / rel[len("users/"):]
+                factory = repo_users_dir / rel[len("users/") :]
                 factory_bytes = factory.read_bytes() if factory.is_file() else None
                 if factory_bytes != payload:
                     violations.append(f"{name}#<profile-factory-drift>")

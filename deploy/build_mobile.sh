@@ -92,6 +92,10 @@ TOOLS_ROOT="${BUILD_MOBILE_TOOLS:-$REPO_ROOT/.zctmp/tools}"
 NDK_HOME="${ANDROID_NDK_HOME:-$TOOLS_ROOT/android-sdk/ndk/27.3.13750724}"
 UV_VERSION="${BUILD_MOBILE_UV_VERSION:-0.13.0}"        # P0.2 设备线实证版本，钉死保 digest 可复现
 SNAPSHOT_PYTHON="${BUILD_MOBILE_PYTHON:-3.12}"         # 快照解释器钉值（P0.2 设备线 3.12.15 同线）
+# uv 托管解释器镜像兜底（2026-12-09 实证：跨平台快照 UV_PYTHON=3.12 + --python-platform
+# 需按需下载 linux-gnu 目标解释器，GitHub 直连瘫即全灭 _host/llm 快照；坑⑨同款走
+# ghfast 镜像。宿主已装则零下载不受影响。）
+export UV_PYTHON_INSTALL_MIRROR="${UV_PYTHON_INSTALL_MIRROR:-https://ghfast.top/https://github.com/astral-sh/python-build-standalone/releases/download}"
 # 种子最终压缩（materialize 重写遍决定成品级别）：zstd 解压耗时与级别基本无关，
 # 级别只影响构建耗时，故取 19（level 3→19 实测 415MB→325MB，种子内 17 个 venv
 # site-packages 高度同构，长窗口收益落在这里）。

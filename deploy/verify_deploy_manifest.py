@@ -49,10 +49,11 @@ import hashlib
 import json
 import os
 import sys
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 SCHEMA_VERSION = 1
 MANIFEST_NAME = "deploy-manifest.json"
@@ -293,9 +294,7 @@ def verify_deployment(
         actual = sha256_file(path)
         expected = files[rel]["sha256"]
         if actual != expected:
-            findings.append(
-                Finding("mismatch", rel, rel in critical, f"期望 {expected[:16]}… 实际 {actual[:16]}…")
-            )
+            findings.append(Finding("mismatch", rel, rel in critical, f"期望 {expected[:16]}… 实际 {actual[:16]}…"))
     if check_extra:
         for rel in sorted(_extra_files(root, manifest)):
             findings.append(Finding("extra", rel, False, "部署位存在但清单无此条目（旧版本残留）"))
@@ -321,10 +320,7 @@ def _emit(findings: list[Finding], strict: bool, changed: list[str] | None) -> i
         changed_set = set(changed)
         landed = [rel for rel in changed if rel in changed_set]
         failed_changed = [f.path for f in findings if f.path in changed_set]
-        print(
-            f"[deploy-verify] 本次更新变更 {len(landed)} 项，"
-            f"其中未落地 {len(failed_changed)} 项"
-        )
+        print(f"[deploy-verify] 本次更新变更 {len(landed)} 项，其中未落地 {len(failed_changed)} 项")
     if not findings:
         print("[deploy-verify] PASS 部署位与发版清单一致")
         return 0

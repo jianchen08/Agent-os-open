@@ -183,6 +183,24 @@ log "preflight: 发布前置条件机械断言（node_modules/exe 因果序/carg
     || die "preflight 红——见上（缺什么修什么，链中后段不再撞前置坑）"
 
 "$PYTHON_BIN" "$(win_path "$REPO_ROOT/scripts/check_version_sync.py")" >/dev/null || die "版本闸红（六面漂移）——先对齐 VERSION 单源再发布"
+
+# 插件契约 G2 等价预检（2026-12-04 isolation.create_env 事故，工单 4ae21449）：
+# 声明↔实现 schema 漂移此前只在装机内核 G2 复验时才炸（带病进包两周实测）。
+# 两道：①静态闸（manifest 卫生面 R1/R2/R4/R5 + 静态近似，秒级）；
+# ②g2check——内核检测模块的裁剪编译出料（verify.rs 真函数 + McpClient stdio
+# spawn 逐插件 tools/list 实测对照，"打包先经 G2 检测"的落地件；观测失败
+# ≠判定失败不阻断，结构性漂移 exit 1 拦发布）。开发期单插件随手验 =
+# cargo run -p agentos-invoker --bin g2check -- --plugin <目录|id>。
+log "plugin-contract: 插件契约静态预检（manifest 卫生面）…"
+"$PYTHON_BIN" "$(win_path "$REPO_ROOT/scripts/check_tool_schema_contracts.py")" \
+    || die "插件契约静态闸红（见上 VIOLATION 行）"
+log "g2check: 内核检测模块全量预检（spawn 逐插件 tools/list 真对照，约数分钟）…"
+cargo build --release -p agentos-invoker --bin g2check \
+    --manifest-path "$(win_path "$REPO_ROOT/kernel/Cargo.toml")" \
+    || die "g2check 构建失败"
+"$(win_path "$REPO_ROOT/kernel/target/release/g2check.exe")" \
+    --scan-root "$(win_path "$REPO_ROOT/plugins")" \
+    || die "g2check 结构性漂移红——进包必被装机 G2 拒注册（见上 VIOLATION 行）"
 VERSION="$(head -1 "$REPO_ROOT/VERSION" | tr -d '[:space:]')"
 [[ -d "$REPO_ROOT/release/$VERSION" && "$FORCE" != "1" ]] && die "release/$VERSION 已存在（同版本已发布；重发布用 --force）"
 
@@ -221,6 +239,17 @@ make_junction() { # $1=worktree 内路径 $2=主仓源路径（目录）；junct
     powershell -NoProfile -Command "New-Item -ItemType Junction -Path '$link' -Target '$target' -ErrorAction Stop" >/dev/null 2>&1
 }
 
+bin_shim_health_guard() { # $1 = 仓内相对目录；.bin 空且有包体即 npm rebuild 重挂（junction-only 模式禁调用）
+    local rel="$1" wt_dir="$WT_ROOT${rel:+/$rel}/node_modules"
+    if [[ -z "$(ls -A "$wt_dir/.bin" 2>/dev/null)" ]] && ls "$wt_dir" 2>/dev/null | grep -q .; then
+        # --ignore-scripts：rebuild 重挂 .bin 链接不跑 lifecycle——部分依赖的
+        # prepare 依赖 .bin 自身（husky 鸡生蛋，2026-12-09 打包轮实证）
+        (cd "$WT_ROOT${rel:+/$rel}" && npm rebuild --ignore-scripts --loglevel=error >/dev/null) \
+            || die "prep: $rel bin shim 重建失败（npm rebuild --ignore-scripts）"
+        log "prep: $rel node_modules .bin 空 → npm rebuild --ignore-scripts 重挂 bin shim"
+    fi
+}
+
 prepare_node_modules() { # $1 = 仓内相对目录（''=根）；$2 = "install"|"junction-only"
     local rel="$1" mode="${2:-install}"
     local main_dir="$REPO_ROOT${rel:+/$rel}/node_modules" wt_dir="$WT_ROOT${rel:+/$rel}/node_modules"
@@ -233,6 +262,8 @@ prepare_node_modules() { # $1 = 仓内相对目录（''=根）；$2 = "install"|
             rm -rf "$wt_dir"
             if make_junction "$wt_dir" "$main_dir"; then
                 log "prep: $rel 旧实目录 node_modules 换 junction → 主仓（同 lock 规范化）"
+                # 换 junction 成功路径不经 npm install，同款 .bin 兜底防覆盖洞
+                [[ "$mode" != "junction-only" ]] && bin_shim_health_guard "$rel"
                 return 0
             fi
             mkdir -p "$wt_dir"
@@ -258,6 +289,11 @@ prepare_node_modules() { # $1 = 仓内相对目录（''=根）；$2 = "install"|
     # rolldown 缺失症状在包不在 bin）；健康树上 --prefer-offline 为秒级 no-op。
     (cd "$WT_ROOT${rel:+/$rel}" && npm install --prefer-offline --no-audit --no-fund --loglevel=error >/dev/null) \
         || die "prep: $rel 依赖面修复失败（npm install）"
+    # bin shim 健康兜底（2026-12-06 打包轮实证）：junction 换源暴露主仓陈旧
+    # 树时，npm install 对已「在位」包不重建 .bin（包在 bin 缺 → npx cap 即
+    # could not determine executable to run，syncweb 链断）——.bin 空且有
+    # 包体即 npm rebuild 重挂（electron junction-only 分支已提前 return 不经过此处）。
+    bin_shim_health_guard "$rel"
 }
 
 if [[ -f "$STAGE_ROOT/.done-prep" ]]; then
@@ -295,6 +331,29 @@ else
         make_junction "$WT_ROOT/electron/prereqs" "$PREREQS_MAIN"             || fail "prep: electron/prereqs junction 失败（离线负载 staging）"
         log "prep: electron/prereqs junction → 主仓（离线负载同源）"
     fi
+    # mxc-runtime 热缓存共享（2026-12-06 打包轮实证：冷 worktree 对 GitHub
+    # 资产 Range 断点重取，链路瞬断即红 desktop 段）——主仓已验证产物
+    # （fetch --check SHA-256 全对）junction 零拷贝共享，pin 不变即免重取；
+    # 缺件/无缓存时照旧由取件步自愈。
+    MXC_MAIN="$REPO_ROOT/build/mxc-runtime"
+    MXC_WT="$WT_ROOT/build/mxc-runtime"
+    if [[ -d "$MXC_WT" && -z "$(ls -A "$MXC_WT" 2>/dev/null)" ]]; then
+        rmdir "$MXC_WT"
+    fi
+    if [[ ! -e "$MXC_WT" && -d "$MXC_MAIN" ]]; then
+        mkdir -p "$WT_ROOT/build"
+        make_junction "$MXC_WT" "$MXC_MAIN" \
+            && log "prep: build/mxc-runtime junction → 主仓（已验证产物共享，免 Range 重取）" \
+            || log "prep: build/mxc-runtime junction 失败，交由取件步自愈"
+    fi
+    # 根 .venv dev extra 预同步（2026-12-06 打包轮实证）：链内嵌闸
+    # （electron:build 链首 ci-gate）在 worktree 冷 venv 跑 pytest 类车道
+    # （plugins-related-tests 以 sys.executable -m pytest 执行关联测试）时
+    # No module named pytest 误拦 desktop 段——pytest 在根 pyproject dev
+    # extra 非默认依赖，与 CI Python lanes 同款口径（ci.yml 链首
+    # `uv sync --frozen --extra dev`）：供给面归发布管线，车道命令不额外带参。
+    (cd "$WT_ROOT" && uv sync --frozen --extra dev >/dev/null) \
+        || fail "prep: worktree 根 .venv dev extra 预同步失败（pytest 类车道供给面）"
     # gradle daemon 预防性清退：daemon 的 VFS 会漏检 worktree 重检出后的 build.gradle
     # 变更（run2 实测：x86 轮烘出上一发布的 versionCode，aarch64 轮自愈）——发布前
     # 强制下一次构建全新配置

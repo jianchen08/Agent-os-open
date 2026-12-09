@@ -10,3 +10,7 @@ plugins/shared/context_window_guard/plugin.py  # 冻结件越顶 2822>2631（裁
 plugins/shared/security_check/plugin.py  # 触线 2535>2500（参数级危险判定扩展；拆分候选=规则面分文件）
 plugins/shared/task/tool.py  # 触线 2572>2500（前台派发防假成功+负耗时修复；拆分候选=action 分组）
 plugins/shared/tasks/http_api.py  # 触线 2547>2500（HTTP 面持续扩张；拆分候选=按资源域分路由文件）
+# 2026-12-08 全量门禁回填轮挂账：下列 2 件为 2026-12-04 提交（af65c02e3/68d02ec9c）
+# 在远端 CI 计费停摆窗口（12-04 起 Actions 全红未跑）越线增长，同 2026-11-17 先例处置。
+kernel/crates/api/src/capability_router.rs  # 触线 2534>2500（查询面解耦+缓存装配 +94；拆分候选=读面/写面分组）
+kernel/crates/api/src/server/tests.rs  # 触线 5139>5000（state 真值面测试矩阵 +298；拆分候选=按域分文件）

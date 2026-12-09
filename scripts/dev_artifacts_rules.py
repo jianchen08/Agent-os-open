@@ -22,8 +22,8 @@ EXPIRE = "expire"
 JUNK = "junk"
 
 EXPIRE_DAYS_SCREENSHOT = 90  # docs/working 顶层散落产物统一保留线（天）
-EXPIRE_DAYS_TMP = 7          # tmp/ 保鲜期（天）
-EXPIRE_DAYS_LOGS = 14        # logs/ 保鲜期（天）
+EXPIRE_DAYS_TMP = 7  # tmp/ 保鲜期（天）
+EXPIRE_DAYS_LOGS = 14  # logs/ 保鲜期（天）
 
 
 def is_junk_name(name: str) -> bool:
@@ -43,9 +43,7 @@ def is_junk_name(name: str) -> bool:
 def is_private_cache_dir(path: str) -> bool:
     """private/ 域内的任务运行时缓存树（playwright/pip 等重缓存，整树清）。"""
     normalized = path.rstrip("/").rstrip("\\")
-    return normalized.endswith("/.task_runtime/cache") or normalized.endswith(
-        "\\.task_runtime\\cache"
-    )
+    return normalized.endswith("/.task_runtime/cache") or normalized.endswith("\\.task_runtime\\cache")
 
 
 def _in_private_cache_tree(rel: str) -> bool:

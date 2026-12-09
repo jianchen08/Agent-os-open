@@ -35,9 +35,7 @@ _WIN_CMD_ENCODINGS: tuple[str, ...] = (
 
 # 孤立代理（U+D800-U+DFFF）→ U+FFFD 映射表：str.translate 的 C 级实现查表，
 # 供出口清洗用（str.translate 按 Unicode 码位键查表，1:1 替换不改变文本长度）
-_LONE_SURROGATE_TO_FFFD: dict[int, str] = dict.fromkeys(
-    range(0xD800, 0xDFFF + 1), "\ufffd"
-)
+_LONE_SURROGATE_TO_FFFD: dict[int, str] = dict.fromkeys(range(0xD800, 0xDFFF + 1), "\ufffd")
 
 
 class EncodingHandler:
@@ -121,9 +119,7 @@ class EncodingHandler:
         else:
             return text
 
-        surrogate_count = sum(
-            1 for c in text if "\ud800" <= c <= "\udfff"
-        )
+        surrogate_count = sum(1 for c in text if "\ud800" <= c <= "\udfff")
         cleaned = text.translate(_LONE_SURROGATE_TO_FFFD)
         logger.debug(
             "lone surrogates sanitized: %d replaced with U+FFFD, input %d bytes",

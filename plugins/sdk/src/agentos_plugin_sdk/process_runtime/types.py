@@ -118,6 +118,10 @@ class ProcessInfo:
     # 该工作单元所属的进程后端（看门狗杀进程时调 backend.kill）。
     # 本地 bash 用 LocalProcessBackend，容器隔离用 ContainerProcessBackend。
     backend: ProcessBackend | None = None
+    # 真实终止原因（terminate_process 落值，sanitize 后单行；内存读路径据此
+    # 回传 terminated_by——终止行只落磁盘日志，进程表仍在活跃表时 block=false
+    # 读走内存面，缺此字段会丢终止语义，2026-12-04 CI 实证）。
+    terminated_by: str | None = None
 
 
 @dataclass

@@ -16,6 +16,7 @@
 
 import { useEffect, useState, useSyncExternalStore } from 'react'
 import { API_ENDPOINTS } from '@/constants/api'
+import { INTERACTION_PENDING_POLL_INTERVAL_MS } from '@/hooks/useInteractionHandler'
 import apiClient from '@/services/api/client'
 import { contributionRegistry } from '@/services/schema/ContributionRegistry'
 import { globalWS } from '@/services/websocket/GlobalWebSocket'
@@ -227,8 +228,19 @@ export function useApprovalQueue({ declarations, space = 'fullscreen' }: UseAppr
         // warn 级留痕供排障（不弹用户提示，审查 SF-4）
         console.warn('[approval] inbox 对账失败（降级为仅 WS 实时）:', err)
       })
+    // 兜底轮询（列表可见性修复）：approval_inbox_changed 事件当前无后端广播方，
+    // 挂载后新建的审批（权限类不经 approval.created 事件）此前只能靠「恰好挂载时
+    // 在场」的首拉可见——WS 首事件丢失即永久不可见。轮询与卡片通道
+    // （useInteractionHandler INTERACTION_PENDING_POLL_INTERVAL_MS）同源同频；
+    // 与 approval_inbox_changed 事件重拉幂等（mergeApprovalItems 按 requestId 去重），
+    // 后端若补上广播，两者并存互不冲突。
+    const pollTimer = window.setInterval(
+      () => setInboxTick((t) => t + 1),
+      INTERACTION_PENDING_POLL_INTERVAL_MS,
+    )
     return () => {
       cancelled = true
+      window.clearInterval(pollTimer)
     }
   }, [eventDecls, inboxTick])
 

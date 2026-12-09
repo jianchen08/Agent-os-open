@@ -9,7 +9,6 @@
  *   加载失败 onError 渲染失败文案；附件直链 url 优先于 containerTaskId 拼接；
  *   显示文件大小换算（二进制分支 KB）
  * - 代码预览：下载按钮触发 Blob + a.download 文件名、语法高亮语言标签
- * - PDF 预览：有 URL 渲染 iframe，无 URL 提示无法加载
  *
  * 残留分支（逐条说明，均为不可达防御代码）：
  * 1. 第 132 行 `if (ext in EXTENSION_TO_LANGUAGE) return 'code'`：CODE_PREVIEW_EXTENSIONS
@@ -123,7 +122,7 @@ describe('FilePreview — 图片缩放/旋转', () => {
   })
 })
 
-describe('FilePreview — 代码与 PDF', () => {
+describe('FilePreview — 代码', () => {
   beforeEach(() => {
     vi.stubGlobal('URL', {
       ...URL,
@@ -172,16 +171,7 @@ describe('FilePreview — 代码与 PDF', () => {
     clickSpy.mockRestore()
   })
 
-  it('PDF 有 URL 渲染 iframe（title 带文件名）', () => {
-    render(<FilePreview filePath="docs/a.pdf" content="" url="/uploads/a.pdf" containerTaskId="ct-1" />)
-    expect(screen.getByTitle('预览 a.pdf')).toHaveAttribute('src', '/uploads/a.pdf')
-    expect(screen.getByText('（PDF 预览）')).toBeInTheDocument()
-  })
 
-  it('PDF 无可用 URL 时提示无法加载', () => {
-    render(<FilePreview filePath="docs/a.pdf" content="" containerTaskId="" />)
-    expect(screen.getByText('无法加载 PDF 文件')).toBeInTheDocument()
-  })
 })
 
 describe('FilePreview — Markdown 渲染态与媒体分支（接入类型渲染证据补齐）', () => {

@@ -385,7 +385,9 @@ class _UiActRunner:
 
         thread = threading.Thread(target=target, name="ui_act-under-test", daemon=True)
         thread.start()
-        assert self._emitted.wait(10.0), "ui_act 未在 10s（真实墙钟握手上限）内发出 ui_command"
+        # 30s：真实 WS 握手 + 外发的故障截获窗（健康路径毫秒级 emitted，不拖慢
+        # 本地跑；10s 在 CI 慢机偶发超限=环境容量不足非语义回退，2026-12-04 实证）。
+        assert self._emitted.wait(30.0), "ui_act 未在 30s（真实墙钟握手上限）内发出 ui_command"
         return thread
 
 

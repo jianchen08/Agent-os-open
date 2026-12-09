@@ -14,7 +14,8 @@ export interface GenerationStateInput {
   /** runs 快照该管道的 run 状态（undefined = 未注册/初载） */
   runStatus: string | undefined
   /** 输出收敛标记（generation_settled 写入；清除 = run 终态三出口 + 新 run 起点
-   *  对账 user_message_confirmed/队列消费。stream_start 不清除——单次体幽灵轮防复亮） */
+   *  对账 user_message_confirmed/队列消费 + 带轮次序号的 stream_start。旧内核无
+   *  round_index 的 stream_start 不清除——单次体幽灵轮防复亮） */
   settled: boolean
   /** 轮次收尾队列深度（>0 = 链尾 drain 未消费完） */
   roundQueueDepth: number

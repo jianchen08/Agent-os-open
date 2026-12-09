@@ -213,6 +213,7 @@ async fn test_metrics_record_missing_name() {
     assert!(res.is_err());
 }
 
+mod pipeline_owner;
 mod streaming_events;
 mod tool_invoke;
 
@@ -424,9 +425,9 @@ async fn test_reverse_call_tenant_passthrough_scopes_kernel_read_faces() {
 
 #[tokio::test]
 async fn test_pipeline_state_cold_rows_carry_latest_run_status() {
-    // 冷兜底行（checkpoint + 表行合并）原样携带表行 run_status 簿记键——投影
-    // 即真值（runs 退役收尾 ADR 2026-10-08：读面不补写不伪造，旧 runs 表权威
-    // overlay 已废）。
+    // 冷兜底行（仅 pipeline_state 表行，2026-12-04 口径：查询面不读 checkpoint）
+    // 原样携带表行 run_status 簿记键——投影即真值（runs 退役收尾 ADR
+    // 2026-10-08：读面不补写不伪造，旧 runs 表权威 overlay 已废）。
     let tenant = format!("tenant_cold_rs_{}", uuid::Uuid::new_v4().simple());
     let pid = format!("pipe_cold_rs_{}", uuid::Uuid::new_v4().simple());
     let run_id = format!("run_cold_rs_{}", uuid::Uuid::new_v4().simple());
@@ -478,7 +479,7 @@ async fn test_pipeline_state_cold_rows_carry_latest_run_status() {
         .iter()
         .find(|r| r.get("pipeline_id").and_then(|v| v.as_str()) == Some(pid.as_str()))
         .expect("冷兜底行应出口");
-    assert_eq!(row["source"], "checkpoint");
+    assert_eq!(row["source"], "table");
     assert_eq!(
         row["run_status"], "cancelled",
         "冷行应原样携带表行 run_status 簿记键"
@@ -525,7 +526,7 @@ async fn test_pipeline_state_cold_rows_missing_run_status_stays_missing() {
         .iter()
         .find(|r| r.get("pipeline_id").and_then(|v| v.as_str()) == Some(pid.as_str()))
         .expect("表行单独在场即出口");
-    assert_eq!(row["source"], "checkpoint");
+    assert_eq!(row["source"], "table");
     assert!(
         row.get("run_status").is_none(),
         "簿记投影缺失不得伪造运行状态"
@@ -571,8 +572,8 @@ async fn test_pipeline_state_rows_are_flat_for_condition_eval() {
 #[tokio::test]
 async fn test_pipeline_state_list_state_rows_without_checkpoint() {
     // 任务归属链语义：running 中任务 interval 未到不会有 checkpoint，
-    // cold_state_row 返回 None 时 pipeline_state 表行（出生字段创建即落表）
-    // 可独立兜底——整行不出口会让任务面板看不到刚提交的任务。
+    // 仅 pipeline_state 表行（出生字段创建即落表）即可兜底出口——整行不出口
+    // 会让任务面板看不到刚提交的任务。
     // task.owned.<id>.* 前缀键也须出口（提交者管道的任务登记）。
     let tenant = format!("tenant_nockpt_{}", uuid::Uuid::new_v4().simple());
     let pid = format!("pipe_nockpt_{}", uuid::Uuid::new_v4().simple());
@@ -655,9 +656,12 @@ async fn test_pipeline_state_list_state_rows_without_checkpoint() {
 #[tokio::test]
 async fn test_pipeline_state_list_db_fallback_overlays_completed_status() {
     // 冷管道兜底（registry 未命中 = 重启后未再轮）：pipeline-state.list 必须从
-    // DB 补回。checkpoint 拍在终态回写前（task.status=pending），pipeline_state
-    // 表才是最新真值（completed）。修复前冷任务查询返回空列表 → task_manage
-    // "任务不存在"；修复后须返回 pipeline_state 表覆盖后的 completed。
+    // DB 补回。pipeline_state 表是任务真值（completed）。
+    // 冷兜底只读表行不读 checkpoint（表行 = 唯一查询真值）。checkpoint 现为
+    // 表行同源快照（ADR 2026-12-04-state-single-truth-checkpoint-demote）——
+    // fixture 先落表行再拍快照，断言快照行在场时出口仍纯表行视图：
+    // checkpoint-only 键（current_phase）在新写面下无处产生（表行无写面），
+    // 在场断言保留为解耦证据。
     let tenant = format!("tenant_flbk_{}", uuid::Uuid::new_v4().simple());
     let pid = format!("pipe_flbk_{}", uuid::Uuid::new_v4().simple());
     let router = router_with_store();
@@ -667,25 +671,16 @@ async fn test_pipeline_state_list_db_fallback_overlays_completed_status() {
         .as_ref()
         .expect("router_with_store 已注 store")
         .clone();
+    // pipeline_state 表 = 出生键落表（B7 契约）+ 终态随写的最新真值
     store
-        .save_checkpoint(
+        .upsert_state_field(
             &pid,
             &tenant,
-            9,
-            &json!({
-                "pipeline_id": pid,
-                "status": "active",
-                "ended": true,
-                "current_phase": "exit",
-                "task.id": pid,
-                "task.goal": "写 hello.txt 并自动评估",
-                "task.status": "pending",
-                "track.total_tokens": 6595,
-            }),
+            "task.goal",
+            &json!("写 hello.txt 并自动评估"),
         )
         .await
         .unwrap();
-    // pipeline_state 表 = 终态回写后的最新真值
     store
         .upsert_state_field(&pid, &tenant, "task.status", &json!("completed"))
         .await
@@ -699,6 +694,8 @@ async fn test_pipeline_state_list_db_fallback_overlays_completed_status() {
         )
         .await
         .unwrap();
+    // 快照（表行同源）：拍点后即在场，查询面不读它（计数桩口径见 list_singleflight）
+    store.save_checkpoint(&pid, &tenant, 9).await.unwrap();
 
     let rows = agentos_tenant::scope(
         agentos_core::types::TenantContext::new(&tenant, "th_flbk"),
@@ -713,13 +710,16 @@ async fn test_pipeline_state_list_db_fallback_overlays_completed_status() {
         .unwrap_or_else(|| {
             panic!("冷管道兜底行应存在（registry 丢失后查询不到 = bug）; rows={arr:?}")
         });
-    // pipeline_state 表最新值必须覆盖 checkpoint 的过期 pending
     assert_eq!(
         row["task.status"], "completed",
         "冷兜底须返回 pipeline_state 表最新 completed"
     );
     assert_eq!(row["task.goal"], "写 hello.txt 并自动评估");
-    assert_eq!(row["source"], "checkpoint");
+    assert_eq!(row["source"], "table");
+    assert!(
+        row.get("current_phase").is_none(),
+        "checkpoint-only 基线键（current_phase）不得再进出口行——查询面与 checkpoint 解耦"
+    );
     assert_eq!(
         row["thread_id"], pid,
         "任务管道 thread_id 回退自身 pipeline_id"
@@ -1542,8 +1542,8 @@ async fn resume_pipeline_without_injected_identity_fails_fast() {
 
 #[tokio::test]
 async fn resume_pipeline_boot_fallback_uses_persisted_owner() {
-    // 启动期系统面（插件 on_load 排空自动恢复）无注入身份：回落管道持久化
-    // 属主 task.submitted_by 续跑——身份仍非调用方手传（信任模型不变）。
+    // 启动期系统面（插件 on_load 排空自动恢复）无注入身份：回落内核持久化
+    // 身份键 `user_id` 续跑——身份仍非调用方手传（信任模型不变），内核零业务域知识。
     let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
     let store: Arc<dyn StorageBackend> = sqlite.clone();
     let dispatched: Arc<DispatchedResumes> = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -1589,10 +1589,7 @@ async fn resume_pipeline_boot_fallback_uses_persisted_owner() {
             .upsert_state_fields(
                 "pipe_boot",
                 &tenant,
-                &json!({"task.submitted_by": "u_owner"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
+                &json!({"user_id": "u_owner"}).as_object().unwrap().clone(),
             )
             .await
             .unwrap();

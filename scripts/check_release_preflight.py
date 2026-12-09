@@ -25,10 +25,21 @@
                     HEAD 请求，超时 10s，仅探测不下载；≥1 可达=过——下载链
                     按候选序兜底，全倒才真断）
 
+CI 面（AGENTOS_PREFLIGHT_CI=1，ADR 2026-12-04-envgate-preflight-ci-scope）：
+检查面按消费方分档。mobile-cache 与 win32-jdk 的消费方是 deploy/build_mobile.sh
+（APK 段）与 deploy/release_all.sh（本机全量发布面），``npm run electron:build``
+（NSIS 安装器链）不消费二者——CI runner 净树上（.zctmp 一次性供给面不可入库）
+这两项恒红属结构性误配而非供给缺失。env-gate pack-windows 车道（只跑安装器链）
+设 AGENTOS_PREFLIGHT_CI=1 切到安装器链真实输入面：保留 node_modules/kernel-exe/
+cargo-target-dir/mirrors 四项照常执法，被收窄两项以 OK-NOTE 留痕不静默。本机
+（不设该变量，含 release_all.sh 与直接 electron:build）恒全量面，2026-11-28
+语义不变——本机供给面检查只在本机执法。
+
 接线（两处失败都非零即拦）：package.json electron:build 链首（check_ci_gate
 之后）+ deploy/release_all.sh ci-gate 取证后。release_all.sh 作用域内已 unset
 CARGO_TARGET_DIR 并 export BUILD_MOBILE_CACHE/BUILD_MOBILE_TOOLS 钉主仓——
-worktree 内嵌 electron:build 的同调用经环境变量继承同源复核面。
+worktree 内嵌 electron:build 的同调用经环境变量继承同源复核面（不设 CI 面
+变量，恒全量）。
 
 用法::
 
@@ -74,6 +85,20 @@ JDK_WIN32_REL = Path("jdk21") / "jdk-win32" / "bin" / "java.exe"
 MIRROR_URLS = ("https://ghfast.top/", "https://ghproxy.net/", "https://github.moeyy.xyz/")
 MIRROR_TIMEOUT_S = 10
 MOUNT_POINT_TAG = 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT（junction）
+PREFLIGHT_CI_ENV = "AGENTOS_PREFLIGHT_CI"
+# CI 面收窄清单：仅限非安装器链输入的本机供给面检查（消费方见 CI_EXCLUDED_NOTES；
+# 语义=scope 到消费方，非豁免——本机面照常执法，留痕见各 OK-NOTE 行）。
+CI_EXCLUDED_NOTES = {
+    "mobile-cache": (
+        "CI 面收窄（AGENTOS_PREFLIGHT_CI=1）：mobile-cache 非安装器链输入"
+        "（消费方=deploy/build_mobile.sh APK 段），CI 净树不铺件不检查——本机面仍执法"
+    ),
+    "win32-jdk": (
+        "CI 面收窄（AGENTOS_PREFLIGHT_CI=1）：win32-jdk 非安装器链输入"
+        "（消费方=deploy/build_mobile.sh gradlew / deploy/release_all.sh），"
+        "CI 净树不铺件不检查——本机面仍执法"
+    ),
+}
 
 
 @dataclass
@@ -251,9 +276,13 @@ def check_mobile_cache(cache_root: Path, tar_checker: Callable[[Path], str | Non
     for item in corrupt:
         lines.append(f"FAIL tar 不可解: {item}")
     if ok:
-        lines.append(f"OK 输入件 {len(MOBILE_CACHE_REQUIRED)}/{len(MOBILE_CACHE_REQUIRED)} 齐全，tar 件全可解（{cache_root}）")
+        lines.append(
+            f"OK 输入件 {len(MOBILE_CACHE_REQUIRED)}/{len(MOBILE_CACHE_REQUIRED)} 齐全，tar 件全可解（{cache_root}）"
+        )
     else:
-        lines.append(f"FAIL 清单 {len(MOBILE_CACHE_REQUIRED) - len(missing)}/{len(MOBILE_CACHE_REQUIRED)} 在位（缺 {len(missing)}、坏 {len(corrupt)}）")
+        lines.append(
+            f"FAIL 清单 {len(MOBILE_CACHE_REQUIRED) - len(missing)}/{len(MOBILE_CACHE_REQUIRED)} 在位（缺 {len(missing)}、坏 {len(corrupt)}）"
+        )
     return CheckResult("mobile-cache", ok, lines)
 
 
@@ -316,6 +345,14 @@ def check_mirrors(
     return CheckResult("mirrors", ok, lines)
 
 
+# ---------- CI 面开关 ----------
+
+
+def resolve_ci_face(env: dict[str, str] | None = None) -> bool:
+    """AGENTOS_PREFLIGHT_CI 恒等于 "1"（单一正形）→ CI 面；其余值/未设 → 全量面。"""
+    return (env if env is not None else os.environ).get(PREFLIGHT_CI_ENV, "").strip() == "1"
+
+
 # ---------- CLI ----------
 
 CHECK_ORDER = (
@@ -338,7 +375,8 @@ def resolve_roots(args: argparse.Namespace) -> dict[str, Path]:
     return {"repo": repo, "worktree": Path(wt), "cache": Path(cache), "tools": Path(tools)}
 
 
-def run_preflight(selected: list[str], roots: dict[str, Path]) -> list[CheckResult]:
+def run_preflight(selected: list[str], roots: dict[str, Path], ci_face: bool = False) -> list[CheckResult]:
+    """按 CHECK_ORDER 序执行选中检查；CI 面下被收窄项以 OK-NOTE 结果占位留痕。"""
     runners: dict[str, Callable[[], CheckResult]] = {
         "node_modules": lambda: check_node_modules(roots["worktree"]),
         "kernel-exe": lambda: check_kernel_exe_fresh(roots["repo"]),
@@ -347,7 +385,13 @@ def run_preflight(selected: list[str], roots: dict[str, Path]) -> list[CheckResu
         "win32-jdk": lambda: check_win32_jdk(roots["tools"]),
         "mirrors": check_mirrors,
     }
-    return [runners[name]() for name in selected]
+    results: list[CheckResult] = []
+    for name in selected:
+        if ci_face and name in CI_EXCLUDED_NOTES:
+            results.append(CheckResult(name, True, [f"OK-NOTE {CI_EXCLUDED_NOTES[name]}"]))
+        else:
+            results.append(runners[name]())
+    return results
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -355,10 +399,24 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="发布链首 preflight（D6 一把梭，缺一非零退出）")
     parser.add_argument("--repo", type=Path, default=REPO_DEFAULT, help="仓库根（默认脚本所在仓）")
-    parser.add_argument("--worktree", type=Path, default=None, help="发布 worktree 根（缺省=RELEASE_WT_ROOT 或 <repo>/../<repo名>_release_wt）")
-    parser.add_argument("--cache-root", type=Path, default=None, help="mobile-cache 根（缺省=BUILD_MOBILE_CACHE 或 <repo>/.zctmp/mobile-cache）")
-    parser.add_argument("--tools-root", type=Path, default=None, help="工具链根（缺省=BUILD_MOBILE_TOOLS 或 <repo>/.zctmp/tools）")
-    parser.add_argument("--only", action="append", default=[], metavar="NAME", help="只跑指定检查（可重复；名集见 docstring）")
+    parser.add_argument(
+        "--worktree",
+        type=Path,
+        default=None,
+        help="发布 worktree 根（缺省=RELEASE_WT_ROOT 或 <repo>/../<repo名>_release_wt）",
+    )
+    parser.add_argument(
+        "--cache-root",
+        type=Path,
+        default=None,
+        help="mobile-cache 根（缺省=BUILD_MOBILE_CACHE 或 <repo>/.zctmp/mobile-cache）",
+    )
+    parser.add_argument(
+        "--tools-root", type=Path, default=None, help="工具链根（缺省=BUILD_MOBILE_TOOLS 或 <repo>/.zctmp/tools）"
+    )
+    parser.add_argument(
+        "--only", action="append", default=[], metavar="NAME", help="只跑指定检查（可重复；名集见 docstring）"
+    )
     parser.add_argument("--json", action="store_true", help="JSON 输出（机器消费）")
     args = parser.parse_args(argv)
 
@@ -370,13 +428,15 @@ def main(argv: list[str] | None = None) -> int:
         names = args.only
 
     roots = resolve_roots(args)
-    results = run_preflight(names, roots)
+    ci_face = resolve_ci_face()
+    results = run_preflight(names, roots, ci_face=ci_face)
 
     if args.json:
         print(
             json.dumps(
                 {
                     "roots": {k: str(v) for k, v in roots.items()},
+                    "face": "ci" if ci_face else "full",
                     "checks": [{"name": r.name, "ok": r.ok, "lines": r.lines} for r in results],
                     "ok": all(r.ok for r in results),
                 },
@@ -387,6 +447,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(f"[release-preflight] repo={roots['repo']} worktree={roots['worktree']}")
         print(f"[release-preflight] cache={roots['cache']} tools={roots['tools']}")
+        print(f"[release-preflight] face={'CI(安装器链输入面)' if ci_face else 'full(全量)'}")
         for r in results:
             print(f"[release-preflight] ── {r.name} {'PASS' if r.ok else 'FAIL'} ──")
             for line in r.lines:

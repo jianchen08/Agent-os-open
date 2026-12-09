@@ -807,6 +807,39 @@ impl EngineDispatcher {
         self
     }
 
+    /// interaction.respond 的执行身份（thread 属主）——WS 应答入口是应答侧反调链
+    /// 的身份原头：invoker 仅在租户 scope 在场时注入 `_identity`，应答触发的插件
+    /// 反调（续跑派发等）据此回带 `_user_id`（ADR 2026-11-02「入口单点执法」）。
+    /// 属主 = handle_inbound 归属校验后注册的 thread→user 映射（连接鉴权用户）。
+    /// 映射缺席或租户解析失败 → None：不建 scope、不伪造身份，应答照常转发，
+    /// 空身份由派发面守卫显式拒绝。
+    async fn respond_identity_scope(&self, thread_id: &str) -> Option<TenantContext> {
+        let user_id = self
+            .state
+            .session
+            .as_ref()?
+            .registry()
+            .get_user_for_thread(thread_id)?;
+        match agentos_http::auth::resolve_tenant_id_by_user(self.state.store.as_ref(), &user_id)
+            .await
+        {
+            Ok(tenant_id) => {
+                let mut tenant = TenantContext::new(tenant_id, thread_id.to_string());
+                tenant.user_id = Some(user_id);
+                Some(tenant)
+            }
+            Err(e) => {
+                warn!(
+                    thread = thread_id,
+                    user = %user_id,
+                    error = %e,
+                    "interaction_response 属主租户解析失败，应答以无身份 scope 转发"
+                );
+                None
+            }
+        }
+    }
+
     /// 活跃抢占（ADR 2026-11-18）：为活跃管道派发腾一个闸门槽位——选一个
     /// 运行态背景 run，落 `preempt_suspend` 标记 + suspend（既有中止机制：
     /// run 置 suspended + RunSignalHub 信号唤醒）；受害链收尾经
@@ -1602,6 +1635,10 @@ impl agentos_engine::RoundEvents for SessionRoundEvents {
                         // 入口保留的权威槽位（只增兼容：旧前端忽略该字段）——
                         // 前端占位气泡从第一毫秒起有权威排序坐标。
                         "sequence": ev.sequence,
+                        // run 内轮次序号（只增兼容）：首轮=1、同 run 后续轮≥2。
+                        // 前端据此区分「同 run 续轮」与「新 run 首轮」——停止尾轮
+                        // 不点亮生成态、输出收敛后的同 run 续轮撤销收敛。
+                        "round_index": ev.round_index,
                         "_threadId": thread_id,
                     }),
                 )
@@ -1942,7 +1979,10 @@ impl EngineDispatcher {
         let Some(restored_obj) = restored.as_object_mut() else {
             return Ok(None);
         };
+        // 信封键剥离（ckpt_max_seq = 基线选择水位；ckpt_truth_src = 快照来源
+        // 标记）——非 state 内容，不得随回退基线流进 registry/表行。
         let baseline_max_seq = restored_obj.remove("ckpt_max_seq").and_then(|v| v.as_i64());
+        restored_obj.remove("ckpt_truth_src");
 
         // 用户设置名单（普遍声明面）：widget `frame_field` ∪ 同源 overlay 名单。
         // 当前值先快照（registry 热快照优先，冷路径退回 pipeline_state 表），
@@ -2241,7 +2281,7 @@ impl PipelineDispatcher for EngineDispatcher {
     }
     async fn dispatch_interaction_response(
         &self,
-        _thread_id: &str,
+        thread_id: &str,
         request_id: &str,
         response: &serde_json::Value,
     ) -> Result<(), String> {
@@ -2256,6 +2296,7 @@ impl PipelineDispatcher for EngineDispatcher {
         // (A) 路径按服务角色路由（P1-3 声明驱动）：(namespace, method) 从插件
         // provides 声明的 interaction-respond 协议角色解析；应答载荷原样透传
         // （{request_id, response} 信封），载荷键契约由交互插件自持。
+        // 属主身份 scope 内转发（见 respond_identity_scope）。
         let target =
             crate::server::resolve_interaction_responder(&self.state.manifests.read().await);
         match target {
@@ -2266,7 +2307,12 @@ impl PipelineDispatcher for EngineDispatcher {
                 });
                 match self.state.capability_handlers.as_ref() {
                     Some(registry) => {
-                        if let Err(e) = registry.route(&namespace, &method, inputs).await {
+                        let route = registry.route(&namespace, &method, inputs);
+                        let routed = match self.respond_identity_scope(thread_id).await {
+                            Some(identity) => agentos_tenant::scope(identity, route).await,
+                            None => route.await,
+                        };
+                        if let Err(e) = routed {
                             warn!(request_id = request_id, error = %e, "interaction.respond 调用失败");
                             respond_failed = true;
                         }

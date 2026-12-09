@@ -149,8 +149,12 @@ class TestDiskDegradedStatus:
         """
         rt = _make_runtime(tmp_path)
         ref, log = rt._manager._register_process(
-            command="synthetic", process=_Proc(0), session_log_dir=rt._manager.log_dir,
-            on_output=None, backend=None, metadata={},
+            command="synthetic",
+            process=_Proc(0),
+            session_log_dir=rt._manager.log_dir,
+            on_output=None,
+            backend=None,
+            metadata={},
         )
         await _wait_until(lambda: ref not in rt._manager.active_processes)
 
@@ -170,9 +174,7 @@ class TestDiskDegradedStatus:
         assert rt.status(ref) is TaskStatus.CANCELLED
 
         # 别的 pid 的同号/平铺日志不参与定位（凭 pid 扫目录已退役）
-        (tmp_path / "logs" / "bash_201.log").write_text(
-            "# Process ended with exit code: 1\n", encoding="utf-8"
-        )
+        (tmp_path / "logs" / "bash_201.log").write_text("# Process ended with exit code: 1\n", encoding="utf-8")
         log.write_text("# Bash Command Log\n\n# Process ended with exit code: 0\n", encoding="utf-8")
         assert rt.status(ref) is TaskStatus.COMPLETED
         await rt._manager.shutdown_all()
@@ -214,8 +216,12 @@ class TestFacadeDelegation:
         """read_log 返回该命令的全量日志输出（进程已结束也能读）。"""
         rt = _make_runtime(tmp_path)
         ref, _ = rt._manager._register_process(
-            command="python print", process=_Proc(0), session_log_dir=rt._manager.log_dir,
-            on_output=None, backend=None, metadata={},
+            command="python print",
+            process=_Proc(0),
+            session_log_dir=rt._manager.log_dir,
+            on_output=None,
+            backend=None,
+            metadata={},
         )
         await _wait_until(lambda: ref not in rt._manager.active_processes)
 
@@ -226,8 +232,12 @@ class TestFacadeDelegation:
         """进程条目已退表、日志仍在：取消幂等忽略（SEP-1686 §4.8.3），不报「不存在」。"""
         rt = _make_runtime(tmp_path)
         ref, _ = rt._manager._register_process(
-            command="python print", process=_Proc(0), session_log_dir=rt._manager.log_dir,
-            on_output=None, backend=None, metadata={},
+            command="python print",
+            process=_Proc(0),
+            session_log_dir=rt._manager.log_dir,
+            on_output=None,
+            backend=None,
+            metadata={},
         )
         await _wait_until(lambda: ref not in rt._manager.active_processes)
 

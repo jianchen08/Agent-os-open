@@ -50,6 +50,7 @@
     "task.id",
     "project_roots",
     "model_tier",
+    "model_id",
     "max_iterations",
     "max_reminders",
     "timeout_seconds",

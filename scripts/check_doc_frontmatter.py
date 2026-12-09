@@ -11,7 +11,7 @@ parse_frontmatter（零 PyYAML）。存量不回填（方案已裁）：新增�
 graph_check.frontmatter_findings，不另写第二套）。
 
 ``docs/decisions/`` 自 2026-11-14（文档治理方案 D3 部分解除）起**不再豁免**：
-新增 ADR 必带三字段且 ``type`` 必须为 ``adr``——否则 supersede 链与 status 无从
+新增决策件必带三字段且 ``type`` 必须为 ``record``——否则 supersede 链与 status 无从
 机械审计。存量 479 件无 fm 按季度窗口收敛（每年 ≥30%），不设硬期限、不批量回填，
 故缺 fm 红面仍只对新增件，存量红面恒为 0。
 
@@ -38,7 +38,7 @@ import graph_model as gm  # noqa: E402 —— 枚举真值单源
 
 ROOT = Path(__file__).resolve().parent.parent
 SCOPE_PREFIX = "docs/"
-#: ADR 层目录：不豁免，但要求 type 恒为 adr（D3「新件 100% 必带 + type 必为 adr」）。
+#: 决策层目录：不豁免，但要求 type 恒为 record（ADR 在新体系下归记录类）。
 DECISIONS_PREFIX = "docs/decisions/"
 #: 模板件不是文档实例（它自身演示三字段），不参与 type 归属执法。
 TEMPLATE_FILES = frozenset({"docs/decisions/_TEMPLATE.md"})
@@ -112,8 +112,8 @@ def check(rel: str, *, new: bool = True) -> str | None:
     if fields.get("status", "") not in gm.DOC_STATUSES:
         problems.append(f"status 非法或缺失: {fields.get('status', '')!r}（允许 {sorted(gm.DOC_STATUSES)}）")
     posix = rel.replace("\\", "/")
-    if posix.startswith(DECISIONS_PREFIX) and posix not in TEMPLATE_FILES and fields.get("type") != "adr":
-        problems.append(f"docs/decisions/ 下新增件 type 必为 adr，现 {fields.get('type', '')!r}（D3/§二）")
+    if posix.startswith(DECISIONS_PREFIX) and posix not in TEMPLATE_FILES and fields.get("type") != "record":
+        problems.append(f"docs/decisions/ 下新增件 type 必为 record，现 {fields.get('type', '')!r}（ADR 归记录类）")
     problems.extend(_structural(rel, fields))
     return f"{rel}: {'；'.join(problems)}" if problems else None
 

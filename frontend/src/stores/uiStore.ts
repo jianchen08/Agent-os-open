@@ -52,6 +52,9 @@ interface UIState {
   messageSearchQuery: string
   /** 侧边栏当前视图（'sessions' | 'tasks' | 插件页 id；Sidebar 高亮与 uiBridge 快照同源） */
   sidebarActiveView: string
+  /** 审批分组列表入口态（GlobalInteractionOverlay 控制栏按钮写入；SchemaFullscreenHost 读取——
+   *  true 时列表浮层可在队列空时渲染空态，卡片正常态让位为徽标防 z 序遮盖） */
+  approvalListOpen: boolean
   /** 工作区全屏（侧栏/聊天让位隐藏、工作区独占；FiveSpaceLayout 渲染）。
    *  入口两处：面板标题栏全屏钮、webview 桥 workspace.fullscreen（插件页面
    *  进入游玩态时请求全屏，如酒馆玩法页开新局/进局）。会话 UI 态不持久化。 */
@@ -99,6 +102,8 @@ interface UIActions {
   setSidebarActiveView: (view: string) => void
   /** 设置待定位消息目标（Sidebar 消息命中点击写入，MessageList 定位后消费清除） */
   setMessageJump: (target: MessageJumpTarget | null) => void
+  /** 设置审批分组列表入口态（GlobalInteractionOverlay 入口按钮/全屏退出共用） */
+  setApprovalListOpen: (open: boolean) => void
 }
 
 /**
@@ -110,6 +115,7 @@ interface UIActions {
 export const useUIStore = create<UIState & UIActions>((set) => ({
   sidebarCollapsed: loadCollapsedState(uiStorage.getSidebarCollapsed, false),
   approvalDialog: null,
+    approvalListOpen: false,
   taskPanelCollapsed: loadCollapsedState(uiStorage.getTaskPanelCollapsed, false),
   workspaceCollapsed: loadCollapsedState(uiStorage.getWorkspaceCollapsed, false),
   workspacePanelRatio: loadWorkspacePanelRatio(),
@@ -227,5 +233,8 @@ export const useUIStore = create<UIState & UIActions>((set) => ({
   },
   setMessageJump: (target: MessageJumpTarget | null) => {
     set({ messageJump: target })
+  },
+  setApprovalListOpen: (open) => {
+    set({ approvalListOpen: open })
   },
 }))

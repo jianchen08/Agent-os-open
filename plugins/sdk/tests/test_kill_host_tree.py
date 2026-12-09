@@ -94,7 +94,8 @@ async def test_os_fallback_taskkill_kills_whole_real_tree_windows(tmp_path: Path
     _wait_pid(child_pid, want_alive=True)
 
     await asyncio.wait_for(
-        ProcessBackend._kill_host_tree_os_fallback(proc.pid), timeout=30  # noqa: SLF001
+        ProcessBackend._kill_host_tree_os_fallback(proc.pid),
+        timeout=30,  # noqa: SLF001
     )
 
     assert proc.wait(timeout=15) != 0

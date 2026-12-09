@@ -1,0 +1,5 @@
+# docs/ 生成物不忽略：docs/INDEX.md 由 scripts/gen_doc_index.py 生成，
+# 但必须入库——门禁比对的是入库版本与源 frontmatter 是否一致（索引新鲜闸）。
+# 仅忽略编辑器临时文件：
+*.swp
+.DS_Store

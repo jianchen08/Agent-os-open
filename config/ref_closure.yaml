@@ -40,8 +40,8 @@ decision_doc_roots:
   - docs/req/
   - docs/decisions/
   - docs/working/
-# frontmatter type 属于这些值的文档才算决策文档（事实性 report/ledger 不算）
-decision_types: [requirement, adr, design, plan]
+# frontmatter type 属于这些值的文档才算决策文档（类型已收敛为两类）
+decision_types: [feature, record]
 # 双链关系词属这些值的才算「归属声明」（事实性提及/依据引用/取代生命周期链不算）
 declare_relations: [归属, 真值, 验收]
 

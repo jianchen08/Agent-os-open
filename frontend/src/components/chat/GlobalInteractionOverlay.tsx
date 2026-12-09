@@ -14,11 +14,12 @@
 
 import { useCallback, useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { X, Minimize2, ChevronLeft, ChevronRight } from '@/assets/icons'
+import { X, Minimize2, ChevronLeft, ChevronRight, Inbox } from '@/assets/icons'
 import { toast } from '@/components/ui/sonner'
 import { useInteractionHandler } from '@/hooks/useInteractionHandler'
 import { useInteractionStore } from '@/stores/interactionStore'
 import { useSessionStore } from '@/stores/sessionStore'
+import { useUIStore } from '@/stores/uiStore'
 import { approvalDeadlineMs, formatRemaining } from '@/utils/approvalCountdown'
 import { resolveInteractionOriginLabel } from '@/utils/interactionOrigin'
 import { logger } from '@/utils/logger'
@@ -54,9 +55,15 @@ export function GlobalInteractionOverlay() {
   const toggleMinimized = useInteractionStore((s) => s.toggleMinimized)
   const dismissInteraction = useInteractionStore((s) => s.dismissInteraction)
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
+  // 审批分组列表入口（可见性修复）：控制栏按钮打开全屏分组列表；打开期间卡片
+  // 正常态让位为收起徽标——全屏列表 z-[100] 低于卡片 z-[10000]，不让位则列表
+  // 永远被卡片盖住（用户只见单卡不见分组列表的直接原因之一）
+  const approvalListOpen = useUIStore((s) => s.approvalListOpen)
+  const setApprovalListOpen = useUIStore((s) => s.setApprovalListOpen)
 
-  const { respondChoice, respondConversation, navigateToTab } =
-    useInteractionHandler(activeSessionId ?? undefined)
+  const { respondChoice, respondConversation, navigateToTab } = useInteractionHandler(
+    activeSessionId ?? undefined,
+  )
 
   const [submittingId, setSubmittingId] = useState<string | null>(null)
   const [currentIndex, setCurrentIndex] = useState(0)
@@ -111,27 +118,24 @@ export function GlobalInteractionOverlay() {
     [currentInteraction, respondConversation, submittingId],
   )
 
-  const handleNavigateToTab = useCallback(
-    async () => {
-      if (!currentInteraction) return
-      if (submittingId && submittingId !== currentInteraction.requestId) return
-      setSubmittingId(currentInteraction.requestId)
-      try {
-        await navigateToTab(
-          currentInteraction.requestId,
-          currentInteraction.pipelineId || currentInteraction.threadId,
-          currentInteraction.title,
-          currentInteraction.agentLevel,
-        )
-      } catch (error) {
-        logger.module('InteractionOverlay').error('交互跳转响应发送失败', { error })
-        toast.error('交互响应发送失败，请重试')
-      } finally {
-        setSubmittingId(null)
-      }
-    },
-    [currentInteraction, navigateToTab, submittingId],
-  )
+  const handleNavigateToTab = useCallback(async () => {
+    if (!currentInteraction) return
+    if (submittingId && submittingId !== currentInteraction.requestId) return
+    setSubmittingId(currentInteraction.requestId)
+    try {
+      await navigateToTab(
+        currentInteraction.requestId,
+        currentInteraction.pipelineId || currentInteraction.threadId,
+        currentInteraction.title,
+        currentInteraction.agentLevel,
+      )
+    } catch (error) {
+      logger.module('InteractionOverlay').error('交互跳转响应发送失败', { error })
+      toast.error('交互响应发送失败，请重试')
+    } finally {
+      setSubmittingId(null)
+    }
+  }, [currentInteraction, navigateToTab, submittingId])
 
   const handleDismiss = useCallback(() => {
     if (!currentInteraction) return
@@ -159,15 +163,19 @@ export function GlobalInteractionOverlay() {
     return () => document.removeEventListener('keydown', handleKeyDown)
   }, [currentInteraction, dismissInteraction])
 
-  // 最小化状态：右下角收起徽标（小胶囊不占内容区，点击展开）
-  if (isMinimized) {
+  // 收起徽标：最小化态，或审批分组列表打开期间（卡片让位，z 序互斥）
+  if (isMinimized || approvalListOpen) {
     if (pendingItems.length === 0) return null
 
     return createPortal(
       <button
         type="button"
-        className="fixed right-4 bottom-4 z-[10000] flex cursor-pointer items-center gap-2 rounded-full bg-primary px-4 py-2 text-primary-foreground shadow-lg transition-colors hover:bg-primary/90"
-        onClick={toggleMinimized}
+        className="bg-primary text-primary-foreground hover:bg-primary/90 fixed right-4 bottom-4 z-[10000] flex cursor-pointer items-center gap-2 rounded-full px-4 py-2 shadow-lg transition-colors"
+        onClick={() => {
+          // 徽标点击退出当前让位形态：列表入口态复位 / 最小化恢复卡片
+          if (approvalListOpen) setApprovalListOpen(false)
+          if (isMinimized) toggleMinimized()
+        }}
       >
         <span className="text-sm font-medium">{badgeText}</span>
       </button>,
@@ -188,7 +196,7 @@ export function GlobalInteractionOverlay() {
           w-full + mx-4 保证宽度至多 视口-32px，max-w-4xl 封顶） */}
       <div
         data-testid="interaction-overlay-panel"
-        className="pointer-events-auto relative z-10 mx-4 mb-4 mt-2 w-full max-w-4xl"
+        className="pointer-events-auto relative z-10 mx-4 mt-2 mb-4 w-full max-w-4xl"
       >
         {/* 控制栏 */}
         <div className="mb-2 flex items-center justify-between">
@@ -197,7 +205,7 @@ export function GlobalInteractionOverlay() {
             <button
               onClick={handlePrev}
               disabled={currentIndex === 0}
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-background/80 backdrop-blur-sm border border-border/50 shadow-sm transition-colors hover:bg-background disabled:opacity-30 disabled:cursor-not-allowed"
+              className="bg-background/80 border-border/50 hover:bg-background flex h-8 w-8 items-center justify-center rounded-full border shadow-sm backdrop-blur-sm transition-colors disabled:cursor-not-allowed disabled:opacity-30"
               title="上一个"
             >
               <ChevronLeft className="h-icon-md w-icon-md" />
@@ -208,7 +216,7 @@ export function GlobalInteractionOverlay() {
             <button
               onClick={handleNext}
               disabled={currentIndex === pendingItems.length - 1}
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-background/80 backdrop-blur-sm border border-border/50 shadow-sm transition-colors hover:bg-background disabled:opacity-30 disabled:cursor-not-allowed"
+              className="bg-background/80 border-border/50 hover:bg-background flex h-8 w-8 items-center justify-center rounded-full border shadow-sm backdrop-blur-sm transition-colors disabled:cursor-not-allowed disabled:opacity-30"
               title="下一个"
             >
               <ChevronRight className="h-icon-md w-icon-md" />
@@ -218,15 +226,22 @@ export function GlobalInteractionOverlay() {
           {/* 操作按钮 */}
           <div className="flex items-center gap-2">
             <button
+              onClick={() => setApprovalListOpen(true)}
+              className="bg-background/80 border-border/50 hover:bg-background flex h-8 w-8 items-center justify-center rounded-full border shadow-sm backdrop-blur-sm transition-colors"
+              title="审批列表"
+            >
+              <Inbox className="h-icon-md w-icon-md" />
+            </button>
+            <button
               onClick={toggleMinimized}
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-background/80 backdrop-blur-sm border border-border/50 shadow-sm transition-colors hover:bg-background"
+              className="bg-background/80 border-border/50 hover:bg-background flex h-8 w-8 items-center justify-center rounded-full border shadow-sm backdrop-blur-sm transition-colors"
               title="最小化"
             >
               <Minimize2 className="h-icon-md w-icon-md" />
             </button>
             <button
               onClick={handleDismiss}
-              className="flex h-8 w-8 items-center justify-center rounded-full bg-background/80 backdrop-blur-sm border border-border/50 shadow-sm transition-colors hover:bg-background"
+              className="bg-background/80 border-border/50 hover:bg-background flex h-8 w-8 items-center justify-center rounded-full border shadow-sm backdrop-blur-sm transition-colors"
               title="关闭"
             >
               <X className="h-icon-md w-icon-md" />
@@ -237,7 +252,7 @@ export function GlobalInteractionOverlay() {
         {/* 交互卡片：底部停靠下 80vh 上限自留 20vh 头部余量，长内容卡不越窗口上缘 */}
         <div
           data-testid="interaction-overlay-card"
-          className="max-h-[80vh] overflow-y-auto rounded-lg bg-background shadow-2xl"
+          className="bg-background max-h-[80vh] overflow-y-auto rounded-lg shadow-2xl"
         >
           <InteractionCard
             interaction={currentInteraction}

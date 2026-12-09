@@ -85,7 +85,7 @@ async fn resume_pipeline_dispatches_continuation_for_parked_new_run() {
                     &fields(json!({
                         "run_status": "suspended",
                         "suspend_request_id": "req_old",
-                        "task.submitted_by": "u_owner",
+                        "user_id": "u_owner",
                     })),
                 )
                 .unwrap();

@@ -229,7 +229,11 @@ def state_file_path(base_file: str, filename: str) -> str:
 
 
 def _atomic_write_json(path: str, data: Any) -> None:
-    """JSON 原子写（写临时文件后原子替换；失败留痕不阻断）。"""
+    """JSON 原子写（写临时文件后原子替换；失败留痕不阻断）。
+
+    config-write-surface-exempt: permission_modes_pipeline.json 管道级权限覆盖
+    表——ADR 2026-11-12 背书的状态文件写面，路径经内核 state 面注入。
+    """
     try:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)

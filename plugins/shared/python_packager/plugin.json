@@ -1,5 +1,6 @@
 {
   "id": "python_packager",
+  "host_group": "light",
   "name": "Python Packager (uv)",
   "version": "1.0.1",
   "plugin_type": "system",

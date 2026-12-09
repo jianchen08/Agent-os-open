@@ -1,6 +1,6 @@
 /** @feature FP-T12 前端适配 | @ci frontend-test */
 /**
- * useLongTermTasksQuery 行为测试（query 化批次 4 核心验收）
+ * useLongTermTasksQuery 行为测试（query 化批次 4 核心验收 + 2026-12-04 退避整改）
  *
  * 验证「手写 5s 轮询 → refetchInterval」迁移的两个机制：
  * 1. refetchInterval 生效：挂载后按 5s 间隔自动重拉（fake timers 推进断言），
@@ -8,9 +8,12 @@
  * 2. WS 事件路径（useRealtimeEvents task_status_update）：
  *    - 任务已存在 → 缓存增量更新，零请求（不触发重拉）；
  *    - 任务不存在 → invalidate 触发活跃订阅自动重拉。
+ * 3. refetchInterval 解析（2026-12-04 整改）：WS 在线返回 false 停轮询；
+ *    离线按连续失败数指数退避（曲线字面值断言见本文件，行为时间线见 backoff 测试）。
  *
  * 注意：fake timers 下禁用 RTL waitFor（其自动推进会反复触发 refetchInterval，
  * 计数断言永不满足）——统一用 act + advanceTimersByTimeAsync 手动 flush。
+ * 退避/WS 停轮的行为时间线测试在同目录 useLongTermTasksQuery.backoff.test.tsx。
  */
 import { QueryClientProvider } from '@tanstack/react-query'
 import { renderHook, act } from '@testing-library/react'
@@ -29,8 +32,10 @@ vi.mock('@/services/api/longTermTasks', () => ({
   fetchLongTermTasks: mockFetchLongTermTasks,
 }))
 
-// useRealtimeEvents 依赖的 WS 单例：捕获订阅回调，测试内手动触发
+// useRealtimeEvents 依赖的 WS 单例：捕获订阅回调，测试内手动触发；
+// status 用可变包装（wsState），测试按场景设定连接态（默认离线 = 兜底轮询语境）
 const listeners: Record<string, Set<(...args: any[]) => void>> = {}
+const wsState = { status: 'disconnected' as string }
 vi.mock('@/services/websocket/GlobalWebSocket', () => ({
   globalWS: {
     subscribe: vi.fn((event: string, cb: (...a: any[]) => void) => {
@@ -41,7 +46,9 @@ vi.mock('@/services/websocket/GlobalWebSocket', () => ({
       listeners[event]?.delete(cb)
     }),
     connect: vi.fn(),
-    status: 'connected',
+    get status() {
+      return wsState.status
+    },
   },
 }))
 
@@ -62,6 +69,7 @@ async function flushTimers(ms = 0) {
 let queryClient: queryClientMod['queryClient']
 let queryKeys: queryKeysMod['queryKeys']
 let useLongTermTasksQuery: useLongTermTasksQueryMod['useLongTermTasksQuery']
+let longTermTasksRefetchInterval: useLongTermTasksQueryMod['longTermTasksRefetchInterval']
 let useRealtimeEvents: useRealtimeEventsMod['useRealtimeEvents']
 
 function wrapper({ children }: { children: ReactNode }) {
@@ -73,11 +81,12 @@ describe('useLongTermTasksQuery', () => {
     vi.useFakeTimers()
     vi.resetModules()
     mockFetchLongTermTasks.mockReset()
+    wsState.status = 'disconnected'
     for (const key of Object.keys(listeners)) delete listeners[key]
     ;({ queryClient } = await import('@/services/query/queryClient'))
     queryClient.clear()
     ;({ queryKeys } = await import('@/services/query/queryKeys'))
-    ;({ useLongTermTasksQuery } = await import('../useLongTermTasksQuery'))
+    ;({ useLongTermTasksQuery, longTermTasksRefetchInterval } = await import('../useLongTermTasksQuery'))
     ;({ useRealtimeEvents } = await import('@/hooks/useRealtimeEvents'))
   })
 
@@ -106,17 +115,26 @@ describe('useLongTermTasksQuery', () => {
     expect(mockFetchLongTermTasks).toHaveBeenCalledTimes(2)
   })
 
-  it('query 注册的 refetchInterval=5000（与旧 useTaskPolling 默认一致）', () => {
+  it('refetchInterval 解析：离线健康=5000（基础间隔），失败退避递增且封顶 120s', async () => {
     mockFetchLongTermTasks.mockResolvedValue({ items: [], total: 0 })
     renderHook(() => useLongTermTasksQuery(), { wrapper })
-    // v5 Query.options 暴露归一化后的配置（含 refetchInterval）
-    const query = queryClient.getQueryCache().find({ queryKey: queryKeys.longTermTasks })
-    expect(query).toBeDefined()
-    const interval = query!.options.refetchInterval as unknown
-    expect(typeof interval).toBe('number')
-    expect(interval).toBe(5000)
+    await flushTimers(0)
+    // 退避曲线字面值（hook 实际使用的解析函数）：5s → 15s → 45s → 封顶 120s
+    //（连续失败 3 次即封顶：5s*3^3=135s 被压到 120s）
+    expect(longTermTasksRefetchInterval(0, false)).toBe(5_000)
+    expect(longTermTasksRefetchInterval(1, false)).toBe(15_000)
+    expect(longTermTasksRefetchInterval(2, false)).toBe(45_000)
+    expect(longTermTasksRefetchInterval(3, false)).toBe(120_000)
+    expect(longTermTasksRefetchInterval(9, false)).toBe(120_000)
     // 页面隐藏默认暂停：refetchIntervalInBackground 未开启（undefined = 默认 false）
+    const query = queryClient.getQueryCache().find({ queryKey: queryKeys.longTermTasks })
     expect(query!.options.refetchIntervalInBackground).toBeUndefined()
+  })
+
+  it('WS 在线态：refetchInterval 解析为 false（停兜底轮询）', () => {
+    mockFetchLongTermTasks.mockResolvedValue({ items: [], total: 0 })
+    expect(longTermTasksRefetchInterval(0, true)).toBe(false)
+    expect(longTermTasksRefetchInterval(3, true)).toBe(false)
   })
 
   it('task_status_update：任务已存在 → 缓存增量更新，零请求', async () => {

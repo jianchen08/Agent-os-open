@@ -359,6 +359,391 @@ async fn inject_background_omitted_user_uses_injected_identity() {
     assert_eq!(rec.user_id, "u-injected", "dispatcher 收到注入身份 user");
 }
 
+// ── 接口间调用自动携带对应 user（ADR
+// 2026-12-08-interface-call-identity-from-target-pipeline）──────────
+// 调用链完全无身份（无注入身份、user_id 缺省或空串）且目标为既有管道：内核按
+// 目标管道坐标（映射行租户 + 属主）解析派发身份。触发器到期注入等后台发起面
+// 不在任何执行上下文里，调用方不再被要求持有身份。
+
+/// 内核自有属主源（二源各自独立可达）：
+/// session = 会话行 `metadata.user_id`；state = 管道身份键 `user_id`。
+#[derive(Clone, Copy)]
+enum OwnerSource {
+    Session,
+    State,
+}
+
+impl OwnerSource {
+    /// 夹具坐标后缀（管道/会话/租户 id 由此区分）。
+    fn slug(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::State => "state",
+        }
+    }
+}
+
+/// 属主播种。数据随属主用户的租户住（`tenant`），不在调用上下文回落的
+/// default 租户。
+async fn seed_pipeline_owner(
+    store: &Arc<dyn StorageBackend>,
+    tenant: &str,
+    thread: &str,
+    pipeline_id: &str,
+    source: OwnerSource,
+    owner: &str,
+) {
+    match source {
+        OwnerSource::Session => {
+            agentos_tenant::scope(
+                agentos_core::types::TenantContext::new(tenant.to_string(), thread.to_string()),
+                store.create_session(&agentos_core::types::SessionRecord {
+                    thread_id: thread.to_string(),
+                    title: None,
+                    intent: None,
+                    current_state: "active".to_string(),
+                    agent_id: None,
+                    active_pipeline_id: Some(pipeline_id.to_string()),
+                    pipeline_ids: vec![pipeline_id.to_string()],
+                    metadata: Some(json!({"user_id": owner})),
+                    created_at: "2026-12-08T00:00:00Z".to_string(),
+                    updated_at: "2026-12-08T00:00:00Z".to_string(),
+                    last_active_at: None,
+                }),
+            )
+            .await
+            .unwrap();
+        }
+        OwnerSource::State => {
+            let mut fields = serde_json::Map::new();
+            fields.insert("user_id".to_string(), json!(owner));
+            store
+                .upsert_state_fields(pipeline_id, tenant, &fields)
+                .await
+                .unwrap();
+        }
+    }
+}
+
+/// 后台派发记录等待（spawn 后异步执行）。
+async fn await_dispatch(d: &RecordingDispatcher) -> DispatchRecord {
+    let mut rec: Option<DispatchRecord> = None;
+    for _ in 0..40 {
+        if let Some(r) = calls(d).into_iter().next() {
+            rec = Some(r);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    rec.expect("派发应最终执行")
+}
+
+/// 无身份注入按目标属主派发：内核二源各自独立可达，含空串形参（= 未提供）。
+/// 调用不在任何执行上下文里，管道数据住在私有租户——坐标取自目标管道自身。
+#[tokio::test]
+async fn inject_without_identity_dispatches_as_target_owner() {
+    let cases: [(OwnerSource, &str, Option<&str>); 2] = [
+        (OwnerSource::Session, "u_session_owner", None),
+        (OwnerSource::State, "u_state_owner", Some("")),
+    ];
+    for (source, owner, user_param) in cases {
+        let slug = source.slug();
+        let store: Arc<dyn StorageBackend> =
+            Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+        let (pid, thread, tenant) = (
+            format!("pipe_owner_{slug}"),
+            format!("thread-owner-{slug}"),
+            format!("t_private_{slug}"),
+        );
+        store
+            .link_pipeline_session(&pid, &thread, &tenant)
+            .await
+            .unwrap();
+        seed_pipeline_owner(&store, &tenant, &thread, &pid, source, owner).await;
+        let (h, d) = handler_with_store(Some(store));
+        let mut params = json!({"pipeline_id": pid, "message": "到期提醒"});
+        if let Some(u) = user_param {
+            params["user_id"] = json!(u);
+        }
+        let res = h
+            .handle("send_message", params)
+            .await
+            .unwrap_or_else(|e| panic!("{slug}: 无身份注入应按目标属主派发，实际 {e}"));
+        assert_eq!(res["status"], "dispatched", "{slug}");
+        let rec = calls(&d);
+        assert_eq!(rec.len(), 1, "{slug}: 恰一次派发");
+        assert_eq!(rec[0].user_id, owner, "{slug}: 以目标属主身份派发");
+        assert_eq!(rec[0].pipeline_id, pid, "{slug}");
+    }
+}
+
+/// 创建分支出生即落内核身份锚 `user_id`：即使无 sessions 行、首 run 前仅登记
+/// （no_dispatch），后续无上下文注入也能按目标管道自有身份锚解析属主，
+/// 无需依赖任何插件业务域键。
+#[tokio::test]
+async fn create_branch_persists_kernel_owner_for_contextless_followup() {
+    let store: Arc<dyn StorageBackend> =
+        Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    seed_default_user(&*store, "u_creator").await;
+    let (h, d) = handler_with_store(Some(store.clone()));
+    let created = h
+        .handle(
+            "send_message",
+            json!({
+                "create": true,
+                "no_dispatch": true,
+                "message": "登记孤立任务",
+                "user_id": "u_creator",
+                "state": {"task.status": "pending"},
+            }),
+        )
+        .await
+        .unwrap();
+    let pid = created["pipeline_id"].as_str().unwrap().to_string();
+    let fields = store.load_pipeline_state(&pid, "default").await.unwrap();
+    let why = "创建分支须同步落内核身份锚 user_id";
+    assert_eq!(fields.get("user_id"), Some(&json!("u_creator")), "{why}");
+    let injected = h
+        .handle(
+            "send_message",
+            json!({"pipeline_id": pid, "message": "续推"}),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("新建孤立管道的无身份注入应解析出生身份锚: {e}"));
+    assert_eq!(injected["status"], "dispatched");
+    let rec = calls(&d);
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].user_id, "u_creator");
+}
+
+/// 后台派发同口径：预检与派发 user 均为目标属主（属主是真实用户才可解析租户）。
+#[tokio::test]
+async fn inject_background_without_identity_uses_target_owner() {
+    let store: Arc<dyn StorageBackend> =
+        Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    seed_default_user(&*store, "u_owner_bg").await;
+    let (pid, thread, tenant) = (
+        "pipe_owner_bg".to_string(),
+        "thread-owner-bg".to_string(),
+        "t_private_bg".to_string(),
+    );
+    store
+        .link_pipeline_session(&pid, &thread, &tenant)
+        .await
+        .unwrap();
+    seed_pipeline_owner(
+        &store,
+        &tenant,
+        &thread,
+        &pid,
+        OwnerSource::Session,
+        "u_owner_bg",
+    )
+    .await;
+    let (h, d) = handler_with_store(Some(store));
+    let res = h
+        .handle(
+            "send_message",
+            json!({"pipeline_id": pid, "message": "到期提醒", "background": true}),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("无身份后台注入应按目标属主派发，实际 {e}"));
+    assert_eq!(res["status"], "dispatched");
+    let rec = await_dispatch(&d).await;
+    assert_eq!(rec.user_id, "u_owner_bg", "后台派发以目标属主身份执行");
+}
+
+/// 无身份且目标管道无任何属主：前台/后台一律拒绝且零派发（空身份不透传到
+/// 分发层——契约放宽 user_id 后的 fail-fast 面）。
+#[tokio::test]
+async fn inject_without_identity_or_owner_still_rejected() {
+    for background in [false, true] {
+        let store: Arc<dyn StorageBackend> =
+            Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+        store
+            .link_pipeline_session("pipe_no_owner", "thread-no-owner", "t_private_none")
+            .await
+            .unwrap();
+        let (h, d) = handler_with_store(Some(store));
+        let err = h
+            .handle(
+                "send_message",
+                json!({"pipeline_id": "pipe_no_owner", "message": "m", "background": background}),
+            )
+            .await
+            .expect_err("无身份且无属主必须拒绝");
+        let text = err.to_string();
+        let why = format!("拒绝文案应指向身份缺失，实际 {text}");
+        assert!(text.contains("未携带用户身份"), "{why}");
+        let why = format!("background={background}: 拒绝不得派发");
+        assert!(calls(&d).is_empty(), "{why}");
+    }
+    // 仅有插件业务域键（task.submitted_by）、无内核属主：内核对业务键零知识，必须拒绝
+    let store: Arc<dyn StorageBackend> =
+        Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    store
+        .link_pipeline_session("pipe_task_only", "thread-task-only", "t_private_task_only")
+        .await
+        .unwrap();
+    let mut task_fields = serde_json::Map::new();
+    task_fields.insert("task.submitted_by".to_string(), json!("u_task_only"));
+    store
+        .upsert_state_fields("pipe_task_only", "t_private_task_only", &task_fields)
+        .await
+        .unwrap();
+    let (h, d) = handler_with_store(Some(store));
+    let err = h
+        .handle(
+            "send_message",
+            json!({"pipeline_id": "pipe_task_only", "message": "m"}),
+        )
+        .await
+        .expect_err("仅有任务域键、无内核属主必须拒绝");
+    let text = err.to_string();
+    let why = format!("任务域键不得充当内核属主，实际 {text}");
+    assert!(text.contains("未携带用户身份"), "{why}");
+    assert!(calls(&d).is_empty(), "拒绝不得派发");
+    // 无 store 构造（单测/兼容路径）：无从解析属主，同样拒绝
+    let (h, d) = handler();
+    let err = h
+        .handle(
+            "send_message",
+            json!({"pipeline_id": "pipe_no_store", "message": "m"}),
+        )
+        .await
+        .expect_err("无 store 无身份必须拒绝");
+    let text = err.to_string();
+    let why = format!("无 store 构造的拒绝文案同口径，实际 {text}");
+    assert!(text.contains("未携带用户身份"), "{why}");
+    assert!(calls(&d).is_empty(), "无 store 构造拒绝不得派发");
+}
+
+/// no_dispatch 的租户解析失败 fail-closed：显式身份不可解析即拒绝登记，
+/// 不回落目标属主（调用链已有身份时属主解析不介入）。
+#[tokio::test]
+async fn no_dispatch_unknown_user_rejected_fail_closed() {
+    let (guard, logs) = crate::test_env::capture_logs();
+    let _ = &guard;
+    let store: Arc<dyn StorageBackend> =
+        Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    store
+        .link_pipeline_session("pipe_nd_ghost", "thread-nd-ghost", "t_private_ghost")
+        .await
+        .unwrap();
+    let (h, d) = handler_with_store(Some(store));
+    let err = h
+        .handle(
+            "send_message",
+            json!({
+                "pipeline_id": "pipe_nd_ghost", "message": "登记容器任务",
+                "user_id": "u_ghost", "no_dispatch": true,
+                "state": {"task.owned.nodispatch_ghost.title": "容器项目"},
+            }),
+        )
+        .await
+        .expect_err("身份不可解析的登记必须拒绝");
+    let text = err.to_string();
+    let why = format!("错误应指向租户解析失败，实际 {text}");
+    assert!(text.contains("no_dispatch 租户解析失败"), "{why}");
+    assert!(calls(&d).is_empty(), "失败路径不得派发");
+    let why = "拒绝须留痕 error 日志";
+    assert!(logs.text().contains("no_dispatch 租户解析失败"), "{why}");
+}
+
+/// 属主解析的存储读失败是错误不是"无属主"：显式上抛（文案指向解析失败，
+/// 与"未携带身份"区分），零派发。两个读面各自独立可达。
+#[tokio::test]
+async fn inject_owner_resolution_storage_error_is_reported() {
+    use crate::capability_router::pipeline_owner::test_support::{Fault, FaultStore};
+    for fault in [Fault::OwnerStateRead, Fault::SessionRead] {
+        let inner = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+        inner
+            .link_pipeline_session("pipe_owner_err", "thread-owner-err", "t_private_err")
+            .await
+            .unwrap();
+        let store: Arc<dyn StorageBackend> = Arc::new(FaultStore {
+            inner: inner.clone(),
+            fault,
+        });
+        let (h, d) = handler_with_store(Some(store));
+        let err = h
+            .handle(
+                "send_message",
+                json!({"pipeline_id": "pipe_owner_err", "message": "m"}),
+            )
+            .await
+            .expect_err("属主解析读失败必须上抛");
+        let text = err.to_string();
+        assert!(
+            text.contains("解析目标管道属主失败"),
+            "{fault:?}: 错误应指向解析失败，实际 {text}"
+        );
+        assert!(calls(&d).is_empty(), "{fault:?}: 失败路径不得派发");
+    }
+}
+
+/// 优先级不倒挂：调用链已有的身份（显式非空形参 / 注入身份）不被目标属主覆盖。
+#[tokio::test]
+async fn explicit_identity_not_overridden_by_target_owner() {
+    // ① 显式非空形参（外部调用面的真实用户）
+    let store: Arc<dyn StorageBackend> =
+        Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    store
+        .link_pipeline_session("pipe_prio_param", "thread-prio-param", "t_private_p1")
+        .await
+        .unwrap();
+    seed_pipeline_owner(
+        &store,
+        "t_private_p1",
+        "thread-prio-param",
+        "pipe_prio_param",
+        OwnerSource::Session,
+        "u_owner",
+    )
+    .await;
+    let (h, d) = handler_with_store(Some(store));
+    h.handle(
+        "send_message",
+        json!({"pipeline_id": "pipe_prio_param", "message": "m", "user_id": "u_caller"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls(&d)[0].user_id, "u_caller", "显式形参优先于目标属主");
+
+    // ② 执行上下文注入身份（最高）
+    let store: Arc<dyn StorageBackend> =
+        Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    store
+        .link_pipeline_session("pipe_prio_injected", "thread-prio-injected", "t_private_p2")
+        .await
+        .unwrap();
+    seed_pipeline_owner(
+        &store,
+        "t_private_p2",
+        "thread-prio-injected",
+        "pipe_prio_injected",
+        OwnerSource::State,
+        "u_owner",
+    )
+    .await;
+    let (h, d) = handler_with_store(Some(store));
+    let mut scope_ctx = agentos_core::types::TenantContext::new(
+        "t_private_p2".to_string(),
+        "thread-prio-injected".to_string(),
+    );
+    scope_ctx.user_id = Some("u_injected".to_string());
+    agentos_tenant::scope(
+        scope_ctx,
+        h.handle(
+            "send_message",
+            json!({"pipeline_id": "pipe_prio_injected", "message": "m"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(calls(&d)[0].user_id, "u_injected", "注入身份优先于目标属主");
+}
+
 // ── 创建分支：id 生成与响应 ──────────────────────────────────
 
 #[tokio::test]
@@ -1639,172 +2024,6 @@ async fn no_dispatch_without_store_still_forwards_to_live_mailbox() {
     agentos_session::pipeline_state_registry::global_registry().remove("default", &pid);
 }
 
-/// 只让 `upsert_state_field` 失败、其余转发真实库的探针 store。
-struct UpsertFailStore {
-    inner: Arc<agentos_engine::SqliteStore>,
-}
-
-#[async_trait]
-impl StorageBackend for UpsertFailStore {
-    async fn upsert_state_field(
-        &self,
-        _pipeline_id: &str,
-        _tenant_id: &str,
-        _key: &str,
-        _value: &Value,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Err(agentos_core::types::StorageError::Database(
-            "injected upsert failure".to_string(),
-        ))
-    }
-    async fn get_run(
-        &self,
-        run_id: &str,
-    ) -> Result<agentos_core::types::RunRecord, agentos_core::types::StorageError> {
-        self.inner.get_run(run_id).await
-    }
-    async fn get_messages_by_pipeline(
-        &self,
-        pipeline_id: &str,
-        opts: agentos_core::traits::MessageQueryOpts,
-    ) -> Result<Vec<agentos_core::types::MessageRecord>, agentos_core::types::StorageError> {
-        self.inner.get_messages_by_pipeline(pipeline_id, opts).await
-    }
-    async fn get_blob(&self, blob_id: &str) -> Result<Vec<u8>, agentos_core::types::StorageError> {
-        self.inner.get_blob(blob_id).await
-    }
-    async fn append_trace(
-        &self,
-        entry: agentos_core::types::TraceEntry,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        self.inner.append_trace(entry).await
-    }
-    async fn record_run_start(
-        &self,
-        pipeline_id: &str,
-        tenant_id: &str,
-        run_id: &str,
-        config_hash: &str,
-        started_at: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        self.inner
-            .record_run_start(pipeline_id, tenant_id, run_id, config_hash, started_at)
-    }
-    async fn store_blob(
-        &self,
-        data: &[u8],
-        mime_type: &str,
-    ) -> Result<String, agentos_core::types::StorageError> {
-        agentos_core::traits::StorageBackend::store_blob(self.inner.as_ref(), data, mime_type).await
-    }
-    async fn create_session(
-        &self,
-        session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        self.inner.create_session(session).await
-    }
-    async fn get_session(
-        &self,
-        thread_id: &str,
-    ) -> Result<Option<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        self.inner.get_session(thread_id).await
-    }
-    async fn list_sessions(
-        &self,
-        filter: agentos_core::traits::SessionListFilter,
-    ) -> Result<Vec<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        self.inner.list_sessions(filter).await
-    }
-    async fn update_session(
-        &self,
-        session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        self.inner.update_session(session).await
-    }
-    async fn delete_session(
-        &self,
-        thread_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        self.inner.delete_session(thread_id).await
-    }
-    async fn link_pipeline_session(
-        &self,
-        pipeline_id: &str,
-        thread_id: &str,
-        tenant_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        self.inner
-            .link_pipeline_session(pipeline_id, thread_id, tenant_id)
-            .await
-    }
-    async fn list_pipeline_ids_by_thread(
-        &self,
-        thread_id: &str,
-        tenant_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        self.inner
-            .list_pipeline_ids_by_thread(thread_id, tenant_id)
-            .await
-    }
-    async fn get_thread_id_by_pipeline(
-        &self,
-        pipeline_id: &str,
-    ) -> Result<Option<String>, agentos_core::types::StorageError> {
-        self.inner.get_thread_id_by_pipeline(pipeline_id).await
-    }
-    async fn get_step_traces_by_thread(
-        &self,
-        thread_id: &str,
-        tenant_id: &str,
-    ) -> Result<Vec<agentos_core::types::TraceEntry>, agentos_core::types::StorageError> {
-        self.inner
-            .get_step_traces_by_thread(thread_id, tenant_id)
-            .await
-    }
-    async fn create_user(
-        &self,
-        user: &agentos_core::types::UserRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        self.inner.create_user(user).await
-    }
-    async fn get_user_by_id(
-        &self,
-        user_id: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        self.inner.get_user_by_id(user_id).await
-    }
-    async fn get_user_by_username(
-        &self,
-        username: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        self.inner.get_user_by_username(username).await
-    }
-    async fn list_users(
-        &self,
-    ) -> Result<Vec<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        self.inner.list_users().await
-    }
-    async fn update_last_login(
-        &self,
-        user_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        self.inner.update_last_login(user_id).await
-    }
-    async fn update_user_password(
-        &self,
-        user_id: &str,
-        password_hash: &str,
-        must_change_password: bool,
-    ) -> Result<bool, agentos_core::types::StorageError> {
-        self.inner
-            .update_user_password(user_id, password_hash, must_change_password)
-            .await
-    }
-    async fn delete_user(&self, user_id: &str) -> Result<bool, agentos_core::types::StorageError> {
-        self.inner.delete_user(user_id).await
-    }
-}
-
 /// no_dispatch 的 state 持久化失败 = 登记失败（fail-closed）：真值落库
 /// 失败不得回 recorded——只回内存会让「已登记」的声明在重启后蒸发，且
 /// registry 缓存不得领先真值。
@@ -1819,9 +2038,12 @@ async fn no_dispatch_state_persist_failure_fails_request() {
         .link_pipeline_session(&pid, "thread-nd-fail", "default")
         .await
         .unwrap();
-    let store: Arc<dyn StorageBackend> = Arc::new(UpsertFailStore {
-        inner: inner.clone(),
-    });
+    let store: Arc<dyn StorageBackend> = Arc::new(
+        crate::capability_router::pipeline_owner::test_support::FaultStore {
+            inner: inner.clone(),
+            fault: crate::capability_router::pipeline_owner::test_support::Fault::UpsertField,
+        },
+    );
 
     let d = RecordingDispatcher::shared();
     let h = ChatSendHandler::with_store(d.clone(), Some(store));

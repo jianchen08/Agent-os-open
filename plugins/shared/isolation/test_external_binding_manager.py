@@ -53,6 +53,7 @@ _STUB_KEYS = (
     "providers.host_provider",
     "providers.wsl_native_provider",
     "providers.linux_native_provider",
+    "providers.mxc_native_provider",
     "hardware_profile",
     "workspace",
     "tasks",
@@ -241,6 +242,15 @@ def _install_stubs() -> None:
 
     linux_mod.LinuxNativeProvider = LinuxNativeProvider
     sys.modules["providers.linux_native_provider"] = linux_mod
+
+    mxc_mod = types.ModuleType("providers.mxc_native_provider")
+
+    class MxcNativeProvider:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self._config = kwargs.get("config", {})
+
+    mxc_mod.MxcNativeProvider = MxcNativeProvider
+    sys.modules["providers.mxc_native_provider"] = mxc_mod
 
     # workspace（R7 锚目录）：get_workspace_base_dir 经 _HOLDER 可控，
     # 默认给 tmp 无关路径（仅锚落盘测试显式设置）

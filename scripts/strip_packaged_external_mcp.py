@@ -28,9 +28,7 @@ SHARED_REL = Path("plugins") / "shared"
 MANAGED_MARKER = ".mcp-managed"
 
 
-def strip_managed_external_mcp_dirs(
-    root: Path, dry_run: bool
-) -> tuple[list[str], list[str]]:
+def strip_managed_external_mcp_dirs(root: Path, dry_run: bool) -> tuple[list[str], list[str]]:
     """剥离 resources/plugins/shared 下全部受管 external MCP 目录。
 
     返回 (已剥离, 失败)。

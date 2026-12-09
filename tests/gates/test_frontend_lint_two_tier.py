@@ -132,6 +132,10 @@ class TestCommitFaceSemantics:
         cs.write_text("docs/a.md\nkernel/b.rs\n", encoding="utf-8")
         monkeypatch.setenv(mod.gn.CHECK_SET_ENV, str(cs))
         monkeypatch.setattr(mod, "_git_bytes", lambda *_args: b"")
+        # 隔离 node/eslint 环境解析：argv 入口存在但不被消费（本用例钉的是
+        # 「空 lint 面 → EXIT_CLEAN 且零进程」语义，不钉 node 安装面——
+        # CI Python coverage 车道无 node，未隔离时 EXIT_FATAL 假红）。
+        monkeypatch.setattr(mod, "_eslint_argv", lambda: ["node", "eslint.js"])
 
         def _boom(*args, **kwargs):
             raise AssertionError("无 lint 面时不应起 eslint 进程")

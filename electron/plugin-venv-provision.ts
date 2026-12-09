@@ -13,6 +13,11 @@
  * 13 件 awaiting + 窗内 502 + 二次重启才能用）。
  *
  * 形态假设（任务书授权「形态自定最简可用」，逐条标注）：
+ * 0. **venv 本体落位=用户空间登记处 active 位 `<USER_ROOT>/plugin-venvs/<id>/.venv`**
+ *    （2026-12-08 落位迁移，2026-12-08 用户裁定）：NSIS 升级覆盖装先跑旧卸载器删
+ *    安装目录整树——venv 落安装目录内=每次升级全量重建税（实测 331s>预算 150s）；
+ *    迁用户空间后升级/重装走增量 skip（指纹一致零动作）。内核 spawn 兜底解析与
+ *    electron 复活判定同源认该形态。
  * 1. **子进程直调而非经内核 HTTP 服务通道**：屏障要求供给先于内核 spawn，
  *    而插件服务须经运行中的内核 sidecar 通道（uv_provision 自身 venv 也
  *    尚未供给，鸡生蛋）；批量脚本直调 ProvisionService 本体方法，与
@@ -193,7 +198,7 @@ export function summarizeBatchResult(result: VenvBatchResult): string {
   const failedIds = result.report.failed.map((f) => f.plugin_id);
   return (
     `targets=${result.report.target_count} duration=${result.report.duration_secs}s ` +
-    `built=${s.built ?? 0} hit=${s.hit ?? 0} present=${s.present ?? 0} ` +
+    `built=${s.built ?? 0} hit=${s.hit ?? 0} skip=${s.skip ?? 0} ` +
     `shared_host_ok=${s.shared_host_ok ?? 0} noop=${s.noop ?? 0} failed=${s.failed ?? 0}` +
     (failedIds.length > 0 ? ` (${failedIds.join(",")})` : "")
   );
@@ -221,10 +226,35 @@ export function parseAwaitingPlugins(payload: unknown): string[] {
     .map((p) => p.plugin_id);
 }
 
-/** venv 解释器是否已在位（纯函数壳，fs 可注入）。 */
-export function venvPresent(pluginsDir: string, pluginId: string): boolean {
+/**
+ * 用户空间 venv 登记处根（与 uv_provision 插件 `registry_root_from_env` 同键序）：
+ * `AGENTOS_PLUGIN_VENVS_DIR` 显式覆盖 > `<userRoot>/plugin-venvs`。
+ */
+export function pluginVenvsDir(
+  userRoot: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const override = (env.AGENTOS_PLUGIN_VENVS_DIR ?? "").trim();
+  if (override !== "") {
+    return override;
+  }
+  return path.join(userRoot, "plugin-venvs");
+}
+
+/**
+ * venv 解释器是否已在位（纯函数壳，fs 可注入）。落位=用户空间登记处 active 位
+ * `<registry>/<id>/.venv`（2026-12-08 落位迁移：venv 本体随用户空间，NSIS 升级
+ * 卸载器只删安装目录 → 免删除税；与内核 spawn 兜底解析、uv_provision 落位同源）。
+ */
+export function venvPresent(
+  userRoot: string,
+  pluginId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
   return fs.existsSync(
-    venvInterpreterPath(path.join(pluginsDir, pluginId, ".venv")),
+    venvInterpreterPath(
+      path.join(pluginVenvsDir(userRoot, env), pluginId, ".venv"),
+    ),
   );
 }
 
@@ -371,7 +401,7 @@ export async function runPostBootProvisionWatch(
             if (revivalAttempted.has(pluginId)) {
               continue;
             }
-            if (!venvPresent(opts.pluginsDir, pluginId)) {
+            if (!venvPresent(opts.userRoot, pluginId, opts.env)) {
               continue; // 磁盘事实与账本不一致的保守处理：等复验链自行追
             }
             revivalAttempted.add(pluginId);

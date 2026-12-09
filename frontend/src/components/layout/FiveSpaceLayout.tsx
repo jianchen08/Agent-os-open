@@ -67,12 +67,6 @@ const CodeEditor = lazy(() =>
 const FilePreview = lazy(() =>
   import('../workspace/FilePreview').then((m) => ({ default: m.FilePreview })),
 )
-// 文档查看器（PDF/Word/PPT + 批注）：渲染件 pdfjs-dist/docx-preview/pptx-preview
-// 体积大且非首屏必需，与 FilePreview 同款懒加载
-const DocumentViewer = lazy(() =>
-  import('../workspace/docViewer/DocumentViewer').then((m) => ({ default: m.DocumentViewer })),
-)
-
 /** 顶带挂载/卸载通知：稳定引用，避免组件重渲染时反复触发 ref 回调 */
 function notifyTopBandRef(el: HTMLDivElement | null): void {
   window.dispatchEvent(
@@ -418,32 +412,10 @@ export function FiveSpaceLayout({
         // 懒加载保持）。未知 widget 名兜底 CodeEditor（坏声明不白屏）。
         const viewerWidget = resolveFileViewer(editorData.filePath).viewer.render.widget
 
-        if (viewerWidget === 'document_viewer') {
-          // 文档查看器（方案 §3.6）：pdf/docx/pptx 统一走可批注查看器。
-          // 取流优先用附件 blob url，其次 workspace file-content 拼接（同 FilePreview 拼法）；
-          // 批注键 = 任务坐标 + 文件路径（artifacts 批注按 artifact_id 关联，此处以
-          // 文件路径作稳定键——无产物登记时同样能批注，局限见实施报告）。
-          const docUrl =
-            editorData.url ??
-            (editorData.containerTaskId
-              ? `${W.workspaces_file_content_get.replace('{container_task_id}', editorData.containerTaskId)}?path=${encodeURIComponent(editorData.filePath)}`
-              : undefined)
-          return (
-            <Suspense fallback={LazyFallback}>
-              <DocumentViewer
-                filePath={editorData.filePath}
-                content={editorData.content}
-                url={docUrl}
-                artifactId={`file:${editorData.containerTaskId}:${editorData.filePath}`}
-              />
-            </Suspense>
-          )
-        }
-
         // 预览类 widget 全部落 FilePreview（声明表路由产出，组件内按扩展名再分流）：
-        // image_preview / pdf_preview / markdown_preview / media_preview /
-        // excel_preview / binary_notice。
-        // 新增预览形态只加声明表一条 + FilePreview 一个分支，装配层不改路由逻辑。
+        // image_preview / markdown_preview / media_preview / binary_notice。
+        // （pdf/docx/pptx/xlsx 已退役至 file_viewer_docs 插件 webview 页——路由命中
+        // 插件声明走 __file_viewer__ 页签，不进本装配层的内置分支，2026-12-04。）
         if (viewerWidget === 'markdown_preview') {
           // md 预览挂反向链接浮层（双链 P1；用户实测裁定 2026-11-24：md 页必须
           // 单块渲染——反链入口改浮层定位（absolute），正文不再并排分栏挤压；
@@ -467,9 +439,7 @@ export function FiveSpaceLayout({
         }
         if (
           viewerWidget === 'image_preview' ||
-          viewerWidget === 'pdf_preview' ||
           viewerWidget === 'media_preview' ||
-          viewerWidget === 'excel_preview' ||
           viewerWidget === 'binary_notice'
         ) {
           return (

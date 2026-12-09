@@ -1132,7 +1132,9 @@ async fn merge_drops_run_status_plugin_write() {
 /// checkpoint 剥离集 = 内核自有键（store 内置）∪ 插件声明键（manifest
 /// `state.volatile_keys` 声明并集，经 StorageBackend::set_declared_volatile_keys
 /// 注入 store），与收窄前内核单表全集行为逐键对账：两类键都不得残留进快照，
-/// 持久键照常落档。
+/// 持久键照常落档。真值面统一后快照源 = 表行（ADR
+/// 2026-12-04-state-single-truth-checkpoint-demote）——fixture 先把易变键落
+/// 表行（生产由恢复合并/投影面拦在 state 层，测试直落行验证落档点剥离仍在位）。
 #[tokio::test]
 async fn run_end_checkpoint_strips_declared_volatile_keys() {
     let sqlite = Arc::new(SqliteStore::open_memory().unwrap());
@@ -1144,6 +1146,24 @@ async fn run_end_checkpoint_strips_declared_volatile_keys() {
         "core_type".to_string(),
         "core_plugin".to_string(),
     ]);
+    // 易变键直落表行（快照源）：两类键（内核自有 ∪ 插件声明）都在行上。
+    let volatile_row = json!({
+        "pipeline_id": "pipe_decl",
+        "task.status": "running",
+        "ended": true,
+        "suspended": true,
+        "run_id": "old-run",
+        "should_stop": true,
+        "router.stop_reason": "budget_exhausted",
+        "conversation_mode": true,
+        "tool_schemas": [{"name": "x"}],
+        "thinking_strength": "high",
+        "core_type": "tool_execute",
+        "core_plugin": "custom_core_engine",
+    });
+    sqlite
+        .upsert_state_fields("pipe_decl", "default", volatile_row.as_object().unwrap())
+        .unwrap();
     let store: Arc<dyn StorageBackend> = sqlite.clone();
     let invoker: Arc<dyn PluginInvoker> = Arc::new(MockInvoker::new());
     let executor = PipelineExecutor::new(
@@ -1157,22 +1177,10 @@ async fn run_end_checkpoint_strips_declared_volatile_keys() {
     let final_state = json!({
         "pipeline_id": "pipe_decl",
         "task.status": "running",
-        // 内核自有键（store 内置剥离）
-        "ended": true,
-        "suspended": true,
-        "run_id": "old-run",
-        "should_stop": true,
-        "router.stop_reason": "budget_exhausted",
-        // 插件声明键（executor 注入剥离）
-        "conversation_mode": true,
-        "tool_schemas": [{"name": "x"}],
-        "thinking_strength": "high",
-        "core_type": "tool_execute",
-        "core_plugin": "custom_core_engine",
     });
     executor.persist_run_end(&final_state).await;
     let latest = sqlite
-        .load_latest_checkpoint("pipe_decl", "default")
+        .load_checkpoint_before_seq("pipe_decl", "default", i64::MAX)
         .unwrap()
         .expect("run 收尾必落 checkpoint");
     let (_, state) = latest;
@@ -1198,6 +1206,12 @@ async fn run_end_checkpoint_strips_declared_volatile_keys() {
 #[tokio::test]
 async fn run_end_checkpoint_keeps_keys_without_declaration() {
     let sqlite = Arc::new(SqliteStore::open_memory().unwrap());
+    sqlite
+        .upsert_state_field("pipe_keep", "default", "task.status", &json!("running"))
+        .unwrap();
+    sqlite
+        .upsert_state_field("pipe_keep", "default", "conversation_mode", &json!(true))
+        .unwrap();
     let store: Arc<dyn StorageBackend> = sqlite.clone();
     let invoker: Arc<dyn PluginInvoker> = Arc::new(MockInvoker::new());
     let executor = PipelineExecutor::new(
@@ -1211,11 +1225,10 @@ async fn run_end_checkpoint_keeps_keys_without_declaration() {
     let final_state = json!({
         "pipeline_id": "pipe_keep",
         "task.status": "running",
-        "conversation_mode": true,
     });
     executor.persist_run_end(&final_state).await;
     let (_, state) = sqlite
-        .load_latest_checkpoint("pipe_keep", "default")
+        .load_checkpoint_before_seq("pipe_keep", "default", i64::MAX)
         .unwrap()
         .unwrap();
     assert_eq!(

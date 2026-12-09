@@ -113,6 +113,10 @@ class TodoTrackPlugin:
         prompt_build 每轮重建 dynamic_vars，追加不累积，幂等守卫只防同轮重复。
         """
         updates: dict[str, Any] = {}
+        # 面板桶镜像（2026-12-08 修）：重启后下一轮输入阶段即恢复（extract
+        # 在输出阶段才跑，缺此镜像则整轮期间角标取数源空）；pipeline_id 已
+        # 在 manifest state.reads，零声明变更。
+        self._mirror_latest_from_state(state)
         dvm = state.get("prompt.dynamic_vars")
         if not (isinstance(dvm, dict) and isinstance(dvm.get("content"), str)):
             return updates
@@ -166,6 +170,15 @@ class TodoTrackPlugin:
             if merged is not None:
                 base = merged
                 changed = True
+        if not changed:
+            # 停更轮面板桶镜像（2026-12-08 修）：_latest 是内存桶（sidecar
+            # 重启/热重载即丢），context.todo_text 经 persistent_fields 落库
+            # 跨重启存活——重启后停更轮「零写入」使角标取数源空，且 1.2.35
+            # 规则面让模型进度汇报不重发清单行，缺口窗口无界（角标不显示/
+            # 数量不符/间歇性三类现象的根因）。状态面=面板不变量的「重启丢
+            # 桶」方向执法点：未变更轮把桶镜像回状态面真值（桶已在且一致=
+            # 零动作，稳态零开销）。
+            self._mirror_latest_from_state(state)
         if changed:
             if base:
                 lines = [_render_item(item) for item in base]
@@ -210,6 +223,38 @@ class TodoTrackPlugin:
             ):
                 best = payload
         return best
+
+    def _mirror_latest_from_state(self, state: dict[str, Any]) -> None:
+        """面板桶 ← 状态面镜像（重启丢桶自愈；extract 停更轮与 fold 输入阶段调用）。
+
+        _latest 是插件进程内存桶（sidecar 重启/热重载即丢），context.todo_text
+        经 persistent_fields 落库跨重启存活——两者是显示面/状态面两条数据线，
+        仅在带 ops 的轮次同写，重启后桶空而状态面仍在（角标隐藏/内容不符）。
+        镜像使桶向状态面真值收敛：桶缺失或与状态面分歧时写，一致时零动作
+        （稳态零开销，不触碰 updated_at）；状态面为空不镜像（空=真值，桶的
+        清空方向由 extract 变更路径执法）。
+        """
+        base = _items_from_todo_text(state.get("context.todo_text"))
+        if not base:
+            return
+        pipeline_id = str(state.get("pipeline_id", "") or "")
+        if not pipeline_id:
+            return
+        # 一致性比较用 (text, done) 规范化投影：items 键形契约 = {text, done}
+        # 闭集（incremental_merge / _items_from_todo_text 两端同构）。直比整
+        # dict 需键形完全同构，任一端引入附加键即恒判分歧 → 每轮重写 +
+        # updated_at 推进，破坏 latest_any 最近更新判定与角标渲染指纹缓存。
+        projection = [(str(i.get("text", "")), bool(i.get("done"))) for i in base]
+        current = self._latest.get(pipeline_id)
+        if current is not None and [
+            (str(i.get("text", "")), bool(i.get("done")))
+            for i in current.get("items", [])
+        ] == projection:
+            return
+        self._latest[pipeline_id] = {
+            "items": base,
+            "updated_at": datetime.now(UTC).isoformat(),
+        }
 
     @staticmethod
     def _last_assistant_text(state: dict[str, Any]) -> str:

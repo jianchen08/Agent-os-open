@@ -278,32 +278,8 @@ class TestTruncateToBudget:
         assert out == "{}"
 
 
-class TestExtractJsonAndRender:
-    """_extract_json 三分支（think 块剥离/代码块/裸对象）+ _render_fork_message 标签链。"""
-
-    def _compressor(self) -> Any:
-        m = _load_plugin_module()
-        return m.ContextCompressor.__new__(m.ContextCompressor)
-
-    def test_extract_json_strips_think_block(self) -> None:
-        c = self._compressor()
-        text = "<think>分析 {干扰} ```json ``` </think>```json\n{\"a\": 1}\n``` 后缀"
-        out = c._extract_json(text)
-        import json
-
-        assert json.loads(out) == {"a": 1}
-
-    def test_extract_json_bare_object(self) -> None:
-        c = self._compressor()
-        out = c._extract_json('前置说明 {"b": [1, 2]} 尾注')
-        import json
-
-        assert json.loads(out) == {"b": [1, 2]}
-
-    def test_extract_json_no_json_returns_stripped(self) -> None:
-        c = self._compressor()
-        out = c._extract_json("完全不包含 JSON 的回答  ")
-        assert out == "完全不包含 JSON 的回答"
+class TestRenderForkMessage:
+    """_render_fork_message 标签链（输出解析见 test_compression_output_parse.py）。"""
 
     def test_render_fork_message_strips_internal_fields(self) -> None:
         m = _load_plugin_module()

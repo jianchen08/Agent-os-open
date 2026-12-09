@@ -21,6 +21,9 @@ state 来源（ADR 2026-09-11）：优先取事件自带的 ``state`` 载荷（�
 - 任务管道判据 = state 含 ``task.`` 前缀键且不含 ``task.owned.``（后者是
   父管道登记子任务的键，不是任务自身声明）；
 - run.failed + 任务管道 → task_failed；
+- run.failed + 任务管道且投影已持 completed → task_run_aborted（终态证据闸：
+  不派生 task_failed、不随写——失败通知不得推翻评估终态；但异常终止不得对
+  上级静默，纯通知面事件上送，FP-TASK AC-20）；
 - run.completed：suspended / router.stop_reason=user_requested → 不派生
   （挂起与用户停止都不是任务终态）；task.status=completed → task_completed；
   task.status=failed → task_failed；其余（pending 等未决态）→
@@ -70,6 +73,12 @@ _TERMINAL_EVENT_STATUS: dict[str, str] = {
     "task_failed": "failed",
     "task_completed": "completed",
 }
+
+# 异常终止通知面事件（docs/req/M-ENGINE/FP-TASK/FP-TASK.md AC-20）：
+# run.failed 打在已持 completed 投影的任务上——终态不推翻（不派生 task_failed、
+# 不随写 failed），但异常终止不得对上级静默。纯通知面事件：无终态映射
+# （terminal_follow_write_plan 零写）、无前端终态帧；上级通知措辞归 triggers_ext。
+TASK_RUN_ABORTED_EVENT = "task_run_aborted"
 
 # 结算唤醒守卫拦截集（真终态，ADR 2026-10-30 §4.3）：父任务 completed/failed
 # 不得被子任务结算唤醒（实证事故链：子任务 B 完成自动唤醒已终态父任务再跑
@@ -264,7 +273,18 @@ def derive_task_terminal_events(
         # 派生（通知面）；投影随写由派生侧同批完成（谁终态谁随写，见
         # handle_run_terminal_event）。
         if status == "completed":
-            return []
+            # 终态不推翻，但异常终止对上级不得静默（FP-TASK AC-20）：改派
+            # 通知面事件，死因取 run 署名原样透传（任务自身 failure_* 注记
+            # 不写——写了就是推翻终态）。
+            failure_class, failure_reason = failure_attribution(
+                str(row.get("run_stop_reason") or "")
+            )
+            return [
+                (
+                    TASK_RUN_ABORTED_EVENT,
+                    {**tags, "failure_class": failure_class, "failure_reason": failure_reason},
+                )
+            ]
         return [("task_failed", tags)]
     if event_name != "run.completed":
         return []
@@ -780,6 +800,16 @@ async def handle_run_terminal_event(
         return 0
     emitted = 0
     for name, tags in derive_task_terminal_events(event_name, row):
+        if name == TASK_RUN_ABORTED_EVENT:
+            logger.warning(
+                "[task_service] run.failed 被终态证据闸拦下：任务投影已 completed，"
+                "终态不推翻、改派异常终止通知 | event=%s | pipeline_id=%s | task_id=%s | "
+                "failure_reason=%s",
+                name,
+                pipeline_id,
+                tags.get("task_id"),
+                tags.get("failure_reason"),
+            )
         # 谁终态谁随写：终态事件落终态时，自身投影随写
         # （写面先于通知——父会话被唤醒读投影时投影已是终态）。
         await _follow_write_terminal_projection(

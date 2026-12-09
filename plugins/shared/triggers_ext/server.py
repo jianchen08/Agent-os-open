@@ -46,6 +46,9 @@ def _make_trigger_injector() -> Any:
 
     ``state`` 是可选的 state overlay（触发来源坐标），经 send_message 并入
     本轮管道 state，供 notify_judge 等步骤识别触发轮次。
+
+    ``user_id`` 为空时不传该键（契约 minLength 1，空串被内核拒绝）：缺省由内核
+    按目标管道解析属主（ADR 2026-12-08 接口间调用身份随行）。
     """
 
     async def _inject(
@@ -58,8 +61,9 @@ def _make_trigger_injector() -> Any:
         params: dict[str, Any] = {
             "pipeline_id": pipeline_id,
             "message": message,
-            "user_id": user_id,
         }
+        if user_id:
+            params["user_id"] = user_id
         if isinstance(state, dict) and state:
             params["state"] = state
         return await handle.call("send_message", params)

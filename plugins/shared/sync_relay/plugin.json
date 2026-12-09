@@ -1,5 +1,6 @@
 {
   "id": "sync_relay",
+  "host_group": "light",
   "requires_services": [
     "packaging"
   ],

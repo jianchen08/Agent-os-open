@@ -69,8 +69,6 @@ def is_valid_semantics(raw: object) -> bool:
     return isinstance(raw, str) and raw in semantics_values()
 
 
-
-
 # ── blocking 派生单点（统一交互入口用户裁定 2026-12-01）──────────────────
 # 唯一派生站点：human 数据面（record/ticket）、human 行为面（是否阻塞等待）、
 # approval 事件面（approval.created blocking 字段）全部 import 本函数。
@@ -88,6 +86,7 @@ def derive_blocking(category: str | None) -> bool:
       未知分类静默升级为阻塞卡死工具调用）
     """
     return (category or "generic") == "permission"
+
 
 class InteractionErrorCode(StrEnum):
     """交互通道错误码（ADR 2026-10-01 决策 8）。

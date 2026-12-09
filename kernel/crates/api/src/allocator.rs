@@ -1,3 +1,4 @@
+// @feature: FP-0.2.内核内存治理 分配器面(mimalloc 全局分配器/轮转 collect/自收窗) | @ci: rust-test
 //! 全局分配器（Windows 段堆并发高水位滞留修复，ADR 2026-08-31-mimalloc-global-allocator）。
 //!
 //! ## 为什么需要它
@@ -13,6 +14,10 @@
 //!
 //! - 全局分配器换 mimalloc（`#[global_allocator]`），进程内所有 Rust 分配
 //!   （含 tokio/axum/serde_json/rusqlite 等）统一走 mimalloc。
+//! - 分配器外面包一层 [`crate::alloc_track::TrackingAllocator`]（2026-12-09）：
+//!   ≥64KiB 的块在途记账（字节 / 尺寸桶 / 调用点），与页普查
+//!   （[`page_census`]）同供内存采样点归因日志——总量口径答不出「commit 比
+//!   活数据多在哪」。
 //! - `purge_delay=500ms`（2026-10-30 改判，旧值 0）：延迟保留窗——空闲页到期
 //!   才 decommit 归还 OS，窗内复用原地发生、零 decommit/recommit。旧值 0 是
 //!   08-31 事故（mimalloc 默认 10ms 滞留全量峰值）时的选择，彼时无周期
@@ -26,6 +31,10 @@
 //! - `arena_reserve=128MiB`：mimalloc 默认 1GiB 起步预留（64 位），无大
 //!   分配时过度预留虚拟地址空间——实测 405MB 单 arena 里非零活数据仅
 //!   43MB，其余是零字节预留空洞；调小后按实际分配量逐步增长。
+//! - `page_commit_on_demand=1`（2026-12-09）：中页/大页（512KiB/4MiB）按已派发
+//!   块的区段提交，不整页提交——v3 缺省整页提交下，线程首次触碰一个块尺寸类
+//!   即提交一整页，页空了也要等属主线程 collect / 退出才归还（装机实测：大页
+//!   活块占已提交 4.2%、中页 9.5%，两类的已提交量占堆 56%）。
 //! - 用 `mi_option_set`（无条件生效）而非 `mi_option_set_default`：tokio
 //!   运行时在 main 体前创建，选项可能已初始化，set_default 会 no-op。
 //! - 选项值取自 libmimalloc-sys c_src/mimalloc/{v2,v3}/include/mimalloc.h
@@ -38,13 +47,27 @@
 //! 优先级高于本模块的 `mi_option_set`（mimalloc 语义：env 先于代码设置）。
 //! 部署侧可用 `MIMALLOC_PURGE_DELAY=-1` 显式关闭归还（如需要保留内存池
 //! 提升分配吞吐的场景）。
+//!
+//! ## 跨线程页滞留与全线程轮转 collect（2026-12-04 补全）
+//!
+//! ADR 2026-08-31 的「周期 mi_collect 归还」设计在 mimalloc v3 语义下未
+//! 闭合：v3 的 `mi_collect(force)` 只收**调用线程的 theap**（theap.c
+//! "cannot really collect process wide, just a theap"；abandoned 页回收
+//! 依据同 [`reclaim_abandoned_now`] 文档节），单循环周期 collect 够不到
+//! 其余 tokio worker theap 里停泊的 abandoned 页。装机 30h+ 实证
+//! （2026-12-04）：commit ~1.36GB / RSS ~0.6GB 而活数据账本仅 ~8.8MB。
+//! 补全 = 全线程轮转 collect（本文件末节：短生命周期 collect 任务经
+//! tokio work-stealing 摊到各 worker，各收各的 theap）+ 账本
+//! `allocator_retention` 项（system_diagnostics，collect 前后 committed
+//! 差额，全进程滞留下界口径）。
 
-/// 进程全局分配器：mimalloc。
+/// 进程全局分配器：mimalloc + 大块分配普查记账（[`crate::alloc_track`]）。
 ///
 /// 仅 agentos-kernel 二进制（agentos-api crate 的 bin）安装；库消费者
 /// （测试/其他 bin）不安装，避免测试进程分配器被替换引入噪音。
 #[global_allocator]
-static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL_ALLOC: crate::alloc_track::TrackingAllocator<mimalloc::MiMalloc> =
+    crate::alloc_track::TrackingAllocator::new(mimalloc::MiMalloc, &crate::alloc_track::TRACKER);
 
 /// mimalloc `mi_option_purge_delay` 的枚举值（v2/v3 一致）。
 const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
@@ -57,6 +80,21 @@ const MI_OPTION_ARENA_RESERVE: libmimalloc_sys::mi_option_t = 23;
 /// 后其他线程一 free 就能回收，配合周期 mi_collect 收敛页库存；-1 = 完全禁止，
 /// 0 = 仅认领本 theap 来源的页（默认）。
 const MI_OPTION_PAGE_RECLAIM_ON_FREE: libmimalloc_sys::mi_option_t = 35;
+/// mimalloc `mi_option_generic_collect`（v3 枚举 34，序数按既有锚点
+/// 4/15/23/35 逐项核对；头注释 "collect theaps every N (=10000) generic
+/// allocation calls"）。忙线程自收旋钮：每 N 次 generic 分配调用，执行分配
+/// 的 theap 自做一次 collect（非 force）——按分配活动量比例覆盖忙碌
+/// worker，与轮转 collect（调度驱动、概率分散）互补。
+const MI_OPTION_GENERIC_COLLECT: libmimalloc_sys::mi_option_t = 34;
+/// mimalloc `mi_option_page_commit_on_demand`（v3 枚举 40，序数按 mimalloc.h
+/// 枚举序逐项核对）。0 = 线程首次触碰某个块尺寸类就**整页提交**（中页 512KiB /
+/// 大页 4MiB）；1 = 只提交已派发块的区段（64KiB 粒度），页随使用增长再补提交。
+const MI_OPTION_PAGE_COMMIT_ON_DEMAND: libmimalloc_sys::mi_option_t = 40;
+/// generic_collect 自收窗调小值（2026-12-04 评估，结论见台账）：v3 原生
+/// 默认 10000 → 1000（×10）。长跑装机实证下忙 theap 停泊页清算过慢；1000
+/// 的摊销成本仍远低于分配本体（每次检查 ≈ theap 页扫描，无页可退时无
+/// OS 调用）；tiny-alloc 重度负载可用 env 调回。
+const GENERIC_COLLECT_DEFAULT_N: i64 = 1000;
 
 /// arena 起步预留调小值：128MiB（KiB 单位）。mimalloc 默认 1GiB 起步预留
 /// （64 位），无大分配时过度预留虚拟地址空间——实测 405MB 单 arena 里非零
@@ -68,7 +106,9 @@ const ARENA_RESERVE_DEFAULT_KIB: i64 = 128 * 1024;
 /// OS，窗内复用不发生 decommit/recommit）+ arena_eager_commit=0（不预提交
 /// arena，需要时按需提交）+ arena_reserve=128MiB（起步预留从 1GiB 调小，
 /// 不浪费虚拟地址空间）+ page_reclaim_on_free=1（线程退休后的 abandoned 页
-/// 可在其他线程 free 时认领）。
+/// 可在其他线程 free 时认领）+ generic_collect=1000（忙 theap 按分配量
+/// 自收，2026-12-04 从 v3 默认 10000 调小，跨线程页滞留治理互补面）
+/// + page_commit_on_demand=1（中页/大页按已派发块区段提交，不整页预提交）。
 ///
 /// 必须在任何分配发生前调用（main 第一行）。幂等：重复调用无害
 /// （mi_option_set 每次无条件生效）。
@@ -131,6 +171,24 @@ pub fn install_global_allocator() {
         if std::env::var("MIMALLOC_PAGE_RECLAIM_ON_FREE").is_err() {
             libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_RECLAIM_ON_FREE, 1);
         }
+        // generic_collect（忙线程自收窗）：MIMALLOC_GENERIC_COLLECT 显式
+        // 设置时不落值（部署侧原生覆盖优先，同 arena 两选项惯例）；否则按
+        // AGENTOS_GENERIC_COLLECT_N 落值（默认 1000，解析口径见
+        // resolve_generic_collect_n）。
+        if std::env::var("MIMALLOC_GENERIC_COLLECT").is_err() {
+            libmimalloc_sys::mi_option_set(
+                MI_OPTION_GENERIC_COLLECT,
+                resolve_generic_collect_n() as core::ffi::c_long,
+            );
+        }
+        // 中页/大页按需提交（2026-12-09）：v3 缺省整页提交——线程首次触碰某个块
+        // 尺寸类就提交一整页（中页 512KiB / 大页 4MiB），页空了也要等属主线程
+        // collect / 退出才归还。装机实测（启动 3 分钟）：29 张大页提交 116MB 只装
+        // 4.9MB 活块、96 张中页提交 48MB 只装 4.5MB，合计占堆已提交量的 56%。原生 env
+        // 显式设置时不落值（部署侧覆盖优先，同 arena 两选项惯例）。
+        if std::env::var("MIMALLOC_PAGE_COMMIT_ON_DEMAND").is_err() {
+            libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
+        }
     }
 }
 
@@ -167,6 +225,38 @@ pub fn set_page_reclaim_on_free(value: i64) {
     unsafe {
         libmimalloc_sys::mi_option_set(MI_OPTION_PAGE_RECLAIM_ON_FREE, value as core::ffi::c_long)
     };
+}
+
+/// 读取当前 generic_collect 自收窗选项值（诊断/boot 自证用）。
+pub fn generic_collect_n() -> i64 {
+    // SAFETY: mi_option_get 线程安全；合法枚举值 34。
+    unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_GENERIC_COLLECT) as i64 }
+}
+
+/// 读取当前 page_commit_on_demand 选项值（诊断/测试用）：0 = 中页/大页整页
+/// 提交，1 = 按已派发块区段提交。
+pub fn page_commit_on_demand() -> i64 {
+    // SAFETY: mi_option_get 线程安全；合法枚举值 40。
+    unsafe { libmimalloc_sys::mi_option_get(MI_OPTION_PAGE_COMMIT_ON_DEMAND) as i64 }
+}
+
+/// generic_collect 自收窗（每多少次 generic 分配调用自收一次）：
+/// `AGENTOS_GENERIC_COLLECT_N`，默认 1000（v3 原生默认 10000，2026-12-04
+/// 调小 ×10——忙 theap 按分配量自收停泊页，与轮转 collect 互补；评估结论
+/// 见台账）。0 / 负值 / 非法值回落默认——0 会让 theap 每次分配都自收
+/// （病态，不给该语义）；实质禁用请设大值（如 1_000_000_000）。
+/// `MIMALLOC_GENERIC_COLLECT` 原生 env 显式设置时本值不落（部署侧覆盖，
+/// 见 install）。登记于 config/kernel/env_keys.yaml。
+pub fn resolve_generic_collect_n() -> i64 {
+    parse_generic_collect_n(std::env::var("AGENTOS_GENERIC_COLLECT_N").ok().as_deref())
+}
+
+/// 解析核心（纯函数，测试注入 env 读数）：显式正值优先；None/解析失败/
+/// 非正值回落默认（同 boot_env::worker_threads_from 的解析惯例）。
+fn parse_generic_collect_n(env: Option<&str>) -> i64 {
+    env.and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(GENERIC_COLLECT_DEFAULT_N)
 }
 
 /// 主动 force collect：结算空闲页/退休线程留下的 abandoned 页并归还 OS。
@@ -256,6 +346,161 @@ pub fn reclaim_abandoned_now() {
     }
 }
 
+// ── 全线程轮转 collect（跨线程页滞留治理，2026-12-04）──────────────
+//
+// ## 问题（装机 30h+ 实证，2026-12-04）
+//
+// commit ~1.36GB / RSS ~0.6GB，而业务活数据账本
+// （`/api/v1/system/memory-breakdown` 全量测量）合计仅 ~8.8MB——大量
+// 「已释放但页仍提交」的死块幽灵。根因：mimalloc v3 的 `mi_collect(force)`
+// 只收**调用线程的 theap**（v3 theap.c："cannot really collect process
+// wide, just a theap"，见下方 reclaim_abandoned_now 同源依据），内核内存
+// 维护循环的周期 collect 只覆盖采样任务当时所在的一个 worker——其余
+// tokio worker theap 里停泊的 abandoned 页长期无人结算；半活页（任一活块
+// 钉住 64KB slice）也无法 decommit。
+//
+// ## 机制：短生命周期 collect 任务经 tokio 调度器轮转
+//
+// 每拍派 batch（=worker 线程数）只**短生命周期** collect 任务，tokio
+// work-stealing 把它们摊到不同 worker 上执行，各自 force collect 自己所在
+// theap——每个长寿命 worker 的 theap 周期性被收敛。
+//
+// 假设（如实声明）：任务落点靠 work-stealing 概率分散，**非逐线程硬
+// 保证**；高频小任务 + 任务体先 yield 一步（转手窗口）提高分散度，未覆盖
+// 的 worker 由下一拍补齐。**新开 OS 线程再 collect 无效**（新线程只会收
+// 自己的空 theap），故不复用该形态。
+//
+// ## 频率
+//
+// `AGENTOS_ROTATE_COLLECT_SECS`（默认 60s，0 = 禁用），量级同内存维护循环
+// 常规节奏（AGENTOS_MEM_COLLECT_SECS 默认 60s），每拍 batch 只轻量任务，
+// 不引入可感知调度开销。
+//
+// ## 覆盖边界
+//
+// 轮转只覆盖 tokio worker theap。阻塞池线程不参与调度、parked 时不收任务，
+// 其页库存（退休空页 + 被别的线程释放、待属主结算的页）靠保活到期退出
+// 结算（`agentos_memory::DEFAULT_THREAD_KEEP_ALIVE_SECS`；ADR
+// 2026-12-09-blocking-thread-keep-alive-idle-retention），机制测试见
+// `tests::idle_blocking_thread_settles_pages_only_after_exit`。
+
+/// 可注入时钟（轮转调度路径时序打桩面）：生产实现包 `tokio::time::sleep`
+/// （真实时间），测试实现立即就绪并记录请求时长（fake time——断言对象是
+/// 循环对时序的请求序列）。
+pub trait CollectRotationClock: Send + Sync {
+    /// 等待指定时长后的就绪信号。
+    fn sleep(&self, wait: std::time::Duration) -> impl std::future::Future<Output = ()> + Send;
+}
+
+/// collect 任务派发面：起一只短生命周期 collect 任务（生产实现 =
+/// tokio spawn；测试实现计数即可）。
+pub trait CollectTaskSpawner: Send + Sync {
+    /// 起一只 collect 任务（ fire-and-forget，无回执）。
+    fn spawn_collect_task(&self);
+}
+
+/// 生产时钟：tokio 真实时间。
+#[derive(Debug, Clone, Copy, Default)]
+struct TokioRotationClock;
+
+impl CollectRotationClock for TokioRotationClock {
+    fn sleep(&self, wait: std::time::Duration) -> impl std::future::Future<Output = ()> + Send {
+        tokio::time::sleep(wait)
+    }
+}
+
+/// 生产派发面：spawn detached 任务，任务体先 yield 一步再 collect。
+#[derive(Debug, Clone, Copy, Default)]
+struct TokioCollectSpawner;
+
+impl CollectTaskSpawner for TokioCollectSpawner {
+    fn spawn_collect_task(&self) {
+        tokio::spawn(async {
+            // 先让一步：任务从 spawn 点所属 worker 的队列转手，给空闲
+            // worker work-stealing 的窗口（分散度启发，非保证——见上文
+            // 机制节假设声明）。
+            tokio::task::yield_now().await;
+            collect_now();
+        });
+    }
+}
+
+/// 轮转循环体（有限拍驱动，节奏契约真值）：首拍立即派发，此后每拍恒
+/// `interval`。生产入口 [`spawn_thread_collect_rotation`] 以 `ticks =
+/// usize::MAX` 常驻运行；测试用有限拍 + fake 时钟驱动（时序契约见
+/// `tests::rotation_ticks_pace_first_immediate_then_interval`）。
+///
+/// 返回累计派发任务数（生产无人消费；测试断言用）。
+pub async fn run_collect_rotation_ticks<C: CollectRotationClock, S: CollectTaskSpawner>(
+    clock: &C,
+    spawner: &S,
+    interval: std::time::Duration,
+    batch: usize,
+    ticks: usize,
+) -> usize {
+    let mut spawned = 0usize;
+    let mut wait = std::time::Duration::ZERO;
+    for _ in 0..ticks {
+        clock.sleep(wait).await;
+        for _ in 0..batch {
+            spawner.spawn_collect_task();
+            spawned += 1;
+        }
+        wait = interval;
+    }
+    spawned
+}
+
+/// 派起常驻轮转 collect 任务（main 内存维护循环旁调用一次）。
+///
+/// `interval` = 拍间隔（`AGENTOS_ROTATE_COLLECT_SECS` 解析结果，0 = 禁用）；
+/// `batch` = 每拍派发数（[`worker_collect_batch_size`] 解析结果）。禁用或
+/// 空批次入口直接返回（不触碰 tokio runtime——本检查先于 spawn）。
+pub fn spawn_thread_collect_rotation(interval: std::time::Duration, batch: usize) {
+    if interval.is_zero() || batch == 0 {
+        return;
+    }
+    // usize::MAX = 无限拍（生产常驻；有限拍形态见 run_collect_rotation_ticks
+    // 的测试契约）。detached 常驻任务，无回执。
+    tokio::spawn(run_collect_rotation_ticks(
+        &TokioRotationClock,
+        &TokioCollectSpawner,
+        interval,
+        batch,
+        usize::MAX,
+    ));
+}
+
+/// 轮转批次大小（每拍派发的 collect 任务数）：覆盖 tokio worker 线程数。
+/// `worker_threads` 传调用方已解析的 worker 钉值（`resolve_worker_threads()`
+/// 结果，与运行时同源）；None（未钉值 = tokio 默认核数）回落
+/// `available_parallelism`。钳 [1,64]：下限保证至少一只；上限防异常核数
+/// 机器批量 spawn 失控（超出部分 worker 由后续拍概率补齐）。
+pub fn worker_collect_batch_size(worker_threads: Option<usize>) -> usize {
+    const MAX_ROTATE_BATCH: usize = 64;
+    worker_threads
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
+        })
+        .clamp(1, MAX_ROTATE_BATCH)
+}
+
+/// 全线程轮转 collect 周期（秒）：`AGENTOS_ROTATE_COLLECT_SECS`，默认 60
+/// （与内存维护循环常规节奏同量级的保守频率）。显式 0 = 禁用轮转；非法值
+/// 回落默认（fail-soft，配置项非开关，同 AGENTOS_HOST_EST_COMMIT_MB 解析
+/// 惯例；登记于 config/kernel/env_keys.yaml）。
+pub fn resolve_rotate_collect_secs() -> u64 {
+    parse_rotate_collect_secs(std::env::var("AGENTOS_ROTATE_COLLECT_SECS").ok().as_deref())
+}
+
+/// 解析核心（纯函数，测试注入 env 读数）：u64 解析失败（含负值）回落默认；
+/// 显式 0 = 禁用（禁用语义由 spawn 入口承载）。
+fn parse_rotate_collect_secs(env: Option<&str>) -> u64 {
+    const DEFAULT_ROTATE_SECS: u64 = 60;
+    env.and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ROTATE_SECS)
+}
+
 /// mimalloc 分配器统计快照（调用时刻的进程级瞬时值；mimalloc 无增量
 /// delta API，增量由消费方对两次快照相减得到——M1 测量面：先测量后治理）。
 ///
@@ -322,6 +567,14 @@ pub struct MemStats {
     /// 进程常驻字节（OS 口径，`process.rss_current`，恒可用；Windows 下
     /// mimalloc 以 commit 近似 RSS）。
     pub process_rss_bytes: Option<u64>,
+    /// commit/RSS 比（KPI 契约②，用户裁定 2026-12-04）：
+    /// `process_commit_bytes / process_rss_bytes`，两侧都有且 RSS>0 才给
+    /// （缺数不判，与水位「缺数不判」同哲学）。阈值语义：优化目标
+    /// **1.1~1.2**（常态设计值，修后验收按此判——不得把 1.5~1.7 当达标）；
+    /// **>1.5 告警**（内存维护循环 WARN）；**≥1.8 保底红线**（自动重启
+    /// 执法属后续 ADR 任务，本刀只观测）。2026-12-04 装机基线 2.26（越线，
+    /// WS 拆分：映像 22MB + 映射 1MB + 堆热页 ~700MB）。
+    pub commit_rss_ratio: Option<f64>,
 }
 
 /// JSON 快照缓冲容量：v3 JSON 含 malloc/page/chunk 三个 bin 数组（74 bins ×
@@ -334,6 +587,12 @@ const MI_STATS_JSON_BUF_BYTES: usize = 64 * 1024;
 ///
 /// 采集失败（JSON 写入失败/非 UTF-8/解析失败）→ 全 None 的 [`MemStats`]。
 pub fn snapshot_stats() -> MemStats {
+    with_stats_json(mem_stats_from_value).unwrap_or_default()
+}
+
+/// 读 mimalloc 统计 JSON 并交给 `parse`。JSON 写入失败 / 非 UTF-8 / 解析失败
+/// → None（fail-soft，不 panic）。
+fn with_stats_json<T>(parse: impl FnOnce(&serde_json::Value) -> T) -> Option<T> {
     let mut buf = vec![0u8; MI_STATS_JSON_BUF_BYTES];
     // SAFETY: mi_stats_get_json 将 NUL 结尾的 JSON 文本写入调用方缓冲
     // （容量经 buf_size 显式声明），返回缓冲指针或 NULL（失败）。buf 在
@@ -341,15 +600,122 @@ pub fn snapshot_stats() -> MemStats {
     let ptr = unsafe {
         libmimalloc_sys::mi_stats_get_json(MI_STATS_JSON_BUF_BYTES, buf.as_mut_ptr().cast())
     };
-    if ptr.is_null() {
-        return MemStats::default();
-    }
-    // SAFETY: 调用成功时 ptr 指向 buf 内 NUL 结尾的 C 字符串。
-    let json = unsafe { core::ffi::CStr::from_ptr(ptr) };
-    mem_stats_from_json(json.to_bytes())
+    (!ptr.is_null())
+        .then(|| {
+            // SAFETY: 调用成功时 ptr 指向 buf 内 NUL 结尾的 C 字符串。
+            let json = unsafe { core::ffi::CStr::from_ptr(ptr) };
+            serde_json::from_slice::<serde_json::Value>(json.to_bytes())
+                .ok()
+                .map(|v| parse(&v))
+        })
+        .flatten()
 }
 
-/// 从 mimalloc JSON 统计文本解析 [`MemStats`]（snapshot_stats 的纯解析层）。
+/// mimalloc v3 页尺寸（`MI_SMALL_PAGE_SIZE` / `MI_MEDIUM_PAGE_SIZE` /
+/// `MI_LARGE_PAGE_SIZE`，types.h）；统计 JSON 的单块页 `page_size` 为 0。
+const MI_SMALL_PAGE_BYTES: u64 = 64 * 1024;
+const MI_MEDIUM_PAGE_BYTES: u64 = 512 * 1024;
+const MI_LARGE_PAGE_BYTES: u64 = 4 * 1024 * 1024;
+/// 页普查展示的在册页数最多的块尺寸类个数。
+const CENSUS_TOP_BINS: usize = 6;
+
+/// 一个页尺寸类的在册页数与占用。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageClass {
+    /// 在册页数（`page_bins[i].current` 求和）。
+    pub pages: u64,
+    /// 占用字节 = Σ 页数 × 页尺寸。小页恒整页提交；中/大页按需提交，
+    /// 占用是其已提交量的上界。
+    pub footprint_bytes: u64,
+}
+
+/// 一个块尺寸类的在册页数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BinPages {
+    /// 块尺寸（字节）。
+    pub block_size: u64,
+    /// 在册页数。
+    pub pages: u64,
+}
+
+/// mimalloc 页普查：在册页按页尺寸类汇总（内存采样点归因日志消费）。
+///
+/// 线程堆每触及一个块尺寸类就占一页，页内没派过块的区段已提交却从不触碰
+/// （2026-12-09 装机实测：堆 arena 已提交页约一半不常驻且逐页读出全零）——
+/// 在册页数按尺寸类 / 块尺寸类分列，才看得出提交面是「页多」还是「页满」。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PageCensus {
+    /// 64KiB 页（小块）。
+    pub small: PageClass,
+    /// 512KiB 页（中块）。
+    pub medium: PageClass,
+    /// 4MiB 页（大块）。
+    pub large: PageClass,
+    /// 单块页（> 512KiB 的块）只计页数：占用随块尺寸，已提交量见 [`MemStats::committed_bytes`]。
+    pub huge_pages: u64,
+    /// 在册页数最多的前 [`CENSUS_TOP_BINS`] 个块尺寸类（页数降序，空位补零）。
+    pub top_bins: [BinPages; CENSUS_TOP_BINS],
+}
+
+impl PageCensus {
+    /// 小 / 中 / 大三类页的占用合计。
+    pub fn footprint_bytes(&self) -> u64 {
+        self.small.footprint_bytes + self.medium.footprint_bytes + self.large.footprint_bytes
+    }
+}
+
+/// 采集当前 mimalloc 页普查（统计 JSON 的 `page_bins`）。采集失败 → 全零。
+pub fn page_census() -> PageCensus {
+    with_stats_json(page_census_from_value).unwrap_or_default()
+}
+
+/// 页普查解析层：`current` 为负（线程堆合并漂移）的尺寸类不计；页尺寸不在
+/// v3 三档内的归单块页。
+fn page_census_from_value(v: &serde_json::Value) -> PageCensus {
+    let mut census = PageCensus::default();
+    let Some(bins) = v.get("page_bins").and_then(serde_json::Value::as_array) else {
+        return census;
+    };
+    let mut per_bin: Vec<BinPages> = Vec::with_capacity(bins.len());
+    for bin in bins {
+        let current = bin.get("current").and_then(serde_json::Value::as_i64);
+        let Some(pages) = current.filter(|current| *current > 0) else {
+            continue;
+        };
+        let (pages, block_size) = (
+            pages as u64,
+            bin.get("block_size")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+        );
+        per_bin.push(BinPages { block_size, pages });
+        let page_size = bin
+            .get("page_size")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let class = match page_size {
+            MI_SMALL_PAGE_BYTES => Some(&mut census.small),
+            MI_MEDIUM_PAGE_BYTES => Some(&mut census.medium),
+            MI_LARGE_PAGE_BYTES => Some(&mut census.large),
+            _ => None,
+        };
+        match class {
+            Some(class) => {
+                class.pages += pages;
+                class.footprint_bytes += pages * page_size;
+            }
+            None => census.huge_pages += pages,
+        }
+    }
+    per_bin.sort_by(|a, b| b.pages.cmp(&a.pages).then(a.block_size.cmp(&b.block_size)));
+    for (slot, bin) in census.top_bins.iter_mut().zip(per_bin) {
+        *slot = bin;
+    }
+    census
+}
+
+/// 从 mimalloc JSON 统计文本解析 [`MemStats`]（测试直测解析层）。
+#[cfg(test)]
 fn mem_stats_from_json(json: &[u8]) -> MemStats {
     let Ok(v) = serde_json::from_slice::<serde_json::Value>(json) else {
         return MemStats::default();
@@ -382,6 +748,13 @@ fn add_pair(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 fn mem_stats_from_value(v: &serde_json::Value) -> MemStats {
+    // process 段为 OS 口径裸数值（非 {total,peak,current} 对象）
+    let process_commit = v
+        .get("process")
+        .and_then(|p| counter_total(p, "commit_current"));
+    let process_rss = v
+        .get("process")
+        .and_then(|p| counter_total(p, "rss_current"));
     let raw_in_use = add_pair(
         stat_component(v, "malloc_normal", "current"),
         stat_component(v, "malloc_huge", "current"),
@@ -420,12 +793,14 @@ fn mem_stats_from_value(v: &serde_json::Value) -> MemStats {
         freed_bytes: total.zip(in_use).map(|(t, u)| t.saturating_sub(u)),
         abandoned_pages: stat_component(v, "pages_abandoned", "current"),
         // process 段为 OS 口径裸数值（非 {total,peak,current} 对象）
-        process_commit_bytes: v
-            .get("process")
-            .and_then(|p| counter_total(p, "commit_current")),
-        process_rss_bytes: v
-            .get("process")
-            .and_then(|p| counter_total(p, "rss_current")),
+        process_commit_bytes: process_commit,
+        process_rss_bytes: process_rss,
+        // KPI 契约②（2026-12-04）：commit/RSS 比——两侧都有且 RSS>0 才给
+        //（缺数不判，绝不虚构比值）。
+        commit_rss_ratio: match (process_commit, process_rss) {
+            (Some(c), Some(r)) if r > 0 => Some(c as f64 / r as f64),
+            _ => None,
+        },
     }
 }
 
@@ -433,6 +808,7 @@ fn mem_stats_from_value(v: &serde_json::Value) -> MemStats {
 mod tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout};
+    use std::time::Duration;
 
     /// 分配器冒烟测试：全局分配器安装后基本分配/释放可用。
     ///
@@ -493,6 +869,33 @@ mod tests {
             page_reclaim_on_free(),
             1,
             "install 后 page_reclaim_on_free 应为 1（跨 theap 认领）"
+        );
+    }
+
+    /// generic_collect 忙线程自收窗生效：install 后读取为 1000（v3 原生
+    /// 默认 10000，2026-12-04 调小 ×10——忙 theap 按自身分配量自收，与轮转
+    /// collect 互补；评估结论见台账）。env 覆盖链不在本进程内断言（并行
+    /// 测试共享进程级选项，与 purge_delay 测试同口径）。
+    #[test]
+    fn install_sets_generic_collect_window() {
+        install_global_allocator();
+        assert_eq!(
+            generic_collect_n(),
+            1000,
+            "install 后 generic_collect 应为 1000（自收窗调小）"
+        );
+    }
+
+    /// 中页/大页按需提交生效：install 后读取为 1（v3 缺省 0 = 整页提交；2026-12-09
+    /// 装机实测 3 分钟时 29 张大页提交 116MB 只装 4.9MB 活块、96 张中页提交 48MB
+    /// 只装 4.5MB）。env 覆盖链不在本进程内断言（并行测试共享进程级选项，同款口径）。
+    #[test]
+    fn install_sets_page_commit_on_demand() {
+        install_global_allocator();
+        assert_eq!(
+            page_commit_on_demand(),
+            1,
+            "install 后 page_commit_on_demand 应为 1（中页/大页按需提交）"
         );
     }
 
@@ -634,6 +1037,32 @@ mod tests {
         assert_eq!(mem_stats_from_json(b"not json at all"), MemStats::default());
     }
 
+    /// commit/RSS 比 KPI 字段（契约②）：两侧都有且 RSS>0 → 比值（分子
+    /// commit 分母 RSS）；缺任一侧或 RSS=0 → None（缺数不判）。2026-12-04
+    /// 装机基线 2.26 作样例锚点。阈值语义见字段文档（目标 1.1~1.2 /
+    /// >1.5 告警 / ≥1.8 红线留 ADR）。
+    #[test]
+    fn parser_derives_commit_rss_ratio_none_on_missing_or_zero() {
+        let s = mem_stats_from_value(&json!({
+            "process": { "commit_current": 2_260_000_000u64, "rss_current": 1_000_000_000u64 },
+        }));
+        let ratio = s.commit_rss_ratio.expect("两侧都有时必须给比值");
+        assert!(
+            (ratio - 2.26).abs() < 1e-9,
+            "比值 = commit/RSS，实测 {ratio}"
+        );
+        assert_eq!(s.process_commit_bytes, Some(2_260_000_000));
+
+        // 缺 RSS 侧 → None
+        let no_rss = mem_stats_from_value(&json!({ "process": { "commit_current": 100 } }));
+        assert_eq!(no_rss.commit_rss_ratio, None, "缺 RSS 不判");
+        // RSS=0 → None（防除零）
+        let zero_rss = mem_stats_from_value(&json!({
+            "process": { "commit_current": 100, "rss_current": 0 }
+        }));
+        assert_eq!(zero_rss.commit_rss_ratio, None, "RSS=0 不判");
+    }
+
     /// 快照可采集且 arena/进程面与真实分配联动：经 mimalloc 自身 API 分配
     /// 后，committed（子进程原子量，release 构建可信）至少覆盖本笔分配所在
     /// 页，OS 口径 commit 同样非零。malloc 计量面只断言键存在（release 构建
@@ -758,5 +1187,317 @@ mod tests {
         install_global_allocator();
         reclaim_abandoned_now();
         collect_now();
+    }
+
+    // ── 全线程轮转 collect（跨线程页滞留治理，2026-12-04）──
+
+    /// fake 时钟（轮转调度路径时序打桩面）：sleep 立即就绪并记录请求时长，
+    /// 不真实等待——断言对象 = 循环对时序的**请求序列**（首拍 ZERO、此后恒
+    /// interval），时间推进由测试显式构造，符合可注入时钟 trait 惯例。
+    #[derive(Default)]
+    struct FakeRotationClock {
+        requested_waits: parking_lot::Mutex<Vec<std::time::Duration>>,
+    }
+
+    impl CollectRotationClock for FakeRotationClock {
+        fn sleep(&self, wait: std::time::Duration) -> impl std::future::Future<Output = ()> + Send {
+            self.requested_waits.lock().push(wait);
+            async {}
+        }
+    }
+
+    /// 计数派发面：只记录派发总数，不真起任务。
+    #[derive(Default)]
+    struct CountingSpawner {
+        spawned: parking_lot::Mutex<usize>,
+    }
+
+    impl CollectTaskSpawner for CountingSpawner {
+        fn spawn_collect_task(&self) {
+            *self.spawned.lock() += 1;
+        }
+    }
+
+    /// 轮调节奏契约：首拍立即（ZERO），此后每拍恒 interval；总派发 =
+    /// ticks × batch。fake 时钟驱动，不真实等待。
+    #[tokio::test]
+    async fn rotation_ticks_pace_first_immediate_then_interval() {
+        let clock = FakeRotationClock::default();
+        let spawner = CountingSpawner::default();
+        let interval = std::time::Duration::from_secs(60);
+        let spawned = run_collect_rotation_ticks(&clock, &spawner, interval, 3, 4).await;
+        assert_eq!(spawned, 12, "总派发 = ticks × batch");
+        assert_eq!(
+            clock.requested_waits.lock().clone(),
+            vec![Duration::ZERO, interval, interval, interval],
+            "首拍立即，此后每拍恒 interval（拍间节奏契约）"
+        );
+    }
+
+    /// interval=0（禁用旋钮在 spawn 入口拦截，循环层如实全速）时每拍等待
+    /// 都是 ZERO——循环本身不做隐藏节流。
+    #[tokio::test]
+    async fn rotation_ticks_zero_interval_fires_every_tick() {
+        let clock = FakeRotationClock::default();
+        let spawner = CountingSpawner::default();
+        let spawned = run_collect_rotation_ticks(&clock, &spawner, Duration::ZERO, 2, 3).await;
+        assert_eq!(spawned, 6);
+        assert!(clock.requested_waits.lock().iter().all(|w| w.is_zero()));
+    }
+
+    /// 批次覆盖值：worker 钉值直取；0 钳下限 1（至少一只）；异常大值钳上限
+    /// 64；None 回落核数并钳位。
+    #[test]
+    fn worker_collect_batch_size_clamps_and_falls_back() {
+        assert_eq!(worker_collect_batch_size(Some(4)), 4);
+        assert_eq!(worker_collect_batch_size(Some(0)), 1, "0 钳下限 1");
+        assert_eq!(
+            worker_collect_batch_size(Some(10_000)),
+            64,
+            "异常大值钳上限 64"
+        );
+        let n = worker_collect_batch_size(None);
+        assert!((1..=64).contains(&n), "None 回落核数并钳位，实际 {n}");
+    }
+
+    /// 禁用入口：interval=0 或 batch=0 直接返回，绝不触碰 tokio runtime——
+    /// 本测试刻意不在 tokio 测试运行时内，tokio::spawn 若在检查前执行即 panic。
+    #[test]
+    fn spawn_thread_collect_rotation_disabled_on_zero_inputs() {
+        spawn_thread_collect_rotation(Duration::ZERO, 4);
+        spawn_thread_collect_rotation(Duration::from_secs(60), 0);
+    }
+
+    /// 生产派发面冒烟：任务真实起跑（yield → collect）不 panic。detached
+    /// 任务无法 join，短等给任务执行窗（覆盖任务体路径）。
+    #[tokio::test]
+    async fn tokio_collect_spawner_tasks_run_clean() {
+        let spawner = TokioCollectSpawner;
+        spawner.spawn_collect_task();
+        spawner.spawn_collect_task();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    /// 轮转入口冒烟：合法参数派起常驻任务，首拍 ZERO 立即派发 batch 只
+    /// collect 任务（本测试单线程运行时，任务与循环同线程轮转执行）。
+    #[tokio::test]
+    async fn spawn_thread_collect_rotation_starts_and_fires_first_tick() {
+        spawn_thread_collect_rotation(Duration::from_secs(1), 2);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    /// generic_collect 自收窗解析（纯函数）：显式正值优先；None/垃圾/0/负
+    /// 全回落默认 1000（0 = 每分配必自收，病态语义不给）；trim 后解析。
+    #[test]
+    fn parse_generic_collect_n_falls_back_and_overrides() {
+        assert_eq!(parse_generic_collect_n(None), 1000);
+        assert_eq!(parse_generic_collect_n(Some("junk")), 1000);
+        assert_eq!(
+            parse_generic_collect_n(Some("0")),
+            1000,
+            "0 病态不给，回落默认"
+        );
+        assert_eq!(parse_generic_collect_n(Some("-5")), 1000);
+        assert_eq!(parse_generic_collect_n(Some("2000")), 2000);
+        assert_eq!(parse_generic_collect_n(Some(" 3000 ")), 3000, "trim 后解析");
+    }
+
+    /// 轮转周期解析（纯函数）：默认 60；垃圾回落默认；显式 0 = 禁用轮转
+    /// （禁用由 spawn 入口承载，解析层如实透传 0）。
+    #[test]
+    fn parse_rotate_collect_secs_falls_back_and_zero_disables() {
+        assert_eq!(parse_rotate_collect_secs(None), 60);
+        assert_eq!(parse_rotate_collect_secs(Some("junk")), 60);
+        assert_eq!(
+            parse_rotate_collect_secs(Some("-3")),
+            60,
+            "负值解析失败回落默认"
+        );
+        assert_eq!(parse_rotate_collect_secs(Some("0")), 0, "显式 0 = 禁用轮转");
+        assert_eq!(parse_rotate_collect_secs(Some("15")), 15);
+    }
+
+    /// env 薄包装默认路径：lib 测试进程无该键（bin 测试独立进程不互通，
+    /// 本键仅 main 启动自证行与本解析读）→ 默认 60。
+    #[test]
+    fn resolve_rotate_collect_secs_defaults_without_env() {
+        assert_eq!(resolve_rotate_collect_secs(), 60);
+    }
+
+    /// 阻塞线程空闲期间页库存不结算，线程退出才整体归还：mimalloc v3 只在
+    /// 属主线程 collect / 退出时结算页，空闲阻塞线程只 park 不 collect
+    /// （2026-12-09 装机普查：26 只空闲阻塞线程活数据≈0 却各持 ~4MB 提交量）
+    /// ——`agentos_memory::DEFAULT_THREAD_KEEP_ALIVE_SECS` 调小的依据。两组有
+    /// 区分度的保活：长保活 = 线程仍活，提交量滞留；短保活 = 保活到期线程
+    /// 退出，退出结算整体归还。读数取进程级 `committed`（子进程原子量，不经
+    /// 线程堆合并）；断言「退出才归还」的因果量级，不锚具体页数。
+    #[test]
+    fn idle_blocking_thread_settles_pages_only_after_exit() {
+        const MIB: u64 = 1 << 20;
+
+        /// 在阻塞线程上铺开小/中/大块尺寸类后整体释放：页留在该线程堆里。
+        fn churn_blocking_theap() {
+            let sizes = [
+                32usize, 700, 5_000, 12_000, 40_000, 80_000, 150_000, 300_000,
+            ];
+            let blocks: Vec<Vec<u8>> = sizes
+                .iter()
+                .flat_map(|&size| (0..64).map(move |_| vec![7u8; size]))
+                .collect();
+            drop(blocks);
+        }
+
+        /// 本线程结算后的进程已提交量。
+        fn committed() -> u64 {
+            collect_now();
+            snapshot_stats().committed_bytes.unwrap_or(0)
+        }
+
+        /// churn 前读数 → churn 后每 50ms 采样一次直到 `stop_when` 命中或
+        /// `wait` 到期；返回 (churn 前读数, 窗内最低读数, `stop_when` 是否命中)。
+        async fn churn_then_sample(
+            wait: Duration,
+            stop_when: impl Fn(u64, u64) -> bool,
+        ) -> (u64, u64, bool) {
+            let before = committed();
+            tokio::task::spawn_blocking(churn_blocking_theap)
+                .await
+                .expect("churn 必须完成");
+            let deadline = tokio::time::Instant::now() + wait;
+            let (mut low, mut hit) = (u64::MAX, false);
+            while !hit && tokio::time::Instant::now() <= deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                low = low.min(committed());
+                hit = stop_when(before, low);
+            }
+            (before, low, hit)
+        }
+
+        // 长保活：churn 后线程继续存活，页库存滞留在它的线程堆里，本线程 collect 够不到。
+        let long = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_keep_alive(Duration::from_secs(60))
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let (before, low, _) =
+            long.block_on(churn_then_sample(Duration::from_millis(500), |_, _| false));
+        assert!(
+            low >= before + 4 * MIB,
+            "阻塞线程存活期间提交量应滞留：before={before} low={low}"
+        );
+        drop(long);
+
+        // 短保活：保活到期线程退出，退出结算把页整体归还。
+        let short = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_keep_alive(Duration::from_millis(200))
+            .enable_time()
+            .build()
+            .expect("runtime");
+        let (before, low, returned) = short
+            .block_on(churn_then_sample(Duration::from_secs(10), |before, low| {
+                low <= before + 2 * MIB
+            }));
+        assert!(
+            returned,
+            "阻塞线程退出后提交量应回落到基线附近：before={before} low={low}"
+        );
+    }
+
+    /// 页普查（纯解析）：按页尺寸类折算占用；单块页只计页数；负 current
+    /// （线程堆合并漂移）的尺寸类不计；页数降序列前 N 个块尺寸类。
+    #[test]
+    fn page_census_classes_pages_and_ranks_bins() {
+        let sample = json!({ "page_bins": [
+            { "total": 900, "peak": 10, "current": 612, "block_size": 48, "page_size": 65536 },
+            { "total": 0, "peak": 0, "current": -3, "block_size": 64, "page_size": 65536 },
+            { "total": 0, "peak": 0, "current": 0, "block_size": 96, "page_size": 65536 },
+            { "total": 5, "peak": 2, "current": 2, "block_size": 12240, "page_size": 524288 },
+            { "total": 5, "peak": 2, "current": 2, "block_size": 65536, "page_size": 4194304 },
+            { "total": 1, "peak": 1, "current": 1, "block_size": 1048576, "page_size": 0 },
+        ]});
+        let census = page_census_from_value(&sample);
+        assert_eq!(
+            census.small,
+            PageClass {
+                pages: 612,
+                footprint_bytes: 612 * 65536
+            }
+        );
+        assert_eq!(
+            census.medium,
+            PageClass {
+                pages: 2,
+                footprint_bytes: 2 * 524288
+            }
+        );
+        assert_eq!(
+            census.large,
+            PageClass {
+                pages: 2,
+                footprint_bytes: 2 * 4194304
+            }
+        );
+        assert_eq!(census.huge_pages, 1);
+        assert_eq!(
+            census.footprint_bytes(),
+            (612 * 65536 + 2 * 524288 + 2 * 4194304) as u64
+        );
+        assert_eq!(
+            census.top_bins,
+            [
+                BinPages {
+                    block_size: 48,
+                    pages: 612
+                },
+                BinPages {
+                    block_size: 12240,
+                    pages: 2
+                },
+                BinPages {
+                    block_size: 65536,
+                    pages: 2
+                },
+                BinPages {
+                    block_size: 1048576,
+                    pages: 1
+                },
+                BinPages::default(),
+                BinPages::default(),
+            ],
+            "等页数按块尺寸升序，空位补零"
+        );
+    }
+
+    #[test]
+    fn page_census_without_bin_array_is_empty() {
+        assert_eq!(page_census_from_value(&json!({})), PageCensus::default());
+        assert_eq!(
+            page_census_from_value(&json!({ "page_bins": "x" })),
+            PageCensus::default()
+        );
+    }
+
+    /// 真实统计面：直接 mimalloc 分配会占页，普查读得到在册页；列出的块尺寸类
+    /// 页数不超过在册总数（≥/性质断言，并发测试只会使统计更大）。
+    #[test]
+    fn page_census_reads_live_mimalloc_stats() {
+        // SAFETY: mi_malloc/mi_free 是 mimalloc C API 的常规分配/释放。
+        let p = unsafe { libmimalloc_sys::mi_malloc(4096) };
+        assert!(!p.is_null());
+        let census = page_census();
+        // SAFETY: 释放刚分配的指针。
+        unsafe { libmimalloc_sys::mi_free(p) };
+
+        assert!(census.small.pages >= 1, "{census:?}");
+        let listed: u64 = census.top_bins.iter().map(|bin| bin.pages).sum();
+        assert!(
+            listed
+                <= census.small.pages
+                    + census.medium.pages
+                    + census.large.pages
+                    + census.huge_pages
+        );
     }
 }

@@ -13,7 +13,6 @@ import {
 } from '@/assets/icons'
 import { CitationFloatBar } from '@/components/chat/CitationFloatBar'
 import { useBubbleCitationBar } from '@/components/chat/hooks/useBubbleCitationBar'
-import { LobeChatMarkdown } from '@/components/chat/LobeChatMarkdown'
 import { ImageGallery } from '@/components/media/ImageGallery'
 import { ErrorSourceBadge } from '@/components/shared/ErrorSourceBadge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
@@ -41,6 +40,7 @@ import ActivityCard from './ActivityCard'
 import { CompressionOriginalsButton } from './CompressionOriginalsButton'
 import useMessageRender from './hooks/useMessageRender'
 import { MessageActions } from './MessageActions'
+import { MessageBubbleContent } from './MessageBubbleContent'
 import MessageContentRenderer from './MessageContentRenderer'
 import { MessageEditor } from './MessageEditor'
 import { MESSAGE_STYLE_METADATA_KEY, PluginMessageCard, resolveMessageStyle } from './PluginMessageCard'
@@ -818,7 +818,7 @@ export const MessageItem = memo(function MessageItem({
                       // 附件索引以 markdown 引用并入 content（![f](/uploads/x.png)），
                       // 图片/链接由此直接渲染，历史回读天然带引用。
                       <div className="text-sm">
-                        <LobeChatMarkdown content={userContent} onLinkClick={attachmentLinkInterceptor} />
+                        <MessageBubbleContent content={userContent} onLinkClick={attachmentLinkInterceptor} />
                       </div>
                     )}
                     {imageAttachments.length > 0 && (

@@ -27,6 +27,7 @@ import sys
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -44,11 +45,79 @@ import llm_adapter  # noqa: E402
 from _libs.outbound_history import SYSTEM_NOTIFY_MARKER, project_outbound_history  # noqa: E402
 from _libs.pipeline_base.plugin import ICorePlugin, PluginContext  # noqa: E402
 from _libs.pipeline_base.types import StateKeys  # noqa: E402
-from _root_api import resolve_uploads_url  # noqa: E402
+from _root_api import multimodal_patterns, resolve_uploads_url  # noqa: E402
 from adapter import LLMResponse  # noqa: E402
 from track_stats import TrackStats  # noqa: E402
 
 logger = logging.getLogger(__name__)
+
+
+# ── 历史图片就地投影 memo（2026-12-04 ADR：检测/解析一次算完，之后查表）────
+# prepare/装配每轮重跑，全历史重扫正则 + 重读盘编码是主要重复成本。两个
+# memo 都是进程内瞬态（lru_cache 有界，state/trace 照旧零二进制，ADR
+# 2026-08-21 原则不动）；键取内容/文件身份（纯函数缓存，并发安全）。
+
+
+@lru_cache(maxsize=512)
+def _extract_image_spans(content: str) -> tuple[tuple[int, int, str], ...]:
+    """消息文本 → 图片引用 (start, end, url) 元组（按出现序）。
+
+    词汇与 preprocessor._extract_image_refs 同源（multimodal_patterns 单源，
+    B11-L7）：markdown 整 token 优先 → http(s) URL → 本地路径（含盘符分支
+    '://' 过滤）；span 交叠去重（markdown token 内的裸 URL 不重复建块）。
+    """
+    matched_spans: list[tuple[int, int]] = []
+
+    def _overlaps(start: int, end: int) -> bool:
+        return any(s < end and start < e for s, e in matched_spans)
+
+    found: list[tuple[int, int, str]] = []
+    for match in multimodal_patterns.MD_IMAGE_PATTERN.finditer(content):
+        matched_spans.append(match.span(0))
+        found.append((match.start(0), match.end(0), match.group(1)))
+    for match in multimodal_patterns.IMAGE_URL_PATTERN.finditer(content):
+        start, end = match.span(1)
+        if _overlaps(start, end):
+            continue
+        matched_spans.append((start, end))
+        found.append((start, end, match.group(1)))
+    for match in multimodal_patterns.LOCAL_FILE_PATTERN.finditer(content):
+        ref = match.group(1)
+        # 盘符分支会把 URL 的 "s:/" 当盘符——含 scheme 分隔符的不是本地路径
+        if "://" in ref:
+            continue
+        start, end = match.span(1)
+        if _overlaps(start, end):
+            continue
+        matched_spans.append((start, end))
+        found.append((start, end, ref))
+    return tuple(found)
+
+
+@lru_cache(maxsize=64)
+def _read_image_data_url(path_str: str, size: int, mtime_ns: int) -> tuple[str, str]:
+    """读文件 + base64 编码 + mime 映射（键 = 文件身份三元组）。
+
+    就地投影后图片随历史每轮重发，读盘 + 编码是每轮重复成本的大头；
+    以 (path, size, mtime_ns) 为键缓存编码产物（文件内容身份，改写即换键）。
+    失败原因不缓存（读失败重试廉价，存在性已由调用方先判）。
+    """
+    try:
+        path = Path(path_str)
+        b64 = base64.b64encode(path.read_bytes()).decode("utf-8")
+        ext = path.suffix.lower()
+        mime = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".gif": "image/gif",
+            ".webp": "image/webp",
+            ".svg": "image/svg+xml",
+        }.get(ext, "image/png")
+        return f"data:{mime};base64,{b64}", ""
+    except OSError as exc:
+        logger.warning("[LLMCore] 读取图片失败: %s, %s", path_str, exc)
+        return "", "文件读取失败"
 
 # ── 能力调用器（网关出口句柄；llm 面唯一事实源 = llm_service）───────────
 # 本管道面把句柄交给适配服务面（llm_adapter.execute route="gateway"），由适配
@@ -809,7 +878,7 @@ class LLMCore(ICorePlugin):
         max_empty_retries = self._resolve_max_empty_retries(ctx)
         pending_binding, migration, identity = self._apply_model_from_state(ctx.state)
 
-        messages = self._build_messages(ctx.state)
+        messages = self._build_messages(ctx.state, identity.supports_vision)
         streaming = ctx.state.get("streaming", True)
 
         # W2a 上下文粗门锚：本轮收到的字符账本快照（引擎记的数字，只透传不在
@@ -1441,34 +1510,91 @@ class LLMCore(ICorePlugin):
         try:
             if not path.is_file():
                 return "", "文件不存在"
-            if path.stat().st_size > cls._MAX_IMAGE_BYTES:
+            st = path.stat()
+            if st.st_size > cls._MAX_IMAGE_BYTES:
                 logger.warning(
                     "[LLMCore] 图片超过 %d 字节上限: %s", cls._MAX_IMAGE_BYTES, url
                 )
                 return "", f"文件过大（超过 {cls._MAX_IMAGE_BYTES} 字节上限）"
-            b64 = base64.b64encode(path.read_bytes()).decode("utf-8")
-            ext = path.suffix.lower()
-            mime = {
-                ".jpg": "image/jpeg",
-                ".jpeg": "image/jpeg",
-                ".png": "image/png",
-                ".gif": "image/gif",
-                ".webp": "image/webp",
-                ".svg": "image/svg+xml",
-            }.get(ext, "image/png")
-            return f"data:{mime};base64,{b64}", ""
+            # 读盘+编码走 (path, size, mtime_ns) 身份缓存——就地投影后图片随
+            # 历史每轮重发，重复读盘编码是每轮成本大头（2026-12-04 ADR）。
+            return _read_image_data_url(str(path), st.st_size, st.st_mtime_ns)
         except OSError as exc:
             logger.warning("[LLMCore] 读取图片失败: %s, %s", url, exc)
             return "", "文件读取失败"
 
-    def _build_messages(self, state: dict[str, Any]) -> list[dict[str, Any]]:
+    def _project_history_images(
+        self, messages: list[dict[str, Any]], supports_vision: bool
+    ) -> None:
+        """历史 user 消息图片就地投影（原位替换标记，2026-12-04 ADR）。
+
+        语义修正（取代"合并进最后一条 user 消息 + multimodal_seen 只发一次"的
+        尾部注入）：带图标记的历史消息在其**原位置**转为 content blocks——
+        文本按标记 span 拆分、标记原位换 image 块——图片随历史每轮重发，直到
+        被压缩吃掉。视觉闸门（模型不支持 → 不投影，标记保持文字）在此收口。
+
+        **永不降级（never-demote，前缀缓存铁律）**：投影判定是消息内容的纯
+        函数（span 提取 + 文件身份缓存的数据 URL），同一消息在任意请求中
+        逐字节同形渲染——不存在"渲染过图块的消息又翻回文字"的滑动窗口
+        （历史前部翻转会让 provider 前缀缓存从该位置起全灭，长任务致命）。
+        图片总量压力交由既有压缩车道收口（压缩本身即一次缓存重建点）。
+
+        只替换请求装配列表里的 dict（copy-on-write），state.messages 恒不改写；
+        引用解析复用 _resolve_image_ref（数据 URL 走文件身份缓存，不重读盘）。
+        """
+        if not supports_vision or not messages:
+            return
+        for idx, msg in enumerate(messages):
+            if msg.get("role") != "user":
+                continue
+            content = msg.get("content")
+            if not isinstance(content, str) or not content:
+                continue
+            if not _extract_image_spans(content):
+                continue
+            messages[idx] = {**msg, "content": self._convert_message_content(content)}
+
+    def _convert_message_content(self, content: str) -> list[dict[str, Any]]:
+        """标记原位替换：文本按 span 拆分为 text 块，引用位插入 image 块。"""
+        blocks: list[dict[str, Any]] = []
+        last = 0
+        for start, end, url in _extract_image_spans(content):
+            segment = content[last:start]
+            if segment:
+                blocks.append({"type": "text", "text": segment})
+            blocks.append(self._image_block_for_ref(url))
+            last = end
+        tail = content[last:]
+        if tail:
+            blocks.append({"type": "text", "text": tail})
+        return blocks
+
+    def _image_block_for_ref(self, url: str) -> dict[str, Any]:
+        """单引用 → 请求块：http(s)/data 透传；本地解析成功 → data URL 块；
+        失败 → 占位 text 块（文案与 _resolve_multimodal_blocks 同源，
+        2026-09-08 裁定：解析失败不得静默丢内容）。"""
+        data_url, reason = self._resolve_image_ref(url)
+        if data_url:
+            return {"type": "image_url", "image_url": {"url": data_url}}
+        if url.startswith(("http://", "https://", "data:")):
+            return {"type": "image_url", "image_url": {"url": url}}
+        logger.warning("[LLMCore] 历史图片引用解析失败: %s (%s)", url, reason)
+        return {"type": "text", "text": f"[附件 {url} 解析失败：{reason}]"}
+
+    def _build_messages(
+        self, state: dict[str, Any], supports_vision: bool = False
+    ) -> list[dict[str, Any]]:
         """从管道状态构建 LLM messages 列表。
 
         拼接顺序：
         1. state["system_message"] -- prompt_build 产出的纯 SystemMessage
         2. state["compression_messages"] -- 压缩块独立消息（L2→L1→state_snapshot）
         3. state["messages"] -- 管道维护的对话历史（最近消息）
-        4. state["multimodal_content"] -- 多模态内容（图片/文件等，合并到最后一条用户消息）
+        3.5 历史图片就地投影 -- 带图标记的 user 消息原位转 content blocks
+            （2026-12-04 ADR；supports_vision 闸门 + 永不降级的前缀稳定性，
+            见 _project_history_images）
+        4. state["multimodal_content"] -- 多模态内容（文本附件/音频/文档等
+           text 块，合并到最后一条用户消息；图片归 3.5 就地投影）
         5. state["prompt.dynamic_vars"] -- 动态变量（追加在最后）
 
         Args:
@@ -1508,6 +1634,10 @@ class LLMCore(ICorePlugin):
             if any(k in m for k in _OUTBOUND_INTERNAL_FIELDS):
                 m = {k: v for k, v in m.items() if k not in _OUTBOUND_INTERNAL_FIELDS}  # noqa: PLW2901
             messages.append(m)
+
+        # 3.5 历史图片就地投影（原位替换标记，先于末条合并——末条消息同样
+        #     就地投影，text 附件块仍在下一步追加到消息尾）
+        self._project_history_images(messages, supports_vision)
 
         # 4. 多模态内容（合并到最后一条用户消息）
         #    引用块在此处解析成 base64 data URL（发送前转换，ADR 2026-08-21）：

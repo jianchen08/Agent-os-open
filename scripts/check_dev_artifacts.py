@@ -31,7 +31,8 @@ def tracked_working_files(root: Path) -> list[str]:
     """docs/working 下全部 tracked 相对路径（-z 免 CJK 转义）。"""
     proc = subprocess.run(
         ["git", "-C", str(root), "ls-files", "-z", "docs/working"],
-        capture_output=True, check=False,
+        capture_output=True,
+        check=False,
     )
     if proc.returncode != 0:
         print(
@@ -49,9 +50,20 @@ def last_touch_days(root: Path) -> dict[str, float]:
     文件名不经 quotepath 转义（内联 -c，不污染全局配置）。
     """
     proc = subprocess.run(
-        ["git", "-c", "core.quotepath=false", "-C", str(root),
-         "log", "--pretty=tformat:%ct", "--name-only", "--", "docs/working"],
-        capture_output=True, check=False,
+        [
+            "git",
+            "-c",
+            "core.quotepath=false",
+            "-C",
+            str(root),
+            "log",
+            "--pretty=tformat:%ct",
+            "--name-only",
+            "--",
+            "docs/working",
+        ],
+        capture_output=True,
+        check=False,
     )
     if proc.returncode != 0:
         print(

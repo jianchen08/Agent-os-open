@@ -201,6 +201,9 @@ def _append_token_line(path: str, token: str) -> bool:
 
     先建后写而非先写后 chmod：后者在 umask 默认 0644 下会把明文凭据短暂暴露给
     本机其他用户（窗口期竞态）。Windows 无 POSIX 权限位，依赖目录 ACL——见 ADR。
+
+    config-write-surface-exempt: 网关凭据自举写 .env——用户空间优先（装机侧唯一
+    可写面），读取同源走 _env_file_candidates，属凭据引导设计面非配置漂移。
     """
     existed = os.path.exists(path)
     try:
@@ -459,6 +462,4 @@ def ensure_gateway(base_url: str, token: str = "", wait_secs: float = SPAWN_WAIT
             return "started"
         code = proc.poll()
         detail = f"（进程退出码 {code}）" if code is not None else ""
-        raise BridgeGatewayError(
-            f"Bridge 网关拉起后仍不可达{detail}，日志 {log_path}：{_log_tail(log_path) or '空'}"
-        )
+        raise BridgeGatewayError(f"Bridge 网关拉起后仍不可达{detail}，日志 {log_path}：{_log_tail(log_path) or '空'}")

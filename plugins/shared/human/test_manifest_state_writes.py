@@ -60,8 +60,8 @@ def _written_key_literals() -> list[str]:
     """收集源码里 approval.* 写面键字面量（f-string 组合键截到 { 按前缀核对）。
 
     按行上下文排除非 state 面：``_emit("approval.taken")`` 是结算广播事件名、
-    ``@plugin.step("approval.fold")`` 是管道步骤名——两者与 pipeline-state 键
-    共用 approval. 命名空间但语义不同（事件走 ws 广播、步骤走管道装配）。
+    ``plugin.step(...)`` 是管道步骤名——两者与 pipeline-state 键共用 approval.
+    命名空间但语义不同（事件走 ws 广播、步骤走管道装配）。
     """
     keys: set[str] = set()
     pat = re.compile(r"[\"'](approval\.[A-Za-z0-9_.{}]*)[\"']")

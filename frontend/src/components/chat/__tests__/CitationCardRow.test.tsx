@@ -8,12 +8,15 @@
  *  - 摘录 CSS truncate（前缀省略）；评语文本后置渲染在摘录之后（muted 色系 +
  *    自身截断 + hover 全文；有 comment 才渲染，无标记徽章）；
  *  - × 移除同步 store；多条折叠 = 超高滚动（max-h + overflow-y-auto）；
- *  - 行自带底部分隔线与正文输入分隔，className 透传宿主预留位（R6 容器内形态）。
+ *  - 行自带底部分隔线与正文输入分隔，className 透传宿主预留位（R6 容器内形态）；
+ *  - 一卡三面（2026-12-09）：CitationCard 同时是气泡/待发送队列行的卡片，输入框
+ *    实例交互面=可 × 移除、不带 peek（全文复看只在气泡/队列实例）。
  */
 import { fireEvent, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it } from 'vitest'
 import { useChatInputStore } from '@/stores/chatInputStore'
 import { renderWithProviders as render } from '@/test/renderWithProviders'
+import { parseCitationBlocks } from '@/utils/citationBlocks'
 import { CARD_EXCERPT_DISPLAY_MAX_CHARS, CitationCardRow } from '../CitationCardRow'
 
 const DRAFT_KEY = 'card-row-k'
@@ -33,7 +36,7 @@ function add(over: Partial<AddInput>) {
 
 beforeEach(() => {
   localStorage.clear()
-  useChatInputStore.setState({ citationsByDraftKey: {}, drafts: {} })
+  useChatInputStore.setState({ drafts: {} })
 })
 
 describe('CitationCardRow 渲染门控', () => {
@@ -55,7 +58,7 @@ describe('kind → 不同视觉（图标+徽章色+标签三类可辨）', () =>
   it('code/doc/message 三类徽章标签与色档互不相同', () => {
     add({ id: 'c-code', kind: 'code', title: 'src/main.py:L2', excerpt: 'line2' })
     add({ id: 'c-doc', kind: 'doc', title: 'docs/设计.md', excerpt: '章节内容' })
-    add({ id: 'c-msg', kind: 'message', title: '用户', excerpt: '被引用文字' })
+    add({ id: 'c-msg', kind: 'message', sourceLabel: '用户', excerpt: '被引用文字' })
     render(<CitationCardRow draftKey={DRAFT_KEY} />)
 
     const cards = screen.getAllByTestId('citation-card')
@@ -72,7 +75,7 @@ describe('kind → 不同视觉（图标+徽章色+标签三类可辨）', () =>
       const card = cards.find((c) => c.getAttribute('data-card-id') === id) as HTMLElement
       return card.querySelector('[data-testid="citation-card-kind-badge"]')?.className ?? ''
     }
-    const cls = [badgeClass('c-code'), badgeClass('c-doc'), badgeClass('c-msg')]
+    const cls = [badgeClass('cb0'), badgeClass('cb1'), badgeClass('cb2')]
     expect(new Set(cls).size).toBe(3)
   })
 })
@@ -91,7 +94,7 @@ describe('摘录与评语文本（R6：评语后置渲染；R7 Bug③：显示�
     expect(excerpt.className).toContain('truncate')
     expect(excerpt.className).toContain('whitespace-nowrap')
     // 存储层不变：store 快照仍为 301 字全量（显示截断只在渲染层，发送装配读快照）
-    const stored = useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY]?.[0]
+    const stored = parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')[0]
     expect(stored?.excerpt).toHaveLength(301)
   })
 
@@ -111,7 +114,7 @@ describe('摘录与评语文本（R6：评语后置渲染；R7 Bug③：显示�
 
     const card = screen
       .getAllByTestId('citation-card')
-      .find((c) => c.getAttribute('data-card-id') === 'c1') as HTMLElement
+      .find((c) => c.getAttribute('data-card-id') === 'cb0') as HTMLElement
     const excerpt = card.querySelector('[data-testid="citation-card-excerpt"]') as HTMLElement
     const comment = card.querySelector('[data-testid="citation-card-comment"]') as HTMLElement
     // 评语文本直接可见（旧「评语」二字标记徽章已删——文本即标记本身）
@@ -139,6 +142,20 @@ describe('摘录与评语文本（R6：评语后置渲染；R7 Bug③：显示�
   })
 })
 
+describe('一卡三面：输入框实例的交互面', () => {
+  it('输入框实例不带 peek：卡片不是按钮角色，悬停不浮窗（全文复看只在气泡/队列实例）', () => {
+    add({ id: 'c1', excerpt: '被引用文字' })
+    render(<CitationCardRow draftKey={DRAFT_KEY} />)
+
+    const card = screen.getByTestId('citation-card')
+    expect(card).not.toHaveAttribute('role')
+    fireEvent.mouseEnter(card)
+    expect(screen.queryByTestId('citation-peek')).toBeNull()
+    // 可移除面照常（输入框实例的条目级操作）
+    expect(screen.getByTestId('citation-card-remove')).toBeInTheDocument()
+  })
+})
+
 describe('× 移除与折叠策略', () => {
   it('点 × → removeCitation 同步 store，列空后行消失', () => {
     add({ id: 'gone', excerpt: '甲' })
@@ -149,10 +166,10 @@ describe('× 移除与折叠策略', () => {
     // 「甲」卡片上的 ×（gone 在前）
     fireEvent.click(removeButtons[0])
 
-    const remain = useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY] ?? []
-    expect(remain.map((c) => c.id)).toEqual(['stay'])
+    const remain = parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')
+    expect(remain.map((b) => b.excerpt)).toEqual(['乙'])
     expect(screen.getAllByTestId('citation-card')).toHaveLength(1)
-    expect(screen.getByTestId('citation-card')).toHaveAttribute('data-card-id', 'stay')
+    expect(screen.getByTestId('citation-card')).toHaveAttribute('data-card-id', 'cb0')
   })
 
   it('多条折叠=超高滚动：行容器 max-h 封顶 + overflow-y-auto（选简做登记）', () => {

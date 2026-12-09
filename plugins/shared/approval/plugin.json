@@ -39,14 +39,25 @@
                 "type": "string"
               }
             },
+            "option_semantics": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "各选项的语义声明（封闭枚举，按索引对齐 options；声明后 /approve 便利路由才能按 approve_once 语义代批）"
+            },
             "run_id": {
               "type": "string",
               "description": "管道运行 ID（用于挂起管道）"
             },
+            "user_id": {
+              "type": "string",
+              "description": "创建者用户（param_inject 服务端权威注入，LLM 无需填写）"
+            },
             "timeout": {
               "type": "number",
               "default": 86400.0,
-              "description": "审批等待超时（秒）；超时 = 拒绝（不恢复管道）。默认 24h，可经 APPROVAL_DEFAULT_TIMEOUT_SECONDS 覆盖"
+              "description": "审批等待超时（秒）；超时 = 拒绝（管道按拒绝结算，不视为批准）。默认 24h，可经 APPROVAL_DEFAULT_TIMEOUT_SECONDS 覆盖"
             }
           },
           "required": [

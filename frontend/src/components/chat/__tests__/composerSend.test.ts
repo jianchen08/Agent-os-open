@@ -7,16 +7,14 @@
  *   附件面（未完成/无结果不并入）、空附件面落 undefined、modelId '' 不带字段、
  *   composerText/draftKey 快照原样透传。
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   composeSendParams,
   composerPlaceholder,
   type ComposerPlaceholderState,
 } from '@/components/chat/composerSend'
 import { registerReferenceProvider, type ReferenceSelection } from '@/services/references'
-import { composeCitationEntry } from '@/utils/citationCompose'
 import type { Attachment, PendingFile } from '@/components/chat/types'
-import type { CitationItem } from '@/stores/chatInputStore'
 
 const baseState: ComposerPlaceholderState = {
   sendInFlight: false,
@@ -183,38 +181,7 @@ describe('composeSendParams（发送参数装配）', () => {
   })
 })
 
-describe('composeSendParams 引用条目装配（R5 卡片通道：发送产物不变）', () => {
-  const CREATED_AT = Date.parse('2026-11-05T06:30:00Z')
-
-  /** 本 describe 专用 provider 桩（source 独立防串邻 describe；afterEach 归零） */
-  const refSelection = vi.fn<() => ReferenceSelection | null>(() => null)
-  beforeEach(() => {
-    registerReferenceProvider({
-      source: 'test-r5',
-      getSelection: () => refSelection(),
-    })
-  })
-  afterEach(() => {
-    refSelection.mockReset()
-    refSelection.mockReturnValue(null)
-  })
-
-  const msgItem: CitationItem = {
-    id: 'c1',
-    kind: 'message',
-    title: '用户',
-    excerpt: '评审这一段',
-    createdAt: CREATED_AT,
-  }
-  const codeItem: CitationItem = {
-    id: 'c2',
-    kind: 'code',
-    title: 'src/main.py:L2',
-    excerpt: 'L2: line2',
-    comment: '复核',
-    createdAt: CREATED_AT,
-  }
-
+describe('composeSendParams 单源直传（现象4：引用块内嵌正文，装配零拼接）', () => {
   const baseInput = {
     attachments: [],
     pendingFiles: [],
@@ -224,66 +191,20 @@ describe('composeSendParams 引用条目装配（R5 卡片通道：发送产物�
     draftKey: 'k',
   }
 
-  it('卡片条目按序拼回 markdown 块引用，条目块与旧通道 requestInsert 输出逐字等价', () => {
-    const params = composeSendParams({
-      ...baseInput,
-      trimmedText: '看这个',
-      citations: [msgItem, codeItem],
-    })
-    // 旧通道等价真源：同一 item 内容经 citationCompose 组装（旧 requestInsert
-    // 插入的正是这些字符串）；消息条目以 createdAt 还原来源时间注记
-    const oldChannel1 = composeCitationEntry({
-      content: '评审这一段',
-      sourceLabel: '用户',
-      timestamp: new Date(CREATED_AT).toISOString(),
-    })
-    const oldChannel2 = composeCitationEntry({
-      content: 'L2: line2',
-      sourceLabel: 'src/main.py:L2',
-      comment: '复核',
-    })
-    expect(params.content).toBe(`看这个\n\n${oldChannel1}\n\n${oldChannel2}`)
-    // 字面锚：块引用形态与评语段在位（防纯同源函数比对空转）
+  it('正文原样直传：内嵌块引用单元逐字保留（发送产物=草稿全文，防拟合字面锚）', () => {
+    const withBlock = '看这个\n\n> 【用户 · 2026-12-04T00:00:00.000Z】\n> 评审这一段\n\n复核'
+    const params = composeSendParams({ ...baseInput, trimmedText: withBlock, composerText: withBlock })
+    expect(params.content).toBe(withBlock)
     expect(params.content).toContain('> 【用户 · ')
     expect(params.content).toContain('> 评审这一段')
-    expect(params.content).toContain('> 【src/main.py:L2】\n> L2: line2\n\n复核')
+    expect(params.composerText).toBe(withBlock)
+    expect(params.draftKey).toBe('k')
   })
 
-  it('code 条目不带时间注记；消息条目时间注记来自 createdAt', () => {
-    const params = composeSendParams({
-      ...baseInput,
-      trimmedText: '',
-      citations: [codeItem, msgItem],
-    })
-    expect(params.content).toContain('> 【src/main.py:L2】\n')
-    expect(params.content).not.toContain('【src/main.py:L2 · ')
-    expect(params.content).toContain('> 【用户 · ')
-  })
-
-  it('卡片块先于 provider 实时引用块（入列条目=正文尾部，实时引用随队尾不变）', () => {
-    refSelection.mockReturnValue({
-      source: 'test-r5',
-      items: [{ name: '笔记', type: 'file', path: '/tmp/a.md' }],
-    })
-    const params = composeSendParams({
-      ...baseInput,
-      trimmedText: '正文',
-      citations: [codeItem],
-    })
-    const citationBlock = composeCitationEntry({
-      content: 'L2: line2',
-      sourceLabel: 'src/main.py:L2',
-      comment: '复核',
-    })
-    expect(params.content).toBe(
-      `正文\n\n${citationBlock}\n\n<reference source="test-r5">\n- 笔记 (file) @ /tmp/a.md\n</reference>`,
-    )
-  })
-
-  it('citations 缺省/空列 → 行为零变化（既有通道回归面）', () => {
-    const noParam = composeSendParams({ ...baseInput, trimmedText: '原样' })
-    const empty = composeSendParams({ ...baseInput, trimmedText: '原样', citations: [] })
-    expect(noParam.content).toBe('原样')
-    expect(empty.content).toBe('原样')
+  it('无引用正文原样；modelId 空串不带字段（既有回归面）', () => {
+    const params = composeSendParams({ ...baseInput, trimmedText: '原样' })
+    expect(params.content).toBe('原样')
+    expect(params.modelId).toBeUndefined()
+    expect(params.thinkingStrength).toBe('')
   })
 })

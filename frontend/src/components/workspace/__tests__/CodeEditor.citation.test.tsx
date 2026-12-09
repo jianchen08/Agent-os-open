@@ -17,6 +17,7 @@ import { useChatInputStore } from '@/stores/chatInputStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { mockSelection } from '@/test/fakeSelection'
 import { renderWithProviders as render } from '@/test/renderWithProviders'
+import { parseCitationBlocks } from '@/utils/citationBlocks'
 import { CodeEditor } from '../CodeEditor'
 import { FileCitationContainer } from '../FileCitationContainer'
 
@@ -42,7 +43,7 @@ const pyFile = { filePath: 'src/main.py', content: 'line1\nline2\nline3\n' }
 
 /** draftKey（CodeEditor 与 ChatContainer 同构：activeTabId || activeSessionId） */
 const DRAFT_KEY = 'session-1'
-const citationsOf = () => useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY] ?? []
+const citationsOf = () => parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')
 
 /** 代码预览分支的内容容器（highlighter mock 的父 div） */
 function codePreviewContainer(): HTMLElement {
@@ -59,7 +60,7 @@ beforeEach(() => {
   localStorage.clear()
   useSessionStore.setState({ activeSessionId: DRAFT_KEY })
   useAgentTabStore.setState({ activeTabId: null, tabs: [] })
-  useChatInputStore.setState({ pendingInsert: null, drafts: {}, citationsByDraftKey: {} })
+  useChatInputStore.setState({ pendingInsert: null, drafts: {} })
   render(
     <FileCitationContainer filePath={pyFile.filePath}>
       <CodeEditor {...pyFile} onSave={vi.fn().mockResolvedValue(true)} />
@@ -84,7 +85,7 @@ describe('CodeEditor 引用/评审入口（R5 卡片化）', () => {
     expect(list).toHaveLength(1)
     expect(list[0]).toMatchObject({
       kind: 'code',
-      title: 'src/main.py:L2',
+      sourceLabel: 'src/main.py:L2',
       excerpt: 'L2: line2',
       comment: '这段实现要复核',
     })
@@ -97,7 +98,7 @@ describe('CodeEditor 引用/评审入口（R5 卡片化）', () => {
 
     const list = citationsOf()
     expect(list).toHaveLength(1)
-    expect(list[0]).toMatchObject({ kind: 'code', title: 'src/main.py:L2', excerpt: 'L2: line2' })
+    expect(list[0]).toMatchObject({ kind: 'code', sourceLabel: 'src/main.py:L2', excerpt: 'L2: line2' })
     expect(list[0].comment).toBeUndefined()
   })
 
@@ -107,7 +108,7 @@ describe('CodeEditor 引用/评审入口（R5 卡片化）', () => {
     expect(citationsOf()).toHaveLength(1)
     expect(citationsOf()[0]).toMatchObject({
       kind: 'code',
-      title: 'src/main.py:L2',
+      sourceLabel: 'src/main.py:L2',
       excerpt: 'L2: line2',
     })
     expect(citationsOf()[0].comment).toBeUndefined()
@@ -124,7 +125,7 @@ describe('CodeEditor 引用/评审入口（R5 卡片化）', () => {
     expect(list).toHaveLength(1)
     expect(list[0]).toMatchObject({
       kind: 'code',
-      title: 'src/main.py:L1-2',
+      sourceLabel: 'src/main.py:L1-2',
       excerpt: 'L1: line1\nL2: line2',
     })
   })

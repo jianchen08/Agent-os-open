@@ -238,12 +238,45 @@ def test_start_watcher_uses_primary_then_fallback(watch: Any) -> None:
     assert watcher is not None
     _run(watcher._read_status())
     assert primary.calls[0][0] == "pipeline-runs.list_by_pipeline"
+    assert primary.calls[0][1] == {"pipeline_id": "pipe-G"}
 
     fallback = _FakeHandle([])
     watcher2 = watch.start_watcher(_FakePlugin({"pipeline-state": fallback}), "pipe-H")
     assert watcher2 is not None
     _run(watcher2._read_status())
-    assert fallback.calls[0][0] == "list"
+    assert fallback.calls[0][0] == "get"
+    assert fallback.calls[0][1] == {"pipeline_id": "pipe-H", "keys": ["run_status"]}
+
+
+def test_fallback_state_get_point_query_detects_suspended(watch: Any) -> None:
+    """兜底臂 = pipeline-state.get 单行点查（全量 list 后过滤已退役）：
+    只带 run_status 一键，行缺键 = 不可判定继续等，命中 suspended 即收口。"""
+
+    class _StateGetHandle:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+            self.rows: list[dict[str, Any]] = []
+
+        async def call(self, method: str, params: dict[str, Any], timeout: Any = None) -> Any:
+            self.calls.append((method, params))
+            assert params["pipeline_id"] == "pipe-M"
+            assert params["keys"] == ["run_status"], "兜底臂必须按键点查，不得全量聚合"
+            return self.rows
+
+    handle = _StateGetHandle()
+    watcher = watch.start_watcher(_FakePlugin({"pipeline-state": handle}), "pipe-M")
+    assert watcher is not None
+
+    async def _scenario() -> bool:
+        handle.rows.append({"run_status": "running"})
+        assert await watcher._read_status() == "running"
+        handle.rows.clear()  # 键未写 = 不可判定
+        assert await watcher._read_status() is None
+        handle.rows.append({"run_status": "suspended"})
+        return await watcher.wait()
+
+    assert _run(_scenario()) is True
+    assert [method for method, _params in handle.calls] == ["get", "get", "get"]
 
 
 def test_start_watcher_respects_disabled_knob(watch: Any, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -9,6 +9,7 @@ task.owned 登记键不误判、bus 失败不中断等契约。
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any, cast
 
 import events
@@ -90,12 +91,49 @@ def test_unevaluated_statuses_derive_nothing():
 def test_failed_run_derives_task_failed_respecting_terminal_evidence():
     # 终态证据闸（U13 域界定 §二；词汇收敛 ADR 2026-10-30 豁免收窄）：未决
     # 投影照常派生 task_failed（运行失败的镜像派生通知面）；completed 是
-    # 终态证据——不派生（失败通知不得推翻评估终态）
+    # 终态证据——不派生 task_failed（失败通知不得推翻评估终态），改派
+    # task_run_aborted 通知面事件（异常终止不得对上级静默，FP-TASK AC-20）
     for status in ["running", "pending", ""]:
         out = events.derive_task_terminal_events("run.failed", _task_row(status))
         assert _names(out) == ["task_failed"], f"task.status={status!r} 应派生"
     out = events.derive_task_terminal_events("run.failed", _task_row("completed"))
-    assert out == [], "task.status=completed 终态证据不得被 failed 推翻"
+    assert _names(out) == ["task_run_aborted"], "completed 终态证据不得被 failed 推翻"
+
+
+def test_run_failed_on_completed_task_derives_aborted_notice_not_task_failed():
+    """核心复现（装机 2026-12-09 a52b9218c846）：已完成任务的追加 run 异常
+    终止——终态不推翻（不派生 task_failed、行不被改写），但上级必须知情：
+    派生 task_run_aborted，带 run 署名归因。"""
+    row = _task_row("completed", **{"run_stop_reason": "dropped_tool_calls"})
+    out = events.derive_task_terminal_events("run.failed", row)
+    assert _names(out) == ["task_run_aborted"]
+    tags = out[0][1]
+    assert tags["task_id"] == "pipe_t1"
+    assert tags["parent_pipeline_id"] == "pipe_parent"
+    assert tags["failure_class"] == "run_stopped"
+    assert "工具调用被丢弃" in tags["failure_reason"]
+    assert row["task.status"] == "completed"
+    # 终态不推翻：该事件不产生任何投影随写
+    assert events.terminal_follow_write_plan("task_run_aborted", tags, row) == []
+
+
+@pytest.mark.parametrize(
+    ("stop_reason", "expected_class", "expected_fragment"),
+    [
+        ("timeout", "run_stopped", "墙钟预算耗尽"),
+        ("", "run_aborted", "未记录原因"),
+    ],
+)
+def test_aborted_notice_attribution_follows_run_signature(
+    stop_reason: str, expected_class: str, expected_fragment: str
+):
+    """归因原样透传 run 署名：署名词表内译人话，未署名如实说未记录。"""
+    row = _task_row("completed")
+    if stop_reason:
+        row["run_stop_reason"] = stop_reason
+    (_, tags) = events.derive_task_terminal_events("run.failed", row)[0]
+    assert tags["failure_class"] == expected_class
+    assert expected_fragment in tags["failure_reason"]
 
 
 def test_run_suspended_and_other_events_never_derive():
@@ -519,6 +557,55 @@ def test_run_failed_with_failed_projection_writes_nothing():
     assert emitted == 1
     assert not _own_status_updates(cap), "state 已终态不得重复写"
     assert _owned_mirror_updates(cap) == []
+
+
+def test_run_failed_on_completed_task_notifies_parent_without_overturning_verdict(
+    caplog: pytest.LogCaptureFixture,
+):
+    """核心复现（装机 2026-12-09 a52b9218c846）：上级只收到过「已完成」，追加
+    run 的异常终止对上级零通知、零日志。修复后：通知面上送直接父 + 自身
+    投影零写（终态不推翻）+ 闸拦截留痕。"""
+    caplog.set_level(logging.WARNING)
+    cap = _RecordingStateCap(
+        [_task_row("completed", **{"run_stop_reason": "dropped_tool_calls"})]
+    )
+    bus = _FakeBusCap()
+    emitted = asyncio.run(
+        events.handle_run_terminal_event("run.failed", {"pipeline_id": "pipe_t1"}, cap, bus)
+    )
+    assert emitted == 1
+    assert [c[1]["event"] for c in bus.calls] == ["task_run_aborted"]
+    tags = bus.calls[0][1]["tags"]
+    assert tags["wakeup_target_pipeline_id"] == "pipe_parent"
+    assert "工具调用被丢弃" in tags["failure_reason"]
+    assert _own_status_updates(cap) == [], "终态不推翻：不得写 failed"
+    assert [r.getMessage() for r in caplog.records if "终态证据闸" in r.getMessage()], (
+        "闸拦截必须留痕"
+    )
+
+
+def test_aborted_notice_rides_lineage_bubble_to_live_ancestor():
+    """直接父是已终态任务 → 通知沿血缘冒泡上送到活着的祖先（路由面与
+    task_completed/task_failed 同一套）。"""
+    terminal_parent = _task_row("completed")
+    terminal_parent.update(
+        {
+            "pipeline_id": "pipe_parent",
+            "task.id": "pipe_parent",
+            "lineage.parent_pipeline_id": "pipe_grand",
+        }
+    )
+    live_ancestor = _task_row("running")
+    live_ancestor.update({"pipeline_id": "pipe_grand", "task.id": "pipe_grand"})
+    cap = _RecordingStateCap([_task_row("completed"), terminal_parent, live_ancestor])
+    bus = _FakeBusCap()
+    emitted = asyncio.run(
+        events.handle_run_terminal_event("run.failed", {"pipeline_id": "pipe_t1"}, cap, bus)
+    )
+    assert emitted == 1
+    tags = bus.calls[0][1]["tags"]
+    assert tags["parent_pipeline_id"] == "pipe_parent", "parent 恒=直接父（回执定位）"
+    assert tags["wakeup_target_pipeline_id"] == "pipe_grand"
 
 
 def test_root_task_terminal_writes_own_projection_without_parent_mirror():

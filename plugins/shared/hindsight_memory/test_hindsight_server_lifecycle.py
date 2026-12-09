@@ -939,15 +939,20 @@ class TestOnLoad:
         # 辅助 venv 判活双要件（解释器 + hindsight_api 包）同在才算可用：只造解释器
         # 会判「不可用」→ on_load 改走后台自愈分支，永不 spawn（本用例聚焦 spawn
         # 命令形状，判活语义由 test_hindsight_aux_provision 单独覆盖）。
-        real_isdir = os.path.isdir
+        # 判活第二要件 = site-packages 下 hindsight_api/{__init__,main}.py 双
+        # isfile（2026-11-29 修：isdir 会被残骸骗过）；本桩同步补入口文件在位，
+        # 否则 CI Linux（无真实 venv）判活恒否 → 走 uv 自愈分支 → Popen 形状断言炸。
+        real_isfile2 = os.path.isfile
 
-        def _fake_isdir(p: str | os.PathLike[str]) -> bool:
-            s = str(p).replace("\\", "/")
-            if s.endswith("/site-packages/hindsight_api"):
+        def _fake_entry_isfile(p: str | os.PathLike[str]) -> bool:
+            s = str(p).replace("\\", "/").rstrip("/")
+            if s.endswith("/site-packages/hindsight_api/__init__.py") or s.endswith(
+                "/site-packages/hindsight_api/main.py"
+            ):
                 return True
-            return real_isdir(p)
+            return real_isfile2(p)
 
-        monkeypatch.setattr(os.path, "isdir", _fake_isdir)
+        monkeypatch.setattr(os.path, "isfile", _fake_entry_isfile)
         # 隔离用户空间登记处：登记处同为候选落点，真实机器已装配健康登记处 venv 时
         # 解释器解析会改指登记处 → 本用例（聚焦 spawn 命令形状）不得依赖外部状态。
         monkeypatch.setattr(srv, "_user_space_path", lambda *_parts: None)

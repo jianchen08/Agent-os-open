@@ -52,12 +52,15 @@ from _root_api import now_iso_utc as _now_iso
 
 # 压缩链支持函数（文件长度闸触碰即拆平移面）：re-import 保持原符号面（生产引用与测试 from plugin import … 不变）。
 from compress_support import (  # noqa: PLC0415  平铺同目录
+    COMPRESSION_BLOCK_TAGS,  # noqa: F401 —— 测试符号面保留（re-export）
+    COMPRESSION_REQUIRED_BLOCKS,  # noqa: F401 —— 测试符号面保留（re-export）
     CONTEXT_FORM_INSTRUCTIONS,  # noqa: F401 —— 测试符号面保留（re-export）
     CONTEXT_FORM_LABELS,
     CONTEXT_FORM_NOTICE,  # noqa: F401 —— 测试符号面保留（re-export）
     CONTEXT_FORM_RECALL,
     CONTEXT_FORM_RELAY,  # noqa: F401 —— 测试符号面保留（re-export）
     CONTEXT_FORM_SNAPSHOT,
+    CompressionOutputError,
     CompressResponse,  # noqa: F401 —— 测试符号面保留（re-export）
     _build_compress_llm_call_fn,
     _compress_capability_timeout,  # noqa: F401 —— 测试符号面保留（re-export）
@@ -65,9 +68,14 @@ from compress_support import (  # noqa: PLC0415  平铺同目录
     _make_minimal_ctx,  # noqa: F401 —— 测试符号面保留（re-export）
     _resolve_compress_model,
     compression_artifact_writes,
+    converge_legacy_snapshots,
     converge_snapshot_singleton,
     estimate_message_tokens,
+    extract_tagged_blocks,  # noqa: F401 —— 测试符号面保留（re-export）
     note_compression_call,
+    parse_compression_output,
+    parse_json_block,  # noqa: F401 —— 测试符号面保留（re-export）
+    removed_message_tokens,
 )
 
 logger = logging.getLogger(__name__)
@@ -267,6 +275,7 @@ class ContextCompressor:
         config: 压缩配置
         budgets: 各层 token 预算
         _llm_call_fn: LLM 调用函数（async (messages) -> response_text）
+        last_error: 最近一次 compress_all 返回 None 的原因（None = 上次有产出）
     """
 
     # fork 压缩指令（对标 DSH summarizer 的 COMPACTION_INSTRUCTION）：
@@ -274,8 +283,8 @@ class ContextCompressor:
     # system prompt。复现执行时的 system + 压缩块 + 消息前缀，让压缩调用成为
     # 上一次执行请求的真前缀（同模型时可复用 provider 的 warm prefix cache），
     # 末尾指令是唯一新增输入。
-    # 产出结构不变：仍要求 L1/L2/keywords/state_snapshot/memory_items 五段 JSON
-    # （五段字段名是解析器按段提取的解析契约，精心调校，勿改）。
+    # 产出结构：五段产物各放在一个同名标签里（<l1>…</l1> 等），段内是 JSON
+    # （段名是解析器按标签切块的解析契约，精心调校，勿改）。
     # 旧 {messages}/{state_snapshot}/{recent_process_blocks} 占位符已删——
     # 这些内容已在 fork 消息流里（压缩块/快照在 compression_messages 段，
     # 过程在 messages 段），模板不再重复拼。
@@ -395,37 +404,45 @@ L2 是 L1 的紧凑概括（每个字段一两句话）。降级才有意义。
 ---
 
 ## 输出格式
-严格输出 JSON，不要任何其他内容。
+五部分各用同名标签包住，标签内是一段合法 JSON（字符串里的英文双引号写成 \\"）。标签外不要输出任何其他内容。
 
+<l1>
 {
-  "l1": {
-    "session_title": "...",
-    "workflow": "...",
-    "errors_and_corrections": "无则null",
-    "decisions": "无则null",
-    "key_results": "无则null"
-  },
-  "l2": {
-    "intent": "...",
-    "process": "...",
-    "results": "..."
-  },
-  "keywords": ["词1", "词2"],
-  "state_snapshot": {
-    "current_state": "...",
-    "task_specification": "...",
-    "pending": "...",
-    "key_entities": "...",
-    "domain_knowledge": "...",
-    "user_feedback": "...",
-    "attention_hints": "..."
-  },
-  "memory_items": {
-    "user_profile_updates": "无则null",
-    "project_knowledge_updates": "无则null",
-    "experience_updates": "无则null"
-  }
+  "session_title": "...",
+  "workflow": "...",
+  "errors_and_corrections": "无则null",
+  "decisions": "无则null",
+  "key_results": "无则null"
 }
+</l1>
+<l2>
+{
+  "intent": "...",
+  "process": "...",
+  "results": "..."
+}
+</l2>
+<keywords>
+["词1", "词2"]
+</keywords>
+<state_snapshot>
+{
+  "current_state": "...",
+  "task_specification": "...",
+  "pending": "...",
+  "key_entities": "...",
+  "domain_knowledge": "...",
+  "user_feedback": "...",
+  "attention_hints": "..."
+}
+</state_snapshot>
+<memory_items>
+{
+  "user_profile_updates": "无则null",
+  "project_knowledge_updates": "无则null",
+  "experience_updates": "无则null"
+}
+</memory_items>
 """
 
     def __init__(
@@ -445,6 +462,9 @@ L2 是 L1 的紧凑概括（每个字段一两句话）。降级才有意义。
         # 最近一次压缩调用的用量（input/cached/output/total_tokens + elapsed_s）；
         # 响应未携带用量（测试桩返回裸 str）时为 None，每次调用重置
         self.last_call_metrics: dict[str, Any] | None = None
+        # 最近一次 compress_all 返回 None 的原因（空响应 / 必需块缺失、截断、
+        # 解析失败）；产出结果时为 None，每次调用重置
+        self.last_error: str | None = None
 
     def set_llm_call_fn(self, llm_call_fn: LLMCallFn) -> None:
         """延迟注入 LLM 调用函数。
@@ -485,12 +505,14 @@ L2 是 L1 的紧凑概括（每个字段一两句话）。降级才有意义。
 
         Returns:
             压缩结果字典；空消息返回空结果字典（含空键）；
-            LLM 空响应或 JSON 解析失败返回 None（fail-closed）；
+            LLM 空响应、输出里必需块缺失 / 截断 / 解析失败返回 None
+            （fail-closed，具体原因留在 ``last_error``）；
             LLM 调用异常抛 RuntimeError。
 
         Raises:
             RuntimeError: LLM 调用过程异常时
         """
+        self.last_error = None
         # 空消息：返回空结果字典（不调 LLM）
         if not messages:
             return {
@@ -507,36 +529,38 @@ L2 是 L1 的紧凑概括（每个字段一两句话）。降级才有意义。
             response = await self._call_llm(fork_messages)
             self._record_call_metrics(response)
             if not response or not response.strip():
+                self.last_error = "压缩模型返回空响应"
                 logger.warning("[ContextCompressor] LLM 返回空响应，跳过压缩")
                 return None
 
-            raw_json = self._extract_json(response)
-            if not raw_json or not raw_json.strip():
-                logger.warning("[ContextCompressor] JSON 提取结果为空，跳过压缩")
+            # 按标签分块、逐块独立解析：过程块与快照块是必需块，其余块坏了
+            # 只丢该产物（dropped）
+            try:
+                parsed, dropped = parse_compression_output(response)
+            except CompressionOutputError as exc:
+                self.last_error = str(exc)
+                logger.warning(
+                    "[ContextCompressor] 压缩输出解析失败: %s | 出错位置附近: %s",
+                    exc,
+                    exc.excerpt,
+                )
                 return None
+            for why in dropped.values():
+                logger.warning("[ContextCompressor] 本批丢弃解析失败的产物块: %s", why)
 
             import json  # noqa: PLC0415
 
-            try:
-                parsed = json.loads(raw_json)
-            except json.JSONDecodeError as je:
-                logger.warning(
-                    "[ContextCompressor] JSON 解析失败: %s | raw_json 前 200 字符: %s",
-                    je,
-                    raw_json[:200],
-                )
-                return None
-
-            l1_data = parsed.get("l1", {})
-            l1_str = json.dumps(l1_data, ensure_ascii=False, indent=2) if l1_data else ""
+            l1_data = parsed["l1"]
+            l1_str = json.dumps(l1_data, ensure_ascii=False, indent=2)
 
             l2_data = parsed.get("l2", {})
             l2_str = json.dumps(l2_data, ensure_ascii=False, indent=2) if l2_data else ""
 
-            raw_keywords = parsed.get("keywords", [])
-            keywords = [kw.strip() for kw in raw_keywords if isinstance(kw, str) and kw.strip()][
-                :10
-            ]
+            keywords = [
+                kw.strip()
+                for kw in parsed.get("keywords", [])
+                if isinstance(kw, str) and kw.strip()
+            ][:10]
 
             state_snapshot_data = parsed.get("state_snapshot", {})
             memory_items_data = parsed.get("memory_items", {})
@@ -618,43 +642,6 @@ L2 是 L1 的紧凑概括（每个字段一两句话）。降级才有意义。
             pass
 
         return "{}"
-
-    def _extract_json(self, text: str) -> str:
-        """从 LLM 响应中提取 JSON 并格式化。
-
-        处理 LLM 可能包裹代码块、reasoning 模型 <think> 块或添加额外文本的情况。
-
-        Args:
-            text: LLM 原始响应
-
-        Returns:
-            格式化后的 JSON 字符串；解析失败返回 strip 后的原文
-        """
-        import json  # noqa: PLC0415
-        import re  # noqa: PLC0415
-
-        if not text:
-            return text
-
-        # 剥离 reasoning 模型的 <think>...</think> 块（MiniMax-M3/DeepSeek-R1 等输出格式）。
-        # think 块内可能含 { 或 ``` 干扰 JSON 提取，必须先剥离。
-        stripped = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-
-        # 优先从 markdown 代码块提取
-        json_match = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", stripped, re.DOTALL)
-        if json_match:
-            json_str = json_match.group(1).strip()
-        else:
-            # 退化：匹配第一个 { 到最后一个 } 的完整对象
-            json_match = re.search(r"\{.*\}", stripped, re.DOTALL)
-            json_str = json_match.group(0) if json_match else stripped
-
-        try:
-            parsed = json.loads(json_str)
-            return json.dumps(parsed, ensure_ascii=False, indent=2)
-        except (json.JSONDecodeError, ValueError):
-            logger.warning("[ContextCompressor] JSON 解析失败，返回原文")
-            return stripped
 
     @classmethod
     def _format_messages(cls, messages: list[dict[str, Any]]) -> str:
@@ -908,6 +895,9 @@ class CompressionService:
         self._last_freeze_ops: list[dict[str, Any]] = []
         # 最近一次 compress_messages 各批压缩调用的用量清单（按调用序）
         self._last_llm_calls: list[dict[str, Any]] = []
+        # 最近一次 compress_messages 无产出的原因（面板留痕与前端报错的真值源；
+        # 有产出时为空串），每次调用重置
+        self.last_failure_reason: str = ""
 
     @property
     def last_llm_calls(self) -> list[dict[str, Any]]:
@@ -991,6 +981,7 @@ class CompressionService:
                 exc,
                 exc_info=True,
             )
+            self.last_failure_reason = f"压缩服务异常：{exc}"
             return None
 
     async def _compress_messages_impl(
@@ -1012,8 +1003,10 @@ class CompressionService:
         self._last_block_msgs = []
         self._last_freeze_ops = []
         self._last_llm_calls = []
+        self.last_failure_reason = ""
 
         if not self._llm_call_fn:
+            self.last_failure_reason = "未提供压缩模型调用通道"
             logger.warning("[CompressionService] 跳过压缩：未提供 LLM 调用函数")
             return None
 
@@ -1097,6 +1090,7 @@ class CompressionService:
                 pure_system_msgs.append(m)
 
         if not other_msgs:
+            self.last_failure_reason = "没有可压缩的对话消息"
             return None
 
         # 按 token 预算从尾部向前算切分点
@@ -1104,6 +1098,10 @@ class CompressionService:
         split_idx = self._find_split_by_budget(other_msgs, recent_budget)
         if split_idx <= 0:
             total_est = sum(self._estimate_msg_tokens(m) for m in other_msgs)
+            self.last_failure_reason = (
+                f"没有可压缩的内容：最近的消息都在保留预算内"
+                f"（估算 {total_est} tokens，保留预算 {recent_budget} tokens）"
+            )
             logger.warning(
                 "[CompressionService] split_idx=%d, 所有消息都在 recent 预算内: "
                 "total_estimated=%d tokens, recent_budget=%d, msg_count=%d",
@@ -1118,6 +1116,7 @@ class CompressionService:
         old_msgs, recent_msgs = self._split_preserving_tool_pairs(other_msgs, split_idx)
 
         if not old_msgs:
+            self.last_failure_reason = "没有可压缩的内容（工具调用配对保护把待压消息划回了保留段）"
             return None
 
         # 序列中既有的压缩块消息（pure_system 一部分）：进 fork 前缀，
@@ -1141,6 +1140,7 @@ class CompressionService:
         num_batches = max(1, -(-old_tokens // batch_budget))  # 向上取整
 
         any_compressed = False
+        failed_batches = 0
         block_msgs: list[dict[str, Any]] = []
         compressed_slot_seqs: list[int] = []
         # 并行落库面（task + 批次配对）：每批压缩 LLM 产出后立即后台落库，
@@ -1172,7 +1172,12 @@ class CompressionService:
             if call_metrics:
                 self._last_llm_calls.append(call_metrics)
             if not comp_result:
-                logger.warning("[CompressionService] 第 %d 批压缩失败", batch_idx + 1)
+                logger.warning(
+                    "[CompressionService] 第 %d 批压缩失败: %s",
+                    batch_idx + 1,
+                    self.last_failure_reason,
+                )
+                failed_batches += 1
                 continue
 
             # 落记忆库（默认存储放置）后台并行化；写失败由 save 层逐工件
@@ -1188,7 +1193,13 @@ class CompressionService:
             any_compressed = True
 
         if not any_compressed:
+            if failed_batches > 1:
+                self.last_failure_reason = (
+                    f"{failed_batches} 批全部压缩失败，末批原因：{self.last_failure_reason}"
+                )
             return None
+        # 有产出就不留失败批的原因（部分批次成功 = 本轮压缩成立）
+        self.last_failure_reason = ""
 
         # 收割全部落库 task（本方法返回前不留悬挂 task）后统一建块：
         # refs 用各自 save 的返回；save 失败批次引用留空、块消息照常产出
@@ -1349,9 +1360,11 @@ class CompressionService:
                 只合并更新不复述）
 
         Returns:
-            {l1, l2, keywords, state_snapshot, memory_items} 或 None
+            {l1, l2, keywords, state_snapshot, memory_items} 或 None（原因见
+            self.last_failure_reason）
         """
         if not self._llm_call_fn:
+            self.last_failure_reason = "未提供压缩模型调用通道"
             return None
 
         self._compressor.set_llm_call_fn(self._llm_call_fn)
@@ -1363,14 +1376,14 @@ class CompressionService:
                 prior_blocks=prior_blocks,
             )
         except Exception as exc:
+            self.last_failure_reason = f"压缩模型调用失败：{exc}"
             logger.warning("[CompressionService] 压缩失败: %s", exc)
             return None
 
-        # compress_all 失败返回 None（LLM 空响应/JSON 解析失败），跳过保存
+        # compress_all 返回 None = 空响应 / 必需块缺失、截断、解析失败，
+        # 具体原因由压缩器留在 last_error
         if result is None:
-            return None
-
-        if not result.get("l1"):
+            self.last_failure_reason = self._compressor.last_error or ""
             return None
 
         return result
@@ -1592,6 +1605,8 @@ class _TokenEstimate:
     tokens: int
     basis: str
     prev_input: int
+    removed_tokens: int = 0
+    """本次读面已删消息的估算 token（仅 prev_* 基线从 prev_input 扣除）。"""
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1843,6 +1858,7 @@ class ContextWindowGuardPlugin(IInputPlugin):
         messages: list[dict[str, Any]],
         ctx: PluginContext,
         tracked_msg_count: int,
+        removed_tokens: int = 0,
     ) -> _TokenEstimate:
         """估算有效上下文大小。
 
@@ -1856,6 +1872,8 @@ class ContextWindowGuardPlugin(IInputPlugin):
             ctx: 插件执行上下文
             tracked_msg_count: 本管道已追踪的非 system 消息数（调用方按管道
                 解析后传入——await 之后不得再读共享实例字段）
+            removed_tokens: 本次 execute 读面已删消息（clean/裁剪/状态单件回填）
+                的估算 token——上一轮 input_tokens 含它们，策略 1 的基线须扣除
 
         Returns:
             估算值 + 来源（prev_no_delta/prev_delta/assembled/chars）+ 读取基线
@@ -1897,33 +1915,36 @@ class ContextWindowGuardPlugin(IInputPlugin):
             len(messages),
         )
         if prev_input > 0 and not restart_signature:
+            base = max(0, prev_input - removed_tokens)
             if current_non_sys <= tracked:
                 logger.debug(
-                    "[%s] 估算(无增量): %d tokens (prev_input=%d, tracked=%d, current=%d)",
+                    "[%s] 估算(无增量): %d tokens (prev_input=%d, removed=%d, tracked=%d, current=%d)",
                     self.name,
+                    base,
                     prev_input,
-                    prev_input,
+                    removed_tokens,
                     tracked,
                     current_non_sys,
                 )
-                return _TokenEstimate(prev_input, "prev_no_delta", prev_input)
+                return _TokenEstimate(base, "prev_no_delta", prev_input, removed_tokens)
 
             non_sys_msgs = [m for m in messages if m.get("role") != "system"]
             delta_msgs = non_sys_msgs[tracked:]
             delta_tokens = sum(self._estimate_msg_tokens(m) for m in delta_msgs)
 
-            effective = prev_input + delta_tokens
+            effective = base + delta_tokens
             logger.debug(
-                "[%s] 估算(增量): %d tokens (prev_input=%d + delta=%d, tracked=%d, current=%d, delta_count=%d)",
+                "[%s] 估算(增量): %d tokens (prev_input=%d - removed=%d + delta=%d, tracked=%d, current=%d, delta_count=%d)",
                 self.name,
                 effective,
                 prev_input,
+                removed_tokens,
                 delta_tokens,
                 tracked,
                 current_non_sys,
                 len(delta_msgs),
             )
-            return _TokenEstimate(effective, "prev_delta", prev_input)
+            return _TokenEstimate(effective, "prev_delta", prev_input, removed_tokens)
 
         # 策略 2：压缩块拼接估算
         assembled = await self._estimate_assembled_tokens(ctx, messages)
@@ -2141,6 +2162,7 @@ class ContextWindowGuardPlugin(IInputPlugin):
         messages = ctx.state.get("messages", [])
         if not messages:
             return PluginResult()
+        original_messages = messages  # 读面裁剪前全量（已删 token 扣减基线用）
 
         # 获取压缩服务（基于模块级 backend + capability 注入；无依赖返回 None 早退）
         service = self._get_memory_service(ctx, window_cfg)
@@ -2174,15 +2196,30 @@ class ContextWindowGuardPlugin(IInputPlugin):
                 delete_ops.extend(self._deleted_seq_ops(messages, new_messages))
                 messages = new_messages
 
-        # 阈值检查
-        estimate = await self._estimate_effective_tokens(messages, ctx, tracked_msg_count)
+        # 状态单件回填（读面）：存量多份快照块只留 seq 最大的一份（写面收敛只在
+        # 压缩成功时执行，够不着存量与压缩持续失败的管道）；淘汰的是派生物，
+        # 不冻结段。槽位被改写 → 推 compression_applied 让前端按新指纹对账。
+        converged, stale_snapshots = converge_legacy_snapshots(messages)
+        if stale_snapshots:
+            delete_ops.extend(self._deleted_seq_ops(messages, converged))
+            messages = converged
+            await self._notify_compress_applied(ctx)
+
+        # 阈值检查（基线扣除本次读面已删消息：上一轮 input_tokens 含它们）
+        estimate = await self._estimate_effective_tokens(
+            messages,
+            ctx,
+            tracked_msg_count,
+            removed_tokens=removed_message_tokens(original_messages, messages),
+        )
         estimated_tokens = estimate.tokens
         trigger_tokens = int(context_window * trigger_ratio)
         # info 级（原 debug）：压缩决策是长会话延迟的唯一开关，生产侧必须可见
-        # 「为什么没压」——估算来源（prev/assembled/chars）与读取基线一并输出。
+        # 「为什么没压」——估算来源（prev/assembled/chars）、读取基线与本次读面
+        # 扣减量一并输出。
         logger.info(
             "[%s] 阈值检查: estimated=%d, trigger=%d, context_window=%d, ratio=%.2f, "
-            "msg_count=%d, basis=%s, prev_input=%d, service=%s",
+            "msg_count=%d, basis=%s, prev_input=%d, removed=%d, service=%s",
             self.name,
             estimated_tokens,
             trigger_tokens,
@@ -2191,6 +2228,7 @@ class ContextWindowGuardPlugin(IInputPlugin):
             len(messages),
             estimate.basis,
             estimate.prev_input,
+            estimate.removed_tokens,
             type(service).__name__,
         )
         if estimated_tokens < trigger_tokens:
@@ -2221,6 +2259,7 @@ class ContextWindowGuardPlugin(IInputPlugin):
         await self._notify_compress_started(ctx)
 
         logger.info("[%s] 开始调用 compress_messages ...", self.name)
+        call_failure_reason = ""
         try:
             # fork 上下文：执行时 system + 消息流（含既有压缩块消息——它们
             # 排在序列里，随 messages 原样进入 fork）。压缩调用复现执行请求
@@ -2241,8 +2280,7 @@ class ContextWindowGuardPlugin(IInputPlugin):
                 type(service).__name__,
                 exc_info=True,
             )
-            await self._notify_compress_failure(ctx)
-            await self._notify_compress_ended(ctx, status="failed", reason=str(exc)[:200])
+            call_failure_reason = f"压缩调用异常：{exc}"
             compressed = None
 
         # 压缩调用量清单随终态留痕（管道状态可查：缓存命中率/生成耗时）；
@@ -2341,35 +2379,39 @@ class ContextWindowGuardPlugin(IInputPlugin):
         degrade_updates: dict[str, Any] = {"_tracked_msg_count": current_non_sys}
         if delete_ops:
             degrade_updates["messages"] = {"_ops": delete_ops}
+        # 失败原因：无产出取压缩服务留下的具体原因（哪一块解析失败 / 没有可
+        # 压缩内容 / 调用失败）；有产出但没收缩是本层判定的。服务为 duck-typed，
+        # 原因只认非空字符串。
+        if compressed:
+            failure_reason = "压缩后 token 未收缩"
+        else:
+            service_reason = call_failure_reason or getattr(service, "last_failure_reason", "")
+            if not (isinstance(service_reason, str) and service_reason):
+                service_reason = "压缩无产出（压缩服务未给出原因）"
+            failure_reason = service_reason
         # 压缩失败终态留痕（管道面板可见）：状态 + 失败原因 + 时刻——失败是
         # 「上下文将持续膨胀」的静默劣化，必须在管道状态里可见，不能只留
         # 一条 WARNING 日志。
         degrade_updates["context.compression"] = _compression_status_payload(
             status="failed",
-            reason=(
-                f"压缩未产生有效收缩（estimated={estimated_tokens} > "
-                f"trigger={trigger_tokens}）"
-                if not compressed
-                else "压缩后 token 未收缩"
-            ),
+            reason=failure_reason,
             original_tokens=original_tokens,
             compressed_tokens=compressed_tokens,
             message_count_before=len(messages),
             llm_calls=llm_calls,
         )
-        await self._notify_compress_failure(ctx)
-        await self._notify_compress_ended(
-            ctx, status="failed", reason=str(degrade_updates["context.compression"]["reason"])[:200]
-        )
+        await self._notify_compress_failure(ctx, reason=failure_reason)
+        await self._notify_compress_ended(ctx, status="failed", reason=failure_reason[:200])
         return PluginResult(state_updates=degrade_updates)
 
     async def _notify_compress_applied(self, ctx: PluginContext) -> None:
-        """压缩成功时向前端推送一次 compression_applied 事件（BUG-72 A1）。
+        """压缩块槽位被改写时向前端推送一次 compression_applied 事件（BUG-72 A1）。
 
-        压缩以 set(seq, 块/null) ops 原地重写 message_slots → 内容寻址指纹
-        变异，前端跨压缩持有的 recordId 过期；前端收到后按 API 权威全量对账
-        刷新。每个压缩波次各推一次（波次即指纹改写，无去重）。通道未注入或
-        发射失败均只留日志，绝不反噬压缩成功路径。
+        触发面两处：压缩成功（set(seq, 块/null)）与读面淘汰存量旧快照
+        （set(seq, null)）。槽位原地重写 message_slots → 内容寻址指纹变异，
+        前端跨压缩持有的 recordId 过期；前端收到后按 API 权威全量对账刷新。
+        每个改写波次各推一次（波次即指纹改写，无去重）。通道未注入或发射
+        失败均只留日志，绝不反噬压缩成功路径。
         """
         emit = _frontend_emit
         if emit is None:
@@ -2394,14 +2436,16 @@ class ContextWindowGuardPlugin(IInputPlugin):
                 exc,
             )
 
-    async def _notify_compress_failure(self, ctx: PluginContext) -> None:
-        """压缩彻底失败时向前端推送一次 compression_failed 事件。
+    async def _notify_compress_failure(self, ctx: PluginContext, reason: str) -> None:
+        """压缩无产出时向前端推送一次 compression_failed 事件。
 
         「重试到上限透传」语义：走到这里的失败已是本轮压缩的最终失败
-        （压缩失败不阻塞管线，fail-open 降级继续）。连续失败只在首个失败
-        轮推送一次（同一故障周期不刷屏），压缩成功后复位；去重按管道记
-        （同 sidecar 实例多管道并发，共享标记会静音其他管道的首次失败）。
-        通道未注入或发射失败均只留日志，绝不反噬管线降级路径。
+        （压缩失败不阻塞管线，fail-open 降级继续）。``reason`` 是具体原因
+        （哪一块解析失败 / 没有可压缩内容 / 调用失败），前端原样展示。
+        连续失败只在首个失败轮推送一次（同一故障周期不刷屏），压缩成功后
+        复位；去重按管道记（同 sidecar 实例多管道并发，共享标记会静音其他
+        管道的首次失败）。通道未注入或发射失败均只留日志，绝不反噬管线
+        降级路径。
         """
         pipeline_key = self._pipeline_key(ctx.state)
         if pipeline_key in self._compress_fail_notified:
@@ -2422,9 +2466,10 @@ class ContextWindowGuardPlugin(IInputPlugin):
         payload = {
             "thread_id": thread_id,
             "pipeline_id": str(ctx.state.get(StateKeys.PIPELINE_ID) or ""),
+            "reason": reason,
             "message": (
-                "上下文压缩失败（重试已耗尽），会话继续但上下文将持续膨胀，"
-                "建议关注会话状态或新建会话。"
+                f"上下文压缩失败：{reason}。"
+                "会话继续但上下文将持续膨胀，建议关注会话状态或新建会话。"
             ),
         }
         try:

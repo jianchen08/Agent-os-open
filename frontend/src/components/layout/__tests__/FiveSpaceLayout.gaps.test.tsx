@@ -427,7 +427,7 @@ describe('FiveSpaceLayout 工作区 Tab 内容分发', () => {
     expect(screen.getByTestId('mock-html-preview')).toHaveAttribute('data-file', 'site/page.html')
   })
 
-  it('文件编辑器：.pdf 走 FilePreview（扩展名直判）', async () => {
+  it('文件编辑器：.pdf 已退役内置表（无插件声明落默认文本编辑器——渲染归 file_viewer_docs 插件）', async () => {
     registerEditorData('tab-pdf', {
       filePath: 'docs/manual.pdf',
       fileName: 'manual.pdf',
@@ -436,7 +436,9 @@ describe('FiveSpaceLayout 工作区 Tab 内容分发', () => {
     })
     seedTab({ id: 'tab-pdf', title: 'manual.pdf', moduleId: '__file_editor__' })
     renderLayout()
-    expect(await screen.findByTestId('mock-file-preview')).toHaveAttribute('data-file', 'docs/manual.pdf')
+    // 插件查看器禁用窗口期的降级语义（2026-12-04 查看器插件化裁定）：.pdf 不再
+    // 命中内置 FilePreview，注册表未命中任何内置项 → 装配层兜底 CodeEditor，不白屏
+    expect(await screen.findByTestId('mock-code-editor')).toHaveAttribute('data-file', 'docs/manual.pdf')
   })
 
   it('文件编辑器数据过期（注册表无数据）→ 过期占位', () => {

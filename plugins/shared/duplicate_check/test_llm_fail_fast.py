@@ -284,6 +284,32 @@ class TestLlmFailFast:
         assert updates["router.llm_fail_streak"]["count"] == 2
         assert updates["router.llm_error_cursor"]["count"] == 2
 
+    @pytest.mark.parametrize("stale_count", [1, 5])
+    def test_new_run_success_round_clears_stale_streak(self, stale_count: int) -> None:
+        """跨 run 成功轮：上一 run 残留的连击计数必须写回清零。
+
+        上一 run 以 LLM 连败熔断收场后 state 留着 ``router.llm_fail_streak.count>0``；
+        新 run 首个成功轮无新增错误，若只按「本 run 计数=0」空手返回，残留值
+        原样留在 state——DSL 路由 ``router.llm_fail_streak.count > 0 → 回 LLM``
+        不看 run_id，会话管道（无 task.id）此后每个纯文本轮都回环，run 永不
+        收尾（2026-12-08 装机实证：熔断后的会话单 run 连跑 30 轮 LLM）。
+        """
+        plugin = DuplicateCheckPlugin()
+        state = _state([], agent_level="L1", run_id="run-2")
+        state["router.llm_fail_streak"] = {
+            "run_id": "run-1",
+            "fingerprint": _fingerprint(_TRANSIENT_MSG),
+            "count": stale_count,
+        }
+
+        updates = _exec_updates(plugin, state)
+
+        cleared = updates["router.llm_fail_streak"]
+        assert cleared["count"] == 0, "上一 run 的连击残留必须在成功轮写回清零"
+        assert cleared["run_id"] == "run-2"
+        assert cleared["fingerprint"] == ""
+        assert updates.get("should_stop") is not True
+
 
 class TestVolatileFieldBlindness:
     """每调用易变字段（请求号）不得致盲连击（2026-10-23 额度 429 空转事故）。

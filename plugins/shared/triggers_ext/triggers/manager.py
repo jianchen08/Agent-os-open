@@ -32,6 +32,7 @@ from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any, cast
 
+from .aborted_notice import TASK_RUN_ABORTED_EVENT, aborted_run_notice
 from .types import TriggerConfig, TriggerStatus, TriggerType
 
 # 共享根（proc_tree 等共享裸模块所在）显式入 sys.path：进程树杀走共享件
@@ -1871,11 +1872,14 @@ class TriggerManager:
     async def _auto_notify_parent(self, event_name: str, event_data: dict[str, Any]) -> None:
         """GAP-1：子任务终态自动通知父管道（等效"提交后自动注册触发器"）。
 
-        契约：task_completed / task_failed 事件携带非空 ``parent_pipeline_id``
+        契约：task_completed / task_failed / task_run_aborted 事件携带非空
+        ``parent_pipeline_id``
         （内核从子任务管道 state 的 ``lineage.parent_pipeline_id`` 扁平键带出）
-        时，向父管道注入一条完成/失败通知——兑现 task_submit "子任务完成后
-        系统会自动通知你并恢复执行"的承诺。任务系统零触发代码：注册逻辑
+        时，向父管道注入一条完成/失败/异常终止通知——兑现 task_submit "子任务
+        完成后系统会自动通知你并恢复执行"的承诺。任务系统零触发代码：注册逻辑
         收敛在统一触发服务（triggers_ext），事件本身携带父锚点即触发。
+        task_run_aborted 是纯通知面事件（已完成任务的追加 run 异常终止，
+        终态不推翻），措辞单点 = aborted_notice.aborted_run_notice。
 
         通知内容为富文本：标题（task.goal）、失败原因
         （task.error）、重试计数（task.eval_total_calls）、评估结论
@@ -1898,7 +1902,7 @@ class TriggerManager:
         Returns:
             None（注入失败仅记录，不阻断域事件桥主流程）。
         """
-        if event_name not in ("task_completed", "task_failed"):
+        if event_name not in ("task_completed", "task_failed", TASK_RUN_ABORTED_EVENT):
             return
         parent_pipeline_id = str(event_data.get("parent_pipeline_id") or "")
         if not parent_pipeline_id:
@@ -1906,6 +1910,7 @@ class TriggerManager:
         task_id = str(event_data.get("task_id") or "")
         title = str(event_data.get("title") or "") or task_id
         error = str(event_data.get("error") or "")
+        failure_reason = str(event_data.get("failure_reason") or "")
         retry_count = str(event_data.get("retry_count") or "")
         eval_summary = str(event_data.get("eval_summary") or "")
         # 合并备注（worktree 未跟踪碰撞自愈处置；tasks/events 派生 tags 带出，
@@ -1914,8 +1919,8 @@ class TriggerManager:
         merge_notes = str(event_data.get("merge_notes") or "")
         # 子任务提交者（task_submit 写入子任务初始 state 的 task.submitted_by，
         # 内核 task_completed/task_failed 事件随 parent_pipeline_id 一并带出）。
-        # chat.send_message 硬校验 user_id 非空（tenant 反查）——传空串会被内核
-        # 拒绝（-32603 缺少 user_id）。
+        # 注入身份：事件带出的提交者作显式身份透传（内核口径：显式非空 > 目标
+        # 管道属主）；缺席时内核按目标管道属主解析，不再因空串被拒。
         user_id = str(event_data.get("user_id") or "")
 
         # 上下文使用率（遥测提示；缺数据不拼）
@@ -1946,6 +1951,9 @@ class TriggerManager:
                 f"{conclusion_hint}{merge_hint}{context_usage_text}\n"
                 "请查阅子任务产出与评估结论后决定下一步。"
             )
+        elif event_name == TASK_RUN_ABORTED_EVENT:
+            # 死因取事件随带的 run 署名归因（任务自身 failure_* 注记不写）
+            message = aborted_run_notice(title, task_id, failure_reason)
         else:
             err_hint = f": {error[:300]}" if error else ""
             retry_hint = f" (已重试 {retry_count} 次)" if retry_count else ""

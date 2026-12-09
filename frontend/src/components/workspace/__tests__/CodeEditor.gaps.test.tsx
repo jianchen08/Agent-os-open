@@ -16,6 +16,7 @@ import { useChatInputStore } from '@/stores/chatInputStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { mockSelection } from '@/test/fakeSelection'
 import { renderWithProviders as render } from '@/test/renderWithProviders'
+import { parseCitationBlocks } from '@/utils/citationBlocks'
 import { CodeEditor } from '../CodeEditor'
 import { FileCitationContainer } from '../FileCitationContainer'
 import type * as fileEditorRegistry from '@/stores/fileEditorRegistry'
@@ -51,7 +52,7 @@ const pyFile = { filePath: 'src/main.py', content: 'line1\nline2\nline3\n' }
 
 /** draftKey（CodeEditor 与 ChatContainer 同构：activeTabId || activeSessionId） */
 const DRAFT_KEY = 'session-1'
-const citationsOf = () => useChatInputStore.getState().citationsByDraftKey[DRAFT_KEY] ?? []
+const citationsOf = () => parseCitationBlocks(useChatInputStore.getState().drafts[DRAFT_KEY] ?? '')
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -59,7 +60,7 @@ beforeEach(() => {
   onSaveMock.mockResolvedValue(true)
   useSessionStore.setState({ activeSessionId: DRAFT_KEY })
   useAgentTabStore.setState({ activeTabId: null, tabs: [] })
-  useChatInputStore.setState({ pendingInsert: null, citationsByDraftKey: {} })
+  useChatInputStore.setState({ pendingInsert: null, drafts: {} })
 })
 afterEach(() => {
   vi.restoreAllMocks()
@@ -88,7 +89,7 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
     expect(citationsOf()).toHaveLength(1)
     expect(citationsOf()[0]).toMatchObject({
       kind: 'code',
-      title: 'src/main.py:L3',
+      sourceLabel: 'src/main.py:L3',
       excerpt: 'L3: line3',
     })
     // 引用后按钮收起
@@ -106,7 +107,7 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
     expect(citationsOf()).toHaveLength(1)
     expect(citationsOf()[0]).toMatchObject({
       kind: 'code',
-      title: 'src/calc.py:compute(L2-4)',
+      sourceLabel: 'src/calc.py:compute(L2-4)',
       excerpt: 'L2: return x + 1\nL3: \nL4: result = compute(2)',
     })
   })
@@ -125,7 +126,7 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
     expect(citationsOf()).toHaveLength(1)
     expect(citationsOf()[0]).toMatchObject({
       kind: 'code',
-      title: 'src/fb.py:L2',
+      sourceLabel: 'src/fb.py:L2',
       excerpt: 'L2: beta',
     })
   })
@@ -159,7 +160,7 @@ describe('CodeEditor 选中引用浮动按钮（代码预览）', () => {
     expect(citationsOf()).toHaveLength(1)
     expect(citationsOf()[0]).toMatchObject({
       kind: 'code',
-      title: 'src/main.py',
+      sourceLabel: 'src/main.py',
       excerpt: 'omega',
     })
   })

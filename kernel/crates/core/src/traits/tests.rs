@@ -469,21 +469,17 @@ async fn storage_default_methods_contract() {
         .await
         .is_ok());
     assert!(s.load_pipeline_state("p", "t").await.unwrap().is_empty());
+    assert!(s.save_checkpoint("p", "t", 1).await.is_ok());
     assert!(s
-        .save_checkpoint("p", "t", 1, &serde_json::json!({}))
+        .load_checkpoint_before_seq("p", "t", i64::MAX)
         .await
-        .is_ok());
-    assert!(s.load_latest_checkpoint("p", "t").await.unwrap().is_none());
+        .unwrap()
+        .is_none());
     assert!(s
         .load_pipeline_state_keys("p", "t", &["k".to_string()])
         .await
         .unwrap()
         .is_empty());
-    assert!(s
-        .load_latest_checkpoint_keys("p", "t", &["k".to_string()])
-        .await
-        .unwrap()
-        .is_none());
     assert!(s.list_state_pipeline_ids("t").await.unwrap().is_empty());
     assert!(s.load_message_history("p", "t").await.unwrap().is_empty());
     // pending 队列族默认：no-op / None / 空 / false / 0
@@ -511,6 +507,7 @@ async fn storage_remaining_default_methods_contract() {
     assert!(s.upsert_state_fields("p", "t", &fields).await.is_ok());
     // 会话坐标反查默认 None；管道 step 轨迹默认空
     assert!(s.get_thread_id_by_pipeline("p").await.unwrap().is_none());
+    assert!(s.get_pipeline_tenant_id("p").await.unwrap().is_none());
     assert!(s
         .get_step_traces_by_pipeline("p", "t")
         .await
@@ -521,7 +518,6 @@ async fn storage_remaining_default_methods_contract() {
 /// 带预置数据的最小存储桩：仅覆盖全量读面，用于锁定 trait 默认键裁剪逻辑。
 struct SeededStore {
     state: std::collections::HashMap<String, serde_json::Value>,
-    checkpoint: Option<(i64, serde_json::Value)>,
 }
 
 #[async_trait::async_trait]
@@ -551,13 +547,6 @@ impl StorageBackend for SeededStore {
         _tenant_id: &str,
     ) -> Result<std::collections::HashMap<String, serde_json::Value>, StorageError> {
         Ok(self.state.clone())
-    }
-    async fn load_latest_checkpoint(
-        &self,
-        _pipeline_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Option<(i64, serde_json::Value)>, StorageError> {
-        Ok(self.checkpoint.clone())
     }
     async fn create_session(&self, _session: &SessionRecord) -> Result<(), StorageError> {
         unreachable!("默认键裁剪测试不调用")
@@ -644,14 +633,7 @@ async fn storage_default_key_pruning_contract() {
         .iter()
         .map(|(k, v)| ((*k).to_string(), v.clone()))
         .collect();
-    let ckpt_map: serde_json::Map<String, serde_json::Value> = entries
-        .iter()
-        .map(|(k, v)| ((*k).to_string(), v.clone()))
-        .collect();
-    let store = SeededStore {
-        state,
-        checkpoint: Some((4, serde_json::Value::Object(ckpt_map))),
-    };
+    let store = SeededStore { state };
 
     let req = vec![
         "run_status".to_string(),
@@ -678,50 +660,20 @@ async fn storage_default_key_pruning_contract() {
     assert!(!got_state.contains_key("TASK.owned.a"));
     assert!(!got_state.contains_key("secret_blob"));
 
-    // 2) load_latest_checkpoint_keys 默认实现：与 state 键裁剪同语义
-    let (step, got_ckpt) = store
-        .load_latest_checkpoint_keys("p", "t", &req)
-        .await
-        .unwrap()
-        .expect("checkpoint 存在应返回");
-    assert_eq!(step, 4);
-    let obj = got_ckpt.as_object().unwrap();
-    assert_eq!(obj.len(), 2);
-    assert_eq!(obj.get("run_status"), Some(&serde_json::json!("running")));
-    assert_eq!(obj.get("task.owned.a"), Some(&serde_json::json!("hit")));
-    assert!(!obj.contains_key("task.ownership"));
-    assert!(!obj.contains_key("task.owned"));
-    assert!(!obj.contains_key("TASK.owned.a"));
-    assert!(!obj.contains_key("secret_blob"));
-
-    // 3) 裸 "." 在两处默认实现均被忽略（不得匹配全量）
+    // 2) 裸 "." 被忽略（不得匹配全量）
     let bare_dot = vec![".".to_string()];
     assert!(store
         .load_pipeline_state_keys("p", "t", &bare_dot)
         .await
         .unwrap()
         .is_empty());
-    let (step_dot, ckpt_dot) = store
-        .load_latest_checkpoint_keys("p", "t", &bare_dot)
-        .await
-        .unwrap()
-        .expect("checkpoint 行在场仍返回空对象");
-    assert_eq!(step_dot, 4);
-    assert!(ckpt_dot.as_object().unwrap().is_empty());
 
-    // 4) 空键集：state 返回空，checkpoint 返回 Some((step, {}))
+    // 3) 空键集：state 返回空
     assert!(store
         .load_pipeline_state_keys("p", "t", &[])
         .await
         .unwrap()
         .is_empty());
-    let (step_empty, ckpt_empty) = store
-        .load_latest_checkpoint_keys("p", "t", &[])
-        .await
-        .unwrap()
-        .expect("空键集仍保留 checkpoint 在场语义");
-    assert_eq!(step_empty, 4);
-    assert!(ckpt_empty.as_object().unwrap().is_empty());
 }
 
 // ── serde 往返 / 声明面 / 默认值契约 ─────────────────────────────

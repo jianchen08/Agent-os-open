@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>表格查看器（xlsx/xlsm/xls）</title>
+  <!-- 自包含契约（同 file_viewer_table）：单文件、无外链资源、无出网调用。
+       解析件（@e965/xlsx，SheetJS 社区镜像 + cpexcel 码表）经 vendor 内联；
+       文件字节由宿主经 file.open 下行事件注入（opaque origin 拿不到宿主 token）。 -->
+  <style>
+    body { margin: 0; font-family: system-ui, "Microsoft YaHei", sans-serif; color: #1d2539; background: #f5f7fb; }
+    #meta { padding: 8px 14px; font-size: 12px; color: #667; border-bottom: 1px solid #e2e7f0; background: #eef2f9; word-break: break-all; }
+    #sheets { padding: 6px 14px 0; display: flex; gap: 4px; flex-wrap: wrap; }
+    #sheets button { font-size: 12px; padding: 3px 12px; border: 1px solid #d6dce8; border-bottom: none; border-radius: 6px 6px 0 0; background: #e6ebf5; color: #667; cursor: pointer; }
+    #sheets button.on { background: #fff; color: #1d2539; font-weight: 600; }
+    #body { margin: 0 14px; background: #fff; border: 1px solid #e2e7f0; border-top: none; border-radius: 0 0 8px 8px; overflow: auto; max-height: calc(100vh - 96px); }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    th, td { border: 1px solid #e2e7f0; padding: 4px 8px; text-align: left; white-space: nowrap; max-width: 320px; overflow: hidden; text-overflow: ellipsis; }
+    th { background: #eef2f9; font-weight: 600; position: sticky; top: 0; }
+    tr:nth-child(even) td { background: #fafbfd; }
+    .trunc { margin: 0 14px; padding: 6px 10px; font-size: 12px; color: #b7791f; background: #fdf6e3; border: 1px solid #f0e4c0; border-top: none; border-radius: 0 0 8px 8px; }
+    .empty { color: #667; border: 1px dashed #99a; padding: 16px; border-radius: 8px; text-align: center; margin: 14px; font-size: 13px; }
+    .loading { padding: 20px; text-align: center; color: #889; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="meta">等待宿主注入文件…</div>
+  <div id="sheets"></div>
+  <div id="body"><div class="empty">尚未收到文件</div></div>
+
+  <script>
+/*__VENDOR_BUNDLE__*/
+  </script>
+  <script>
+  (function () {
+    'use strict';
+    var metaEl = document.getElementById('meta');
+    var sheetsEl = document.getElementById('sheets');
+    var bodyEl = document.getElementById('body');
+    var renderedKey = '';
+    var workbook = null;   // [{name, rows, totalRows, truncated}]
+    var activeSheet = 0;
+
+    // ── 下行协议：宿主 → iframe 的 widget.event {event:'file.open', data:{path, container_task_id, bytes?, size?, error?}} ──
+    // 宿主立即推 + 1500ms 重推（双投递幂等：同 key 不重渲染）。
+    window.addEventListener('message', function (ev) {
+      var d = ev.data;
+      if (!d || d.__agentos_webview !== true) return;
+      if (d.method !== 'widget.event') return;
+      var p = d.params || {};
+      if (p.event !== 'file.open') return;
+      handleFileOpen(p.data || {});
+    });
+
+    function handleFileOpen(data) {
+      var key = [data.path, data.container_task_id || '', data.bytes ? data.bytes.byteLength : 0, data.error || ''].join('|');
+      if (key === renderedKey) return; // 重推幂等
+      renderedKey = key;
+      metaEl.textContent = '文件：' + (data.path || '') + (data.container_task_id ? '（工作区 ' + data.container_task_id + '）' : '') + (data.size != null ? '（' + (data.size / 1024).toFixed(1) + ' KB）' : '');
+      workbook = null;
+      activeSheet = 0;
+      sheetsEl.innerHTML = '';
+      bodyEl.innerHTML = '';
+      if (data.error) {
+        bodyEl.innerHTML = '<div class="empty">查看器未收到文件字节：' + esc(data.error) + '。可在文件树下载后用本机程序打开。</div>';
+        return;
+      }
+      if (!data.bytes) {
+        bodyEl.innerHTML = '<div class="empty">查看器未收到文件字节（文件过大或取流失败）。可在文件树下载后用本机程序打开。</div>';
+        return;
+      }
+      renderWorkbook(new Uint8Array(data.bytes));
+    }
+
+    function esc(s) {
+      return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; });
+    }
+
+    function el(tag, cls, text) {
+      var n = document.createElement(tag);
+      if (cls) n.className = cls;
+      if (text != null) n.textContent = text;
+      return n;
+    }
+
+    // Excel 二进制魔数校验 + 容器判别（移植自 excelSheet.ts：SheetJS 解析宽容，
+    // 非表格字节不抛错而按文本解析成假表——损坏输入必须显式报错）。
+    function detectContainer(bytes) {
+      var isZip = bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07);
+      var isOle2 = bytes.length >= 8 && bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0 && bytes[4] === 0xa1 && bytes[5] === 0xb1 && bytes[6] === 0x1a && bytes[7] === 0xe1;
+      if (!isZip && !isOle2) throw new Error('不是有效的 Excel 文件（缺少 zip/OLE2 文件头，可能已损坏）');
+      return isZip ? 'zip' : 'ole2';
+    }
+
+    var MAX_ROWS = 200;
+
+    function renderWorkbook(bytes) {
+      bodyEl.innerHTML = '<div class="loading">表格解析中…</div>';
+      setTimeout(function () {
+        try {
+          detectContainer(bytes);
+          var wb = XLSX.read(bytes, { type: 'array' });
+          workbook = wb.SheetNames.map(function (name) {
+            var ws = wb.Sheets[name];
+            var aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' });
+            var totalRows = aoa.length;
+            var capped = aoa.slice(0, MAX_ROWS);
+            var width = 0, r, c;
+            for (r = 0; r < capped.length; r++) if (capped[r] && capped[r].length > width) width = capped[r].length;
+            var rows = [];
+            for (r = 0; r < capped.length; r++) {
+              var row = capped[r] || [], out = [];
+              for (c = 0; c < width; c++) out.push(row[c] == null ? '' : String(row[c]));
+              rows.push(out);
+            }
+            return { name: name, rows: rows, totalRows: totalRows, truncated: totalRows > rows.length };
+          });
+          if (workbook.length === 0) {
+            bodyEl.innerHTML = '<div class="empty">工作簿不含任何 sheet</div>';
+            return;
+          }
+          renderSheetTabs();
+          renderActiveSheet();
+        } catch (e) {
+          bodyEl.innerHTML = '<div class="empty">表格解析失败：' + esc(e && e.message ? e.message : e) + '</div>';
+        }
+      }, 0);
+    }
+
+    function renderSheetTabs() {
+      sheetsEl.innerHTML = '';
+      workbook.forEach(function (s, i) {
+        var b = el('button', i === activeSheet ? 'on' : '', s.name);
+        b.addEventListener('click', function () {
+          activeSheet = i;
+          renderSheetTabs();
+          renderActiveSheet();
+        });
+        sheetsEl.appendChild(b);
+      });
+    }
+
+    function renderActiveSheet() {
+      var s = workbook[activeSheet];
+      bodyEl.innerHTML = '';
+      if (s.rows.length === 0) {
+        bodyEl.innerHTML = '<div class="empty">空表（无数据行）</div>';
+        return;
+      }
+      var table = document.createElement('table');
+      s.rows.forEach(function (row, ri) {
+        var tr = document.createElement('tr');
+        row.forEach(function (cell) {
+          var n = document.createElement(ri === 0 ? 'th' : 'td');
+          n.textContent = cell;
+          n.title = cell;
+          tr.appendChild(n);
+        });
+        table.appendChild(tr);
+      });
+      bodyEl.appendChild(table);
+      // 既有截断标记（重复的 .trunc 由幂等 key 保证不叠加）
+      var old = document.querySelector('.trunc');
+      if (old) old.remove();
+      if (s.truncated) {
+        var notice = el('div', 'trunc', '仅显示前 ' + MAX_ROWS + ' 行（共 ' + s.totalRows + ' 行），大表已截断；完整内容可下载后用本机 Excel 打开');
+        document.body.appendChild(notice);
+      }
+    }
+  })();
+  </script>
+</body>
+</html>

@@ -47,9 +47,6 @@ def __getattr__(name: str) -> Any:
         try:
             from adapter import AgentOSAgentOptions, AgentOSHarborAgent
         except ImportError as exc:
-            raise ImportError(
-                "adapter 面需要 harbor 包（pip install harbor，开发机 0.26.0）"
-                f"：{exc}"
-            ) from exc
+            raise ImportError(f"adapter 面需要 harbor 包（pip install harbor，开发机 0.26.0）：{exc}") from exc
         return {"AgentOSAgentOptions": AgentOSAgentOptions, "AgentOSHarborAgent": AgentOSHarborAgent}[name]
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -25,13 +25,21 @@ import { WORKSPACE_SERVICE_ENDPOINTS } from '@/services/api/endpoints.generated'
 import { useLayoutModeStore } from '@/stores/layoutModeStore'
 import { useWidgetEventStore } from '@/stores/widgetEventStore'
 import { useUIStore } from '@/stores/uiStore'
-import { getFileEditorData } from '@/stores/fileEditorRegistry'
+import { getFileEditorData, registerFileEditor, removeFileEditorData } from '@/stores/fileEditorRegistry'
 
 vi.mock('@/services/api/client', () => ({
   apiClient: { get: vi.fn() },
 }))
 
 const getMock = vi.mocked(apiClient.get)
+
+/** binary=1 真字节面响应桩（blob 形态：data.size/arrayBuffer + headers.content-type） */
+function blobResp(bytes: ArrayBuffer, contentType: string) {
+  return {
+    data: { size: bytes.byteLength, arrayBuffer: async () => bytes },
+    headers: { 'content-type': contentType },
+  }
+}
 
 function fileContentResp(content: string, opts?: { hasMore?: boolean; loaded?: number }) {
   const loaded = opts?.loaded ?? content.length
@@ -206,11 +214,18 @@ describe('fileOpener.openFile — 插件查看器声明路由（ADR 2026-10-24�
     vi.restoreAllMocks()
   })
 
-  it('插件声明命中 → 建 __file_viewer__ webview 页签（声明 props + widgetId），不发内容请求', async () => {
+  it('插件声明命中 → 建 __file_viewer__ webview 页签（声明 props + widgetId）+ binary=1 字节取流', async () => {
+    getMock.mockResolvedValueOnce(
+      blobResp(new ArrayBuffer(8), 'application/vnd.openxmlformats-officedocument.presentationml.presentation') as never,
+    )
     const res = await openFile('slides/演示.pptx', { containerTaskId: 'task-ppt' })
 
     expect(res.success).toBe(true)
-    expect(getMock).not.toHaveBeenCalled()
+    expect(getMock).toHaveBeenCalledWith(CONTENT_URL('task-ppt'), {
+      params: { path: 'slides/演示.pptx', binary: 1 },
+      responseType: 'blob',
+      silent: true,
+    })
     const tabs = useLayoutModeStore.getState().workspaceTabs
     expect(tabs).toHaveLength(1)
     expect(tabs[0].moduleId).toBe('__file_viewer__')
@@ -223,17 +238,22 @@ describe('fileOpener.openFile — 插件查看器声明路由（ADR 2026-10-24�
     expect(tabs[0].title).toBe('演示.pptx')
   })
 
-  it('file.open 下行事件注入文件坐标（立即推 + 延迟重推）', async () => {
+  it('file.open 下行事件携带坐标与字节载荷（字节就绪补推 + 延迟重推幂等）', async () => {
+    const bytes = new ArrayBuffer(4)
+    getMock.mockResolvedValueOnce(blobResp(bytes, 'application/pdf') as never)
     vi.useFakeTimers()
     try {
       await openFile('slides/deck.pptx', { containerTaskId: 'task-ppt' })
-      expect(useWidgetEventStore.getState().latest['pptx-live']).toMatchObject({
-        widget_id: 'pptx-live',
-        event: 'file.open',
-        data: { path: 'slides/deck.pptx', container_task_id: 'task-ppt' },
-      })
+      // 排空微任务：字节取流链完成后补推完整载荷
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+      const ev = useWidgetEventStore.getState().latest['pptx-live']
+      expect(ev).toMatchObject({ widget_id: 'pptx-live', event: 'file.open' })
+      expect(ev.data.path).toBe('slides/deck.pptx')
+      expect(ev.data.container_task_id).toBe('task-ppt')
+      expect((ev.data.bytes as ArrayBuffer).byteLength).toBe(4)
+      expect(ev.data.size).toBe(4)
       vi.advanceTimersByTime(1600)
-      // 延迟重推幂等（同坐标第二发，覆盖页面加载窗口）
+      // 延迟重推幂等（重推取届时载荷=字节版，页面按载荷指纹去重）
       expect(useWidgetEventStore.getState().latest['pptx-live'].data).toMatchObject({
         path: 'slides/deck.pptx',
       })
@@ -242,10 +262,70 @@ describe('fileOpener.openFile — 插件查看器声明路由（ADR 2026-10-24�
     }
   })
 
+  it('声明未带 widgetId 时按 tabId 派生唯一实例 id（同类型多页签不串扰）', async () => {
+    loadFileViewers([
+      {
+        plugin_id: 'deck_viewer',
+        contributes: {
+          file_viewers: [
+            {
+              id: 'deck_viewer',
+              label: 'Deck',
+              extensions: ['.deck'],
+              render: { widget: 'webview', props: { pluginId: 'deck_viewer', htmlPath: '/page/x' } },
+            },
+          ],
+        },
+      },
+    ])
+    getMock.mockResolvedValue(blobResp(new ArrayBuffer(2), 'application/pdf') as never)
+    await openFile('slides/a.deck', { containerTaskId: 't1' })
+    await openFile('slides/b.deck', { containerTaskId: 't1' })
+    const tabs = useLayoutModeStore.getState().workspaceTabs
+    const ids = tabs.map((t) => (t.props as { widgetId?: string }).widgetId)
+    expect(ids[0]).toBe('wv-file-view-deck_viewer-t1-slides_a.deck')
+    expect(ids[1]).toBe('wv-file-view-deck_viewer-t1-slides_b.deck')
+  })
+
+  it('字节面未命中（双侧 JSON 错误信封）→ 载荷带显式 error，不注入假字节', async () => {
+    getMock
+      .mockResolvedValueOnce({
+        data: { success: false, message: 'not found' },
+        headers: { 'content-type': 'application/json' },
+      } as never)
+      .mockResolvedValueOnce({
+        data: { success: false, message: 'root miss' },
+        headers: { 'content-type': 'application/json' },
+      } as never)
+    await openFile('slides/lost.pptx', { containerTaskId: 'task-ppt' })
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    const data = useWidgetEventStore.getState().latest['pptx-live'].data as Record<string, unknown>
+    expect(data.bytes).toBeUndefined()
+    expect(String(data.error)).toContain('均未找到该文件')
+  })
+
+  it('超限文件（>20MB）→ 不注入字节，载荷带上限提示（下载引导语义）', async () => {
+    const big = { size: 21 * 1024 * 1024, arrayBuffer: async () => new ArrayBuffer(8) }
+    getMock.mockResolvedValueOnce({ data: big, headers: { 'content-type': 'application/pdf' } } as never)
+    await openFile('slides/huge.pptx', { containerTaskId: 'task-ppt' })
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+    const data = useWidgetEventStore.getState().latest['pptx-live'].data as Record<string, unknown>
+    expect(data.bytes).toBeUndefined()
+    expect(String(data.error)).toContain('20MB')
+  })
+
   it('同文件重复打开去重：激活现有页签，不重复建签', async () => {
     await openFile('slides/deck.pptx')
     await openFile('slides/deck.pptx')
     expect(useLayoutModeStore.getState().workspaceTabs).toHaveLength(1)
+  })
+
+  it('AC6 同文件异形态（相对↔绝对尾链互认）：插件查看器页签不重复建签', async () => {
+    await openFile('slides/deck.pptx')
+    await openFile('/mnt/ws/slides/deck.pptx')
+    const tabs = useLayoutModeStore.getState().workspaceTabs
+    expect(tabs).toHaveLength(1)
+    expect(tabs[0].id).toBe('file-view-pptx_viewer-slides_deck.pptx')
   })
 
   it('未命中插件声明（含 .pptx 之外）→ 走内置文本链路', async () => {
@@ -592,5 +672,136 @@ describe('openFile 同形态覆盖（中文名/深层路径/特殊字符/Windows
 
     expect(getMock).not.toHaveBeenCalled()
     expect(useLayoutModeStore.getState().workspaceTabs).toHaveLength(1)
+  })
+})
+
+describe('openFile 同文件异形态身份去重（任务：工具卡片重复打开不再新开页签）', () => {
+  beforeEach(() => {
+    getMock.mockReset()
+    useLayoutModeStore.setState({ workspaceTabs: [], activeTabId: null, visitedTabIds: [] })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  /** 按生产链路同构播种一个已有文件页签（editorData + tab），filePath 用归一后形态 */
+  function seedFileTab(tabId: string, filePath: string, cid = '_local') {
+    registerFileEditor(tabId, {
+      filePath,
+      fileName: filePath.split(/[/\\]/).pop() || filePath,
+      content: 'seed-content',
+      containerTaskId: cid,
+    })
+    useLayoutModeStore.getState().addWorkspaceTab({
+      id: tabId,
+      title: filePath.split(/[/\\]/).pop() || filePath,
+      icon: '📄',
+      moduleId: '__file_editor__',
+      isActive: false,
+      isPinned: false,
+    })
+  }
+
+  it('AC1 同文件点两次（中间数据丢失的死页签）→ 激活并重建，不产生第二个页签', async () => {
+    getMock.mockResolvedValueOnce(fileContentResp('first') as never)
+    await openFile('docs/a.md', { containerTaskId: 'task-1' })
+    expect(useLayoutModeStore.getState().workspaceTabs).toHaveLength(1)
+
+    // 模拟数据丢失（大文件跳过持久化 / 配额溢出后的死页签）：页签在、editorData 无
+    removeFileEditorData('file-task-1-docs_a.md')
+
+    getMock.mockClear()
+    getMock.mockResolvedValueOnce(fileContentResp('rebuilt') as never)
+    await openFile('docs/a.md', { containerTaskId: 'task-1' })
+
+    // 修复前：短路条件要求数据在场 → 落重建分支 addWorkspaceTab 无条件追加 → 同 id 双签
+    const tabs = useLayoutModeStore.getState().workspaceTabs
+    expect(tabs).toHaveLength(1)
+    expect(tabs[0].id).toBe('file-task-1-docs_a.md')
+    expect(tabs[0].isActive).toBe(true)
+    // 重建真实发生：重新取流 + 数据恢复
+    expect(getMock).toHaveBeenCalledTimes(1)
+    expect(getFileEditorData('file-task-1-docs_a.md')?.content).toBe('rebuilt')
+  })
+
+  it('AC4 相对路径引用 ↔ worktree 绝对路径引用：同 cid 范围内互认为同一页签（不新开）', async () => {
+    seedFileTab('file-local-D__ws__proj__wt_9-docs_a.md', 'D:/ws/proj__wt_9/docs/a.md')
+
+    getMock.mockResolvedValueOnce(fileContentResp('should-not-fetch') as never)
+    const res = await openFile('docs/a.md')
+
+    expect(res.success).toBe(true)
+    // 修复前：tabId 按字符串严格相等 → 相对形态算不出 worktree 形态的 id → 新开页签
+    expect(getMock).not.toHaveBeenCalled()
+    const tabs = useLayoutModeStore.getState().workspaceTabs
+    expect(tabs).toHaveLength(1)
+    expect(tabs[0].id).toBe('file-local-D__ws__proj__wt_9-docs_a.md')
+    expect(tabs[0].isActive).toBe(true)
+  })
+
+  it('AC4 worktree 路径 ↔ 合并后项目根路径：剥 __wt_<n> 段后互认（不新开）', async () => {
+    seedFileTab('file-local-docs_a.md', 'D:/base/proj/docs/a.md')
+
+    getMock.mockResolvedValueOnce(fileContentResp('should-not-fetch') as never)
+    const res = await openFile('D:/base/proj__wt_9/docs/a.md')
+
+    expect(res.success).toBe(true)
+    expect(getMock).not.toHaveBeenCalled()
+    const tabs = useLayoutModeStore.getState().workspaceTabs
+    expect(tabs).toHaveLength(1)
+    expect(tabs[0].id).toBe('file-local-docs_a.md')
+    expect(tabs[0].isActive).toBe(true)
+  })
+
+  it('AC4 相对路径 ↔ 普通绝对路径（无 __wt_）：绝对侧以后缀锚定相对侧，互认不新开', async () => {
+    seedFileTab('file-local-docs_a.md', '/base/proj/docs/a.md')
+
+    getMock.mockResolvedValueOnce(fileContentResp('should-not-fetch') as never)
+    await openFile('docs/a.md')
+
+    expect(getMock).not.toHaveBeenCalled()
+    expect(useLayoutModeStore.getState().workspaceTabs).toHaveLength(1)
+  })
+
+  it('AC2 不同目录的同名文件（同为相对形态）不误合并：各开各的页签', async () => {
+    seedFileTab('file-task-1-src_a.py', 'src/a.py', 'task-1')
+
+    getMock.mockResolvedValueOnce(fileContentResp('other-file') as never)
+    await openFile('docs/a.py', { containerTaskId: 'task-1' })
+
+    expect(getMock).toHaveBeenCalledTimes(1)
+    const tabs = useLayoutModeStore.getState().workspaceTabs
+    expect(tabs).toHaveLength(2)
+    expect(tabs.find((t) => t.id === 'file-task-1-docs_a.py')).toBeTruthy()
+  })
+
+  it('AC2 不同根的两条绝对路径（同尾段）不误合并：各开各的页签', async () => {
+    seedFileTab('file-local-pA_docs_a.md', '/pA/docs/a.md')
+
+    getMock.mockResolvedValueOnce(fileContentResp('pB-file') as never)
+    await openFile('/pB/docs/a.md')
+
+    expect(getMock).toHaveBeenCalledTimes(1)
+    const tabs = useLayoutModeStore.getState().workspaceTabs
+    expect(tabs).toHaveLength(2)
+  })
+
+  it('AC1 取流窗口内的连点双开（并发两请求）→ 仍只落一个页签', async () => {
+    let release!: (v: unknown) => void
+    getMock.mockImplementationOnce(
+      () => new Promise((resolve) => { release = resolve }),
+    )
+
+    const first = openFile('race.md', { containerTaskId: 'task-9' })
+    const second = openFile('race.md', { containerTaskId: 'task-9' })
+    release(fileContentResp('racy') as never)
+    await Promise.all([first, second])
+
+    // 修复前：两请求都未命中 → addWorkspaceTab 追加两次 → 同 id 双签
+    const dupTabs = useLayoutModeStore.getState().workspaceTabs.filter(
+      (t) => t.id === 'file-task-9-race.md',
+    )
+    expect(dupTabs).toHaveLength(1)
   })
 })

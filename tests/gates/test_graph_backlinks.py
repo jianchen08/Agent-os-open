@@ -32,7 +32,7 @@ def _make_repo(root: Path) -> None:
     _write(
         root,
         "docs/a.md",
-        "---\ndoc_id: 20261121-a-doc\ntype: report\nstatus: active\n---\n"
+        "---\ndoc_id: 20261121-a-doc\ntype: record\nstatus: active\n---\n"
         "# A\n\n真值见 [[20261121-b-doc|依据|设计真值]]，同件以路径引用 [[docs/b.md|取代|别名形态]]。\n"
         "清单见 [[plugins/shared/beta/plugin.json|依赖|清单文件]]。\n"
         "脚本面 [[scripts/helper.py|依据|脚本引用]]。占位 [[目标|关系|说明]] 不算引用。\n",
@@ -40,7 +40,7 @@ def _make_repo(root: Path) -> None:
     _write(
         root,
         "docs/b.md",
-        "---\ndoc_id: 20261121-b-doc\ntype: design\nstatus: active\n---\n# B\n",
+        "---\ndoc_id: 20261121-b-doc\ntype: feature\nstatus: active\n---\n# B\n",
     )
     _write(root, "docs/c.md", "# C\n\n没有 frontmatter。\n")
     _write(root, "scripts/helper.py", "# helper\n")

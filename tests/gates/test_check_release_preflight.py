@@ -11,6 +11,9 @@
   根不存在=红；
 - win32-jdk：java.exe 在位=过、缺=红；
 - mirrors：≥1 可达=过、全倒=红（probe 注入，不触真网）；
+- CI 面（AGENTOS_PREFLIGHT_CI=1）：mobile-cache/win32-jdk 以 OK-NOTE 占位放行
+  （留痕含变量名与「本机面仍执法」）、全量面同净树仍红、真实输入检查不豁免、
+  main 的 face 字段与退出码映射；
 - main：--only 单跑/未知名退出 2/JSON 面/退出码映射。
 """
 
@@ -20,6 +23,7 @@ import importlib.util
 import json
 import sys
 import tarfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -234,6 +238,63 @@ class TestCheckMirrors:
         assert r.ok is True
 
 
+class TestResolveCiFace:
+    def test_unset_and_non_canonical_values_stay_full_face(self, monkeypatch):
+        monkeypatch.delenv(mod.PREFLIGHT_CI_ENV, raising=False)
+        assert mod.resolve_ci_face() is False
+        assert mod.resolve_ci_face({}) is False
+        assert mod.resolve_ci_face({mod.PREFLIGHT_CI_ENV: "0"}) is False
+        assert mod.resolve_ci_face({mod.PREFLIGHT_CI_ENV: "true"}) is False
+
+    def test_single_canonical_form_enables_ci_face(self):
+        assert mod.resolve_ci_face({mod.PREFLIGHT_CI_ENV: "1"}) is True
+        assert mod.resolve_ci_face({mod.PREFLIGHT_CI_ENV: " 1 "}) is True
+
+
+class TestCiFace:
+    """CI 面（AGENTOS_PREFLIGHT_CI=1，ADR 2026-12-04-envgate-preflight-ci-scope）：
+    被收窄项 OK-NOTE 占位不静默、其余检查照常执法。"""
+
+    @staticmethod
+    def _runner_roots(tmp_path: Path) -> dict[str, Path]:
+        return {
+            "repo": tmp_path,
+            "worktree": tmp_path / "wt",
+            "cache": tmp_path / "cache",
+            "tools": tmp_path / "tools",
+        }
+
+    def test_narrowed_checks_report_ok_note_without_inspecting_roots(self, tmp_path: Path):
+        results = {
+            r.name: r
+            for r in mod.run_preflight(["mobile-cache", "win32-jdk"], self._runner_roots(tmp_path), ci_face=True)
+        }
+        assert results["mobile-cache"].ok is True
+        assert results["win32-jdk"].ok is True
+        assert any("AGENTOS_PREFLIGHT_CI" in ln for ln in results["mobile-cache"].lines)
+        assert any("本机面仍执法" in ln for ln in results["win32-jdk"].lines)
+
+    def test_full_face_same_empty_roots_still_red(self, tmp_path: Path):
+        results = {
+            r.name: r
+            for r in mod.run_preflight(["mobile-cache", "win32-jdk"], self._runner_roots(tmp_path), ci_face=False)
+        }
+        assert results["mobile-cache"].ok is False
+        assert results["win32-jdk"].ok is False
+
+    def test_ci_face_does_not_exempt_real_chain_inputs(self, tmp_path: Path, monkeypatch):
+        """收窄只裁本机供给面：安装器链真实输入（kernel-exe/mirrors 注入红）仍执法。"""
+        monkeypatch.setattr(mod, "check_mirrors", lambda: mod.CheckResult("mirrors", False, ["FAIL 注入全倒"]))
+        results = {
+            r.name: r for r in mod.run_preflight(list(mod.CHECK_ORDER), self._runner_roots(tmp_path), ci_face=True)
+        }
+        assert results["kernel-exe"].ok is False, "CI 面不得豁免安装器链真实输入检查"
+        assert results["mirrors"].ok is False
+        assert results["mobile-cache"].ok is True
+        assert results["win32-jdk"].ok is True
+        assert results["node_modules"].ok is True  # worktree 未建=安装器链面 OK-NOTE 放行原语义
+
+
 class TestMain:
     def test_only_single_check_and_json(self, tmp_path: Path, capsys, monkeypatch):
         monkeypatch.setenv("CARGO_TARGET_DIR", "")
@@ -269,6 +330,7 @@ class TestMain:
     def test_full_run_exit_code_maps_all_results(self, tmp_path: Path, capsys, monkeypatch):
         """全检查退出码 = 各检查结果的 AND（此处 exe 缺 → 1，输出含红点名）。"""
         monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+        monkeypatch.delenv(mod.PREFLIGHT_CI_ENV, raising=False)
         monkeypatch.delenv("BUILD_MOBILE_CACHE", raising=False)
         monkeypatch.delenv("BUILD_MOBILE_TOOLS", raising=False)
         monkeypatch.delenv("RELEASE_WT_ROOT", raising=False)
@@ -277,3 +339,68 @@ class TestMain:
         out = capsys.readouterr().out
         assert "kernel-exe=RED" in out
         assert "node_modules=OK" in out
+        assert "face=full(全量)" in out
+
+    @staticmethod
+    def _make_simulated_runner(tmp_path: Path) -> Path:
+        """CI 净树同构：真 git 仓 + kernel/ 提交（真实因果序依赖，git_runner 默认参
+        定义期绑定不可注入）+ 新鲜内核 exe；.zctmp 与 worktree 不存在。"""
+        import os
+        import subprocess
+
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        (tmp_path / "kernel").mkdir()
+        (tmp_path / "kernel" / "placeholder.txt").write_text("x", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp_path), "add", "kernel"], check=True)
+        subprocess.run(
+            ["git", "-C", str(tmp_path), "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "k"],
+            check=True,
+        )
+        exe = tmp_path / "kernel" / "target" / "release" / "agentos-kernel.exe"
+        exe.parent.mkdir(parents=True)
+        exe.write_bytes(b"MZ")
+        now = int(time.time())
+        os.utime(exe, (now, now))
+        return tmp_path
+
+    def test_main_ci_face_green_on_simulated_runner(self, tmp_path: Path, capsys, monkeypatch):
+        """模拟 CI 净树（无 .zctmp/无 worktree、内核 exe 因果序真 git 成立、镜像注入
+        全可达）→ CI 面 rc=0，被收窄项 OK-NOTE 占位且全检查面 ok=True。"""
+        monkeypatch.setenv(mod.PREFLIGHT_CI_ENV, "1")
+        monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+        monkeypatch.delenv("BUILD_MOBILE_CACHE", raising=False)
+        monkeypatch.delenv("BUILD_MOBILE_TOOLS", raising=False)
+        monkeypatch.delenv("RELEASE_WT_ROOT", raising=False)
+        probe = mod.CheckResult("mirrors", True, ["OK 注入全可达"])
+        monkeypatch.setattr(mod, "check_mirrors", lambda: probe)
+        self._make_simulated_runner(tmp_path)
+        rc = mod.main(["--repo", str(tmp_path), "--json"])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["face"] == "ci"
+        by_name = {c["name"]: c for c in payload["checks"]}
+        assert by_name["kernel-exe"]["ok"] is True
+        assert by_name["mobile-cache"]["ok"] is True
+        assert by_name["win32-jdk"]["ok"] is True
+        assert any("AGENTOS_PREFLIGHT_CI" in ln for ln in by_name["mobile-cache"]["lines"])
+        assert payload["ok"] is True
+
+    def test_main_without_ci_env_full_face_red_on_simulated_runner(self, tmp_path: Path, capsys, monkeypatch):
+        """同净树不设变量=全量面：mobile-cache/win32-jdk 恒红——收窄是显式 opt-in，
+        面语义默认不变（结构性误配复现面）。镜像注入不触真网。"""
+        monkeypatch.delenv(mod.PREFLIGHT_CI_ENV, raising=False)
+        monkeypatch.delenv("CARGO_TARGET_DIR", raising=False)
+        monkeypatch.delenv("BUILD_MOBILE_CACHE", raising=False)
+        monkeypatch.delenv("BUILD_MOBILE_TOOLS", raising=False)
+        monkeypatch.delenv("RELEASE_WT_ROOT", raising=False)
+        probe = mod.CheckResult("mirrors", True, ["OK 注入全可达"])
+        monkeypatch.setattr(mod, "check_mirrors", lambda: probe)
+        self._make_simulated_runner(tmp_path)
+        rc = mod.main(["--repo", str(tmp_path), "--json"])
+        assert rc == 1
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["face"] == "full"
+        by_name = {c["name"]: c for c in payload["checks"]}
+        assert by_name["mobile-cache"]["ok"] is False
+        assert by_name["win32-jdk"]["ok"] is False
+        assert by_name["kernel-exe"]["ok"] is True, "净树同构下因果序应成立——红只来自本机供给面两检查"

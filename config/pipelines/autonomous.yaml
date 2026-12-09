@@ -86,7 +86,8 @@ loop_bodies:
     # 长任务用陈旧工具面。
     - pipeline_tool_schema
     # multimodal_preprocessor 必须每 LLM 轮执行：显式写 multimodal_content=[]
-    # 清上一轮残留块，跳过会让旧附件随每轮请求重发进 LLM。
+    # 清上一轮残留块，跳过会让旧文本附件块随每轮请求重发进 LLM（图片已改
+    # 就地投影，2026-12-04 ADR，文本附件仍走每轮检出登记防重发）。
     - pipeline_multimodal_preprocessor
     # 模型提示词适配只在首用户消息轮生效（与插件内 len(messages)<=1 早退等价）。
     - name: pipeline_model_prompt_adapter
@@ -102,10 +103,6 @@ loop_bodies:
     # 2026-10-08-step-service-level3-wiring）：静态指引幂等注入 + 当前清单
     # 追加动态变量消息尾部——清单逐轮更新，不可门化。
     - todo.fold
-    # 审批非阻塞输入步（M1，设计 docs/working/3a9cc256c6d7_审批非阻塞方案设计.md
-    # §三 ③）：mode=async 提交的审批不阻塞工具，本步把待决项与已决结果并入
-    # 动态变量消息尾部 + 已决条目两阶段清理——决定须下一轮可见（G3），不可门化。
-    - approval.fold
     # W2a 上下文压缩粗门（引擎只算术，零领域知识）：占用比 =（上次真实
     # input_tokens + 自锚以来字符增量 × 2.0）÷ 模型窗口。口径：token ≈ 紧凑
     # JSON 字节/2（中文保守偏高）；窗口经 track.model_context_window 由

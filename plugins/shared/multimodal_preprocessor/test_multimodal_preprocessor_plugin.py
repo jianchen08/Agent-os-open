@@ -1,8 +1,9 @@
 # @feature: FP-0.2.〇 管道引擎 | @vision: V6 可即用 | @ci: python-coverage
 """multimodal_preprocessor plugin.py 单元测试（模块目录内自持，行覆盖 ≥90%）。
 
-覆盖决策链（ADR 2026-08-21）：附件/文本中的多模态内容 → OpenAI vision 格式
-content blocks 写入管道状态；本地引用保持原样（不转 base64，state/trace 恒小），
+覆盖决策链（ADR 2026-08-21 + 2026-12-04 就地投影修订）：文本类附件经检出
+登记转 text 块写入管道状态（图片标记不在本插件处理——归 llm_core 装配面
+就地投影）；本地引用保持原样（不转 base64，state/trace 恒小），
 llm_core 发送前解析。
 
 用例分组：
@@ -18,9 +19,8 @@ llm_core 发送前解析。
   禁静默跳过（2026-09-08 用户裁定：后端要报错，LLM 与 trace 可见）；
   坏附件条目逐个隔离不拖垮其他附件；
 - 附件视频：跳过；
-- 文本检测：markdown 引用整 token 消费、与裸路径正则去重、http URL（含 query/
-  大写扩展名）、本地路径存在/缺失/过大/不支持类型、pdf 引用、盘符路径、
-  远程 pdf URL 现状行为、组合多来源、无多模态空列表；
+- 文本附件注入：markdown 文本链接整 token 检出、图片 token 排除、
+  检出即登记防重发、超限降级、登记集有界；
 - 工具方法：_extract_remaining_text 排序/全消费、_is_plain_text_mime 枚举、
   _local_file_to_data_url 成功/非 uploads/缺失/读错误、_resolve_upload_path。
 
@@ -83,11 +83,6 @@ def _make_ctx(
     return SimpleNamespace(state=state)
 
 
-def _refs(pre: Any, text: str) -> list[str]:
-    # 单测直访私有法（引用提取器是被测单元）
-    return pre._extract_image_refs(text)  # noqa: SLF001
-
-
 # ── 构造与属性 ────────────────────────────────────────────────
 
 
@@ -118,7 +113,9 @@ async def test_execute_no_multimodal_rebuilds_empty():
     }
 
 
-async def test_execute_merges_attachment_and_message_blocks():
+async def test_execute_message_image_ref_no_longer_emits_block():
+    """消息里的图片标记不再产块（2026-12-04 ADR 就地投影：图片归 llm_core
+    装配面），附件块照常产出。"""
     pre = MultimodalPreprocessor()
     result = await pre.execute(
         _make_ctx("图 https://example.com/b.jpg", [{"url": "https://x.com/a.png", "mime_type": "image/png"}])
@@ -126,9 +123,7 @@ async def test_execute_merges_attachment_and_message_blocks():
     assert result.state_updates["has_multimodal"] is True
     blocks = result.state_updates["multimodal_content"]
     urls = [b["image_url"]["url"] for b in blocks if b.get("type") == "image_url"]
-    # 附件在前、消息检出在后；文本不再单独产 text 块（消息原文保留在 messages）
-    assert urls == ["https://x.com/a.png", "https://example.com/b.jpg"]
-    assert all(b.get("type") != "text" for b in blocks)
+    assert urls == ["https://x.com/a.png"], "附件块保留，消息图片标记不产块"
 
 
 async def test_execute_attachments_only():
@@ -470,174 +465,6 @@ async def test_attachment_video_skipped():
     assert result.state_updates["has_multimodal"] is False
 
 
-# ── 消息检测：markdown 图片引用 ────────────────────────────────
-
-
-def test_detect_md_image_ref_extracted():
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "看看这张 ![cat.png](/uploads/cat.png) 怎么样") == ["/uploads/cat.png"]
-
-
-def test_detect_md_ref_not_duplicated_by_bare_path():
-    # ![f](/uploads/x.png) 里的 /uploads/x.png 同时匹配 _LOCAL_FILE_PATTERN——
-    # span 重叠守卫必须阻止重复提取
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "![图](/uploads/a.png)") == ["/uploads/a.png"]
-
-
-def test_detect_md_ref_uppercase_ext():
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "![A](/uploads/A.PNG)") == ["/uploads/A.PNG"]
-
-
-def test_detect_md_ref_with_http_url_fallback():
-    # 只认平台管理的 /uploads/ 引用；http 图片由 _IMAGE_URL_PATTERN 兜底
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "![x](https://evil.com/a.png) 详见链接") == ["https://evil.com/a.png"]
-
-
-def test_detect_md_ref_missing_file_keeps_ref():
-    # 引用不做存在性预检——原样输出，由 llm_core 发送前解析（失败产占位块）
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "![f](/uploads/nope.png)") == ["/uploads/nope.png"]
-
-
-# ── 消息检测：http 图片 URL ──────────────────────────────────
-
-
-def test_detect_http_url_with_query():
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "图 https://example.com/pic.jpg?size=1 完") == [
-        "https://example.com/pic.jpg?size=1"
-    ]
-
-
-def test_detect_http_url_uppercase_ext():
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "https://example.com/PIC.PNG") == ["https://example.com/PIC.PNG"]
-
-
-def test_detect_remote_pdf_url_not_extracted():
-    # 远程 PDF URL 非图片引用：_IMAGE_URL_PATTERN 只认图片扩展名；
-    # _LOCAL_FILE_PATTERN 的盘符分支曾把 "https://" 残缺提取成 "s://…"，
-    # 含 scheme 分隔符的命中一律跳过（不产坏块）
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "看 https://x.com/a.pdf") == []
-
-
-# ── 消息检测：本地路径 ────────────────────────────────────────
-
-
-def test_detect_local_path_existing_emits_ref(tmp_path):
-    f = tmp_path / "shot.png"
-    f.write_bytes(b"png")
-    pre = MultimodalPreprocessor()
-    # 引用原样（llm_core 发送前读文件转 base64 data URL）
-    assert _refs(pre, f"截图在 {f} 请分析") == [str(f)]
-
-
-def test_detect_local_path_missing_still_emits_ref():
-    # 无存在性预检：缺失文件同样产引用块，解析失败占位由 llm_core 兜底
-    # （禁静默丢内容，2026-09-08 裁定）
-    pre = MultimodalPreprocessor()
-    missing = str(Path(sys.executable).parent / "definitely_missing_xyz.png")
-    assert _refs(pre, f"看 {missing}") == [missing]
-
-
-def test_detect_local_path_oversize_still_emits_ref(tmp_path):
-    # 大小上限预检已删（与 llm_core 的 20MB 上限双层重复）——引用块照产，
-    # 超限占位由 llm_core 统一产出
-    f = tmp_path / "big.png"
-    f.write_bytes(b"x" * 100)
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, f"看 {f}") == [str(f)]
-
-
-def test_detect_pdf_path_existing_emits_ref(tmp_path):
-    f = tmp_path / "report.pdf"
-    f.write_bytes(b"%PDF")
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, f"见 {f}") == [str(f)]
-
-
-def test_detect_drive_letter_path_missing_placeholder():
-    # 盘符形态路径（C:\...）由 _LOCAL_FILE_PATTERN 的 (?:[A-Za-z]:)? 分支匹配
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "看 C:\\tmp\\nope.png") == ["C:\\tmp\\nope.png"]
-
-
-def test_detect_uploads_ref_emits_ref(tmp_path, monkeypatch):
-    (tmp_path / "cat.png").write_bytes(b"png")
-    monkeypatch.setenv("UPLOADS_DIR", str(tmp_path))
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "看 /uploads/cat.png") == ["/uploads/cat.png"]
-
-
-def test_detect_no_multimodal_returns_empty():
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "纯文本消息") == []
-
-
-def test_detect_combined_multiple_sources():
-    # 三类来源各提一块：md 引用 + http URL + 裸本地路径
-    pre = MultimodalPreprocessor()
-    assert _refs(pre, "![a](/uploads/a.png) 和 https://x.com/b.jpg 和 /c/d.png") == [
-        "/uploads/a.png",
-        "https://x.com/b.jpg",
-        "/c/d.png",
-    ]
-
-
-# ── 消息扫描：登记与防重发 ────────────────────────────────────
-
-
-def test_scan_user_messages_only():
-    """assistant/tool 消息里的图片语法不检出（防历史回复回灌重发）。"""
-    pre = MultimodalPreprocessor()
-    blocks, seen = pre._detect_messages_multimodal(
-        [
-            {"role": "user", "content": "看 ![a](/uploads/a.png)"},
-            {"role": "assistant", "content": "好的 ![b](/uploads/b.png)"},
-            {"role": "tool", "content": "result ![c](/uploads/c.png)"},
-        ],
-        {},
-    )
-    assert [b["image_url"]["url"] for b in blocks] == ["/uploads/a.png"]
-    # 无 client_message_id → 内容指纹键
-    assert len(seen) == 1
-    (seen_key, seen_url), = seen
-    assert seen_key.startswith("sha1:")
-    assert seen_url == "/uploads/a.png"
-
-
-def test_scan_registered_entry_not_re_emitted():
-    """检出即登记：已登记 (消息键, 引用) 不再产块（防工具循环每轮重发）。"""
-    pre = MultimodalPreprocessor()
-    msg = {"role": "user", "content": "看 ![a](/uploads/a.png)"}
-    blocks1, seen = pre._detect_messages_multimodal([msg], {})
-    assert len(blocks1) == 1
-    blocks2, seen = pre._detect_messages_multimodal([msg], seen)
-    assert blocks2 == []
-    assert len(seen) == 1
-
-
-def test_scan_new_message_detected_after_previous_registered():
-    """同会话新带图消息正常检出（登记只挡旧条目，不挡新消息）。"""
-    pre = MultimodalPreprocessor()
-    blocks1, seen = pre._detect_messages_multimodal(
-        [{"role": "user", "content": "一 ![a](/uploads/a.png)"}], {}
-    )
-    assert len(blocks1) == 1
-    blocks2, _ = pre._detect_messages_multimodal(
-        [
-            {"role": "user", "content": "一 ![a](/uploads/a.png)"},
-            {"role": "user", "content": "二 ![b](/uploads/b.png)"},
-        ],
-        seen,
-    )
-    assert [b["image_url"]["url"] for b in blocks2] == ["/uploads/b.png"]
-
-
 def test_message_key_client_message_id_preferred_over_content_hash():
     """幂等键优先：同 id 不同内容同键；无 id 退化内容指纹。"""
     key_a = MultimodalPreprocessor._message_key(
@@ -658,42 +485,6 @@ def test_message_key_client_message_id_preferred_over_content_hash():
     assert other != no_id
 
 
-async def test_scan_seen_roundtrip_through_state_shapes():
-    """seen 经 execute 输出（列表形态）回灌下一轮 execute，防重发全链成立。"""
-    pre = MultimodalPreprocessor()
-
-    async def run(state_extra: dict) -> dict:
-        state = {"messages": [{"role": "user", "content": "看 ![a](/uploads/a.png)"}]}
-        state.update(state_extra)
-        result = await pre.execute(SimpleNamespace(state=state))
-        return result.state_updates
-
-    first = await run({})
-    assert [b["image_url"]["url"] for b in first["multimodal_content"]] == ["/uploads/a.png"]
-    assert first["has_multimodal"] is True
-
-    second = await run({"multimodal_seen": first["multimodal_seen"]})
-    assert second["multimodal_content"] == []
-    assert second["has_multimodal"] is False
-    # 登记集保持（不因本轮无新块而清空）
-    assert second["multimodal_seen"] == first["multimodal_seen"]
-
-
-def test_scan_seen_cap_drops_oldest():
-    """登记集超上限逐最旧（防御性有界，正常会话远不可达）。"""
-    pre = MultimodalPreprocessor()
-    seen: dict[tuple[str, str], None] = {(f"k{i}", "/uploads/x.png"): None for i in range(10)}
-    pre._MAX_SEEN_ENTRIES = 5
-    _, capped = pre._detect_messages_multimodal(
-        [{"role": "user", "content": "![n](/uploads/n.png)"}], seen
-    )
-    assert len(capped) == 5
-    assert ("k0", "/uploads/x.png") not in capped
-    assert ("k6", "/uploads/x.png") in capped  # 11 条超 5 → 逐最旧删 6 条
-    # 新检出的条目不因截断丢失
-    assert [url for _, url in capped if url == "/uploads/n.png"] == ["/uploads/n.png"]
-
-
 def test_load_seen_accepts_state_shapes_and_skips_malformed():
     raw = [["id:a", "/uploads/a.png"], ("id:b", "/uploads/b.png"), "junk", ["only-one"], 42]
     seen = MultimodalPreprocessor._load_seen(raw)
@@ -701,13 +492,6 @@ def test_load_seen_accepts_state_shapes_and_skips_malformed():
     assert ("id:b", "/uploads/b.png") in seen
     assert len(seen) == 2
     assert MultimodalPreprocessor._load_seen(None) == {}
-
-
-def test_detect_messages_non_list_returns_empty():
-    pre = MultimodalPreprocessor()
-    blocks, seen = pre._detect_messages_multimodal(None, {})
-    assert blocks == []
-    assert seen == {}
 
 
 # ── 工具方法 ─────────────────────────────────────────────────
@@ -768,124 +552,6 @@ def test_local_file_to_data_url_read_error_returns_empty(tmp_path, monkeypatch):
 def test_resolve_upload_path_non_uploads_returns_empty():
     pre = MultimodalPreprocessor()
     assert pre._resolve_upload_path("C:/tmp/x.png") == ""
-
-
-# ── _detect_messages_multimodal / _extract_image_refs 缺口分支 ──────────
-
-
-class TestHistoryImageDetectionGaps:
-    """历史图片块收集与引用提取的残余分支（coverage.xml 缺口靶行）。"""
-
-    def _pre(self) -> Any:
-        return MultimodalPreprocessor(config={})
-
-    @pytest.mark.parametrize(
-        ("content", "label"),
-        [
-            ({"text": "x"}, "dict-content"),
-            ("", "empty-str"),
-            (None, "none-content"),
-            (123, "int-content"),
-        ],
-    )
-    def test_non_string_content_skipped(self, content: Any, label: str) -> None:
-        """user 消息 content 非非空字符串（dict/空串/None/数字）→ 跳过该条。"""
-        pre = self._pre()
-        messages = [{"role": "user", "content": content}]
-
-        blocks, seen = pre._detect_messages_multimodal(messages, {})
-
-        assert blocks == [] and seen == {}, f"{label} 不得产生引用块"
-
-    def test_non_user_and_non_dict_messages_skipped(self) -> None:
-        """非 user 角色与非 dict 条目跳过；user 消息照常收集（互不影响）。"""
-        pre = self._pre()
-        messages = [
-            "junk",
-            None,
-            42,
-            {"role": "assistant", "content": "![a](/uploads/a.png)"},
-            {"role": "system", "content": "![s](/uploads/s.png)"},
-            {"role": "user", "content": "![keep](/uploads/keep.png)"},
-        ]
-
-        blocks, seen = pre._detect_messages_multimodal(messages, {})
-
-        assert [b["image_url"]["url"] for b in blocks] == ["/uploads/keep.png"]
-        assert len(seen) == 1
-
-    def test_non_list_messages_returns_empty(self) -> None:
-        """messages 非 list（None/dict/字符串）→ 空结果，不抛。"""
-        pre = self._pre()
-        for messages in (None, {"role": "user"}, "junk", 7):
-            blocks, seen = pre._detect_messages_multimodal(messages, {})
-            assert blocks == [] and seen == {}
-
-    def test_markdown_ref_consumes_span_so_url_not_duplicated(self) -> None:
-        """markdown 图引用与 http URL 同 span → 同 span 不重复建块（去重靠 span）。"""
-        pre = self._pre()
-        text = "![pic](https://cdn.example.com/p.png)"
-        messages = [{"role": "user", "content": text}]
-
-        blocks, _seen = pre._detect_messages_multimodal(messages, {})
-
-        assert len(blocks) == 1, "同一图片不得因两类模式各产一块"
-
-    @pytest.mark.parametrize(
-        ("text", "expected"),
-        [
-            ("纯文本无引用", []),
-            ("![a](/uploads/a.png)", ["/uploads/a.png"]),
-            ("![a](/uploads/a.png) 和 https://x.com/b.jpg", ["/uploads/a.png", "https://x.com/b.jpg"]),
-            # 本地路径模式要求以 / 或盘符起头：裸相对名（d.pdf）不匹配
-            ("看这个 /abs/path/c.jpeg 和 d.pdf", ["/abs/path/c.jpeg"]),
-            ("C:/tmp/e.png", ["C:/tmp/e.png"]),  # 盘符路径形态
-        ],
-    )
-    def test_extract_refs_matrix(self, text: str, expected: list[str]) -> None:
-        """引用提取矩阵：markdown → http → 本地路径三优先级，去重不重复消费 span。"""
-        assert self._pre()._extract_image_refs(text) == expected
-
-    def test_markdown_ref_with_http_url_inside_not_double_counted(self) -> None:
-        """markdown 内嵌 http 图 URL：整 token 先匹配，http 模式不重复取。"""
-        refs = self._pre()._extract_image_refs("![x](https://cdn.example.com/a.png)")
-
-        assert refs == ["https://cdn.example.com/a.png"]
-        assert len(refs) == len(set(refs))
-
-    def test_http_url_span_inside_markdown_token_is_skipped(self) -> None:
-        """markdown 链接文本里含 http 图 URL（span 被整 token 覆盖）→ http 模式
-        跳过该 span，只保留 markdown 的目标（span 去重防止同图两取）。"""
-        text = "![https://cdn.example.com/inner.png](/uploads/outer.png)"
-
-        refs = self._pre()._extract_image_refs(text)
-
-        assert refs == ["/uploads/outer.png"]
-        assert not any("cdn.example.com" in r for r in refs)
-
-    def test_local_path_already_consumed_by_md_not_repeated(self) -> None:
-        """本地路径与前序模式重叠 span → 不重复进 refs（span 去重生效）。"""
-        refs = self._pre()._extract_image_refs("![y](/uploads/mirror.jpg)")
-
-        assert refs.count("/uploads/mirror.jpg") == 1
-
-    def test_seen_entries_overflow_evicts_oldest(self) -> None:
-        """登记集超 _MAX_SEEN_ENTRIES → 逐出最旧条目（防长会话无界增长）。"""
-        pre = self._pre()
-        seen: dict[tuple[str, str], None] = {
-            (f"old-{i}", f"/uploads/old-{i}.png"): None for i in range(pre._MAX_SEEN_ENTRIES)
-        }
-
-        blocks, trimmed = pre._detect_messages_multimodal(
-            [{"role": "user", "content": "![new](/uploads/new.png)"}], seen,
-        )
-
-        assert [b["image_url"]["url"] for b in blocks] == ["/uploads/new.png"]
-        assert len(trimmed) == pre._MAX_SEEN_ENTRIES, "登记集恒有界"
-        assert ("old-0", "/uploads/old-0.png") not in trimmed, "最旧条目被逐出"
-        assert ("new-msg", "/uploads/new.png") in trimmed or any(
-            url == "/uploads/new.png" for _k, url in trimmed
-        )
 
 
 # ── 文本附件注入（BUG-52：聊天文本附件内容对 LLM 不可见）──────
@@ -1063,17 +729,18 @@ async def test_external_site_text_link_not_hijacked():
 
 
 async def test_image_markdown_token_not_detected_as_text_attachment():
-    """图片 token（![...](...)）不产文本块——图片归 image_url 链路，单一职责。"""
+    """图片 token（![...](...)）不产文本块——图片归 llm_core 就地投影
+    （2026-12-04 ADR），本插件单一职责只管文本附件。"""
     pre = MultimodalPreprocessor()
 
     result = await pre.execute(_make_ctx(text="看 ![a.png](/uploads/a.png)"))
 
-    blocks = result.state_updates["multimodal_content"]
-    assert [b["type"] for b in blocks] == ["image_url"]
+    assert result.state_updates["multimodal_content"] == []
+    assert result.state_updates["has_multimodal"] is False
 
 
 async def test_image_and_text_attachment_both_injected(tmp_path, monkeypatch):
-    """同一消息图片+文本附件各产各块（image_url 与 text 并存，互不挤占）。"""
+    """同一消息图片 token + 文本附件：只文本附件产块（图片归 llm_core 投影）。"""
     monkeypatch.setenv("UPLOADS_DIR", str(tmp_path))
     (tmp_path / "n.txt").write_text("正文事实", encoding="utf-8")
     pre = MultimodalPreprocessor()
@@ -1083,8 +750,24 @@ async def test_image_and_text_attachment_both_injected(tmp_path, monkeypatch):
     )
 
     blocks = result.state_updates["multimodal_content"]
-    assert [b["type"] for b in blocks] == ["image_url", "text"]
-    assert "正文事实" in blocks[1]["text"]
+    assert [b["type"] for b in blocks] == ["text"]
+    assert "正文事实" in blocks[0]["text"]
+
+
+def test_text_attachment_seen_cap_drops_oldest():
+    """登记集超上限逐最旧（防御性有界，正常会话远不可达）——文本附件链路
+    沿用同一登记集与截断语义。"""
+    pre = MultimodalPreprocessor()
+    seen: dict[tuple[str, str], None] = {(f"k{i}", "/uploads/x.txt"): None for i in range(10)}
+    pre._MAX_SEEN_ENTRIES = 5
+    _, capped = pre._detect_message_text_attachments(
+        [{"role": "user", "content": "[n](/uploads/n.txt)"}], seen
+    )
+    assert len(capped) == 5
+    assert ("k0", "/uploads/x.txt") not in capped
+    assert ("k6", "/uploads/x.txt") in capped  # 11 条超 5 → 逐最旧删 6 条
+    # 新检出的条目不因截断丢失
+    assert [url for _, url in capped if url == "/uploads/n.txt"] == ["/uploads/n.txt"]
 
 
 def test_extract_text_attachment_refs_matrix():

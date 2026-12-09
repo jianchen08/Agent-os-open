@@ -1,5 +1,6 @@
 {
   "id": "dsh_adapter",
+  "host_group": "light",
   "requires_services": [
     "packaging",
     "human-interaction"

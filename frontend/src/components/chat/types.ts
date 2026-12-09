@@ -2,7 +2,8 @@
  * 消息系统组件类型定义
  */
 
-import type { Message, MessageRole, MessageToolCall, ThinkingContent } from '@/types/models'
+import type { Message } from '@/types/models'
+import type { ReactNode } from 'react'
 
 /**
  * 消息内容类型
@@ -30,20 +31,6 @@ export interface Attachment {
   status?: 'pending' | 'uploading' | 'completed' | 'failed'
   /** 错误信息 */
   error?: string
-}
-
-/**
- * 聊天输入状态
- */
-export interface ChatInputState {
-  /** 输入文本 */
-  text: string
-  /** 附件列表 */
-  attachments: Attachment[]
-  /** 是否正在录音 */
-  isRecording: boolean
-  /** 是否正在上传 */
-  isUploading: boolean
 }
 
 /**
@@ -257,6 +244,9 @@ export interface ChatInputProps {
   className?: string
   /** 草稿保存的 key（通常是 tabId 或 sessionId），切换 Tab 时保留未发送文本 */
   draftKey?: string
+  /** 输入框容器内顶部插槽：宿主注入的容器内条目行（当前消费方=待发送队列行，
+   *  ChatContainer 注入），渲染在引用卡片行之上；ChatInput 不感知条目行语义 */
+  topSlot?: ReactNode
 }
 
-export type { Message, MessageRole, MessageToolCall, ThinkingContent }
+export type { Message }

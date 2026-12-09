@@ -2,12 +2,12 @@
 /**
  * PendingInputQueueBar 覆盖缺口补测（与 PendingInputQueueBar.test.tsx 互补，不重复）
  *
- * 覆盖契约（2026-10-24 用户裁定：队列不做折叠，条目恒常平铺全文显示，
- *   三个显式操作按钮直出——原「展开列表」交互退役，本文件相应去展开步骤）：
- * - 列表逐条呈现：序号 / 来源标签（user→人、trigger→触发器、未知→原样）、
- *   时间列、删除本条（仅调对应条目）
- * - 清空队列按钮调 clear
- * - 含非 user 来源时渲染「含触发器/任务注入」提示；全 user 时不渲染
+ * 覆盖契约（2026-10-24 用户裁定：队列不做折叠，条目恒常平铺全文显示；
+ * 2026-12-09 用户裁定：行形态参考 ZCode 输入框待发送队列——无头部/序号/
+ * 时间列，行内只有内容本身）：
+ * - 用户来源行不带标签；非用户来源行首带来源标签（trigger→触发器、未知→原样）；
+ * - 入队时间收进行内 tooltip，不占文本列；
+ * - 删除本条（仅调对应条目）；逐条删空后回到零渲染
  *
  * 测试策略：真实 store（zustand 真实实现）+ 真实组件；仅 mock API 层（外部依赖）。
  */
@@ -50,32 +50,35 @@ function seed(items: PendingInputItem[], pipelineId = 'pipe-1') {
   usePendingInputStore.getState().syncFromEvent(pipelineId, items)
 }
 
-describe('PendingInputQueueBar — 平铺列表与来源标注', () => {
+describe('PendingInputQueueBar — 行内来源标注与时间', () => {
   beforeEach(() => {
     usePendingInputStore.setState({ byPipeline: {} })
     vi.clearAllMocks()
   })
 
-  it('逐条渲染：序号、已知来源标签、未知来源原样展示（无需展开）', () => {
+  it('用户来源行只有内容本身（无序号/来源标签）；非用户来源行首带标签，未知来源原样透出', () => {
     seed([item('a', '第一条', 'user'), item('b', '第二条', 'trigger'), item('c', '第三条', 'webhook')])
     render(<PendingInputQueueBar pipelineId="pipe-1" />)
 
     const rows = screen.getByTestId('pending-queue-list').querySelectorAll('li')
     expect(rows).toHaveLength(3)
-    expect(rows[0].textContent).toContain('1')
-    expect(rows[0].textContent).toContain('人')
-    expect(rows[1].textContent).toContain('触发器')
+    // 用户行：行内文本 = 内容本身（行位柄无文本、无序号、无「人」标签、无时间列）
+    expect(rows[0].textContent).toBe('第一条')
+    expect(rows[1].textContent).toBe('触发器第二条')
     // 未在 SOURCE_LABELS 词表中的来源原样透出
-    expect(rows[2].textContent).toContain('webhook')
+    expect(rows[2].textContent).toBe('webhook第三条')
   })
 
-  it('列表同时显示每条内容与时间列', () => {
+  it('入队时间收进行内 tooltip：不占文本列，悬停内容可见时间', () => {
     seed([item('a', '内容甲'), item('b', '内容乙')])
     render(<PendingInputQueueBar pipelineId="pipe-1" />)
     expect(screen.getByText('内容甲')).toBeInTheDocument()
     expect(screen.getByText('内容乙')).toBeInTheDocument()
-    // 时间为 toLocaleTimeString 渲染（只断言存在非空时间文本节点）
-    expect(screen.getByTestId('pending-queue-list').textContent).toMatch(/\d{1,2}:\d{2}/)
+    // 时间不再是文本列
+    expect(screen.getByTestId('pending-queue-list').textContent).not.toMatch(/\d{1,2}:\d{2}/)
+    // 时间挂在内容块的 title 上（toLocaleTimeString 渲染，只断言存在非空时间文本）
+    const contentBlock = screen.getByText('内容甲').closest('[title]')
+    expect(contentBlock?.getAttribute('title')).toMatch(/\d{1,2}:\d{2}/)
   })
 
   it('删除本条只移除对应条目（其余保留）', async () => {
@@ -89,25 +92,22 @@ describe('PendingInputQueueBar — 平铺列表与来源标注', () => {
     expect(screen.getByText('内容乙')).toBeInTheDocument()
   })
 
-  it('清空队列移除所有条目并回到零渲染', async () => {
+  it('逐条删空后回到零渲染', async () => {
     seed([item('a', '内容甲'), item('b', '内容乙')])
     render(<PendingInputQueueBar pipelineId="pipe-1" />)
     expect(screen.getByTestId('pending-queue-bar')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: '清空队列' }))
+    const api = await import('@/services/api/pipelines')
+    vi.mocked(api.deletePendingInput).mockImplementation(async (_pid: string, id: string) => {
+      pendingSeedHolder.items = pendingSeedHolder.items.filter((x) => x.id !== id)
+    })
+    fireEvent.click(screen.getAllByRole('button', { name: '删除本条' })[1])
+    await waitFor(() => {
+      expect(screen.queryByText('内容乙')).toBeNull()
+    })
+    fireEvent.click(screen.getByRole('button', { name: '删除本条' }))
     await waitFor(() => {
       expect(screen.queryByTestId('pending-queue-bar')).toBeNull()
     })
-  })
-
-  it('含非 user 来源时提示触发器/任务注入，全 user 时不提示', () => {
-    seed([item('a', '甲', 'user')])
-    const { unmount } = render(<PendingInputQueueBar pipelineId="pipe-1" />)
-    expect(screen.queryByText('含触发器/任务注入')).toBeNull()
-    unmount()
-
-    seed([item('a', '甲', 'task')])
-    render(<PendingInputQueueBar pipelineId="pipe-1" />)
-    expect(screen.getByText('含触发器/任务注入')).toBeInTheDocument()
   })
 })

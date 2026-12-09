@@ -159,9 +159,7 @@ def main() -> int:
             print(f"  - {rel}")
     if stale:
         rc = 1
-        print(
-            f"[native-sync] ❌ {len(stale)} 个 cdylib 缺失/过期（运行面加载的就是插件目录这一份）："
-        )
+        print(f"[native-sync] ❌ {len(stale)} 个 cdylib 缺失/过期（运行面加载的就是插件目录这一份）：")
         for dll, abi_stale, source_stale in stale:
             rel = dll.relative_to(REPO) if dll.is_relative_to(REPO) else dll
             reasons = []
