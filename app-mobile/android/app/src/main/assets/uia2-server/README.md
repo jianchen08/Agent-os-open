@@ -1,5 +1,9 @@
 # vendored: appium-uiautomator2-server
 
+> **开源镜像说明**：本目录的 `appium-uiautomator2-server-v8.6.0.apk` 因体积原因
+> 不随开源仓分发（源仓内置）。构建 Android 壳前请从上游 v8.6.0 Release 下载
+> APK 并放到本目录，文件名保持 `appium-uiautomator2-server-v8.6.0.apk`。
+
 **上游**：https://github.com/appium/appium-uiautomator2-server
 **版本**：v8.6.0（release APK）
 **许可证**：Apache-2.0（见同目录 LICENSE，上游原文保留）

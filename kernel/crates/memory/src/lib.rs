@@ -129,6 +129,11 @@ pub mod scratch {
         static BYTES: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     }
 
+    /// 归还时保留的容量上限：超限的缓冲直接丢弃，下次取空缓冲按需增长。native
+    /// 调用的 config 内嵌整份 state，一次大 state 序列化会把缓冲撑到几十 MiB，
+    /// 无上限地保留高水位等于每只线程永久留一份。
+    pub const RETAIN_MAX_BYTES: usize = 128 * 1024;
+
     /// 取走线程本地字节缓冲（已清空，容量随 worker 复用）。调用方负责用
     /// `put_bytes` 归还。
     pub fn take_bytes() -> Vec<u8> {
@@ -139,8 +144,12 @@ pub mod scratch {
         })
     }
 
-    /// 归还字节缓冲；只保留容量更大的那一份，避免容量回退。
+    /// 归还字节缓冲；只保留容量更大的那一份（至多 [`RETAIN_MAX_BYTES`]），避免容量
+    /// 回退。超限的缓冲丢弃。
     pub fn put_bytes(value: Vec<u8>) {
+        if value.capacity() > RETAIN_MAX_BYTES {
+            return;
+        }
         BYTES.with(|slot| {
             let mut slot = slot.borrow_mut();
             if value.capacity() > slot.capacity() {
@@ -241,5 +250,20 @@ mod tests {
             capacity
         );
         scratch::put_bytes(second);
+    }
+
+    #[test]
+    fn scratch_bytes_over_retain_cap_are_not_kept() {
+        let mut big = scratch::take_bytes();
+        big.reserve(scratch::RETAIN_MAX_BYTES + 1);
+        scratch::put_bytes(big);
+
+        let next = scratch::take_bytes();
+        assert!(
+            next.capacity() <= scratch::RETAIN_MAX_BYTES,
+            "超限容量不得留在 worker 本地，实际 {}",
+            next.capacity()
+        );
+        scratch::put_bytes(next);
     }
 }

@@ -57,6 +57,7 @@ const stubs = vi.hoisted(() => ({
   chatInput: null as null | {
     draftKey?: string
     disabled?: boolean
+    disabledNotice?: string
     isGenerating?: boolean
     modelName?: string
     thinkingStrength?: string
@@ -793,6 +794,42 @@ describe('ChatContainer — 子标签完成禁用', () => {
     useAgentTabStore.setState({ tabs: [makeMainTab(), makeSubTab()], activeTabId: 'sub-1' })
     await mountContainer()
     expect(stubs.chatInput?.disabled).toBe(false)
+  })
+
+  it('开签快照 running、runs 快照 completed → 禁用并给返工引导（装机 a52b9218c846：闸读陈旧快照没拦住）', async () => {
+    useAgentTabStore.setState({ tabs: [makeMainTab(), makeSubTab()], activeTabId: 'sub-1' })
+    stubs.runs = { 'pipe-sub-1': { status: 'completed' } }
+    const { getByTestId } = await mountContainer()
+    expect(stubs.chatInput?.disabled).toBe(true)
+    const notice = getByTestId('finished-subtab-notice')
+    expect(notice).toHaveTextContent('任务已完成')
+    expect(notice).toHaveTextContent('continue')
+    expect(stubs.chatInput?.disabledNotice).toBe(notice.textContent)
+  })
+
+  it('开签快照 completed、runs 快照 running → 不禁用（权威 run 态优先于开签快照）', async () => {
+    useAgentTabStore.setState({ tabs: [makeMainTab(), makeSubTab({ status: 'completed' })], activeTabId: 'sub-1' })
+    stubs.runs = { 'pipe-sub-1': { status: 'running' } }
+    const { queryByTestId } = await mountContainer()
+    expect(stubs.chatInput?.disabled).toBe(false)
+    expect(queryByTestId('finished-subtab-notice')).not.toBeInTheDocument()
+  })
+
+  it('最新 run failed → 禁用并给重试引导（已完成任务的追加 run 异常终止即此形态）', async () => {
+    useAgentTabStore.setState({ tabs: [makeMainTab(), makeSubTab()], activeTabId: 'sub-1' })
+    stubs.runs = { 'pipe-sub-1': { status: 'failed' } }
+    const { getByTestId } = await mountContainer()
+    expect(stubs.chatInput?.disabled).toBe(true)
+    expect(getByTestId('finished-subtab-notice')).toHaveTextContent('任务已失败')
+    expect(getByTestId('finished-subtab-notice')).toHaveTextContent('重试')
+  })
+
+  it('最新 run cancelled（已停止，可恢复）→ 不禁用、无引导', async () => {
+    useAgentTabStore.setState({ tabs: [makeMainTab(), makeSubTab()], activeTabId: 'sub-1' })
+    stubs.runs = { 'pipe-sub-1': { status: 'cancelled' } }
+    const { queryByTestId } = await mountContainer()
+    expect(stubs.chatInput?.disabled).toBe(false)
+    expect(queryByTestId('finished-subtab-notice')).not.toBeInTheDocument()
   })
 
   it('主标签 completed → 不禁用（完成禁用仅作用于子标签）', async () => {

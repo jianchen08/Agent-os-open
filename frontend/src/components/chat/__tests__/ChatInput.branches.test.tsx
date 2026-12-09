@@ -760,6 +760,20 @@ describe('ChatInput 发送守卫', () => {
     expect(textareaEl().value).toBe('执行中的发言')
   })
 
+  it('禁用态带禁用引导：拒绝提示用引导文案（收尾态子标签不说"会话执行中"）', () => {
+    const onSendMessage = vi.fn()
+    const { rerenderWith } = renderInput({ onSendMessage })
+    fireEvent.change(textareaEl(), { target: { value: '给已完成任务的意见' } })
+    rerenderWith({ disabled: true, disabledNotice: '任务已完成，不能在这里发送。' })
+
+    fireEvent.keyDown(textareaEl(), { key: 'Enter' })
+    expect(onSendMessage).not.toHaveBeenCalled()
+    const alert = screen.getByRole('alert')
+    expect(alert).toHaveTextContent('任务已完成，不能在这里发送。')
+    expect(alert).not.toHaveTextContent('会话执行中')
+    expect(textareaEl().value).toBe('给已完成任务的意见')
+  })
+
   it('禁用态空输入按 Enter：未尝试发送，不弹提示（静默仅限无内容）', () => {
     const onSendMessage = vi.fn()
     const { rerenderWith } = renderInput({ onSendMessage })

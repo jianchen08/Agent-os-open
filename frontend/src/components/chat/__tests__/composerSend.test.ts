@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   composeSendParams,
   composerPlaceholder,
+  finishedSubTabNotice,
   type ComposerPlaceholderState,
 } from '@/components/chat/composerSend'
 import { registerReferenceProvider, type ReferenceSelection } from '@/services/references'
@@ -68,6 +69,31 @@ describe('composerPlaceholder（占位文案分档）', () => {
     expect(composerPlaceholder({ ...baseState, canAttach: false })).toBe(
       'Enter 发送 · Shift+Enter 换行',
     )
+  })
+
+  it('禁用引导在场即最高优先（压过发送态/执行态）；缺席不影响既有分档', () => {
+    const notice = '任务已完成，不能在这里发送。'
+    expect(composerPlaceholder({ ...baseState, disabledNotice: notice, sendInFlight: true })).toBe(notice)
+    expect(
+      composerPlaceholder({ ...baseState, disabledNotice: undefined, sendInFlight: true }),
+    ).toBe('发送中…')
+  })
+})
+
+describe('finishedSubTabNotice（收尾态子标签禁用引导）', () => {
+  it('已完成：言明不能在这里发、返工走上级 continue 或新建任务接续', () => {
+    const notice = finishedSubTabNotice('completed')
+    expect(notice).toContain('任务已完成')
+    expect(notice).toContain('continue')
+    expect(notice).toContain('新建任务')
+    expect(notice).not.toContain('重试')
+  })
+
+  it('已失败：言明不能在这里发、重试或重派走上级', () => {
+    const notice = finishedSubTabNotice('failed')
+    expect(notice).toContain('任务已失败')
+    expect(notice).toContain('重试')
+    expect(notice).not.toContain('已完成')
   })
 })
 

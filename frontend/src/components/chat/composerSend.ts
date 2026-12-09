@@ -12,6 +12,8 @@ import type { ThinkingStrength } from '@/types/thinkingMode'
 export interface ComposerPlaceholderState {
   /** 发送态（已受理未落定，输入锁定） */
   sendInFlight: boolean
+  /** 禁用引导（收尾态子标签：为何不能在这里发、该走哪条路）——在场即最高优先 */
+  disabledNotice?: string
   /** 执行中（智能模式看管道运行态，其余模式看生成态） */
   mode?: ChatInputMode
   /** 输入器形态（smart 档执行中文案不同） */
@@ -26,8 +28,9 @@ export interface ComposerPlaceholderState {
   canAttach: boolean
 }
 
-/** 输入框占位文案：发送态 > 执行态 > 拖拽态 > 移动端 > 桌面端输入提示 */
+/** 输入框占位文案：禁用引导 > 发送态 > 执行态 > 拖拽态 > 移动端 > 桌面端输入提示 */
 export function composerPlaceholder(state: ComposerPlaceholderState): string {
+  if (state.disabledNotice) return state.disabledNotice
   // 发送态文案在文本框有内容时不可见，附件-only 发送等空文本场景可见
   if (state.sendInFlight) return '发送中…'
   if (state.isExecuting) return state.mode === 'smart' ? '执行中...' : '正在生成回复...'
@@ -35,6 +38,15 @@ export function composerPlaceholder(state: ComposerPlaceholderState): string {
   if (state.isMobile) return '输入消息，可按住麦克风说话'
   if (state.canAttach) return 'Enter 发送 · Shift+Enter 换行 · 支持拖拽上传'
   return 'Enter 发送 · Shift+Enter 换行'
+}
+
+/** 收尾态子标签的禁用引导：对话页不是返工/重试通道——已完成任务的返工归上级
+ *  （task_manage continue 带指令）或新建任务接续，失败任务的重试/重派同理。 */
+export function finishedSubTabNotice(status: 'completed' | 'failed'): string {
+  if (status === 'completed') {
+    return '任务已完成，不能在这里发送。请切回会话主标签，让上级对该任务执行 continue 返工，或新建任务接续。'
+  }
+  return '任务已失败，不能在这里发送。请切回会话主标签，让上级重试（continue）或重派该任务。'
 }
 
 /** 发送参数装配入参 */

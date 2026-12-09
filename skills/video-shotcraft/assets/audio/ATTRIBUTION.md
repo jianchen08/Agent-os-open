@@ -1,5 +1,8 @@
 # BGM 授权记录
 
+> **开源镜像说明**：`bgm/` 下 mp3 因体积原因不随开源仓分发（源仓内置）；
+> 需要时从源仓或 Release 资产获取。
+
 `assets/audio/` 只保留 BGM 备选。SFX 从 Freesound 按项目下载，来源和许可写入
 该项目的 `public/audio/sfx/audio-manifest.json` 与 `FREESOUND-CREDITS.md`，
 流程见 [sfx-sourcing.md](../../references/sfx-sourcing.md)。

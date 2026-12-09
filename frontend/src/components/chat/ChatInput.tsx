@@ -44,6 +44,7 @@ import type { Attachment, ChatInputProps, PendingFile } from './types'
 export const ChatInput = ({
   mode = 'full',
   disabled = false,
+  disabledNotice,
   isGenerating = false,
   sendInFlight = false,
   executionState = 'idle',
@@ -492,7 +493,7 @@ export const ChatInput = ({
     // 禁用态发送必须明示拒绝（真机缺陷"busy 会话发送静默抑制"唯一静默点：
     // 文本滞留输入框+零反馈零网络）；空输入静默返回属未尝试发送，不在此列
     if (disabled) {
-      reportSendRefusal('会话执行中，暂不能发送——请切回会话主标签后再试')
+      reportSendRefusal(disabledNotice || '会话执行中，暂不能发送——请切回会话主标签后再试')
       return
     }
 
@@ -540,7 +541,7 @@ export const ChatInput = ({
       void provider.consume?.()
     }
     setInputError(null)
-  }, [attachments, pendingFiles, disabled, sendInFlight, onSendMessage, currentThinkingStrength, currentModelId, draftKey, reportSendRefusal])
+  }, [attachments, pendingFiles, disabled, disabledNotice, sendInFlight, onSendMessage, currentThinkingStrength, currentModelId, draftKey, reportSendRefusal])
 
   /** 处理文件输入变化 */
   const handleFileInputChange = useCallback(
@@ -854,6 +855,7 @@ export const ChatInput = ({
           onContextMenu={holdToTalk.onContextMenu}
           placeholder={composerPlaceholder({
             sendInFlight,
+            disabledNotice,
             isExecuting,
             mode,
             isDragging,

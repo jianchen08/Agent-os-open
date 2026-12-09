@@ -33,6 +33,8 @@ import { resolveModelDisplayName } from '@/utils/modelName'
 import { AgentTabBar } from './AgentTabBar'
 import { ChatFloatingLayer } from './ChatFloatingLayer'
 import { ChatInput } from './ChatInput'
+import { finishedSubTabNotice } from './composerSend'
+import { FinishedSubTabNotice } from './FinishedSubTabNotice'
 import { MessageList } from './MessageList'
 import { PendingInputQueueBar } from './PendingInputQueueBar'
 import { ReferenceSelectionRow } from './ReferenceSelectionRow'
@@ -256,7 +258,6 @@ export const ChatContainer = ({
 
   /** 判断是否为子 Tab（L2/L3）激活状态 */
   const isSubTabActive = activeTab != null && activeTab.agentLevel !== 1
-  const isSubTabFinished = isSubTabActive && (activeTab?.status === 'completed' || activeTab?.status === 'failed')
 
   /** 当前标签对应管道是否正在流式输出。
    *  双来源收紧：只用 activeTab.pipelineRunId 单一来源（与发送侧
@@ -290,6 +291,16 @@ export const ChatContainer = ({
   // stopping 终态守卫：终止事件丢失时 runs 轮询到达终态也要解除「停止中」，
   // 不能靠 pipeline_round_finished 单通道（断线重放溢出即永久停止中）。
   const runStatus = runsSnapshot[currentTabPipelineId]?.status
+  /** 子标签收尾态对齐权威 run 态（与标签栏同口径：runs 快照有行即投影，无行
+   *  保持开签快照——缺数据不猜）。开签快照只在开签时写一次、之后无人回写：
+   *  任务运行中开的标签在任务收尾后仍显示可发，消息落进已完成任务的管道被
+   *  当轮掐断（装机 2026-12-09 a52b9218c846，FP-TASK AC-21）。 */
+  const activeTabStatus = runStatus ? pipelineStatusToTabStatus(runStatus) : activeTab?.status
+  const finishedStatus =
+    activeTabStatus === 'completed' || activeTabStatus === 'failed' ? activeTabStatus : undefined
+  const isSubTabFinished = isSubTabActive && finishedStatus !== undefined
+  /** 禁用引导单源：输入框上方常显的说明 + 禁用态拒绝发送的 inline 提示 */
+  const finishedNotice = isSubTabFinished && finishedStatus ? finishedSubTabNotice(finishedStatus) : undefined
   const stoppingLive =
     stoppingActive &&
     runStatus !== 'completed' &&
@@ -574,11 +585,13 @@ export const ChatContainer = ({
               （sendActiveThread），用 activeTabId（main-<sessionId>）订阅会导致
               事件单播查无绑定被丢弃——引用只随刷新显示。 */}
           <ReferenceSelectionRow threadId={sessionId} />
+          {finishedNotice && <FinishedSubTabNotice message={finishedNotice} />}
           {/* key 强制切换标签时重建 ChatInput，使每个标签的输入状态（text/attachments/pendingFiles）独立 */}
           <ChatInput
             key={`input-${activeTabId || sessionId}`}
             draftKey={activeTabId || sessionId}
             disabled={isSubTabFinished}
+            disabledNotice={finishedNotice}
             // 待处理输入队列行（ADR-2026-08-26）：执行中发送的消息在输入框容器内
             // 顶部排队——立即发送/回到输入框/删除；消费激活后进主消息流
             topSlot={

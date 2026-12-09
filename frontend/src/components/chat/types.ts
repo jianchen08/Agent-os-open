@@ -212,6 +212,8 @@ export interface ChatInputProps {
   mode?: ChatInputMode
   /** 是否禁用 */
   disabled?: boolean
+  /** 禁用引导文案（收尾态子标签）：禁用态拒绝发送时的 inline 提示与输入框占位 */
+  disabledNotice?: string
   /** 是否正在生成回复 */
   isGenerating?: boolean
   /** 发送在途（chatInputStore.sendInFlightByPipeline 非空）：已点发送、消息未
