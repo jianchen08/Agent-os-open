@@ -109,8 +109,6 @@ export function validateWebviewEvent(
 
 export const WEBVIEW_UPLINK_METHODS = ['__ready', 'theme.apply', 'mode.possess', 'mode.session'] as const
 
-export type WebviewUplinkMethod = (typeof WEBVIEW_UPLINK_METHODS)[number]
-
 /** method 是否为 '/' 开头的本插件 /ext REST 路径约定（不属于桥词表）。 */
 export function isRestPathMethod(method: string): boolean {
   return method.startsWith('/')

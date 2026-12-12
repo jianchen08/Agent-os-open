@@ -196,6 +196,10 @@ tools:
   task_evaluate.auto_complete:
     effect: write
     verdict: task_grant
+  task_evaluate.record_ac_verdicts:
+    effect: write
+    verdict: task_grant
+    notes: 审查方/执行方逐 AC 结论落账（只写被审任务的评估记录位，不进评估链不完成任务）
   trigger_setup.setup:
     effect: write
     verdict: task_grant
@@ -256,6 +260,10 @@ tools:
     effect: write
     verdict: per_call_approval
     notes: 任务删除不可逆
+  project.create:
+    effect: write
+    verdict: task_grant
+    notes: 建项目（真实文件夹 + 登记行 + 类型初始化），非破坏性普通写
   project.transition:
     effect: write
     verdict: per_call_approval
@@ -275,6 +283,16 @@ tools:
       security_rules.yaml 在规则匹配阶段优先裁决——grant 不豁免 block 与
       final_approval（ADR D3 红线）。运行时动作位派生 execute
       （command_in_container 固定），经整工具键回落命中本条。
+  shell:
+    effect: execute
+    verdict: task_grant
+    notes: >-
+      命令执行面（FP-EXEC）：与 bash 同档；危险/网络命令由 security_check
+      规则面优先裁决，grant 不豁免 block 与 final_approval。
+  write_stdin:
+    effect: execute
+    verdict: task_grant
+    notes: shell 面 stdin 注入（会话续写），与 bash 面 input 同族。
   kill:
     effect: execute
     verdict: task_grant

@@ -19,16 +19,19 @@ AC 声明的载体不能是空头支票——写了测试路径，那个测试�
 分支：py 认 ``def <name>(``（含 async）；rs 认 ``fn <name>(``；ts/tsx/js 及
 其他以 ``<name>(`` 出现即认（保守宽判——本闸抓「文件都没有」级别假绿，
 不抓断言空洞，那是测试纪律的事）。目录载体（无扩展名且真实存在为目录）
-只查存在性。
+只查存在性。载体解析原语单源 judgment_gate（check_ac_judgment_coverage
+共用同一套，防双口径漂移）。
 
 CLI 契约（FP-DOCS AC-9）：无参门禁（绿 0 / 红 1 / 环境错 2）、--json、
---init-baseline。零 AgentOS 依赖（标准库 + git）。
+--init-baseline、--staged。零 AgentOS 依赖（标准库 + git）。
+
+两档执法面：提交通道判暂存面（git index = 本次提交后将被存在的文件集）——
+别人的未跟踪草稿、未暂存改动不进判定；全树档（CI / 手动）判磁盘。
 """
 
 from __future__ import annotations
 
 import argparse
-import re
 import sys
 from pathlib import Path
 
@@ -42,63 +45,6 @@ KEYS_BY_KIND = {
     "missing_record_dir": "missing_record_dirs",
 }
 FEATURE_ROOTS = ("docs/req/", "docs/PROJECT/")
-PENDING_MARKERS = ("⏳待建", "待建")
-#: 路径形态：含 :: / / 或以已知扩展名结尾。
-_PATHLIKE_RE = re.compile(
-    r"::|/|\.(?:py|rs|ts|tsx|js|mjs|jsx|cjs|md|yaml|yml|json|toml|txt|html|sh|bat|ps1)\b"
-)
-
-
-def _clean_carrier(cell: str) -> str:
-    """载体单元格清洗：剥反引号、剥 CJK/英文括注。"""
-    out = cell.strip().strip("`").strip()
-    out = re.sub(r"[（(][^）)]*[）)]", "", out)
-    return out.strip().strip("`").strip()
-
-
-def carrier_segments(cell: str) -> list[str]:
-    """拆分段落：`` + `` 分隔的多载体；返回清洗后的非空段。"""
-    cleaned = _clean_carrier(cell)
-    if not cleaned:
-        return []
-    segs = [s.strip() for s in re.split(r"\s*\+\s*", cleaned)]
-    return [s for s in segs if s]
-
-
-def _is_pending(seg: str) -> bool:
-    return any(m in seg for m in PENDING_MARKERS)
-
-
-def _is_pathlike(seg: str) -> bool:
-    return bool(_PATHLIKE_RE.search(seg))
-
-
-def _func_exists(root: Path, rel: str, func: str) -> bool:
-    """func 在文件内可解析（按扩展名分支，保守宽判）。"""
-    path = root / rel
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    ext = path.suffix
-    if ext == ".py":
-        return bool(re.search(rf"(?:async\s+)?def\s+{re.escape(func)}\s*\(", text))
-    if ext == ".rs":
-        return bool(re.search(rf"fn\s+{re.escape(func)}\s*\(", text))
-    # ts/tsx/js 及其他：<name>( 出现即认（it('name') / const name = / name( 调用形态）
-    return bool(re.search(rf"{re.escape(func)}\s*\(", text))
-
-
-def _resolve_segment(seg: str, prev_path: str) -> tuple[str, str] | None:
-    """解析单段载体为 ``(path, func)``；跳过面（待建/无前置路径/描述性载体）返回 None。"""
-    if _is_pending(seg):
-        return None
-    if seg.startswith("::"):
-        return (prev_path, seg[2:].strip()) if prev_path else None
-    if not _is_pathlike(seg):
-        return None  # 描述性载体（截图/判断卡等）不判
-    seg_path, _, func = seg.partition("::")
-    return seg_path.strip(), func.strip()
 
 
 def _check_entry(
@@ -110,16 +56,15 @@ def _check_entry(
 ) -> str:
     """检查单条 AC 的判定条件行载体存在性，返回更新后的 prev_path。"""
     for row in entry.rows:
-        for seg in carrier_segments(row.carrier):
-            parsed = _resolve_segment(seg, prev_path)
+        for seg in jg.carrier_segments(row.carrier):
+            parsed = jg.resolve_segment(seg, prev_path)
             if parsed is None:
                 continue
             seg_path, func = parsed
             prev_path = seg_path
-            if not seg_path or _is_pending(seg_path):
+            if not seg_path or jg.is_pending(seg_path):
                 continue
-            target = root / seg_path
-            if not target.exists():
+            if not jg.path_exists(root, seg_path):
                 # 目录形态载体（尾 /）：模型/人类判定记录目录缺位 → warn；
                 # 其余（测试/检查器文件路径缺位）→ block（AC-3 文件存在）
                 is_record_dir = seg_path.endswith("/") and row.executor in ("模型", "人类")
@@ -137,7 +82,7 @@ def _check_entry(
                     )
                 )
                 continue
-            if target.is_file() and func and not _func_exists(root, seg_path, func):
+            if jg.path_is_file(root, seg_path) and func and not jg.func_exists(root, seg_path, func):
                 violations.append(
                     jg.Violation(
                         path=rel,
@@ -191,11 +136,15 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
     parser = argparse.ArgumentParser(description="载体真实存在闸（FP-JUDGMENT AC-3）")
     jg.add_standard_args(parser)
     ns = parser.parse_args(argv)
+    jg.apply_staged_flag(ns)
     root = root if root is not None else jg.ROOT
-    if ns.init_baseline:
-        print_baseline(root)
-        return 0
-    return run_gate(root, json_flag=ns.json)
+    try:
+        if ns.init_baseline:
+            print_baseline(root)
+            return 0
+        return run_gate(root, json_flag=ns.json)
+    except RuntimeError as exc:
+        return jg.env_error("carrier-exists", exc)
 
 
 if __name__ == "__main__":

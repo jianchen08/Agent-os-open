@@ -29,7 +29,10 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-_TS_DIR = Path(__file__).resolve().parents[4] / "plugins" / "shared" / "task_submit"
+# task_submit 随 C4/三插件合并（2026-12-10，74387048c）并入 tasks（task_service）：
+# 权威实现 = plugins/shared/tasks/submit_tool.py（原 task_submit/tool.py 纯改名
+# 迁入，行为面零变更）——加载点重指向合并权威位。
+_TASKS_DIR = Path(__file__).resolve().parents[4] / "plugins" / "shared" / "tasks"
 _SYSTEM_ROOT = Path(__file__).resolve().parents[4] / "plugins" / "shared"
 
 for _d in [_SYSTEM_ROOT, _SYSTEM_ROOT / "tasks", _SYSTEM_ROOT / "channel_api"]:
@@ -38,11 +41,11 @@ for _d in [_SYSTEM_ROOT, _SYSTEM_ROOT / "tasks", _SYSTEM_ROOT / "channel_api"]:
 
 
 def _load_module() -> Any:
-    """加载 task_submit/tool.py（唯一模块名，进程内缓存）。"""
+    """加载 tasks/submit_tool.py（唯一模块名，进程内缓存）。"""
     mod_name = "task_submit_tool_boundary_test"
     if mod_name in sys.modules:
         return sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, _TS_DIR / "tool.py")
+    spec = importlib.util.spec_from_file_location(mod_name, _TASKS_DIR / "submit_tool.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module

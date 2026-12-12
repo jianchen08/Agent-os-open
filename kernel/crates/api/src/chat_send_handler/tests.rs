@@ -650,6 +650,62 @@ async fn no_dispatch_unknown_user_rejected_fail_closed() {
     assert!(logs.text().contains("no_dispatch 租户解析失败"), "{why}");
 }
 
+/// no_dispatch 登记属主取执行上下文注入身份：user 形参缺省时按注入身份解析
+/// 租户，state 落到注入身份所属租户（与创建/派发分支同序）。对照组：同一请求
+/// 离开注入 scope（无身份）即拒绝登记、零落库——两组输入区分身份来源。
+#[tokio::test]
+async fn no_dispatch_omitted_user_uses_injected_identity() {
+    let store = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    store
+        .create_user(&agentos_core::types::UserRecord {
+            user_id: "u_nd_injected".to_string(),
+            username: "u-nd-injected".to_string(),
+            password: String::new(),
+            email: None,
+            role: "user".to_string(),
+            tenant_id: "t_private_nd".to_string(),
+            created_at: "2026-12-08T00:00:00Z".to_string(),
+            last_login_at: None,
+            must_change_password: false,
+        })
+        .await
+        .unwrap();
+    store
+        .link_pipeline_session("pipe_nd_injected", "thread-nd-injected", "t_private_nd")
+        .await
+        .unwrap();
+    let (h, d) = handler_with_store(Some(store.clone()));
+    let request = json!({
+        "pipeline_id": "pipe_nd_injected", "message": "登记容器任务",
+        "no_dispatch": true,
+        "state": {"task.owned.nodispatch_injected.title": "容器项目"},
+    });
+    let mut scope_ctx = agentos_core::types::TenantContext::new(
+        "t_private_nd".to_string(),
+        "thread-nd-injected".to_string(),
+    );
+    scope_ctx.user_id = Some("u_nd_injected".to_string());
+    let res = agentos_tenant::scope(scope_ctx, h.handle("send_message", request.clone()))
+        .await
+        .unwrap();
+    assert_eq!(res["status"], "recorded");
+    assert!(calls(&d).is_empty(), "no_dispatch 不得派发");
+    let fields = store
+        .load_pipeline_state("pipe_nd_injected", "t_private_nd")
+        .unwrap();
+    assert_eq!(fields["task.owned.nodispatch_injected.title"], "容器项目");
+
+    let err = h
+        .handle("send_message", request)
+        .await
+        .expect_err("无注入身份且 user 形参缺省的登记必须拒绝");
+    assert!(
+        err.to_string().contains("拒绝") || err.to_string().contains("失败"),
+        "拒绝原因应可见，实际 {err}"
+    );
+    assert!(calls(&d).is_empty(), "对照组不得派发");
+}
+
 /// 属主解析的存储读失败是错误不是"无属主"：显式上抛（文案指向解析失败，
 /// 与"未携带身份"区分），零派发。两个读面各自独立可达。
 #[tokio::test]

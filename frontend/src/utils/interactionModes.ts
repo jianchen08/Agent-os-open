@@ -20,6 +20,7 @@ export type InteractionFeature =
   | 'navigate' // 「进入对话」跳转按钮
   | 'message' // initialMessage markdown 展示（无则展示 description）
   | 'progress' // 进度条
+  | 'artifacts' // 产物入口区（SR-F8：可见性 = 声明含词 ∧ 载荷在场，声明缺席零渲染）
 
 export interface InteractionModeDecl {
   mode: string
@@ -35,7 +36,10 @@ export interface InteractionModeDecl {
 /** 内置默认件表（导出仅供契约测试与 manifest 声明对账；运行时行为不变） */
 export const DEFAULT_MODE_FEATURES: Record<string, InteractionModeDecl> = {
   choice: { mode: 'choice', features: ['options', 'options_detail', 'text_input'], textInputPlaceholder: '输入回复后发送...' },
-  conversation: { mode: 'conversation', features: ['options', 'options_detail', 'suggestions', 'navigate', 'text_input'] },
+  conversation: {
+    mode: 'conversation',
+    features: ['options', 'options_detail', 'suggestions', 'navigate', 'text_input', 'artifacts'],
+  },
   notification: { mode: 'notification', features: ['message', 'progress'] },
 }
 
@@ -68,6 +72,7 @@ export function loadInteractionModes(
             'navigate',
             'message',
             'progress',
+            'artifacts',
           ].includes(f),
       )
       modeDeclarations.set(decl.mode, {
@@ -96,3 +101,4 @@ export function resolveInteractionLayout(interaction: PendingInteraction): Inter
   if (interaction.progress != null) features.add('progress')
   return { features, textInputPlaceholder: decl.textInputPlaceholder ?? '输入回复...' }
 }
+

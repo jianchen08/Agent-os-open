@@ -63,4 +63,3 @@ export function ChatInputActions({ onAction }: ChatInputActionsProps) {
   )
 }
 
-export default ChatInputActions

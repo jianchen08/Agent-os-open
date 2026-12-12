@@ -26,6 +26,24 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
+_REPO_ROOT = Path(__file__).resolve().parents[4]
+_LLM_CORE_DIR = _REPO_ROOT / "plugins" / "shared" / "llm_core"
+_CORE_DIR = _LLM_CORE_DIR.parent
+_SHARED_DIR = _REPO_ROOT / "plugins" / "shared"
+_SYSTEM_LLM_DIR = _REPO_ROOT / "plugins" / "shared" / "llm"
+# remove-then-insert（同 test_llm_core_capability_timeout）：_LLM_CORE_DIR 压过
+# _SYSTEM_LLM_DIR（两处均有 adapter.py，批 4 后仅 llm_core 版定义 LLMResponse）；
+# llm 目录供 llm_adapter 的 _config_models 平铺 import 解析。裸名 pop 在加载前
+# 执行——同会话其他测试的失败绑定会缓存错误 adapter.py（模块 import 成功、
+# 名字绑定失败即缓存），conftest 的 collect_file 逐出钩子全部先于模块导入
+# 发生救不了。
+for _d in (_SYSTEM_LLM_DIR, _SHARED_DIR, _CORE_DIR, _LLM_CORE_DIR):
+    if str(_d) in sys.path:
+        sys.path.remove(str(_d))
+    sys.path.insert(0, str(_d))
+sys.modules.pop("adapter", None)
+
+
 def _load_plugin_under_test() -> ModuleType:
     """唯一名动态加载 plugin.py（裸名 `import plugin` 会被兄弟插件目录串扰）。"""
     path = (

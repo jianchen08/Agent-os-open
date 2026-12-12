@@ -198,7 +198,7 @@ _READ_OPERATIONS = frozenset({"read", "search"})
 
 # 大文件不再拒绝（task_spill_guard.md 任务 2）：大输出兜底由 pipeline 的
 # spill_guard 统一负责（原文存档 + 提取 + 定位符），工具只负责"读文件 +
-# 返回内容"。行范围（start_line/end_line/tail）是用户显式指定的查询窗口，
+# 返回内容"。行范围（offset/limit/tail）是用户显式指定的查询窗口，
 # 不属于静默截断，保留。
 
 
@@ -506,40 +506,25 @@ FILE_READ_SCHEMA: dict[str, Any] = {
     "properties": {
         "path": {
             "type": "string",
-            "description": (
-                "文件或目录路径（相对路径或绝对路径）。目录=返回该目录条目列表，"
-                "查看工作空间/目录结构直接用本工具"
-            ),
-        },
-        "start_line": {
-            "type": "integer",
-            "description": "起始行号（从1开始），仅读取指定行范围（仅文件模式生效）",
-            "default": 1,
-        },
-        "end_line": {
-            "type": "integer",
-            "description": "结束行号（从1开始，包含该行），仅读取指定行范围（仅文件模式生效）",
+            "description": "文件或目录路径；目录=列条目",
         },
         "offset": {
             "type": "integer",
-            "description": "起始行号（1-based）。start_line 的业界别名，两者同给时 start_line 优先",
+            "description": "起始行号（1 起）",
         },
         "limit": {
             "type": "integer",
-            "description": (
-                "返回行数上限（与 end_line 二选一，end_line 优先）；"
-                "换算：end_line = 起始行 + limit - 1"
-            ),
+            "description": "读取行数（缺省读到文件末）",
         },
-        "tail": {"type": "integer", "description": "仅读取文件最后 N 行（仅文件模式生效）"},
+        "tail": {"type": "integer", "description": "只读最后 N 行"},
         "include_hidden": {
             "type": "boolean",
-            "description": "目录模式：是否包含隐藏项（以.开头），默认 false",
+            "description": "目录模式：含隐藏项（. 开头）",
             "default": False,
         },
         "pattern": {
             "type": "string",
-            "description": "目录模式：文件名匹配模式（glob 语法，如 *.py）",
+            "description": "目录模式：文件名 glob（如 *.py）",
         },
     },
     "required": ["path"],
@@ -548,10 +533,16 @@ FILE_READ_SCHEMA: dict[str, Any] = {
 FILE_READ_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "file": {"type": "string"},
-        "lines": {"type": "integer"},
-        "size": {"type": "integer"},
-        "content": {"type": "string"},
+        "file": {
+            "type": "string",
+            "description": "文件路径：宿主绝对路径（容器路由为容器内路径）",
+        },
+        "lines": {"type": "integer", "description": "返回的行数（容器路由为文件总行数）"},
+        "size": {"type": "integer", "description": "磁盘字节数"},
+        "content": {
+            "type": "string",
+            "description": "文件文本（docx/pdf=转换后的 markdown；图片=摘要注记）",
+        },
         # 目录模式字段
         "items": {
             "type": "array",
@@ -562,10 +553,13 @@ FILE_READ_OUTPUT_SCHEMA: dict[str, Any] = {
                     "type": {"type": "string", "enum": ["file", "directory"]},
                     "size": {"type": "integer"},
                 },
+                "required": ["name", "type", "size"],
             },
             "description": "目录模式：条目列表（名称/类型/字节大小）",
         },
         "count": {"type": "integer", "description": "目录模式：条目数"},
+        # 容器路由字段
+        "container": {"type": "string", "description": "容器路由时的容器 id"},
         # 文档→markdown 回退字段
         "converted": {
             "type": "boolean",
@@ -776,8 +770,6 @@ def _document_to_markdown(file_path: Path) -> tuple[str, str] | None:
 
 async def file_read(
     path: str,
-    start_line: int | None = None,
-    end_line: int | None = None,
     tail: int | None = None,
     include_hidden: bool = False,
     pattern: str | None = None,
@@ -808,13 +800,11 @@ async def file_read(
     工作空间、相对路径 → 根锚定）——前端工具卡片按 file 字段直读宿主
     文件系统，原样回传 agent 视角相对路径将打不开（_local 根解析不到）。
     """
-    # 业界分页别名归一（offset/limit ↔ start_line/end_line）：显式声明值优先，
-    # 别名只补缺（DSH read / Claude Code Read 先验：offset=1-based 起始行，
-    # limit=行数 → end_line = 起始行 + limit - 1）。存量调用零行为变化。
-    if start_line is None:
-        start_line = offset if offset is not None else 1
-    if end_line is None and limit is not None:
-        end_line = start_line + max(int(limit), 0) - 1
+    # 分页（参数名对齐 DSH read / Claude Code Read：offset=1-based 起始行，
+    # limit=行数 → end_line = 起始行 + limit - 1）。2026-12-10 用户裁定删
+    # start_line/end_line 别名（不留兼容），声明面只留 offset/limit。
+    start_line = offset if offset is not None else 1
+    end_line = start_line + max(int(limit), 0) - 1 if limit is not None else None
 
     # 容器路由（R11）：绑定会话读收养容器内文件（cat，行范围/尾部客户端切片）。
     # 读取走原始字节面 + 模态分流（对齐宿主分支同款契约）：图片魔数命中
@@ -966,21 +956,32 @@ FILE_WRITE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
         "path": {"type": "string", "description": "文件路径"},
-        "content": {"type": "string", "description": "文件内容"},
+        "content": {
+            "type": "string",
+            "description": "write/append 的内容（缺省空串，write 会清空文件）",
+        },
         "action": {
             "type": "string",
-            "enum": ["write", "search_replace", "insert", "delete_lines", "append"],
-            "description": "编辑操作类型",
+            "enum": ["write", "search_replace", "append"],
+            "description": (
+                "编辑动作，局部改动优先 search_replace。write=整文件覆盖；append=追加末尾；"
+                "search_replace=按 old_str 精确替换为 new_str"
+                "（新增行=把 old_str 换成「old_str+新行」；删除=new_str 留空）。"
+                "write/append 自动建父目录；search_replace 须文件已存在"
+            ),
             "default": "write",
         },
-        "start_line": {
-            "type": "integer",
-            "description": "起始行号（write/insert/delete_lines 使用）",
+        "old_str": {
+            "type": "string",
+            "description": (
+                "search_replace 待替换原文：须与文件逐字一致（含缩进）；"
+                "多处匹配会全部替换，只改一处须带足上下文保证唯一"
+            ),
         },
-        "end_line": {"type": "integer", "description": "结束行号（write/delete_lines 使用）"},
-        "line": {"type": "integer", "description": "插入位置行号（insert 使用）"},
-        "old_str": {"type": "string", "description": "要搜索的原始文本（search_replace 使用）"},
-        "new_str": {"type": "string", "description": "替换后的新文本（search_replace 使用）"},
+        "new_str": {
+            "type": "string",
+            "description": "search_replace 替换后的文本（缺省=删除匹配处）",
+        },
     },
     "required": ["path", "action"],
 }
@@ -988,20 +989,33 @@ FILE_WRITE_SCHEMA: dict[str, Any] = {
 FILE_WRITE_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "file": {"type": "string", "description": "写盘后的宿主绝对路径（前端卡片打开用）"},
+        "file": {
+            "type": "string",
+            "description": "写盘后的宿主绝对路径（容器路由为容器内路径；前端「打开文件」用）",
+        },
         "action": {"type": "string", "description": "本次执行的写动作"},
-        "added": {"type": "integer"},
-        "removed": {"type": "integer"},
-        # search_replace 专属：替换发生次数
-        "replacements": {"type": "integer"},
+        "added": {"type": "integer", "description": "新增行数（write/append）"},
+        "removed": {"type": "integer", "description": "删除行数（恒 0；删除走 search_replace）"},
+        # search_replace 专属：替换发生次数（>1 = old_str 在文件里不唯一）
+        "replacements": {
+            "type": "integer",
+            "description": "search_replace 专属：替换发生次数",
+        },
         # 写后磁盘字节数（前端 file_card 大小徽标数据源，R174）
-        "size": {"type": "integer"},
+        "size": {"type": "integer", "description": "写后磁盘字节数"},
         # 内容变化字节数 = 写后磁盘字节数 - 写前磁盘字节数（新建按写前 0 计）
-        "delta_bytes": {"type": "integer"},
+        "delta_bytes": {
+            "type": "integer",
+            "description": "内容变化字节数（写后−写前；新建按写前 0 计）",
+        },
         # 是否为新建文件（True=写入前文件不存在）——产物新增/修改分类判据
-        "created": {"type": "boolean"},
+        "created": {"type": "boolean", "description": "是否新建（写入前文件不存在）"},
+        # 容器路由时的容器 id
+        "container": {"type": "string", "description": "容器路由时的容器 id"},
         # 写入类工具只回执行状态、不回显内容（前端 diff 由入参或文件按需加载提供）。
     },
+    # 成功返回必带的七字段（replacements/container 按动作与路由可选）
+    "required": ["file", "action", "added", "removed", "size", "delta_bytes", "created"],
 }
 
 
@@ -1016,7 +1030,6 @@ async def _write_status(
     size_before: int | None,
     *,
     added: int = 0,
-    removed: int = 0,
     replacements: int | None = None,
     container: str | None = None,
     file_str: str | None = None,
@@ -1024,8 +1037,8 @@ async def _write_status(
 ) -> ToolResult:
     """写入工具统一成功返回：只回执行状态摘要，不回显写入内容。
 
-    构造 file + action + added/removed + size/delta_bytes/replacements
-    的状态摘要。size_before 传 None 表示文件写入前不存在（新建，按 0 计）；
+    构造 file + action + added + size/delta_bytes/replacements 的状态摘要。
+    size_before 传 None 表示文件写入前不存在（新建，按 0 计）；
     写盘后调用，size 以磁盘为准（容器路由传 file_str/size_after 直给，宿主
     Path 摸不到容器内磁盘），delta_bytes = 写后 - 写前。created = 写入前文件
     不存在（新建），用作前端产物新增/修改分类判据。
@@ -1038,7 +1051,9 @@ async def _write_status(
         "file": file_str,
         "action": action,
         "added": added,
-        "removed": removed,
+        # 动作面已无按行删除（search_replace 置空 new_str 即删除），恒 0；
+        # 保留键供前端 diffStat 契约（added/removed 均为 number 才出徽标）
+        "removed": 0,
         "size": size_after,
         "delta_bytes": size_after - (size_before or 0),
         "created": size_before is None,
@@ -1074,9 +1089,6 @@ async def file_write(
     path: str,
     action: str = "write",
     content: str = "",
-    start_line: int | None = None,
-    end_line: int | None = None,
-    line: int | None = None,
     old_str: str | None = None,
     new_str: str | None = None,
     workspace: str | None = None,
@@ -1087,15 +1099,17 @@ async def file_write(
 ) -> ToolResult:
     """写入/编辑文件。workspace/project_root 可用时禁止根外路径（B5）。
 
-    写文件语义自包含：write/append/insert 在目标父目录缺失时自动创建
-    （parents）；search_replace/delete_lines 只改已存在文件，不建目录。
+    写文件语义自包含：write/append 在目标父目录缺失时自动创建（parents）；
+    search_replace 只改已存在文件，不建目录。
+    动作面只有 write/append/search_replace 三个（2026-12-10 用户裁定删 insert/
+    delete_lines：search_replace 是超集，且行号类动作依赖 file_read 不输出的行号）。
 
     返回契约（用户裁定 2026-12-01）：只回执行状态摘要（file/action/added/
     removed/size/delta_bytes），不回显写入内容；内容核对走 file_read。
     """
     # 容器路由（R11）：绑定会话写收养容器内文件——cat 读旧内容、base64 stdin
-    # 写新内容（动作语义客户端复刻，与宿主 write/append/search_replace/
-    # insert/delete_lines 一致；容器侧无备份面）。
+    # 写新内容（动作语义客户端复刻，与宿主 write/append/search_replace 一致；
+    # 容器侧无备份面）。
     if _container_id:
         target = _container_target(path, _container_workdir)
         rc, existing, err = await _container_exec(
@@ -1105,7 +1119,6 @@ async def file_write(
         if rc != 0:
             existing = ""
         new_content = existing
-        removed = 0
         newline = chr(10)
         if action == "write":
             new_content = content
@@ -1119,20 +1132,6 @@ async def file_write(
                     f"old_str not found in {path}: no match for {_snippet_head(old_str)!r}"
                 )
             new_content = existing.replace(old_str, new_str if new_str is not None else "")
-        elif action == "insert":
-            if line is None:
-                return ToolResult.failure_result("line is required for insert")
-            lines = existing.split(newline)
-            lines.insert(min(max(line, 0), len(lines)), content)
-            new_content = newline.join(lines)
-        elif action == "delete_lines":
-            if start_line is None:
-                return ToolResult.failure_result("start_line is required for delete_lines")
-            lines = existing.split(newline)
-            end = end_line if end_line is not None else len(lines)
-            del lines[start_line - 1 : end]
-            new_content = newline.join(lines)
-            removed = end - start_line + 1
         else:
             return ToolResult.failure_result(f"Unsupported action: {action}")
         b64 = base64.b64encode(new_content.encode("utf-8")).decode("ascii")
@@ -1145,17 +1144,14 @@ async def file_write(
         )
         if rc != 0:
             return ToolResult.failure_result(f"Write error: {werr.strip() or f'exit {rc}'}")
-        added_lines = (
-            content.count(newline) + 1
-            if action == "insert"
-            else content.count(newline) + (1 if content and not content.endswith(newline) else 0)
+        added_lines = content.count(newline) + (
+            1 if content and not content.endswith(newline) else 0
         )
         return await _write_status(
             Path(target),
             action,
             len(existing.encode("utf-8")) if existed else None,
             added=added_lines,
-            removed=removed,
             container=_container_id,
             file_str=target,
             size_after=len(new_content.encode("utf-8")),
@@ -1171,7 +1167,7 @@ async def file_write(
         path = resolved
 
     file_path = Path(path)
-    if action in ("write", "append", "insert"):
+    if action in ("write", "append"):
         await asyncio.to_thread(file_path.parent.mkdir, parents=True, exist_ok=True)
 
     try:
@@ -1219,41 +1215,6 @@ async def file_write(
                 action,
                 size_before,
                 replacements=count_replace,
-            )
-
-        if action == "insert":
-            if line is None:
-                return ToolResult.failure_result("line is required for insert")
-            existed = await asyncio.to_thread(file_path.exists)
-            size_before = await asyncio.to_thread(_disk_size, file_path) if existed else None
-            existing = await asyncio.to_thread(_read_text_exact, file_path) if existed else ""
-            lines = existing.split("\n")
-            insert_idx = min(max(line, 0), len(lines))
-            lines.insert(insert_idx, content)
-            await asyncio.to_thread(_write_text_exact, file_path, "\n".join(lines))
-            return await _write_status(
-                file_path,
-                action,
-                size_before,
-                added=content.count("\n") + 1,
-            )
-
-        if action == "delete_lines":
-            if start_line is None:
-                return ToolResult.failure_result("start_line is required for delete_lines")
-            if not await asyncio.to_thread(file_path.exists):
-                return ToolResult.failure_result(f"File not found: {path}")
-            size_before = await asyncio.to_thread(_disk_size, file_path)
-            existing = await asyncio.to_thread(_read_text_exact, file_path)
-            lines = existing.split("\n")
-            end = end_line if end_line is not None else len(lines)
-            del lines[start_line - 1 : end]
-            await asyncio.to_thread(_write_text_exact, file_path, "\n".join(lines))
-            return await _write_status(
-                file_path,
-                action,
-                size_before,
-                removed=end - start_line + 1,
             )
 
         return ToolResult.failure_result(f"Unknown action: {action}")
@@ -1320,7 +1281,7 @@ async def create_directory(
 COPY_FILE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "source": {"type": "string", "description": "源文件或目录路径（与 copies 二选一）"},
+        "source": {"type": "string", "description": "源文件或目录（与 copies 二选一）"},
         "destination": {"type": "string", "description": "目标路径（与 copies 二选一）"},
         "copies": {
             "type": "array",
@@ -1328,16 +1289,28 @@ COPY_FILE_SCHEMA: dict[str, Any] = {
                 "type": "object",
                 "properties": {"source": {"type": "string"}, "destination": {"type": "string"}},
             },
-            "description": "批量复制列表（与 source/destination 二选一）",
+            "description": "多项复制（与 source/destination 二选一）",
         },
         "overwrite": {
             "type": "boolean",
-            "description": "是否覆盖已存在的目标（默认 false）",
+            "description": "目标已存在时是否覆盖（默认 false）",
             "default": False,
         },
     },
     "required": [],
 }
+
+
+def _batch_item_result(item: dict[str, str], r: ToolResult) -> dict[str, Any]:
+    """批量逐项结果：失败项带上原因（只报 success 会让调用方丢掉失败原因）。"""
+    entry: dict[str, Any] = {
+        "source": item["source"],
+        "destination": item["destination"],
+        "success": r.success,
+    }
+    if not r.success:
+        entry["error"] = r.error
+    return entry
 
 
 async def copy_file(
@@ -1364,13 +1337,7 @@ async def copy_file(
                     _container_id=_container_id,
                     _container_workdir=_container_workdir,
                 )
-                container_results.append(
-                    {
-                        "source": item["source"],
-                        "destination": item["destination"],
-                        "success": r.success,
-                    }
-                )
+                container_results.append(_batch_item_result(item, r))
             return ToolResult.success_result({"results": container_results})
         if not source or not destination:
             return ToolResult.failure_result("source and destination are required (or use copies)")
@@ -1402,9 +1369,7 @@ async def copy_file(
                 project_root=project_root,
                 authorized_zones=authorized_zones,
             )
-            results.append(
-                {"source": item["source"], "destination": item["destination"], "success": r.success}
-            )
+            results.append(_batch_item_result(item, r))
         return ToolResult.success_result({"results": results})
 
     if not source or not destination:
@@ -1463,7 +1428,7 @@ MOVE_FILE_SCHEMA: dict[str, Any] = {
         },
         "overwrite": {
             "type": "boolean",
-            "description": "是否覆盖已存在的目标（默认 false）",
+            "description": "目标已存在时是否覆盖（默认 false）",
             "default": False,
         },
     },
@@ -1495,13 +1460,7 @@ async def move_file(
                     _container_id=_container_id,
                     _container_workdir=_container_workdir,
                 )
-                container_results.append(
-                    {
-                        "source": item["source"],
-                        "destination": item["destination"],
-                        "success": r.success,
-                    }
-                )
+                container_results.append(_batch_item_result(item, r))
             return ToolResult.success_result({"results": container_results})
         if not source or not destination:
             return ToolResult.failure_result("source and destination are required (or use moves)")
@@ -1552,9 +1511,7 @@ async def move_file(
                 project_root=project_root,
                 authorized_zones=authorized_zones,
             )
-            results.append(
-                {"source": item["source"], "destination": item["destination"], "success": r.success}
-            )
+            results.append(_batch_item_result(item, r))
         return ToolResult.success_result({"results": results})
 
     if not source or not destination:
@@ -1599,16 +1556,20 @@ async def move_file(
 DELETE_FILE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "path": {"type": "string", "description": "要删除的文件或目录路径（与 paths 二选一）"},
-        "paths": {"type": "array", "items": {"type": "string"}, "description": "批量删除路径列表"},
+        "path": {"type": "string", "description": "要删的文件或目录（与 paths 二选一）"},
+        "paths": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "多个路径（与 path 二选一）",
+        },
         "recursive": {
             "type": "boolean",
-            "description": "是否递归删除目录（默认 false）",
+            "description": "删目录时是否递归（默认 false；非递归只删空目录）",
             "default": False,
         },
         "force": {
             "type": "boolean",
-            "description": "是否强制删除（包括只读文件，默认 false）",
+            "description": "只读文件也删（默认 false）",
             "default": False,
         },
     },

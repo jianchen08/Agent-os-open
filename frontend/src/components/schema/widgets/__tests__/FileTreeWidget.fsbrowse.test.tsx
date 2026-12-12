@@ -68,10 +68,10 @@ describe('FileTreeWidget fsbrowse 多端目录树', () => {
     await waitFor(() => expect(screen.getByText('projects')).toBeInTheDocument(), { timeout: 5000 })
     expect(mockGet).toHaveBeenNthCalledWith(2, FS_ENDPOINT, { params: { path: 'C:\\' } })
 
-    // 收起再展开不重拉（每目录至多一次请求的性质断言）
+    // 收起再展开不重拉（每目录至多一次请求的性质断言；满套件并行下同样放宽等待窗）
     fireEvent.click(screen.getByText('C:\\'))
     fireEvent.click(screen.getByText('C:\\'))
-    await waitFor(() => expect(screen.getByText('projects')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('projects')).toBeInTheDocument(), { timeout: 5000 })
     expect(mockGet).toHaveBeenCalledTimes(2)
   })
 

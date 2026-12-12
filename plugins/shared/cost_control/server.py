@@ -46,7 +46,7 @@ from budget_manager import (  # noqa: E402
     BudgetStatus,
     reset_budget_manager,
 )
-from exceptions import BudgetExceededException, QuotaExhaustedException  # noqa: E402
+from agentos_plugin_sdk.exceptions import BudgetExceededException, QuotaExhaustedException  # noqa: E402
 
 from agentos_plugin_sdk import AgentOSPlugin  # noqa: E402
 from config import (  # noqa: E402
@@ -103,83 +103,92 @@ def _request_authorization(headers: dict[str, str] | None) -> str:
     return _header_value(headers, "authorization")
 
 
-async def _trace_stats_dict(
-    tenant_id: str, authorization: str = ""
-) -> dict[str, Any]:
-    """traces 用量读面单点（F10 收敛）：统计/报表/展示共用一处聚合。
+# traces 用量统计聚合 SQL（单条）：按 租户 × 日 × 月窗 × 模型 分组，一次全表面
+# 扫出 daily/monthly/total/by_model 四个统计（修前 = daily/monthly 两条 +
+# 明细全取后 Python 逐行累计）。归桶口径与修前 Python 端逐字等价：
+# `str(raw_model or "unknown")` ≡ NULL/空串模型归 "unknown"（其余 CAST 为文本）；
+# SUM 忽略 NULL tokens ≡ 修前 `int(raw_total) if raw_total is not None else 0`。
+# 聚合形状纪律：GROUP BY 租户列后交契约包装收窄（71dca0fff 实证教训）；
+# 尾列投影真实租户列供收窄引用。
+_TRACE_USAGE_STATS_SQL = (
+    "SELECT substr(created_at, 1, 10),"
+    "       CASE WHEN substr(created_at, 1, 10) = date('now') THEN 1 ELSE 0 END,"
+    "       CASE WHEN substr(created_at, 1, 7) = strftime('%Y-%m', 'now') THEN 1 ELSE 0 END,"
+    "       CASE WHEN json_extract(patch_data, '$.llm_model') IS NULL"
+    "                 OR json_extract(patch_data, '$.llm_model') = ''"
+    "            THEN 'unknown'"
+    "            ELSE CAST(json_extract(patch_data, '$.llm_model') AS TEXT) END,"
+    "       COALESCE(SUM(json_extract(patch_data, '$.llm_usage.total_tokens')), 0),"
+    "       tenant_id"
+    " FROM traces"
+    " WHERE json_extract(patch_data, '$.llm_usage') IS NOT NULL"
+    " GROUP BY tenant_id, 1, 2, 3, 4"
+)
 
-    经 db-read 契约取数（traces 数据面 tenant 档，自由只读 SELECT，契约层按
-    内核复权的请求方身份强制收窄——用量页为**本租户口径**；traces 自带
-    tenant_id 列，内核 TRACES_DDL）：daily/monthly 走共享 UTC 窗口求和（与
-    monitoring token-usage 同源同量），total/by_model/records 由明细行累计。
-    tenant_id 缺失 = 请求方身份不可得 → fail-closed 全 0（不跨租户兜底）；
-    契约失败（无凭证 401/库缺失 503 等）降级全 0 + warn（读面契约，不抛）；
-    manager 内存账本不参与本面（其只持预算限额与费率派生基准，见
-    _reshape_usage_statistics）。SELECT 尾列投影真实租户列供契约收窄。
+# traces 用量明细 SQL（修前原样保留）：/report 的 records 消费面——明细是否
+# 限量/分页属待用户裁决项，本包不改接口形状。
+_TRACE_USAGE_RECORDS_SQL = (
+    "SELECT json_extract(patch_data, '$.llm_usage.input_tokens'),"
+    "       json_extract(patch_data, '$.llm_usage.output_tokens'),"
+    "       json_extract(patch_data, '$.llm_usage.total_tokens'),"
+    "       json_extract(patch_data, '$.llm_model'),"
+    "       created_at, tenant_id"
+    " FROM traces WHERE json_extract(patch_data, '$.llm_usage') IS NOT NULL"
+)
+
+
+async def _trace_usage_stats(tenant_id: str, authorization: str = "") -> dict[str, Any]:
+    """traces 用量统计读面（daily/monthly/total/by_model）：单条 SQL 聚合单点。
+
+    经 db-read 契约取数（traces 数据面 tenant 档，契约层按内核复权的请求方身份
+    强制收窄——本租户口径）。tenant_id 缺失 = 请求方身份不可得 → fail-closed 全 0
+    （不跨租户兜底）；契约失败降级全 0 + warn（读面契约，不抛）。
     """
-    stats: dict[str, Any] = {
-        "daily": 0,
-        "monthly": 0,
-        "total": 0,
-        "by_model": {},
-        "records": [],
-    }
+    stats: dict[str, Any] = {"daily": 0, "monthly": 0, "total": 0, "by_model": {}}
     if not tenant_id:
         return stats
     try:
-        # 聚合形状纪律：必须 GROUP BY 租户列后由契约包装收窄——无 GROUP BY 的
-        # 裸聚合会把全部租户聚成一行（租户列成任意值），包装无法正确收窄
-        #（71dca0fff 实证教训，随契约迁移纪律保持）
-        daily = await _db_read_query(
-            plugin,
-            "traces",
-            "SELECT COALESCE(SUM(json_extract(patch_data,"
-            " '$.llm_usage.total_tokens')), 0), tenant_id"
-            " FROM traces"
-            " WHERE json_extract(patch_data, '$.llm_usage') IS NOT NULL"
-            "   AND substr(created_at, 1, 10) = date('now')"
-            " GROUP BY tenant_id",
-            authorization=authorization,
+        rows = await _db_read_query(
+            plugin, "traces", _TRACE_USAGE_STATS_SQL, authorization=authorization
         )
-        stats["daily"] = int(daily[0][0]) if daily else 0
-        monthly = await _db_read_query(
-            plugin,
-            "traces",
-            "SELECT COALESCE(SUM(json_extract(patch_data,"
-            " '$.llm_usage.total_tokens')), 0), tenant_id"
-            " FROM traces"
-            " WHERE json_extract(patch_data, '$.llm_usage') IS NOT NULL"
-            "   AND substr(created_at, 1, 7) = strftime('%Y-%m', 'now')"
-            " GROUP BY tenant_id",
-            authorization=authorization,
-        )
-        stats["monthly"] = int(monthly[0][0]) if monthly else 0
-        for row in await _db_read_query(
-            plugin,
-            "traces",
-            "SELECT json_extract(patch_data, '$.llm_usage.input_tokens'),"
-            "       json_extract(patch_data, '$.llm_usage.output_tokens'),"
-            "       json_extract(patch_data, '$.llm_usage.total_tokens'),"
-            "       json_extract(patch_data, '$.llm_model'),"
-            "       created_at, tenant_id"
-            " FROM traces WHERE json_extract(patch_data, '$.llm_usage') IS NOT NULL",
-            authorization=authorization,
-        ):
-            _inp, _out, raw_total, raw_model, created_at, _tenant = row
-            total = int(raw_total) if raw_total is not None else 0
-            stats["total"] += total
-            model = str(raw_model or "unknown")
-            stats["by_model"][model] = stats["by_model"].get(model, 0) + total
-            stats["records"].append(
-                {
-                    "tokens": total,
-                    "model": model,
-                    "timestamp": str(created_at or ""),
-                }
-            )
     except _DbReadQueryError as exc:  # noqa: BLE001 — 契约失败降级全 0（读面契约不抛）
         logger.warning("[cost_control] traces 用量聚合失败（降级 0）: %s", exc)
+        return stats
+    for _day, is_today, is_month, model, tokens, _tenant in rows:
+        amount = int(tokens or 0)
+        stats["daily"] += amount if is_today else 0
+        stats["monthly"] += amount if is_month else 0
+        stats["total"] += amount
+        stats["by_model"][str(model)] = stats["by_model"].get(str(model), 0) + amount
     return stats
+
+
+async def _trace_usage_records(tenant_id: str, authorization: str = "") -> list[dict[str, Any]]:
+    """traces 用量明细读面（/report 的 records 消费面）：修前明细查询原样。
+
+    明细是否限量/分页属待用户裁决项，本包不改接口形状；tenant_id 缺失或契约
+    失败降级空列表 + warn（明细坏不牵连统计读面）。
+    """
+    if not tenant_id:
+        return []
+    try:
+        rows = await _db_read_query(
+            plugin, "traces", _TRACE_USAGE_RECORDS_SQL, authorization=authorization
+        )
+    except _DbReadQueryError as exc:  # noqa: BLE001 — 契约失败降级空列表（读面契约不抛）
+        logger.warning("[cost_control] traces 明细读取失败（降级空）: %s", exc)
+        return []
+    records: list[dict[str, Any]] = []
+    for _inp, _out, raw_total, raw_model, created_at, _tenant in rows:
+        total = int(raw_total) if raw_total is not None else 0
+        records.append(
+            {
+                "tokens": total,
+                "model": str(raw_model or "unknown"),
+                "timestamp": str(created_at or ""),
+            }
+        )
+    return records
 
 
 def _injected_cost_config() -> dict[str, Any] | None:
@@ -462,13 +471,14 @@ async def _reshape_usage_statistics(
     前端期望 ``global_stats`` / ``tasks(array)`` / ``sessions(array)`` / 有 updated_at。
 
     读面单源（F10 收敛）：消耗字段（daily/monthly）取 traces 聚合单点
-    `_trace_stats_dict(tenant_id)`（本租户口径，与报表 total/by_model/records
-    同源同量）；manager 内存账本只持预算限额（limit/percent 预算语义）与费率
-    派生基准——消耗成本由账本费率在此单点换算，账本用量本身不再作消耗兜底
-    （traces 不可用时消耗显示 0，聚合单点降级契约）。
+    `_trace_usage_stats`（本租户口径，SQL 聚合单点）；manager 内存账本只持预算
+    限额（limit/percent 预算语义）与费率派生基准——消耗成本由账本费率在此单点
+    换算，账本用量本身不再作消耗兜底（traces 不可用时消耗显示 0，聚合单点降级
+    契约）。statistics 端点不消费明细——明细查询只在 /report 走
+    `_trace_usage_records`（修前 statistics 经合并单点白取全部明细）。
     """
     raw_global = raw.get("global", {})
-    trace_stats = await _trace_stats_dict(tenant_id, authorization)
+    trace_stats = await _trace_usage_stats(tenant_id, authorization)
     daily_tokens = trace_stats["daily"]
     monthly_tokens = trace_stats["monthly"]
 
@@ -525,15 +535,33 @@ def _flatten_cost_config(cost_config: CostControlConfig) -> dict[str, Any]:
     }
 
 
+def _stats_from_records(
+    records: list[dict[str, Any]],
+) -> tuple[int, dict[str, int]]:
+    """明细行 → (total, by_model)（修前 report 路径的 Python 累计口径）。
+
+    明细行本身就携带 model/tokens——/report 明细照返回时统计从同一行集累计，
+    不再为统计多扫一遍库（聚合 SQL 的模型列不在部分索引内，须回表解析大
+    patch_data，实测比明细累计更慢；统计 SQL 聚合单点供 /usage/statistics 使用，
+    待 idx_traces_llm_usage 补 tenant_id 后两条路径都可走覆盖索引）。
+    """
+    total = 0
+    by_model: dict[str, int] = {}
+    for record in records:
+        total += record["tokens"]
+        by_model[record["model"]] = by_model.get(record["model"], 0) + record["tokens"]
+    return total, by_model
+
+
 async def _build_cost_report(
     stats_raw: dict[str, Any], period: str, tenant_id: str, authorization: str = ""
 ) -> dict[str, Any]:
     """从 usage_statistics 派生 cost report（BudgetManager 无现成 report 方法）。
 
     对齐前端 CostReportResponse：period/start_date/end_date/total_tokens/total_cost/
-    by_model/by_task/daily_breakdown。每日明细与按模型占比取 traces 聚合
-    （G5 同源，本租户口径见 _trace_stats_dict），period 语义映射到 traces 的
-    日/周/月窗。
+    by_model/by_task/daily_breakdown。total/by_model/records 取明细单点
+    （`_trace_usage_records`，明细照返回；G5 同源，本租户口径）；period 语义
+    映射到 traces 的日/周/月窗。
     """
     g = stats_raw.get("global", {})
     today = datetime.date.today()
@@ -544,15 +572,14 @@ async def _build_cost_report(
     else:
         start = today
 
-    # 消耗/按模型/明细取 traces 聚合（G5 同源，见 _trace_stats_dict）
-    trace_stats = await _trace_stats_dict(tenant_id, authorization)
-    total_tokens = trace_stats["total"]
+    # 消费记录：明细带 tokens/model/timestamp，供前端占比与列表；total/by_model
+    # 从同一明细行集累计（聚合单点归并口径一致，避免二次全表扫）
+    records = await _trace_usage_records(tenant_id, authorization)
+    total_tokens, model_tokens = _stats_from_records(records)
     by_model = {
         model: {"tokens": tokens, "cost": 0.0, "count": 1}
-        for model, tokens in trace_stats["by_model"].items()
+        for model, tokens in model_tokens.items()
     }
-    # 消费记录：明细带 tokens/model/timestamp，供前端占比与列表
-    records = trace_stats["records"]
     records.sort(key=lambda r: r["timestamp"], reverse=True)
 
     return {

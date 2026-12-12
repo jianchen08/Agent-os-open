@@ -1,3 +1,4 @@
+// @feature: FP-0.2.八 多租户 | @ci: rust-test
 //! 连接注册表——user_id/thread_id → 连接集合，多端并存 + 配额超限踢旧
 //!（ADR 2026-10-01-multi-frontend-connection，取代 §7.2 B10 单连接互斥）。
 //!
@@ -290,9 +291,12 @@ impl ConnectionRegistry {
         if sinks.is_empty() {
             return false;
         }
+        // KE-4 续 #6 扇出共享句柄（WP-C §4 #12）：一次分配 + N 连接引用计数
+        // 共享（原每连接各拷一份完整帧文本；单连接时拷贝次数不变，行为无差）。
+        let shared: std::sync::Arc<str> = Arc::from(text);
         let mut delivered = 0usize;
         for sink in &sinks {
-            if sink.send_text(text).await {
+            if sink.send_shared(&shared).await {
                 delivered += 1;
             }
         }
@@ -333,7 +337,8 @@ impl ConnectionRegistry {
 
     /// 广播到全部活跃连接（ADR §3.5 第5条 broadcast scope）。
     ///
-    /// 返回成功投递的连接数。失败的连接被注销（背压兜底）。
+    /// 返回成功投递的连接数。失败的连接被注销（背压兜底）。KE-4 续 #6：一次
+    /// 分配 + N 连接共享句柄零拷贝投递（WP-C §4 #12；单连接时拷贝次数不变）。
     pub async fn broadcast(&self, text: &str) -> usize {
         // 快照当前连接，避免持有读锁跨 await
         let sinks: Vec<(String, Arc<dyn EventSink>)> = self
@@ -342,11 +347,15 @@ impl ConnectionRegistry {
             .iter()
             .flat_map(|(u, m)| m.values().map(move |s| (u.clone(), s.clone())))
             .collect();
+        if sinks.is_empty() {
+            return 0;
+        }
+        let shared: std::sync::Arc<str> = Arc::from(text);
         let mut delivered = 0usize;
         // 记录失败的 (user_id, sink_id)，用于精确注销（不误删其他连接）
         let mut dead: Vec<(String, u64)> = Vec::new();
         for (user_id, sink) in &sinks {
-            if sink.send_text(text).await {
+            if sink.send_shared(&shared).await {
                 delivered += 1;
             } else {
                 dead.push((user_id.clone(), sink.id()));

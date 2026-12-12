@@ -38,6 +38,11 @@ for _d in (_SYSTEM_LLM_DIR, _SHARED_DIR, _CORE_DIR, _LLM_CORE_DIR):
     if str(_d) in sys.path:
         sys.path.remove(str(_d))
     sys.path.insert(0, str(_d))
+# 裸名 pop 在导入前执行：同会话其他测试的失败绑定会把 llm 版 adapter.py
+# 缓存进 sys.modules（模块 import 成功、名字绑定失败即缓存），conftest 的
+# collect_file 逐出钩子全部先于模块导入发生救不了（批 4 后仅 llm_core 版
+# 定义 LLMResponse）。
+sys.modules.pop("adapter", None)
 
 from llm_core.plugin import LLMCore, set_capability_caller  # noqa: E402
 

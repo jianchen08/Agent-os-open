@@ -220,7 +220,7 @@ loop_bodies:
     # cost_update / metrics 出口同点位完成，ADR 2026-09-15-track-merged-into-llm-core），
     # post 链不再需要独立统计步骤。post 组每迭代执行，项级 when 按迭代面
     # 分流（假则 invoke 前短路零调用）。
-    - name: pipeline_task_reminder
+    - name: pipeline_task_gate
       when: core_type != 'tool_execute' and task.id != none
     - name: pipeline_stop_check
       when: core_type != 'tool_execute' and task.id != none

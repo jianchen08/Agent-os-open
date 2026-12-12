@@ -47,22 +47,43 @@ import { PACKAGED_KERNEL_PORT } from "./packaged-kernel-port.generated";
 export const KERNEL_DEFAULT_PORT = PACKAGED_KERNEL_PORT;
 
 /**
+ * 开发栈内核默认端口（repo 内 `electron .` 连的是外部启动的 dev 内核）。
+ *
+ * 与打包件默认端口错峰：dev 态若不显式指定端口而回落打包件端口，dev 壳的
+ * app:// 代理会打到装机内核（两套环境混用，禁）；反之装机壳打到 dev 内核同理。
+ */
+export const DEV_KERNEL_PORT = 9100;
+
+/**
+ * 是否运行在开发栈（进程可观测面）。与 main.isDevelopment 同口径——本文件
+ * 不 import electron，故只看显式 env 与 `electron .` 的 defaultApp 标记。
+ */
+function isDevRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.ELECTRON_IS_DEV === "1" || process.defaultApp === true;
+}
+
+/**
  * 内核端口解析：AGENTOS_KERNEL_PORT 可整体错峰（端口冲突规避/隔离端口验证），
- * 非法或缺省回落默认端口。解析结果是全链路唯一事实源：内核 spawn 环境
- * （buildKernelEnv 钉值）、健康探测（KERNEL_HEALTH_URL）、app:// 代理回源与
- * CSP（app-protocol）——四处必须同端口，否则探测/代理/内核各指一处。
+ * 非法或缺省回落 fallbackPort（打包件默认端口 / 开发栈 9100）。解析结果是
+ * 全链路唯一事实源：内核 spawn 环境（buildKernelEnv 钉值）、健康探测
+ * （KERNEL_HEALTH_URL）、app:// 代理回源与 CSP（app-protocol）——四处必须
+ * 同端口，否则探测/代理/内核各指一处。
  */
 export function resolveKernelPort(
   env: NodeJS.ProcessEnv = process.env,
+  fallbackPort: number = KERNEL_DEFAULT_PORT,
 ): number {
   const parsed = Number.parseInt(env.AGENTOS_KERNEL_PORT ?? "", 10);
   return Number.isInteger(parsed) && parsed > 0 && parsed <= 65535
     ? parsed
-    : KERNEL_DEFAULT_PORT;
+    : fallbackPort;
 }
 
 /** 当前进程生效的内核端口（模块加载期解析一次，进程生命周期内不变） */
-export const KERNEL_PORT = resolveKernelPort();
+export const KERNEL_PORT = resolveKernelPort(
+  process.env,
+  isDevRuntime() ? DEV_KERNEL_PORT : KERNEL_DEFAULT_PORT,
+);
 export const KERNEL_HEALTH_URL = `http://127.0.0.1:${KERNEL_PORT}/health`;
 
 /**

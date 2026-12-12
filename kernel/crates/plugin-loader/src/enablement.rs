@@ -10,7 +10,8 @@
 //! 优先级：manifest 显式声明 > profile > defaults。
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use agentos_core::traits::ActivationPolicy;
 use serde::Deserialize;
@@ -79,11 +80,21 @@ impl PluginEnablement {
     /// `PUT /plugins/{id}/enabled` 写到 `<USER_ROOT>/config/kernel/default_profile.yaml`，
     /// 加载侧读同一份——否则用户关掉的插件重启后又自己回来了。
     pub fn load(config_root: &Path) -> Self {
-        let path = agentos_core::user_space::resolve_config_path(
-            config_root,
-            "kernel/default_profile.yaml",
-        )
-        .unwrap_or_else(|| config_root.join("kernel").join("default_profile.yaml"));
+        Self::load_with_status(config_root).0
+    }
+
+    /// profile 文件的落点（用户空间优先，ADR 2026-09-13-unified-user-root）：
+    /// 读（本模块）与写（PUT /plugins/{id}/enabled）共用同一解析器。
+    pub fn profile_path(config_root: &Path) -> PathBuf {
+        agentos_core::user_space::resolve_config_path(config_root, "kernel/default_profile.yaml")
+            .unwrap_or_else(|| config_root.join("kernel").join("default_profile.yaml"))
+    }
+
+    /// [`Self::load`] 的带读取状态变体：`read_ok = false` 表示文件读失败
+    /// （缺失/权限等）。缓存门据此决定是否缓存戳：稳定缺失态可复用，存在但
+    /// 读失败不缓存（下一拍重试）。
+    fn load_with_status(config_root: &Path) -> (Self, bool) {
+        let path = Self::profile_path(config_root);
         match std::fs::read_to_string(&path) {
             Ok(raw) => match serde_yaml::from_str::<PluginProfile>(&raw) {
                 Ok(p) => {
@@ -93,10 +104,13 @@ impl PluginEnablement {
                         "default_profile.yaml loaded ({} plugins)",
                         p.plugins.len()
                     );
-                    Self {
-                        profile: p,
-                        corrupted: false,
-                    }
+                    (
+                        Self {
+                            profile: p,
+                            corrupted: false,
+                        },
+                        true,
+                    )
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -105,10 +119,13 @@ impl PluginEnablement {
                         path.display(),
                         e
                     );
-                    Self {
-                        profile: PluginProfile::default(),
-                        corrupted: true,
-                    }
+                    (
+                        Self {
+                            profile: PluginProfile::default(),
+                            corrupted: true,
+                        },
+                        true,
+                    )
                 }
             },
             Err(_) => {
@@ -117,7 +134,7 @@ impl PluginEnablement {
                     "no default_profile.yaml at {}, all plugins default to enabled+lazy",
                     path.display()
                 );
-                Self::default()
+                (Self::default(), false)
             }
         }
     }
@@ -151,14 +168,85 @@ impl PluginEnablement {
         plugin_id: &str,
         manifest_activation: Option<ActivationPolicy>,
     ) -> ActivationPolicy {
-        if let Some(a) = manifest_activation {
-            return a;
+        if let Some(manifest_activation) = manifest_activation {
+            return manifest_activation;
         }
         let entry = self.profile.plugins.get(plugin_id);
         entry
             .and_then(|e| e.activation)
             .or(self.profile.defaults.activation)
             .unwrap_or_default()
+    }
+}
+
+/// profile 文件读取戳：解析后的路径 + mtime + 字节长度。
+///
+/// `(path, modified, size)` 足以识别常规编辑器/写入工具的内容变更（正常写路径
+/// 必 bump mtime；同 mtime 同 size 的原位改写属不可检测面）。路径入戳防
+/// 用户空间文件出现/消失导致的落点切换被 mtime 巧合掩盖。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProfileStamp {
+    path: PathBuf,
+    modified: SystemTime,
+    size: u64,
+}
+
+/// 取 profile 文件戳；文件缺失/不可 stat → None（缺失态复用，stat 仍逐拍）。
+fn profile_stamp(path: &Path) -> Option<ProfileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(ProfileStamp {
+        path: path.to_path_buf(),
+        modified: meta.modified().ok()?,
+        size: meta.len(),
+    })
+}
+
+/// profile mtime 门控重读器（热发现每趟 sync 复用）：文件戳未变 → 复用上次
+/// 读入结果，不重读不重解析；戳变/首读/上回读盘失败 → 重读并刷新戳。
+///
+/// 语义与逐趟 [`PluginEnablement::load`] 等价：运行期 PUT enabled 的写盘结果
+/// 在下一拍可见（写盘必 bump mtime/size），缺失态仍按文档化默认（全启用）。
+#[derive(Debug, Default)]
+pub struct PluginEnablementCache {
+    current: Option<PluginEnablement>,
+    stamp: Option<ProfileStamp>,
+    /// 上回读入时文件缺失（缺失态可复用，但文件出现必须重读）。
+    known_missing: bool,
+}
+
+impl PluginEnablementCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 按文件戳门控取 profile：返回（当前启停配置, 本次是否重读）。
+    ///
+    /// 戳未变直接复用（含稳定的缺失态）；首读 / 戳变 / 上回读盘失败
+    /// （存在但读不出）才读盘。
+    pub fn load_if_changed(&mut self, config_root: &Path) -> (&PluginEnablement, bool) {
+        let path = PluginEnablement::profile_path(config_root);
+        let stamp = profile_stamp(&path);
+        let unchanged = match self.current.as_ref() {
+            Some(_) => match (&self.stamp, &stamp) {
+                (Some(cached), Some(now)) => cached == now,
+                (None, None) => self.known_missing,
+                _ => false,
+            },
+            None => false,
+        };
+        if unchanged {
+            return (self.current.as_ref().expect("在场"), false);
+        }
+        let (loaded, read_ok) = PluginEnablement::load_with_status(config_root);
+        self.current = Some(loaded);
+        self.known_missing = !read_ok && stamp.is_none();
+        // 存在但读盘失败不缓存戳：下一拍重试（瞬时 I/O 故障后可自愈）。
+        self.stamp = if read_ok || self.known_missing {
+            stamp
+        } else {
+            None
+        };
+        (self.current.as_ref().expect("刚写入当前值"), true)
     }
 }
 
@@ -285,5 +373,97 @@ defaults:
             en.is_enabled("any_plugin", None),
             "缺失 → 默认启用（文档化默认）"
         );
+    }
+
+    fn write_profile(dir: &Path, body: &str) {
+        let kernel = dir.join("kernel");
+        std::fs::create_dir_all(&kernel).unwrap();
+        std::fs::write(kernel.join("default_profile.yaml"), body).unwrap();
+    }
+
+    /// mtime 缓存门：戳未变不重读（返回复用值）；写盘改变戳后重读生效。
+    #[test]
+    fn test_enablement_cache_reuses_unchanged_profile_and_reloads_on_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let _user = crate::test_env::UserRootGuard::set(&dir.path().join("user-config"));
+        write_profile(
+            dir.path(),
+            "version: 1\nplugins:\n  p1:\n    enabled: false\n",
+        );
+
+        let mut cache = PluginEnablementCache::new();
+        let (first, reloaded) = cache.load_if_changed(dir.path());
+        assert!(reloaded, "首读必须读盘");
+        assert!(!first.is_enabled("p1", None), "盘上 profile 生效");
+
+        // 未触碰文件：第二次调用不得重读（复用同一结果）。
+        let (second, reloaded) = cache.load_if_changed(dir.path());
+        assert!(!reloaded, "戳未变不得重读");
+        assert!(!second.is_enabled("p1", None), "复用结果与首读一致");
+
+        // 写盘（内容长度也变，保证戳必然变化）：下一拍重读并生效。
+        write_profile(
+            dir.path(),
+            "version: 1\nplugins:\n  p1:\n    enabled: true\ndefaults:\n  enabled: true\n",
+        );
+        let (third, reloaded) = cache.load_if_changed(dir.path());
+        assert!(reloaded, "戳变必须重读");
+        assert!(third.is_enabled("p1", None), "新 profile 生效");
+    }
+
+    /// 缺失态：默认启用，且稳定缺失不重读（只逐拍 stat）；文件出现后立即可见。
+    #[test]
+    fn test_enablement_cache_missing_profile_defaults_and_picks_up_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let _user = crate::test_env::UserRootGuard::set(&dir.path().join("user-config"));
+
+        let mut cache = PluginEnablementCache::new();
+        let (first, reloaded) = cache.load_if_changed(dir.path());
+        assert!(reloaded, "首读必须尝试");
+        assert!(first.is_enabled("p1", None), "缺失 → 默认启用");
+
+        // 缺失态稳定：stat 未变 → 不重读，仍返回默认结果。
+        let (second, reloaded) = cache.load_if_changed(dir.path());
+        assert!(!reloaded, "缺失态未变 → 不重读");
+        assert!(second.is_enabled("p1", None));
+
+        write_profile(
+            dir.path(),
+            "version: 1\nplugins:\n  p1:\n    enabled: false\n",
+        );
+        let (third, reloaded) = cache.load_if_changed(dir.path());
+        assert!(reloaded, "文件出现必须读到");
+        assert!(!third.is_enabled("p1", None), "新文件生效");
+        // 读成功后戳入缓存：未变不再重读。
+        let (_, reloaded) = cache.load_if_changed(dir.path());
+        assert!(!reloaded, "读成功且戳未变 → 不重读");
+    }
+
+    /// 损坏态：fail-closed（全禁）与逐趟 load 语义一致；修复写盘后恢复。
+    #[test]
+    fn test_enablement_cache_corrupted_profile_fail_closed_until_fixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let _user = crate::test_env::UserRootGuard::set(&dir.path().join("user-config"));
+        write_profile(dir.path(), "version: 1\nplugins: [broken\n");
+
+        let mut cache = PluginEnablementCache::new();
+        let (first, reloaded) = cache.load_if_changed(dir.path());
+        assert!(reloaded, "首读");
+        assert!(first.is_corrupted(), "解析失败 → corrupted");
+        assert!(
+            !first.is_enabled("p1", Some(true)),
+            "损坏态保守全禁（manifest 显式 true 也不放行）"
+        );
+        let (_, reloaded) = cache.load_if_changed(dir.path());
+        assert!(!reloaded, "损坏文件戳未变 → 不重读（不刷警告日志）");
+
+        write_profile(
+            dir.path(),
+            "version: 1\nplugins:\n  p1:\n    enabled: true\n",
+        );
+        let (fixed, reloaded) = cache.load_if_changed(dir.path());
+        assert!(reloaded, "修复写盘后重读");
+        assert!(!fixed.is_corrupted(), "修复后解除保守全禁");
+        assert!(fixed.is_enabled("p1", None));
     }
 }

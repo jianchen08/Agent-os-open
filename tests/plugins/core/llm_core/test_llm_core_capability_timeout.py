@@ -32,9 +32,18 @@ _LLM_CORE_DIR = _REPO_ROOT / "plugins" / "shared" / "llm_core"
 _CORE_DIR = _LLM_CORE_DIR.parent
 _SHARED_DIR = _REPO_ROOT / "plugins" / "shared"
 _SYSTEM_LLM_DIR = _REPO_ROOT / "plugins" / "shared" / "llm"
+# remove-then-insert（后插入者在 sys.path 更前）：_LLM_CORE_DIR 必须压过
+# _SYSTEM_LLM_DIR——两处均有 adapter.py，平铺 `from adapter import` 须命中
+# llm_core 版；去重跳过式插入在 conftest 已注入源目录的会话里不改变相对
+# 顺序，会让 llm 目录压到 llm_core 之前（批 4 后仅 llm_core 版定义
+# LLMResponse）。裸名 pop 在导入前执行：同会话其他测试的失败绑定会把
+# llm 版 adapter.py 缓存进 sys.modules（模块 import 成功、名字绑定失败即
+# 缓存），conftest 的 collect_file 逐出钩子全部先于模块导入发生救不了。
 for _d in (_SYSTEM_LLM_DIR, _SHARED_DIR, _CORE_DIR, _LLM_CORE_DIR):
-    if str(_d) not in sys.path:
-        sys.path.insert(0, str(_d))
+    if str(_d) in sys.path:
+        sys.path.remove(str(_d))
+    sys.path.insert(0, str(_d))
+sys.modules.pop("adapter", None)
 
 import _config_models  # noqa: E402  平铺模块（system/llm 下）
 from llm_core.plugin import LLMCore, set_capability_caller  # noqa: E402

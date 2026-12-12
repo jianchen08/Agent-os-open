@@ -69,7 +69,13 @@ import {
   reportWebContentsUnresponsive,
 } from "./renderer-health";
 import { startRendererHeapSampling } from "./renderer-heap";
-import { startWsRelay, type WsRelayHandle } from "./ws-relay";
+import { wireRendererProbeReaders } from "./renderer-probe-readers";
+import {
+  formatBootTracePaintLine,
+  samplePaintTiming,
+  type PaintTimingSample,
+} from "./boot-trace";
+import { registerWsRelayIpc } from "./ws-relay-ipc";
 import { attachEditMenu } from "./edit-menu";
 import { createTray, destroyTray } from "./tray";
 import {
@@ -229,10 +235,20 @@ export function resolveChildWindowOptions(
 /**
  * 判断当前是否为开发环境。
  *
- * 通过 ELECTRON_IS_DEV 环境变量或 app.isPackaged 属性判断。
+ * 三个信号取或：ELECTRON_IS_DEV 显式开关、defaultApp 形态（用 Electron 官方
+ * 可执行文件跑一个应用目录，如 `electron .`）、未打包。
+ *
+ * defaultApp 单列的原因：本机 Electron 39 实测 `electron .` 同时报
+ * `process.defaultApp=true` 与 `app.isPackaged=true`（Electron 官方语义里
+ * 两者互斥），只认 isPackaged 会让 `npm run electron:dev` 静默走打包路径去找
+ * `resources/kernel/agentos-kernel.exe`，然后 `app.exit(1)`——开发流直接起不来。
  */
 function isDevelopment(): boolean {
-  return process.env.ELECTRON_IS_DEV === "1" || !app.isPackaged;
+  return (
+    process.env.ELECTRON_IS_DEV === "1" ||
+    process.defaultApp === true ||
+    !app.isPackaged
+  );
 }
 
 /**
@@ -323,6 +339,7 @@ function createMainWindow(
     // 窗口图标
     icon: resolveAppIcon(),
   });
+  logDiag("[boot-trace] win.created");
 
   hardenWindowNavigation(win);
   // 编辑面：右键剪切/复制/粘贴/全选菜单。键盘 Ctrl+C/X/V/A 走 Chromium 原生
@@ -391,7 +408,19 @@ function createMainWindow(
 
   // 窗口准备好后显示
   win.once("ready-to-show", () => {
+    logDiag("[boot-trace] ready-to-show");
     win.show();
+  });
+  // 首屏时间线（观测）：只记首次——托盘隐藏后的再次显示不属于启动时间线。
+  // dom-ready = DOMContentLoaded、did-finish-load = load；生产启动会经历两次
+  // 导航（加载态页 → 真实前端），按 URL 区分。
+  win.once("show", () => logDiag("[boot-trace] win.show"));
+  win.webContents.on("dom-ready", () => {
+    logDiag(`[boot-trace] dom-ready url=${win.webContents.getURL()}`);
+  });
+  win.webContents.on("did-finish-load", () => {
+    logDiag(`[boot-trace] did-finish-load url=${win.webContents.getURL()}`);
+    logPaintTiming(win);
   });
 
   // 加载前端页面
@@ -409,8 +438,15 @@ function createMainWindow(
 
   // 渲染器 JS 堆周期采样（现有内存面全是进程级，渲染器内部堆此前零采样；
   // 见 renderer-heap.ts）。窗口重建时先停旧采样器，避免同窗口多份定时器。
+  // wireRendererProbeReaders 接上两个主进程侧读取：getDOMCounters 经
+  // webContents.debugger 的 CDP Memory.getDOMCounters（domNodes 键，WP-A R4，
+  // 调试通道被他占时该键缺省）；getProcessMemoryInfo 经 getAppMetrics 按
+  // osPid 取 privateBytes（OB-1 死键修复——WebContents 并无自带实现）。
   stopRendererHeapSampling?.();
-  stopRendererHeapSampling = startRendererHeapSampling(win, logDiag);
+  stopRendererHeapSampling = startRendererHeapSampling(
+    wireRendererProbeReaders(win, { getAppMetrics: () => app.getAppMetrics() }),
+    logDiag,
+  );
 
   return win;
 }
@@ -485,8 +521,29 @@ function loadInitialContent(win: BrowserWindow): void {
     loadFrontend(win);
     return;
   }
+  logDiag("[boot-trace] load loading-page");
   showKernelLoadingPage(win);
   void bootPackagedKernelThenLoad(win);
+}
+
+/**
+ * 首屏渲染时刻插桩（WP-M §3.2 / §8 数据缺口①，纯观测不改行为）。
+ *
+ * 取渲染文档内的 navigation 与 paint 条目一行落 diag-log，与壳侧
+ * `win.created` / `ready-to-show` / `win.show` / `dom-ready` / `did-finish-load`
+ * 同前缀拼出"导航 → 首帧"时间线，用于二分"窗口未被呈现"与"首屏仍在工作"
+ * （此前 FCP 44 s 无壳侧时刻可对齐）。取样/解析失败只留一条降级说明。
+ */
+function logPaintTiming(win: BrowserWindow): void {
+  samplePaintTiming(win.webContents)
+    .then((sample: PaintTimingSample | null) => {
+      logDiag(
+        sample === null
+          ? "[boot-trace] paint 采样不可用（返回结构不符）"
+          : formatBootTracePaintLine(sample),
+      );
+    })
+    .catch((err: unknown) => logDiag(`[boot-trace] paint 采样失败: ${String(err)}`));
 }
 
 /**
@@ -664,6 +721,7 @@ export async function bootPackagedKernelThenLoad(
     return;
   }
   if (!win.isDestroyed()) {
+    logDiag("[boot-trace] load frontend");
     loadFrontend(win);
   }
 }
@@ -968,19 +1026,10 @@ function registerIpcHandlers(): void {
     return BrowserWindow.fromWebContents(event.sender)?.isMaximized() ?? false;
   });
 
-  // WS 中继控制面（远端内核实时通道）：
-  //  - allow：渲染层声明当前内核基址（中继只转发到它，非开放代理）
-  //  - url：取中继 URL（票据/协议版本/补漏游标随行）
-  ipcMain.handle("ws:relay:allow", (_event, target: unknown) => {
-    ensureWsRelay()?.setAllowedTarget(typeof target === "string" ? target : null);
-    return true;
-  });
-  ipcMain.handle("ws:relay:url", async (_event, params: unknown) => {
-    const relay = ensureWsRelay();
-    if (!relay) return null;
-    await relay.ready.catch(() => 0);
-    return relay.buildUrl((params ?? {}) as Record<string, unknown>);
-  });
+  // WS 中继控制面（远端内核实时通道）在 ws-relay-ipc.ts：注册即惰性——
+  // 首个 ws:relay:allow / ws:relay:url IPC 才真正起中继监听器（WP-A R2），
+  // 直连场景（内核基址为空）两个 IPC 都不会发出，监听器全程不存在。
+  registerWsRelayIpc();
 
   // 认证会话镜像（渲染进程 localStorage 的强杀耐久备份）：refresh token 单次
   // 轮换后若 Chromium 批量提交尚未落盘即被强杀，stored 值已被服务端作废——
@@ -1327,24 +1376,6 @@ if (app.isPackaged) {
 // 必须在 app ready 前设置（Chromium 命令行开关仅 ready 前生效）。
 app.commandLine?.appendSwitch?.("allow-running-insecure-content");
 
-// 远端内核实时通道中继（2026-10-22）：app:// 源=安全源，安全源发 ws:// 远端
-// 属混合内容 → 渲染层 WS 握手被浏览器拦（fetch/XHR 有 allow-running-insecure-content
-// 放行，WS 不在其列）。主进程起回环 WS 端点代转接；只转发到渲染层显式声明的
-// 当前内核基址（非开放代理）。内核零改动。
-//
-// 惰性启动（仅打包态）：dev 渲染页是 http://localhost（Vite），直连内核 WS 本就
-// 可用（无混合内容约束），无需中继；测试 import main 也不应带起监听副作用。
-let wsRelay: WsRelayHandle | null = null;
-function ensureWsRelay(): WsRelayHandle | null {
-  if (!app.isPackaged) return null;
-  if (wsRelay) return wsRelay;
-  wsRelay = startWsRelay();
-  wsRelay.ready
-    .then((p) => console.info(`[Electron] WS 中继就绪: ws://127.0.0.1:${p}/relay`))
-    .catch((err) => console.warn("[Electron] WS 中继启动失败（远端实时通道不可用）:", err));
-  return wsRelay;
-}
-
 // 应用壳诊断日志（观测埋点）：退出决策链（window-all-closed/before-quit/
 // 内核 exit）与未捕获异常落 userData/logs/electron-main.log——打包件 console.*
 // 无消费者，2026-10-10 整树退出（外部树杀 or 干净退出）无法辨别的直接缺口。
@@ -1432,8 +1463,6 @@ app.on("second-instance", () => {
 
 // 应用就绪后初始化
 app.whenReady().then(() => {
-  // 远端实时通道中继在 ready 后才起（测试环境 whenReady 不 resolve → 无监听副作用）
-  ensureWsRelay();
   console.info("[Electron] 应用启动中...");
 
   // 生产环境移除默认应用菜单（File/Edit/View/... 由自定义标题栏取代）；

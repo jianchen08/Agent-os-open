@@ -44,7 +44,6 @@ import urllib.parse
 from typing import Any
 
 import oauth_engine as engine
-import requests
 from mcp.client.auth.utils import (
     build_oauth_authorization_server_metadata_discovery_urls,
     extract_field_from_www_auth,
@@ -69,6 +68,10 @@ from oauth_errors import (  # noqa: F401 —— 同上，错误码与 OAuthError
     URL_INVALID,
     OAuthError,
 )
+
+# requests 惰性导入契约：元数据 GET / 注册 POST 首调时才导入（Q17 §3 懒导入
+# 候选 3，requests 链全家约 +5MB）；缺依赖时在使用点抛 ImportError（原模块级
+# 导入同一报错，时点后移）。
 
 MAX_RESPONSE_BYTES = 1_048_576
 
@@ -114,6 +117,8 @@ def _http_json(url: str, *, what: str, timeout: float = DEFAULT_TIMEOUT_SECS) ->
 
     响应体读取封顶 :data:`MAX_RESPONSE_BYTES`（超限按解析失败处理——文档面 DoS 卫生）。
     """
+    import requests  # noqa: PLC0415 — 惰性：首调才导入
+
     require_http_url(url, what)
     try:
         with requests.get(url, headers={"Accept": "application/json"}, timeout=timeout, stream=True) as response:
@@ -148,6 +153,8 @@ def resource_metadata_pointer(server_url: str, *, timeout: float = DEFAULT_TIMEO
     well-known 候选才是规范要求的兜底路径。指针值解析经 mcp SDK
     ``extract_field_from_www_auth``。
     """
+    import requests  # noqa: PLC0415 — 惰性：首调才导入
+
     try:
         require_http_url(server_url, "MCP 服务器 URL")
         with requests.get(server_url, headers={"Accept": "application/json"}, timeout=timeout, stream=True) as response:
@@ -332,6 +339,8 @@ def register_client(
         OAuthError: URL_INVALID / REGISTRATION_FAILED。
     """
     require_http_url(registration_endpoint, "动态客户端注册端点")
+    import requests  # noqa: PLC0415 — 惰性：首调才导入
+
     payload = engine.client_registration_payload(client_name=client_name, redirect_uri=redirect_uri, scope=scope)
     try:
         response = requests.post(

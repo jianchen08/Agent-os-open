@@ -83,9 +83,7 @@ def resolve_container(env: Any) -> ContainerRef:
     """同步入口（测试/脚本用；真 Harbor 异步环境用 resolve_container_async）。"""
     rc, stdout, stderr = _env_exec(env, "cat /etc/hostname")
     if rc != 0 or not stdout.strip():
-        raise ContainerProbeError(
-            f"容器自证失败（cat /etc/hostname rc={rc}）：{stderr[:200]}"
-        )
+        raise ContainerProbeError(f"容器自证失败（cat /etc/hostname rc={rc}）：{stderr[:200]}")
     short_id = stdout.strip()
     name = _docker_inspect_name(short_id) or short_id
     return ContainerRef(name=name, workdir=_resolve_workdir(env))
@@ -95,9 +93,7 @@ async def resolve_container_async(env: Any) -> ContainerRef:
     """异步入口（BaseAgent.setup/run 内用；environment.exec 是协程）。"""
     rc, stdout, stderr = await _env_exec_async(env, "cat /etc/hostname")
     if rc != 0 or not stdout.strip():
-        raise ContainerProbeError(
-            f"容器自证失败（cat /etc/hostname rc={rc}）：{stderr[:200]}"
-        )
+        raise ContainerProbeError(f"容器自证失败（cat /etc/hostname rc={rc}）：{stderr[:200]}")
     short_id = stdout.strip()
     name = _docker_inspect_name(short_id) or short_id
     return ContainerRef(name=name, workdir=_resolve_workdir(env))

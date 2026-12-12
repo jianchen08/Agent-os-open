@@ -1,10 +1,10 @@
 # @feature: FP-0.2.spill_guard 任务 2 | @ci: python-coverage
-"""file_read 业界分页别名（offset/limit）——对齐 DSH read / Claude Code Read 先验。
+"""file_read 分页（offset/limit）——对齐 DSH read / Claude Code Read 先验。
 
 实证（agentos_kernel.db 语料）：2026-10-12 单日 5 次 `limit` 自造键被静默丢弃
-——模型按业界先验发分页参数，声明面只有 start_line/end_line。本刀收编：
-offset=1-based 起始行（= start_line 别名），limit=返回行数（换算
-end_line = 起始行 + limit - 1）。显式声明值优先，别名只补缺——存量调用零行为变化。
+——模型按业界先验发分页参数。offset=1-based 起始行，limit=返回行数
+（end_line = 起始行 + limit - 1）。2026-12-10 用户裁定删 start_line/end_line
+别名（不留兼容）：声明面只留 offset/limit。
 """
 
 from __future__ import annotations
@@ -39,29 +39,15 @@ def test_limit_without_offset_starts_at_line_1(tmp_path):
     assert r.output["content"] == "L1\nL2"
 
 
-def test_explicit_start_end_unaffected(tmp_path):
-    """回归守卫：存量 start_line/end_line 调用零行为变化。"""
+def test_offset_without_limit_reads_to_end(tmp_path):
     f = _write_numbered(tmp_path)
-    r = asyncio.run(file_read(str(f), start_line=2, end_line=3, workspace=str(tmp_path)))
+    r = asyncio.run(file_read(str(f), offset=8, workspace=str(tmp_path)))
     assert r.success, r.error
-    assert r.output["content"] == "L2\nL3"
+    assert r.output["content"] == "L8\nL9\nL10"
 
 
-def test_end_line_wins_over_limit(tmp_path):
-    """显式 end_line 优先：limit 只补缺，不覆盖。"""
+def test_start_line_alias_removed(tmp_path):
+    """已删别名：start_line 不再是参数（不留兼容）。"""
     f = _write_numbered(tmp_path)
-    r = asyncio.run(
-        file_read(str(f), start_line=2, end_line=3, limit=5, workspace=str(tmp_path))
-    )
-    assert r.success, r.error
-    assert r.output["content"] == "L2\nL3"
-
-
-def test_start_line_wins_over_offset(tmp_path):
-    """显式 start_line 优先：offset 只补缺。"""
-    f = _write_numbered(tmp_path)
-    r = asyncio.run(
-        file_read(str(f), start_line=4, offset=2, limit=2, workspace=str(tmp_path))
-    )
-    assert r.success, r.error
-    assert r.output["content"] == "L4\nL5"
+    with pytest.raises(TypeError):
+        asyncio.run(file_read(str(f), start_line=2, workspace=str(tmp_path)))

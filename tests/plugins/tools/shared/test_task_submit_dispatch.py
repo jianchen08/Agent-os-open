@@ -33,22 +33,25 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-_TS_DIR = Path(__file__).resolve().parents[4] / "plugins" / "shared" / "task_submit"
+# task_submit 随 C4/三插件合并（2026-12-10，74387048c）并入 tasks（task_service）：
+# 权威实现 = plugins/shared/tasks/submit_tool.py（原 task_submit/tool.py 纯改名
+# 迁入，行为面零变更）——加载点重指向合并权威位。
+_TASKS_DIR = Path(__file__).resolve().parents[4] / "plugins" / "shared" / "tasks"
 _SHARED_ROOT = Path(__file__).resolve().parents[4] / "plugins" / "shared"
 
 # 拍平布局（ADR 2026-10-13-plugin-flat-layout）：共享根平铺模块 + tasks 插件目录
 # （task_types/orchestration 裸名解析）。channel_api 已并入 tasks/http_api.py。
-for _d in [_SHARED_ROOT, _SHARED_ROOT / "tasks"]:
+for _d in [_SHARED_ROOT, _TASKS_DIR]:
     if str(_d) not in sys.path:
         sys.path.insert(0, str(_d))
 
 
 def _load_module() -> Any:
-    """加载 task_submit/tool.py（唯一模块名，进程内缓存）。"""
+    """加载 tasks/submit_tool.py（唯一模块名，进程内缓存）。"""
     mod_name = "task_submit_tool_dispatch_test"
     if mod_name in sys.modules:
         return sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, _TS_DIR / "tool.py")
+    spec = importlib.util.spec_from_file_location(mod_name, _TASKS_DIR / "submit_tool.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
@@ -781,11 +784,14 @@ class TestManifestSchemaLockstep:
     def test_declared_input_schema_matches_implementation(self, mod: Any) -> None:
         import json
 
+        # 三插件合并后 manifest = tasks/plugin.json（task_evaluate + task_submit
+        # 双工具声明）——按工具名取 task_submit 声明位，不按数组下标。
         manifest = json.loads(
-            (Path(__file__).resolve().parents[4] / "plugins" / "shared" / "task_submit" / "plugin.json").read_text(
+            (Path(__file__).resolve().parents[4] / "plugins" / "shared" / "tasks" / "plugin.json").read_text(
                 encoding="utf-8"
             )
         )
-        declared = manifest["capabilities"]["tools"][0]["input_schema"]
+        declared_tools = {t["name"]: t for t in manifest["capabilities"]["tools"]}
+        declared = declared_tools["task_submit"]["input_schema"]
 
         assert declared == mod._TASK_SUBMIT_INPUT_SCHEMA

@@ -9,7 +9,9 @@ import { motion } from 'motion/react'
 import {
   createContext,
   useContext,
+  useEffect,
   useMemo,
+  useState,
   type ComponentProps,
   type FC,
   type MouseEvent,
@@ -17,16 +19,18 @@ import {
 } from 'react'
 import { AttachmentImage } from '@/components/shared/markdown/AttachmentImage'
 import { markdownUrlTransform, preprocessSvgCodeBlocks } from '@/components/shared/markdown/shared'
+import { useElementRendered } from '@/hooks/useElementRendered'
 import { ContentCardGate, TaskListGate } from './contentCard/ContentCardGate'
 import './LobeChatMarkdown.css'
 
 /**
  * 流式门上下文：pre 覆写必须是模块级稳定组件身份。
  *
- * react-markdown 按组件类型（引用）做元素协调，components.pre 若是每次渲染新造的
- * 内联箭头函数，流式 token 到达即整棵代码块重挂：@lobehub/ui useHighlight 的高亮
- * 状态随卸载清零，新内容（新缓存键）还要走异步高亮——每 token 一帧无高亮纯文本
- * fallback，代码块肉眼可见闪烁。isStreaming 因此改由 context 下发。
+ * react-markdown 按组件类型（引用）做元素协调，components.pre 若是每次渲染
+ * 新造的内联箭头函数，流式 token 到达即整棵代码块重挂：@lobehub/ui
+ * useHighlight 的高亮状态随卸载清零，新内容（新缓存键）还要走异步高亮——
+ * 每 token 一帧无高亮纯文本 fallback，代码块肉眼可见闪烁。isStreaming 因此
+ * 经 context 下发（稳定身份与流式门解耦）。
  */
 const MarkdownStreamingContext = createContext(false)
 
@@ -64,9 +68,22 @@ export const LobeChatMarkdown: FC<LobeChatMarkdownProps> = ({
   onLinkClick,
   children,
 }) => {
+  const { ref: rootRef, rendered } = useElementRendered<HTMLDivElement>()
+  /**
+   * 面板无渲染盒期间冻结内容（隐藏面板瘦身）：消息面板以 display:none 保活
+   * （工作区非激活 tab），流式消息仍逐帧整段重解析——冻结后 prop 恒定，
+   * react-markdown 的解析 memo 命中，隐藏期零解析。组件保持挂载，重新可见
+   * 即渲染最新内容；可见期行为零变化（恒渲染最新）。
+   */
+  const [frozenContent, setFrozenContent] = useState(content)
+  useEffect(() => {
+    if (rendered) setFrozenContent(content)
+  }, [content, rendered])
+  const activeContent = rendered ? content : frozenContent
+
   const processedContent = useMemo(
-    () => preprocessSvgCodeBlocks(content),
-    [content],
+    () => preprocessSvgCodeBlocks(activeContent),
+    [activeContent],
   )
 
   // components 只在流式门翻转时换新（pre 恒为模块级 MarkdownPreGate）：
@@ -109,7 +126,7 @@ export const LobeChatMarkdown: FC<LobeChatMarkdownProps> = ({
 
   return (
     <ConfigProvider motion={motion}>
-      <div className="lobe-chat-isolated" data-testid="message-markdown" onDoubleClick={onDoubleClick} onClick={handleContainerClick}>
+      <div ref={rootRef} className="lobe-chat-isolated" data-testid="message-markdown" onDoubleClick={onDoubleClick} onClick={handleContainerClick}>
         {children ?? (
           // 流式门下发经 context（不是闭包）：pre 组件身份恒定，代码块不随 token 重挂
           <MarkdownStreamingContext.Provider value={isStreaming}>

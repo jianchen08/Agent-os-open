@@ -57,13 +57,13 @@ describe('FileTreeWidget workspace 懒加载', () => {
     expect(screen.queryByText('b.md')).not.toBeInTheDocument()
 
     fireEvent.click(screen.getByText('sub'))
-    await waitFor(() => expect(screen.getByText('b.md')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('b.md')).toBeInTheDocument(), { timeout: 5000 })
     expect(mockGet).toHaveBeenNthCalledWith(2, 'workspace://t1', { params: { path: 'sub' } })
 
     // 收起再展开：已拉取层不重复请求（每目录至多一次请求的性质断言）
     fireEvent.click(screen.getByText('sub'))
     fireEvent.click(screen.getByText('sub'))
-    await waitFor(() => expect(screen.getByText('b.md')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('b.md')).toBeInTheDocument(), { timeout: 5000 })
     expect(mockGet).toHaveBeenCalledTimes(2)
   })
 
@@ -83,7 +83,7 @@ describe('FileTreeWidget workspace 懒加载', () => {
 
     expect(await screen.findByText('node_modules')).toBeInTheDocument()
     fireEvent.click(screen.getByText('node_modules'))
-    await waitFor(() => expect(screen.getByText('react')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('react')).toBeInTheDocument(), { timeout: 5000 })
     expect(mockGet).toHaveBeenNthCalledWith(2, 'workspace://t1', { params: { path: 'node_modules' } })
   })
 
@@ -97,7 +97,7 @@ describe('FileTreeWidget workspace 懒加载', () => {
     expect(await screen.findByText('目录过大，仅显示部分条目')).toBeInTheDocument()
 
     fireEvent.click(screen.getByText('sub'))
-    await waitFor(() => expect(screen.getByText(/boom layer/)).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText(/boom layer/)).toBeInTheDocument(), { timeout: 5000 })
   })
   it('箭头（chevron）点击展开未加载目录同样触发懒加载', async () => {
     mockGet
@@ -165,7 +165,7 @@ describe('FileTreeWidget workspace 懒加载', () => {
     fireEvent.click(screen.getByText('slow'))
 
     resolveSlow({ data: { entries: [{ name: 'x.txt', type: 'file', path: 'slow/x.txt' }], truncated: false } })
-    await waitFor(() => expect(screen.getByText('x.txt')).toBeInTheDocument())
+    await waitFor(() => expect(screen.getByText('x.txt')).toBeInTheDocument(), { timeout: 5000 })
     // 性质断言：整轮仅根层 + 慢层各 1 次 = 2 次请求
     expect(mockGet).toHaveBeenCalledTimes(2)
   })

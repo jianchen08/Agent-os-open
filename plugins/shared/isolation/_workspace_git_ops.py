@@ -45,6 +45,8 @@ _GIT_INIT_TIMEOUT = 120  # git init/add/commit 超时（秒），初始化操作
 _DEFAULT_WORKTREE_ADD_TIMEOUT = 120
 # index.lock 视为陈旧的年龄阈值（秒）：活锁（并发 git 正在持有）不得删除。
 _DEFAULT_INDEX_LOCK_STALE_SECS = 120
+# 等活锁释放的轮询间隔（秒）；等待上界复用陈旧阈值（届时按陈旧清除）。
+_INDEX_LOCK_POLL_SECS = 0.5
 # 所有 git 调用（含其子进程）统一关闭自动 gc/维护：commit 后不得在后台
 # repack 大型对象库（与并发 checkout/status 抢 I/O、放大 30s 级超时）。
 # 走 GIT_CONFIG_* 环境变量而非 argv，保持 _run_git 的 argv 形状不变
@@ -209,6 +211,20 @@ class _GitOpsMixin:
         self._run_git("config", "user.email", "agent@agent-os.local", cwd=cwd)
         self._run_git("config", "user.name", "Agent OS", cwd=cwd)
 
+    def _index_lock_stale_secs(self) -> int:
+        """index.lock 陈旧阈值（秒）：workspace.index_lock_stale_seconds，缺省 120。"""
+        try:
+            return int(self._ws_config().get("index_lock_stale_seconds", _DEFAULT_INDEX_LOCK_STALE_SECS))
+        except (TypeError, ValueError):
+            return _DEFAULT_INDEX_LOCK_STALE_SECS
+
+    def _index_lock_age(self, cwd: Path) -> float | None:
+        """index.lock 龄（秒）；无锁返回 None。stat 失败原样抛出，由调用方处置。"""
+        try:
+            return time.time() - (cwd / ".git" / "index.lock").stat().st_mtime
+        except FileNotFoundError:
+            return None
+
     def _remove_index_lock(self, cwd: Path) -> bool:
         """移除**陈旧** index.lock（活锁不删——并发 git 正在持有时删除会破坏锁协议）。
 
@@ -218,19 +234,13 @@ class _GitOpsMixin:
         """
         lock_path = cwd / ".git" / "index.lock"
         try:
-            st = lock_path.stat()
-        except FileNotFoundError:
-            return False
+            age = self._index_lock_age(cwd)
         except OSError as e:
             logger.warning("[WorkspaceLifecycle] stat index.lock 失败 %s: %s", lock_path, e)
             return False
-        try:
-            stale_secs = int(
-                self._ws_config().get("index_lock_stale_seconds", _DEFAULT_INDEX_LOCK_STALE_SECS)
-            )
-        except (TypeError, ValueError):
-            stale_secs = _DEFAULT_INDEX_LOCK_STALE_SECS
-        age = time.time() - st.st_mtime
+        if age is None:
+            return False
+        stale_secs = self._index_lock_stale_secs()
         if age < stale_secs:
             logger.warning(
                 "[WorkspaceLifecycle] index.lock 在位且未超陈旧阈值（%.0fs < %ss），按活锁保留: %s",
@@ -246,6 +256,29 @@ class _GitOpsMixin:
         except OSError as e:
             logger.warning("[WorkspaceLifecycle] Failed to remove index.lock %s: %s", lock_path, e)
             return False
+
+    def _await_index_lock(self, cwd: Path) -> bool:
+        """git 命令因 index.lock 失败后、重试前等锁让位。
+
+        陈旧锁照常清除；活锁（并发 git 正在持有）有界轮询——持有者释放、或锁龄
+        到陈旧阈值，即让位。等满一个陈旧阈值仍被持有（或读不到锁龄）返回
+        False：调用方照常失败，活锁不删。
+        """
+        lock_path = cwd / ".git" / "index.lock"
+        deadline = time.monotonic() + self._index_lock_stale_secs()
+        while True:
+            try:
+                age = self._index_lock_age(cwd)
+                if age is None:
+                    return True  # 锁已不在位
+            except OSError:
+                age = None  # 读不到锁龄 = 无法判定陈旧，按仍在位继续等
+            if age is not None and age >= self._index_lock_stale_secs():
+                return self._remove_index_lock(cwd)
+            if time.monotonic() >= deadline:
+                logger.warning("[WorkspaceLifecycle] index.lock 持续被持有，放弃等待: %s", lock_path)
+                return False
+            time.sleep(_INDEX_LOCK_POLL_SECS)
 
     def _resolve_main_branch(self, cwd: Path) -> str:
         """动态检测仓库的主分支名，优先尝试 main，回退到实际 HEAD 所在分支。
@@ -442,14 +475,14 @@ class _GitOpsMixin:
 
         rc, _, _ = self._run_git("add", "-u", cwd=cwd)
         if rc != 0:
-            self._remove_index_lock(cwd)
+            self._await_index_lock(cwd)
             rc, _, _ = self._run_git("add", "-u", cwd=cwd)
             if rc != 0:
                 return None
 
         commit_rc, _, _ = self._run_git("commit", "-m", message, cwd=cwd)
         if commit_rc != 0:
-            self._remove_index_lock(cwd)
+            self._await_index_lock(cwd)
             commit_rc, _, _ = self._run_git("commit", "-m", message, cwd=cwd)
             if commit_rc != 0:
                 return None

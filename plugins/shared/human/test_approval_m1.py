@@ -21,7 +21,9 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import json
+import sqlite3
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,7 @@ for _p in (_HUMAN_DIR, _APPROVAL_DIR, _SECURITY_DIR, _SHARED_ROOT, _SDK_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+from _libs.testing.db_read_fake import FakeDbRead  # noqa: E402
 from _libs.testing.state_slice import manifest_reads  # noqa: E402
 
 
@@ -56,7 +59,7 @@ def _load(module_path: Path, name: str) -> Any:
 
 
 class FakeStateCap:
-    """假 pipeline-state capability：list 返回预置行，update 记录调用。
+    """假 pipeline-state capability：list 返回预置行，update 记录调用，get 按 id 点查。
 
     delete 真删语义模拟：记录 delete_keys 并从预置行中移除对应键
     （内核 handle_pipeline_state_update 的可观察行为镜像）。``list_calls``
@@ -68,11 +71,23 @@ class FakeStateCap:
         self.updates: list[dict[str, Any]] = []
         self.fail_delete = fail_delete
         self.list_calls = 0
+        self.get_calls: list[dict[str, Any]] = []
 
     async def call(self, method: str, params: dict[str, Any]) -> Any:
         if method == "list":
             self.list_calls += 1
             return self.rows
+        if method == "get":
+            # 内核 handle_pipeline_state_get 的可观察行为镜像：按 id 出行、行内
+            # 只带请求键（缺键不造）+ pipeline_id/source；查无（他租户/不存在）
+            # 不出行不报错
+            self.get_calls.append(params)
+            pid = params.get("pipeline_id", "")
+            row = next((r for r in self.rows if r.get("pipeline_id") == pid), None)
+            if row is None:
+                return []
+            picked = {k: row[k] for k in params.get("keys") or [] if k in row}
+            return [{**picked, "pipeline_id": pid, "source": row.get("source", "memory")}]
         if method == "update":
             self.updates.append(params)
             pid = params.get("pipeline_id", "")
@@ -96,7 +111,10 @@ class FakeStateCap:
 def _make_ticket_row(
     pipeline_id: str, tickets: dict[str, dict[str, Any]], extra: dict[str, Any] | None = None
 ) -> dict[str, Any]:
-    """构造 pipeline-state.list 聚合行（扁平点号键形态，同 summarize_state 出口）。"""
+    """构造一管道的票面键扁平行（approval.tickets.<id> → ticket）。
+
+    TestInboxEndpoint 把它落成测试库的 pipeline_state 表行，供收件箱按键前缀查询。
+    """
     row: dict[str, Any] = {"pipeline_id": pipeline_id, "thread_id": pipeline_id, "source": "memory"}
     for k, v in tickets.items():
         row[f"approval.tickets.{k}"] = v
@@ -645,6 +663,98 @@ class TestDecisionDelivery:
         await self._drain(svc)  # 外抛会在此炸出
         assert len(svc._sent) == 1
 
+    # ── 回传目标收尾闸（FP-TASK AC-21）：任务已收尾的管道不接收直发消息 ──
+
+    @pytest.mark.parametrize("task_status", ["completed", "failed"])
+    async def test_decision_for_finished_task_not_delivered_ticket_kept(
+        self, task_status: str
+    ) -> None:
+        """目标任务已收尾：决定不投递（不往收尾任务灌消息起 run），票保留
+        备查，发 anomaly 告警；响应提交本身不受影响、卡照样结算。"""
+        svc = self._make_service()
+        asked: list[str] = []
+
+        async def _reader(pipeline_id: str) -> str | None:
+            asked.append(pipeline_id)
+            return task_status
+
+        svc.set_task_status_reader(_reader)
+        rid = await self._create(svc)
+        ok = await svc.submit_response(rid, "answered", selected_option="opt-yes", feedback="可以上")
+        assert ok is True
+        await self._drain(svc)
+        assert asked == ["p1"], "投递前按票所属管道读一次目标任务状态"
+        assert svc._sent == []
+        assert svc._deleted == [], "未送达不得清票"
+        assert self._ticket_key(svc, rid) in svc._fake_cap.rows[0]
+        assert svc._requests[rid]["status"] == "completed", "卡照样结算，不留悬挂卡"
+        assert [(a[0], a[1]) for a in svc._anomalies] == [
+            (rid, "decision_not_delivered_task_finished")
+        ]
+        _, _, detail, thread_id = svc._anomalies[0]
+        assert thread_id == "s1"
+        assert "p1" in detail
+        assert "合并分支" in detail
+
+    @pytest.mark.parametrize(
+        ("task_status", "why"),
+        [("running", "任务在跑"), (None, "查无/非任务管道"), ("stopped", "表外状态")],
+    )
+    async def test_target_not_finished_delivers(self, task_status: str | None, why: str) -> None:
+        """目标任务不在收尾集：照常投递并清票。"""
+        svc = self._make_service()
+
+        async def _reader(pipeline_id: str) -> str | None:
+            return task_status
+
+        svc.set_task_status_reader(_reader)
+        rid = await self._create(svc)
+        assert await svc.submit_response(rid, "answered", selected_option="opt-yes") is True
+        await self._drain(svc)
+        assert len(svc._sent) == 1, why
+        assert svc._deleted == [rid]
+        assert svc._anomalies == []
+
+    async def test_status_reader_failure_does_not_block_delivery(self) -> None:
+        """状态读面异常：按未收尾照常投递——守卫失效不退化成决定丢失。"""
+        svc = self._make_service()
+
+        async def _reader(pipeline_id: str) -> str | None:
+            raise RuntimeError("pipeline-state.get 读失败 (fake)")
+
+        svc.set_task_status_reader(_reader)
+        rid = await self._create(svc)
+        assert await svc.submit_response(rid, "answered", selected_option="opt-yes") is True
+        await self._drain(svc)
+        assert len(svc._sent) == 1
+        assert svc._deleted == [rid]
+
+    @pytest.mark.parametrize(
+        ("category", "response_args"),
+        [
+            ("permission", {"response_type": "answered", "selected_option": "opt-yes"}),
+            ("decision", {"response_type": "approved"}),
+        ],
+        ids=["blocking-ticket", "user-arrived-form"],
+    )
+    async def test_status_reader_not_consulted_when_nothing_would_send(
+        self, category: str, response_args: dict[str, Any]
+    ) -> None:
+        """不发消息的形态（阻塞票 / 「进入对话」）不读目标任务状态。"""
+        svc = self._make_service()
+        asked: list[str] = []
+
+        async def _reader(pipeline_id: str) -> str | None:
+            asked.append(pipeline_id)
+            return "completed"
+
+        svc.set_task_status_reader(_reader)
+        rid = await self._create(svc, category=category)
+        assert await svc.submit_response(rid, **response_args) is True
+        await self._drain(svc)
+        assert asked == []
+        assert svc._anomalies == []
+
 
 # ══ 回传接线（server.on_load 用内核注入的 chat / pipeline-state 装配）═══════
 
@@ -661,9 +771,11 @@ class TestDecisionDeliveryWiring:
             server.plugin._capabilities.pop("chat", None)  # type: ignore[attr-defined]
         return server, state_cap, chat_cap
 
-    async def _decide(self, server: Any) -> str:
+    async def _decide(self, server: Any, *, notifier: Any = None) -> str:
         await server._on_load({})
         svc = server._service
+        if notifier is not None:
+            svc.set_notifier(notifier)
         rid = await svc.create_interaction_request(
             session_id="s1",
             thread_id="s1",
@@ -711,6 +823,56 @@ class TestDecisionDeliveryWiring:
         assert chat_cap.sent == []
         assert f"approval.tickets.{rid}" in state_cap.rows[0]
 
+    @pytest.mark.parametrize("task_status", ["completed", "failed"])
+    async def test_on_load_probe_blocks_delivery_to_finished_task(self, task_status: str) -> None:
+        """线上链路：目标管道 task.status 已收尾 → 点查命中 → 不发消息、票保留、告警。"""
+        server, state_cap, chat_cap = self._load_server("human_server_deliver_finished")
+        state_cap.rows[0].update({"task.id": "p1", "task.status": task_status})
+        anomalies = _AnomalyRecorder()
+        rid = await self._decide(server, notifier=anomalies)
+        assert chat_cap.sent == []
+        assert f"approval.tickets.{rid}" in state_cap.rows[0], "未送达票保留"
+        assert state_cap.get_calls == [
+            {"pipeline_id": "p1", "keys": ["task.id", "task.status"]}
+        ]
+        assert state_cap.list_calls == 0, "探针走点查，不读聚合面"
+        assert [(a[0], a[1]) for a in anomalies.anomalies] == [
+            (rid, "decision_not_delivered_task_finished")
+        ]
+
+    @pytest.mark.parametrize(
+        ("row_extra", "why"),
+        [
+            ({"task.id": "p1", "task.status": "running"}, "任务在跑"),
+            ({"task.id": "p1"}, "行无 task.status"),
+            ({"task.status": "completed"}, "非任务管道（无 task.id，如会话管道）"),
+            ({}, "行无任务键"),
+        ],
+        ids=["running", "no-status", "not-a-task", "bare"],
+    )
+    async def test_on_load_probe_lets_open_or_non_task_target_through(
+        self, row_extra: dict[str, Any], why: str
+    ) -> None:
+        server, state_cap, chat_cap = self._load_server("human_server_deliver_open")
+        state_cap.rows[0].update(row_extra)
+        rid = await self._decide(server)
+        assert state_cap.get_calls == [
+            {"pipeline_id": "p1", "keys": ["task.id", "task.status"]}
+        ], "投递前点查过目标任务状态"
+        assert len(chat_cap.sent) == 1, why
+        assert f"approval.tickets.{rid}" not in state_cap.rows[0], "送达后清票"
+
+    async def test_on_load_probe_target_row_missing_delivers(self) -> None:
+        """目标管道查无行（查无不出行不报错）：按未收尾投递。"""
+        server, state_cap, chat_cap = self._load_server("human_server_deliver_norow")
+        state_cap.rows[:] = [r for r in state_cap.rows if r.get("pipeline_id") != "p1"]
+        rid = await self._decide(server)
+        assert state_cap.get_calls == [
+            {"pipeline_id": "p1", "keys": ["task.id", "task.status"]}
+        ]
+        assert len(chat_cap.sent) == 1
+        assert rid
+
 
 # ══ fold 注入步退役守卫 ════════════════════════════════════════════════════
 
@@ -744,6 +906,10 @@ class TestFoldRetired:
 
 # ══ inbox 只读端点（approval/server.py http.handle 分发）══════════════
 
+# db-read 身份链测试令牌（token → 租户，仿内核复权后的收窄值）
+_INBOX_TOKEN = "Bearer tok-inbox"
+_INBOX_TENANT = "default"
+
 
 def _decode_http(data: dict[str, Any]) -> Any:
     """解开 HttpHandleResponse（body base64 JSON）→ dict。"""
@@ -762,12 +928,35 @@ class TestInboxEndpoint:
         return _load(_APPROVAL_DIR / "server.py", "approval_server_m1")
 
     async def _handle(self, server: Any, cap: FakeStateCap, query: dict[str, str]) -> Any:
-        server.plugin._capabilities["pipeline-state"] = cap  # type: ignore[attr-defined]
-        res = await server.http_handle(
-            path="/ext/approval_service/approval/inbox",
-            method="GET",
-            query=query,
-        )
+        """收件箱经 db-read 契约查 pipeline_state 表行：票面键落测试自有 sqlite 文件。"""
+        rows = [
+            (str(row["pipeline_id"]), key, json.dumps(value, sort_keys=True), "json", _INBOX_TENANT)
+            for row in cap.rows
+            for key, value in row.items()
+            if key.startswith("approval.tickets.")
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "agentos_kernel.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                "CREATE TABLE pipeline_state (pipeline_id TEXT NOT NULL, field_key TEXT NOT NULL,"
+                " value TEXT NOT NULL, value_kind TEXT NOT NULL, tenant_id TEXT NOT NULL,"
+                " updated_at TEXT NOT NULL, PRIMARY KEY (pipeline_id, field_key, tenant_id))"
+            )
+            conn.executemany(
+                "INSERT INTO pipeline_state VALUES (?, ?, ?, ?, ?, '2026-12-09T00:00:00Z')", rows
+            )
+            conn.commit()
+            conn.close()
+            server.plugin._capabilities["db-read"] = FakeDbRead(  # type: ignore[attr-defined]
+                db_path, {_INBOX_TOKEN: _INBOX_TENANT}
+            )
+            res = await server.http_handle(
+                path="/ext/approval_service/approval/inbox",
+                method="GET",
+                query=query,
+                headers={"authorization": _INBOX_TOKEN},
+            )
         assert res.get("success") is True
         return _decode_http(res["data"])
 
@@ -845,11 +1034,17 @@ class TestInboxEndpoint:
         assert payload["pipelines"] == []
 
     async def test_inbox_capability_missing_degrades(self) -> None:
-        """pipeline-state 能力缺席：空 inbox（读面降级不崩）。"""
+        """db-read 能力缺席：空 inbox（读面降级不崩）。"""
         server = self._load_server()
-        server.plugin._capabilities.pop("pipeline-state", None)  # type: ignore[attr-defined]
-        payload = await self._handle(server, FakeStateCap(), {})
-        assert payload["pipelines"] == []
+        server.plugin._capabilities.pop("db-read", None)  # type: ignore[attr-defined]
+        res = await server.http_handle(
+            path="/ext/approval_service/approval/inbox",
+            method="GET",
+            query={},
+            headers={"authorization": _INBOX_TOKEN},
+        )
+        assert res.get("success") is True
+        assert _decode_http(res["data"]) == {"pipelines": []}
 
 
 # ══ approval / security_check：category 参数透传 ══════════════════════

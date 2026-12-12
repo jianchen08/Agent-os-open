@@ -118,6 +118,51 @@ _REOPEN_EVAL_EVIDENCE_FIELDS: dict[str, Any] = {
     "task.eval_retry_count": None,
 }
 
+# 单任务读面点查键集（pipeline-state.get）：覆盖 _state_row_to_task 字段装配、
+# 任务行身份判据（task.id / lineage.*）与读路径运行期对账（run 簿记镜像）的
+# 全部消费键。点查与聚合的出口并集同源（内核 summarize_state），出口外的键
+# 两边同样缺席——请求面按消费面取全集即可逐字段等价。
+_TASK_ROW_POINT_KEYS = (
+    "task.id",
+    "task.goal",
+    "task.status",
+    "task.ended_at",
+    "task.submitted_by",
+    "task.parent_project_id",
+    "task.ws_meta",
+    "task.created_at",
+    "task.description",
+    "task.acceptance_criteria",
+    "task.dependencies",
+    "task.eval_retry_count",
+    "task.eval_total_calls",
+    "task.eval_summary",
+    "task.error",
+    "task.failure_class",
+    "task.failure_reason",
+    "task.submitted_by_level",
+    "task.stall_evidence",
+    "task.approved_signatures",
+    "task.authorized_write_zones",
+    "task.authorized_read_zones",
+    "workspace",
+    "raw_error",
+    "thread_id",
+    "lineage.parent_pipeline_id",
+    "lineage.origin_session_id",
+    "lineage.origin",
+    "lineage.root",
+    "lineage.parent_ws_meta",
+    "run_status",
+    "run_stop_reason",
+    "run_ended_at",
+    "suspended_reason",
+)
+
+# pipeline-state.get 单次请求的管道 id 上限（内核 STATE_GET_MAX_IDS 同值）：
+# 超限的批量前缀解析走聚合读面。
+_STATE_GET_MAX_IDS = 256
+
 # resume 入口守卫拦截集（真终态，ADR
 # 2026-10-30-task-status-authority-vocabulary-convergence §4.3）：恢复执行
 # 的入口（continue on stopped / change 恢复）对真终态拒绝——completed 的
@@ -242,6 +287,10 @@ def _is_task_pipeline_row(row: dict[str, Any]) -> bool:
 # run created_at 起）。
 _chat_sender: Any = None
 _state_reader: Any = None
+# 点查读面（server.py on_load 注入，pipeline-state.get）：按管道 id 取指定键的
+# 单行读面。只需个别管道行的调用点走这里——不读全租户聚合，也就不被聚合的
+# 按租户单飞合并排队。None = 未注入（回落聚合读面，行为与修前一致）。
+_state_point_reader: Any = None
 _state_writer: Any = None
 _pipeline_executor: Any = None
 _traces_reader: Any = None
@@ -256,6 +305,12 @@ def set_chat_sender(sender: Any) -> None:
 def set_state_reader(reader: Any) -> None:
     global _state_reader  # noqa: PLW0603
     _state_reader = reader
+
+
+def set_state_point_reader(reader: Any) -> None:
+    """注入 state 点查读取器（约定：``async (ids, keys) -> list[dict]``）。"""
+    global _state_point_reader  # noqa: PLW0603
+    _state_point_reader = reader
 
 
 def set_state_writer(writer: Any) -> None:
@@ -613,6 +668,32 @@ class TaskTool(BuiltinTool):
             raise StateRowsReadError("state 聚合返回非列表形态")
         return [r for r in rows if isinstance(r, dict)]
 
+    async def _read_state_rows_point(
+        self, pipeline_ids: list[str], keys: list[str]
+    ) -> list[dict[str, Any]] | None:
+        """按管道 id 点查 state 行（pipeline-state.get）。
+
+        返回 list（可能为空 = 这些 id 查无行）即权威结果，调用方不得再用
+        聚合结果覆盖；None = 点查面不可用（未注入 / 读取异常 / 返回非列表 /
+        超 id 上限）——调用方按既有聚合读面回落，行为与修前一致。
+        """
+        point = _state_point_reader
+        if point is None or not pipeline_ids or len(pipeline_ids) > _STATE_GET_MAX_IDS:
+            return None
+        try:
+            rows = point(pipeline_ids, keys)
+            if asyncio.iscoroutine(rows):
+                rows = await rows
+        except Exception as exc:  # noqa: BLE001 — 点查面降级，调用方回落聚合
+            logger.warning("[TaskTool] state 点查读取失败（回落聚合读面）: %s", exc)
+            return None
+        if not isinstance(rows, list):
+            logger.warning(
+                "[TaskTool] state 点查返回非列表形态 | type=%s", type(rows).__name__
+            )
+            return None
+        return [r for r in rows if isinstance(r, dict)]
+
     async def _reconcile_runtime_divergences(self, rows: list[dict[str, Any]]) -> None:
         """读路径运行期对账（丢事件治愈，2026-11-22 审查立项）。
 
@@ -673,7 +754,26 @@ class TaskTool(BuiltinTool):
         行解析身份门（ADR 2026-11-06 D5 N8）：无 task.id 且无 lineage.* 的
         行（会话主管道 + 幽灵残留）不解析为任务对象 → None（调用方按结构化
         not found 处理）。
+
+        行源：点查读取器已注入（pipeline-state.get）→ 按 task_id 取本行，
+        只组装这一行（不读全租户聚合，不被聚合单飞合并排队）；点查面缺席/
+        故障 → 回落聚合读面。点查权威单行下的读路径治愈只作用于本次消费的
+        行，其它行的治愈由列表读面/启动对账同判据幂等承担。
         """
+        point_rows = await self._read_state_rows_point(
+            [task_id], list(_TASK_ROW_POINT_KEYS)
+        )
+        if point_rows is not None:
+            row = next(
+                (r for r in point_rows if str(r.get("pipeline_id") or "") == task_id),
+                None,
+            )
+            if row is None:
+                return None
+            await self._reconcile_runtime_divergences([row])
+            if not _is_task_pipeline_row(row):
+                return None
+            return self._state_row_to_task(row, log_degraded_anchor=True)
         rows = await self._read_state_rows()
         if rows is None:
             return None
@@ -789,13 +889,12 @@ class TaskTool(BuiltinTool):
             name="task_manage",
             description=(
                 "任务管理工具：用于查询和控制任务的生命周期。\n\n"
-                "## 6 个操作\n"
+                "## 5 个操作\n"
                 "- **get**：查询任务。不传 task_id → 返回列表简表；传 task_id → 返回单个任务详情\n"
                 "- **continue**：继续执行。可重试失败任务、恢复已停止任务、向运行中任务注入指令、返工重开已完成任务。失败恢复选型：环境类失败（timeout/model_unavailable/llm_fail_loop）优先 continue 原地续跑；方向性失败（方案/评估问题）才重派（inherit_from）；同因 continue 3 次仍败 → 升级重派\n"
                 "- **stop**：停止任务。统一进入 stopped 状态（数据完好，可 continue 恢复）\n"
                 "- **delete**：彻底删除任务\n"
-                "- **complete**：标记容器任务完成（仅L1）\n"
-                "- **fail**：标记容器任务失败（仅L1）\n\n"
+                "- **change**：挂起/恢复容器任务（仅 L1，target_status=suspended/stopped/paused 挂起、running/resumed 恢复）\n\n"
                 "## continue 的五种行为\n"
                 "- 运行中任务 + message：注入指令（不改变状态）\n"
                 "- 失败/超时任务：重试（自动继承管道+空间）\n"
@@ -819,10 +918,11 @@ class TaskTool(BuiltinTool):
                             "- continue：继续执行（重试/恢复/注入指令/已完成任务带 message 返工重开，针对非容器任务）。"
                             "同一任务链续作/回归审查/验证复跑一律用本动作，不新开任务；"
                             "completed 返工必须带 message，验收标准变更带 acceptance_criteria\n"
-                            "- stop：停止任务（统一进入 stopped 状态，针对非容器任务）\n"
+                            "- stop：停止任务（进入 stopped 状态，针对非容器任务）\n"
                             "- delete：删除任务\n"
-                            "- change：变更任务运行状态（仅L1）。"
-                            "通过 status 参数指定目标（suspended=挂起/running=恢复）。"
+                            "- change：挂起/恢复容器任务（仅 L1）："
+                            "target_status=suspended/stopped/paused 挂起，running/resumed 恢复；"
+                            "completed/failed/pending/timeout 由引擎决定，不可手动改写"
                         ),
                     },
                     "task_id": {
@@ -832,7 +932,10 @@ class TaskTool(BuiltinTool):
                     "task_ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "批量任务 ID 列表（与 task_id 二选一）。适用于 continue/stop/delete 操作",
+                        "description": (
+                            "批量任务 ID（continue/stop/delete 用，与 task_id 二选一；"
+                            "get/change 只支持 task_id）"
+                        ),
                     },
                     "status": {
                         "type": "string",
@@ -844,71 +947,67 @@ class TaskTool(BuiltinTool):
                             "failed",
                             "timeout",
                         ],
+                        "description": "get 列表模式：按状态筛选",
+                    },
+                    "target_status": {
+                        "type": "string",
+                        "enum": ["suspended", "stopped", "paused", "running", "resumed"],
                         "description": (
-                            "双重用途：\n"
-                            "- get 列表模式：按状态筛选\n"
-                            "- change 操作：目标状态（必填），如 completed/failed/pending/running/stopped/timeout"
+                            "change 的目标状态（必填）：suspended/stopped/paused=挂起，"
+                            "running/resumed=恢复"
                         ),
                     },
                     "reason": {
                         "type": "string",
-                        "description": "操作原因说明（stop/delete 时推荐填写）",
+                        "description": "操作原因（stop/delete 时可选）",
                     },
                     "message": {
                         "type": "string",
                         "description": (
-                            "注入的指令内容（continue 操作时可选）。\n"
-                            "该消息会以 user 角色注入到子任务的下一轮对话中。\n"
-                            "【内容粒度规则】\n"
-                            "1. 常规检查/提醒：只给方向性提示，不给具体执行步骤\n"
-                            "2. 纠正性注入（下级理解偏了、方向错了）：给出具体的纠正意见\n"
-                            "3. 错误修正（提交参数有误、路径错误）：给出具体修正内容\n"
-                            "4. 用户指令传递（用户有新要求或变更）：给出用户的具体要求\n"
-                            "禁止任何情况下给出工作流程级别的建议，下级 Agent 比你更清楚怎么执行。"
+                            "注入的指令内容（continue 时可选），以 user 角色注入子任务下一轮对话。"
+                            "粒度规则：常规提醒只给方向不给步骤；纠正性注入给具体纠正意见；"
+                            "参数/路径错误给具体修正内容；用户新要求原样传达。"
+                            "禁止给工作流程级建议——下级 Agent 更清楚怎么执行"
                         ),
                     },
                     "acceptance_criteria": {
                         "type": "object",
                         "description": (
-                            "验收指标整组覆盖（仅 continue 时可选；2026-10-23 用户裁定）。\n"
-                            "传入即整体替换 task.acceptance_criteria，同时清零评估进度"
-                            "（task.evaluation/重试计数，防旧判定串联新指标），覆盖留痕"
-                            " task.acceptance_criteria_overridden（时间+调用方层级）。\n"
-                            "缺省 = 不改动。权限沿用 continue 既有管理面"
-                            "（管理面=自己的下级；主管道 L1 管所有）。"
+                            "验收指标整组覆盖（仅 continue 时可选）：传入即整体替换 "
+                            "task.acceptance_criteria 并清零评估进度（防旧判定串联新指标），覆盖留痕。"
+                            "目标或验收标准已变、但要复用同一管道与上下文时用；缺省=不改动"
                         ),
-                    },
-                    "container_reason": {
-                        "type": "string",
-                        "description": "变更原因（change 操作时填写，记录到任务 metadata）",
                     },
                     "include_details": {
                         "type": "boolean",
-                        "description": "是否包含详细信息（get 详情模式生效）。设为 true 时返回 recent_activities 和 elapsed_seconds",
+                        "description": "get 详情模式：返回 recent_activities 和 elapsed_seconds",
                         "default": False,
                     },
                     "include_agent_calls": {
                         "type": "boolean",
-                        "description": "是否只返回工具调用类型的活动记录（get 详情模式生效，自动启用详细信息）",
+                        "description": "get 详情模式：活动记录只保留工具调用（自动启用详细信息）",
                         "default": False,
                     },
                     "parent_task_id": {
                         "type": "string",
-                        "description": "父任务 ID（get 列表模式时传入可筛选其下子任务）",
+                        "description": "get 列表模式：只列该父任务下的子任务",
                     },
                     "project_id": {
                         "type": "string",
-                        "description": "项目 ID，用于筛选特定项目的任务",
+                        "description": "get 列表模式：按项目筛选",
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "返回数量限制，默认为50，最大100",
+                        "description": "get 列表模式：返回条数（默认 50，最大 100）",
                         "default": 50,
                         "maximum": 100,
                     },
                     "show_all": {
                         "type": "boolean",
-                        "description": "是否显示当前会话的所有任务（含子任务的子任务）。默认 false，L1 只显示自己提交的任务。仅 L1 生效。",
+                        "description": (
+                            "get 列表模式：L1 显示当前会话全部任务（含子任务的子任务）；"
+                            "默认只显示自己提交的。仅 L1 生效"
+                        ),
                         "default": False,
                     },
                 },
@@ -1006,9 +1105,34 @@ class TaskTool(BuiltinTool):
     async def _resolve_input_ids(self, inputs: dict[str, Any]) -> str | None:
         """LLM 入参任务 id 前缀唯一解析（短 id → 全 id，就地改写 inputs）。
 
+        读面：全部候选都是精确命中的全 id（点查按 id 确认存在）→ 原样放行，
+        不读全租户聚合；存在短前缀/容器记账 id 候选（点查查无）→ 回落聚合
+        读面做前缀唯一解析（原逻辑不变）。
+
         Returns:
             None = 解析完成；str = 歧义错误信息（多命中短前缀）。
         """
+        candidates: list[str] = []
+        tid = inputs.get("task_id")
+        if isinstance(tid, str) and tid:
+            candidates.append(tid)
+        pids = inputs.get("task_ids")
+        if isinstance(pids, list):
+            candidates.extend(p for p in pids if isinstance(p, str) and p)
+        ptid = inputs.get("parent_task_id")
+        if isinstance(ptid, str) and ptid:
+            candidates.append(ptid)
+        candidates = list(dict.fromkeys(candidates))
+        if not candidates:
+            return None
+
+        point_rows = await self._read_state_rows_point(candidates, ["task.id"])
+        if point_rows is not None:
+            found = {str(r.get("pipeline_id") or "") for r in point_rows}
+            if all(candidate in found for candidate in candidates):
+                # 精确命中的全 id：resolve_id 对精确命中原样返回，无需聚合前缀扫描。
+                return None
+
         rows = await self._read_state_rows()
         if rows is None:
             # 桥未注入（injection point 未接线）：无聚合数据可解析，原样放行
@@ -1651,21 +1775,29 @@ class TaskTool(BuiltinTool):
         由 task_submit / agent_config_load 声明，读面可见）。
         """
         snapshot: dict[str, Any] = {"task.status": known_status}
-        try:
-            rows = await self._read_state_rows()
-        except StateRowsReadError as exc:
-            logger.warning(
-                "[TaskTool] 终态快照读取失败（回滚仅恢复 status）| task=%s err=%s",
-                task_id,
-                exc,
-            )
-            rows = None
-        row = None
-        if rows:
+        point_keys = [*_TERMINAL_NOTE_KEYS, *extra_keys, "lineage.parent_pipeline_id"]
+        point_rows = await self._read_state_rows_point([task_id], point_keys)
+        if point_rows is not None:
             row = next(
-                (r for r in rows if str(r.get("pipeline_id") or "") == task_id),
+                (r for r in point_rows if str(r.get("pipeline_id") or "") == task_id),
                 None,
             )
+        else:
+            try:
+                rows = await self._read_state_rows()
+            except StateRowsReadError as exc:
+                logger.warning(
+                    "[TaskTool] 终态快照读取失败（回滚仅恢复 status）| task=%s err=%s",
+                    task_id,
+                    exc,
+                )
+                rows = None
+            row = None
+            if rows:
+                row = next(
+                    (r for r in rows if str(r.get("pipeline_id") or "") == task_id),
+                    None,
+                )
         if row is None:
             return snapshot, ""
         for key in _TERMINAL_NOTE_KEYS:
@@ -1913,6 +2045,13 @@ class TaskTool(BuiltinTool):
         投影读失败不得拦死恢复，tasks http_api._read_task_status 同风格；
         分歧场景由 reconcile 启动对账兜底）。
         """
+        point_rows = await self._read_state_rows_point([task_id], ["task.status"])
+        if point_rows is not None:
+            row = next(
+                (r for r in point_rows if str(r.get("pipeline_id") or "") == task_id),
+                None,
+            )
+            return str(row.get("task.status") or "") or None if row else None
         try:
             rows = await self._read_state_rows()
         except StateRowsReadError as exc:

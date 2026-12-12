@@ -237,79 +237,72 @@ class TriggerSetupTool(BuiltinTool):
                         "enum": ["setup", "cancel", "update"],
                         "default": "setup",
                         "description": (
-                            "操作类型(缺省 setup): setup=设置触发器(此时 trigger_type/message 必填), "
-                            "cancel=取消指定触发器(此时 trigger_id 必填), update=更新已有触发器的次数或时长(此时 trigger_id 必填)"
+                            "setup=设置（trigger_type+message 必填）；cancel=取消（trigger_id 必填）；"
+                            "update=更新次数或时长（trigger_id 必填）"
                         ),
                     },
                     "trigger_id": {
                         "type": "string",
                         "pattern": "^trigger_[a-z]+_[0-9a-f]{12}$",
-                        "description": "触发器 ID（action=cancel/update 时必填，格式 trigger_<类型>_<12位hex>）",
+                        "description": "触发器 ID（cancel/update 必填；格式 trigger_<类型>_<12位hex>）",
                     },
                     "trigger_type": {
                         "type": "string",
                         "enum": ["delay", "schedule", "interval", "event", "condition"],
                         "description": (
-                            "触发类型: "
-                            "delay=延迟触发(几秒后), "
-                            "schedule=定时触发(指定时间), "
-                            "interval=周期触发(按间隔重复), "
-                            "event=事件触发, "
-                            "condition=条件触发"
-                            "（仅 action=setup 必填）"
+                            "setup 必填：delay=延迟、schedule=定时、interval=周期、"
+                            "event=事件、condition=条件"
                         ),
                     },
                     "message": {
                         "type": "string",
                         "minLength": 1,
-                        "description": "触发时注入的消息内容（仅 action=setup 必填）",
+                        "description": "setup 必填：触发时注入的消息内容",
                     },
                     "delay_seconds": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 86400,
-                        "description": "延迟秒数（trigger_type=delay 时必填），最小 1 秒，最大 86400 秒（24小时）",
+                        "description": "delay 必填：延迟秒数（1–86400）",
                     },
                     "schedule_time": {
                         "type": "string",
                         "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}",
-                        "description": "定时触发时间（trigger_type=schedule 时必填），ISO 8601 格式，如: 2026-03-15T15:00:00",
+                        "description": "schedule 必填：触发时间（ISO 8601，如 2026-03-15T15:00:00）",
                     },
                     "interval": {
                         "type": "string",
                         "pattern": "^[0-9]+[smhd]",
                         "description": (
-                            "周期间隔（trigger_type=interval 时必填），"
-                            "支持格式: '30s', '5m', '1h', '1d', '1h30m'。"
-                            "最小 10 秒，最大 30 天"
+                            "interval 必填：周期间隔（如 30s/5m/1h/1d/1h30m；10 秒–30 天）"
                         ),
                     },
                     "max_count": {
                         "type": "integer",
                         "minimum": 0,
-                        "description": "最大触发次数（0 或不填表示无限），到达后触发器自动停止",
+                        "description": "最大触发次数（0/不填=无限，到达即停）",
                     },
                     "max_time": {
                         "type": "string",
                         "pattern": "^[0-9]+[smhd]",
                         "description": (
-                            "最长运行时间（到达后触发器自动停止），支持格式: '30m', '2h', '3d', '1h30m'。不填表示无限"
+                            "最长运行时间（如 30m/2h/1h30m；到达即停，不填=无限）"
                         ),
                     },
                     "event_type": {
                         "type": "string",
-                        "description": "监听的事件类型（trigger_type=event 时必填），如: task_completed, file_changed",
+                        "description": "event 必填：事件类型（如 task_completed、file_changed）",
                     },
                     "condition": {
                         "type": "string",
-                        "description": "条件表达式（trigger_type=condition 时必填），如: task_status == 'pending'",
+                        "description": "condition 必填：条件表达式（如 task_status == 'pending'）",
                     },
                     "trigger_action": {
                         "type": "string",
                         "enum": ["notify", "command"],
                         "description": (
-                            "触发动作: notify=注入 message 唤醒管道（默认，免审批），"
-                            "command=以参数列表执行宿主命令（需用户审批后才注册）"
+                            "notify=注入 message 唤醒管道（默认，免审批）；"
+                            "command=执行宿主命令（需用户审批后才注册）"
                         ),
                     },
                     "command": {
@@ -317,15 +310,14 @@ class TriggerSetupTool(BuiltinTool):
                         "items": {"type": "string"},
                         "minItems": 1,
                         "description": (
-                            "命令参数列表（trigger_action=command 时必填）：首个元素为"
-                            "可执行文件路径，其余为字面参数，不经 shell 解析"
-                            "（'echo hi' 这类 shell 字符串无效）"
+                            "command 动作必填：参数列表，首元素为可执行文件路径，"
+                            "其余为字面参数（不经 shell，'echo hi' 这类整串无效）"
                         ),
                     },
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "command 动作超时毫秒数（默认 10000），超时杀进程树",
+                        "description": "command 动作超时毫秒（默认 10000，超时杀进程树）",
                     },
                     "cwd": {
                         "type": "string",

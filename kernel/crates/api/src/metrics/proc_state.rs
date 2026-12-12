@@ -34,7 +34,7 @@ impl ProcStateSnapshot {
 /// 同口径）。
 ///
 /// - Windows：NtQuerySystemInformation SystemProcessInformation 的
-///   PrivatePageCount（见 [`extract_private_commit`]）。
+///   PrivatePageCount（见 [`commit_entries`]）。
 /// - Linux：/proc/<pid>/smaps_rollup 的 Private_Clean+Private_Dirty 近似
 ///   （见 [`collect_memory_commit_linux`] 的口径差异说明）。
 /// - 其他/失败：None。
@@ -94,7 +94,7 @@ fn collect_memory_commit_linux(pid: u32) -> Option<u64> {
 /// [`tests::private_commit_parse_matches_private_usage_truth`] 用
 /// K32GetProcessMemoryInfo PrivateUsage（同一真值的独立读面）对拍锁定。
 /// 平台盲区（2026-11-06 CI Linux clippy 首暴露）：唯一消费方
-/// `extract_private_commit` 是 windows 专属，模块随之门控，防 Linux 编译面
+/// `commit_entries` 是 windows 专属，模块随之门控，防 Linux 编译面
 /// dead_code 假红。
 #[cfg(target_os = "windows")]
 mod win_layout {
@@ -106,30 +106,94 @@ mod win_layout {
     pub(super) const MIN_ENTRY_LEN: usize = PRIVATE_PAGE_COUNT + 8;
 }
 
-/// 解析 SystemProcessInformation 全表缓冲，取目标 pid 的私有提交字节数
-/// （PrivatePageCount）。畸形缓冲（短表/偏移越界）一律 None 不 panic。
+/// 按 NextEntryOffset 链遍历 SystemProcessInformation 全表缓冲，逐条产出
+/// (pid, PrivatePageCount)。畸形条目（短表/偏移越界）处截断——其后的条目不可信
+/// 不再产出，既不 panic 也不虚构。
 #[cfg(target_os = "windows")]
-fn extract_private_commit(buf: &[u8], pid: u32) -> Option<u64> {
+fn commit_entries(buf: &[u8]) -> impl Iterator<Item = (u32, u64)> + '_ {
     fn read_le_u64(b: &[u8]) -> Option<u64> {
         Some(u64::from_le_bytes(b.get(..8)?.try_into().ok()?))
     }
     let mut off = 0usize;
-    loop {
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
         let cur = buf.get(off..)?;
         if cur.len() < win_layout::MIN_ENTRY_LEN {
             return None;
         }
         let next = u32::from_le_bytes(cur[0..4].try_into().ok()?) as usize;
         let pid_at = win_layout::UNIQUE_PROCESS_ID;
-        let entry_pid = read_le_u64(&cur[pid_at..pid_at + 8])? as u32;
-        if entry_pid == pid {
-            let commit_at = win_layout::PRIVATE_PAGE_COUNT;
-            return read_le_u64(&cur[commit_at..commit_at + 8]);
-        }
+        let commit_at = win_layout::PRIVATE_PAGE_COUNT;
+        let pid = read_le_u64(&cur[pid_at..pid_at + 8])? as u32;
+        let commit = read_le_u64(&cur[commit_at..commit_at + 8])?;
         if next == 0 {
-            return None;
+            done = true;
+        } else {
+            off += next;
         }
-        off += next;
+        Some((pid, commit))
+    })
+}
+
+/// 一轮进程表的私有提交索引：pid → PrivatePageCount 字节数。同 pid 多条时
+/// 首条为准（与逐条遍历的命中序一致）。
+#[cfg(target_os = "windows")]
+fn index_private_commits(buf: &[u8]) -> std::collections::HashMap<u32, u64> {
+    let mut index = std::collections::HashMap::new();
+    for (pid, commit) in commit_entries(buf) {
+        index.entry(pid).or_insert(commit);
+    }
+    index
+}
+
+// 测试观测面：本线程读进程表的次数（断言「一轮采样只读一次进程表」）。
+#[cfg(all(test, windows))]
+thread_local! {
+    static TABLE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 读一次 SystemProcessInformation 全表（同步阻塞系统调用），写入 `buf` 并返回
+/// 有效字节数；读失败返回 None（不 panic）。
+///
+/// `buf` 跨轮复用：长度即上轮读表所需容量，只在不足时增长——缓冲不足
+/// （STATUS_INFO_LENGTH_MISMATCH）翻倍重试，上限 64MB 防失控。内容不预先清零：
+/// 调用方只读返回的有效字节数，其后的陈旧字节不可达。
+#[cfg(target_os = "windows")]
+fn query_process_table(buf: &mut Vec<u8>) -> Option<usize> {
+    use windows_sys::Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SystemProcessInformation,
+    };
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+    // 首读容量：装机进程表约 970 KB（448 进程 / 8459 线程），1 MiB 留少量余量。
+    const INITIAL_BYTES: usize = 1 << 20;
+    const MAX_BYTES: usize = 1 << 26;
+    #[cfg(test)]
+    TABLE_READS.with(|reads| reads.set(reads.get() + 1));
+    if buf.len() < INITIAL_BYTES {
+        buf.resize(INITIAL_BYTES, 0);
+    }
+    loop {
+        let mut ret_len: u32 = 0;
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessInformation,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut ret_len,
+            )
+        };
+        if status == 0 {
+            return Some((ret_len as usize).min(buf.len()));
+        }
+        if status == STATUS_INFO_LENGTH_MISMATCH && buf.len() < MAX_BYTES {
+            let grown = buf.len().saturating_mul(2).min(MAX_BYTES);
+            buf.resize(grown, 0);
+            continue;
+        }
+        return None;
     }
 }
 
@@ -140,35 +204,16 @@ fn extract_private_commit(buf: &[u8], pid: u32) -> Option<u64> {
 /// 物理内存的私有页，空闲进程私有页被换出后严重缩水——真机实测 12 插件进程
 /// 合计显示 151.9MB vs 私有提交真值 880.1MB）。
 ///
-/// 进程表动态变化，缓冲不足（STATUS_INFO_LENGTH_MISMATCH）翻倍重试，上限
-/// 64MB 防失控；失败返回 None（不 panic）。
+/// 单 pid 一次性读表（每次调用各读一遍全表）；同一轮要查多个 pid 的调用方走
+/// [`ProcTableSample`]（一轮只读一次）。
 #[cfg(target_os = "windows")]
 fn collect_memory_commit_windows(pid: u32) -> Option<u64> {
-    use windows_sys::Wdk::System::SystemInformation::{
-        NtQuerySystemInformation, SystemProcessInformation,
-    };
-    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
-    let mut size: usize = 1 << 20;
-    loop {
-        let mut buf = vec![0u8; size];
-        let mut ret_len: u32 = 0;
-        let status = unsafe {
-            NtQuerySystemInformation(
-                SystemProcessInformation,
-                buf.as_mut_ptr().cast(),
-                size as u32,
-                &mut ret_len,
-            )
-        };
-        if status == 0 {
-            return extract_private_commit(&buf, pid);
-        }
-        if status == STATUS_INFO_LENGTH_MISMATCH && size < (1 << 26) {
-            size *= 2;
-            continue;
-        }
-        return None;
-    }
+    let mut buf = Vec::new();
+    query_process_table(&mut buf).and_then(|valid| {
+        commit_entries(&buf[..valid])
+            .find(|(entry_pid, _)| *entry_pid == pid)
+            .map(|(_, commit)| commit)
+    })
 }
 
 // ── 跳板下探（uv venv trampoline）────────────────────────────────────────
@@ -271,6 +316,78 @@ fn resolve_worker_pid(host_pid: u32, _index: &()) -> u32 {
 #[cfg(not(windows))]
 fn build_process_index() -> Option<()> {
     Some(())
+}
+
+// ── 进程表采样（一轮一次，多 pid 复用）─────────────────────────────────────
+//
+// 私有提交取自 SystemProcessInformation 全表：同一轮内全部宿主 pid 共用一次
+// 读表（此前逐 pid 各读一遍全表、各新分配并清零 1 MiB——每 10 s 轮 N 个成员
+// 就是 N 次全表查询）。
+
+/// 一轮进程表采样（[`capture_proc_table`] 的产物）：同一轮内多个宿主 pid
+/// 共用，系统调用各只付一次。
+#[derive(Default)]
+struct ProcTableSample {
+    /// pid → (exe 名小写, 直接子进程)：跳板下探用（[`build_process_index`]）；
+    /// 取索引失败为 None，观测 pid 回落宿主 pid。
+    #[cfg(windows)]
+    proc_index: Option<std::collections::HashMap<u32, (String, Vec<u32>)>>,
+    #[cfg(not(windows))]
+    proc_index: Option<()>,
+    /// pid → 私有提交字节数（一次全表查询建的索引）；读表失败为空表。
+    #[cfg(windows)]
+    commits: std::collections::HashMap<u32, u64>,
+}
+
+impl ProcTableSample {
+    /// 读一次进程表建索引（同步阻塞系统调用，调用方负责放阻塞池）；`buf` 为
+    /// 跨轮复用的进程表缓冲。读表失败 = 空索引，全部 pid 查无（与逐 pid 读表
+    /// 失败同口径）。`query` 即读面本身，测试以打桩替换。
+    #[cfg(windows)]
+    fn capture_with(query: impl FnOnce(&mut Vec<u8>) -> Option<usize>, buf: &mut Vec<u8>) -> Self {
+        let commits = query(buf)
+            .map(|valid| index_private_commits(&buf[..valid]))
+            .unwrap_or_default();
+        Self {
+            proc_index: build_process_index(),
+            commits,
+        }
+    }
+
+    /// 宿主 pid 的观测 pid：有子进程按跳板下探规则选真身，否则原样。
+    fn observed_pid(&self, host_pid: u32) -> u32 {
+        self.proc_index
+            .as_ref()
+            .map_or(host_pid, |idx| resolve_worker_pid(host_pid, idx))
+    }
+
+    /// 观测 pid 的私有提交字节数。Windows 查本轮索引；其他平台无全表读面，
+    /// 逐 pid 现采（/proc 单文件读）。
+    fn commit_of(&self, pid: u32) -> Option<u64> {
+        #[cfg(windows)]
+        {
+            self.commits.get(&pid).copied()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self;
+            collect_memory_commit(pid)
+        }
+    }
+}
+
+/// 取一轮进程表（生产读面）。Windows 读一次全表建索引；其他平台无全表读面，
+/// 只建下探索引（私有提交逐 pid 现采）。
+#[cfg(windows)]
+fn capture_proc_table(buf: &mut Vec<u8>) -> ProcTableSample {
+    ProcTableSample::capture_with(query_process_table, buf)
+}
+
+#[cfg(not(windows))]
+fn capture_proc_table(_buf: &mut Vec<u8>) -> ProcTableSample {
+    ProcTableSample {
+        proc_index: build_process_index(),
+    }
 }
 
 // ── 内核自身进程采样（性能监测补强 T5，G1 CPU + G2 句柄 内核侧）──────────
@@ -482,49 +599,121 @@ pub fn collect_proc_state(agg: &MetricsAggregator, snap: &ProcStateSnapshot) {
     }
 }
 
-/// 把一批宿主快照按成员插件写入聚合器（不含 last_crash_ts——崩溃回调唯一写方）。
+/// 一轮宿主采样（阻塞段）：有 pid 可查才取进程表，再展开成员插件快照。
+/// `buf` 为跨轮复用的进程表缓冲。
+fn sample_hosts(
+    buf: &mut Vec<u8>,
+    hosts: &[agentos_invoker::HostProcSnapshot],
+) -> Vec<ProcStateSnapshot> {
+    sample_hosts_with(|| capture_proc_table(buf), hosts)
+}
+
+/// [`sample_hosts`] 的实现体：进程表由 `capture` 现取（生产 = 读系统进程表；
+/// 测试打桩计数、造表）。没有 pid 可查（全部 HTTP transport / 无宿主）就不取
+/// 进程表，alive/uptime 照常展开。
+fn sample_hosts_with(
+    capture: impl FnOnce() -> ProcTableSample,
+    hosts: &[agentos_invoker::HostProcSnapshot],
+) -> Vec<ProcStateSnapshot> {
+    let table = if hosts.iter().any(|host| host.pid.is_some()) {
+        capture()
+    } else {
+        ProcTableSample::default()
+    };
+    host_member_snapshots(&table, hosts)
+}
+
+/// 把一批宿主快照按本轮进程表展开为成员插件快照（纯计算，无系统调用）。
 ///
-/// pid/内存按轮次一次性的进程快照下探到真实工作进程（uv venv trampoline
-/// 场景跳板空壳 ≠ 真实解释器，见 [`build_process_index`]）；下探失败回落
-/// 宿主 pid 原样。alive/uptime 语义不变（跳板与真身同生命周期）。
-fn write_host_snapshots(agg: &MetricsAggregator, hosts: &[agentos_invoker::HostProcSnapshot]) {
-    let proc_index = build_process_index();
-    for host in hosts {
-        for plugin_id in &host.plugin_ids {
-            let observed_pid = host.pid.map(|pid| {
-                proc_index
-                    .as_ref()
-                    .map_or(pid, |idx| resolve_worker_pid(pid, idx))
-            });
-            let snap = ProcStateSnapshot {
+/// pid/内存按下探到真实工作进程（uv venv trampoline 场景跳板空壳 ≠ 真实
+/// 解释器，见 [`build_process_index`]）；下探失败回落宿主 pid 原样。alive/uptime
+/// 语义不变（跳板与真身同生命周期）。同一宿主的成员共享同一份提交量。
+fn host_member_snapshots(
+    table: &ProcTableSample,
+    hosts: &[agentos_invoker::HostProcSnapshot],
+) -> Vec<ProcStateSnapshot> {
+    hosts
+        .iter()
+        .flat_map(|host| {
+            host.plugin_ids
+                .iter()
+                .map(move |plugin_id| (host, plugin_id))
+        })
+        .map(|(host, plugin_id)| {
+            let observed_pid = host.pid.map(|pid| table.observed_pid(pid));
+            ProcStateSnapshot {
                 plugin_id: plugin_id.clone(),
                 alive: host.alive,
                 pid: observed_pid.or(host.pid),
-                memory_commit_bytes: observed_pid.and_then(collect_memory_commit),
+                memory_commit_bytes: observed_pid.and_then(|pid| table.commit_of(pid)),
                 uptime_secs: host.uptime_secs,
                 last_crash_ts: None,
-            };
-            collect_proc_state(agg, &snap);
-        }
+            }
+        })
+        .collect()
+}
+
+/// 把成员插件快照写入聚合器（不含 last_crash_ts——崩溃回调唯一写方）。
+fn write_host_snapshots(agg: &MetricsAggregator, snaps: &[ProcStateSnapshot]) {
+    for snap in snaps {
+        collect_proc_state(agg, snap);
     }
 }
 
 /// 宿主盒子快照的内存富化（只读端点 `GET /api/v1/plugins/hosts` 的 api 侧半刀）。
 ///
 /// 私有提交采集面归 api crate（invoker 不持），盒子按 pid 就地补 `commit_mb`：
-/// 进程索引一轮一建（与 [`write_host_snapshots`] 同款下探——uv venv trampoline
-/// 场景跳板空壳 ≠ 真实解释器，pid/内存两列同步取真实进程），下探失败回落宿主
-/// pid 原样；无 pid（HTTP transport / 未连接）恒 None。
-pub fn enrich_host_boxes_rss(hosts: &mut [agentos_core::traits::HostBox]) {
-    let proc_index = build_process_index();
+/// 进程表一轮一取（与 [`sample_hosts`] 同款跳板下探——uv venv trampoline 场景
+/// 跳板空壳 ≠ 真实解释器，pid/内存两列同步取真实进程），下探失败回落宿主 pid
+/// 原样；无 pid（HTTP transport / 未连接）恒 None。进程表系统调用放阻塞池；
+/// 阻塞任务被取消/panic 时本次不富化（`commit_mb` 保持 None，诚实缺数）。
+pub async fn enrich_host_boxes_rss(hosts: &mut [agentos_core::traits::HostBox]) {
+    if !hosts.iter().any(|host| host.pid.is_some()) {
+        return;
+    }
+    let table = match tokio::task::spawn_blocking(move || capture_proc_table(&mut Vec::new())).await
+    {
+        Ok(table) => table,
+        Err(err) => {
+            tracing::warn!(
+                target: "proc-state",
+                error = %err,
+                "host box enrichment aborted; commit_mb left unset this call"
+            );
+            return;
+        }
+    };
+    apply_host_boxes_rss(&table, hosts);
+}
+
+/// 把一轮进程表采样落到宿主盒子（纯计算）：按 pid 补 `commit_mb`（MB）。
+fn apply_host_boxes_rss(table: &ProcTableSample, hosts: &mut [agentos_core::traits::HostBox]) {
     for host in hosts.iter_mut() {
         let Some(pid) = host.pid else {
             continue;
         };
-        let observed = proc_index
-            .as_ref()
-            .map_or(pid, |idx| resolve_worker_pid(pid, idx));
-        host.commit_mb = collect_memory_commit(observed).map(|b| b as f64 / (1024.0 * 1024.0));
+        let observed = table.observed_pid(pid);
+        host.commit_mb = table
+            .commit_of(observed)
+            .map(|bytes| bytes as f64 / (1024.0 * 1024.0));
+    }
+}
+
+/// 等阻塞池采样返回。阻塞任务被取消/panic（JoinError）时缓冲随任务丢失——
+/// 换新缓冲、本轮不落任何快照（缺一轮观测，下轮照常），不中断轮询。
+async fn join_host_sampling(
+    task: tokio::task::JoinHandle<(Vec<u8>, Vec<ProcStateSnapshot>)>,
+) -> (Vec<u8>, Vec<ProcStateSnapshot>) {
+    match task.await {
+        Ok(sampled) => sampled,
+        Err(err) => {
+            tracing::warn!(
+                target: "proc-state",
+                error = %err,
+                "host proc sampling aborted; this tick writes nothing"
+            );
+            (Vec::new(), Vec::new())
+        }
     }
 }
 
@@ -535,6 +724,9 @@ pub fn enrich_host_boxes_rss(hosts: &mut [agentos_core::traits::HostBox]) {
 /// 回调单独写，本任务不覆盖（快照恒 None）。采集失败（进程表查无该 pid 等）
 /// 返回 None 跳过该字段，不 panic。同循环附带内核自身进程采样
 /// （[`sample_kernel_self`] → kernel_proc_* gauge，性能监测补强 T5）。
+///
+/// 进程表系统调用（同步阻塞）在阻塞池执行，不占 async worker；每轮只取一次
+/// 进程表，缓冲跨轮复用。
 pub fn spawn_proc_state_poller(
     invoker: Arc<agentos_invoker::PluginInvokerImpl>,
     agg: MetricsAggregator,
@@ -550,11 +742,21 @@ pub fn spawn_proc_state_poller(
         // 0.38 的 get_current_pid 返回 Result<Pid, &str>（0.39 起才 Option），
         // Err → None → 不采样不落数
         let self_pid = sysinfo::get_current_pid().ok();
+        // 进程表缓冲跨轮复用：随采样任务进出阻塞池（阻塞闭包须 'static）。
+        let mut table_buf: Vec<u8> = Vec::new();
         agentos_core::task_activity::set_current_label("idle: next tick");
         loop {
             tick.tick().await;
             agentos_core::task_activity::set_current_label("sampling host proc snapshots");
-            write_host_snapshots(&agg, &invoker.host_proc_snapshots().await);
+            let hosts = invoker.host_proc_snapshots().await;
+            let mut buf = std::mem::take(&mut table_buf);
+            let task = tokio::task::spawn_blocking(move || {
+                let snaps = sample_hosts(&mut buf, &hosts);
+                (buf, snaps)
+            });
+            let (buf, snaps) = join_host_sampling(task).await;
+            table_buf = buf;
+            write_host_snapshots(&agg, &snaps);
             agentos_core::task_activity::set_current_label("sampling kernel self proc");
             sample_kernel_self(&mut self_sys, self_pid, &agg);
             agentos_core::task_activity::set_current_label("idle: next tick");
@@ -867,38 +1069,64 @@ mod tests {
         );
     }
 
+    /// 取值口径（真实进程表）：索引查到的每个 pid 的提交量，恒等于顺序遍历
+    /// 在同一张表上命中的值——轮询走索引与逐 pid 读表是同一读面同一取值。
+    /// 同表对拍不受进程提交量随并发漂移的影响（真值对拍见上一个用例）。
     #[test]
-    #[cfg(target_os = "windows")]
-    fn extract_private_commit_hits_target_entry() {
-        // 多节点链表：目标 pid 在第二节的命中路径——遍历必须跨过首节点；
-        // 两节点各命中一次（非单点输入拟合）
+    #[cfg(windows)]
+    fn commit_index_matches_sequential_lookup_on_same_table() {
         let mut buf = Vec::new();
-        push_snap_entry(&mut buf, 208, 111, 10_000_000);
-        push_snap_entry(&mut buf, 0, 222, 223_553_536);
-        assert_eq!(extract_private_commit(&buf, 222), Some(223_553_536));
-        assert_eq!(extract_private_commit(&buf, 111), Some(10_000_000));
-        // 未命中（链尾无此 pid）→ None
-        assert_eq!(extract_private_commit(&buf, 999), None);
+        let valid = query_process_table(&mut buf).expect("process table readable");
+        let table = &buf[..valid];
+        let index = index_private_commits(table);
+        let self_pid = std::process::id();
+        assert!(index.contains_key(&self_pid), "索引应含自身进程");
+        let mut checked = 0usize;
+        for (pid, _) in commit_entries(table) {
+            // 顺序遍历在该表上首次命中的值 = 索引值（同 pid 多条时首条为准）
+            let first_hit = commit_entries(table)
+                .find(|(entry_pid, _)| *entry_pid == pid)
+                .map(|(_, commit)| commit);
+            assert_eq!(index.get(&pid).copied(), first_hit, "pid {pid}");
+            checked += 1;
+        }
+        assert!(checked > 1, "真实进程表应有多条条目，got {checked}");
     }
 
     #[test]
     #[cfg(target_os = "windows")]
-    fn extract_private_commit_malformed_buffers_return_none() {
-        // 畸形缓冲族：空表 / 头部不足最小条目长 / next 偏移越界——一律 None 不 panic
-        assert_eq!(extract_private_commit(&[], 1), None);
-        assert_eq!(extract_private_commit(&[0u8; 16], 1), None);
+    fn commit_index_hits_every_entry() {
+        // 多节点链表：索引必须跨过首节点收全两节（非单点输入拟合）
+        let mut buf = Vec::new();
+        push_snap_entry(&mut buf, 208, 111, 10_000_000);
+        push_snap_entry(&mut buf, 0, 222, 223_553_536);
+        let index = index_private_commits(&buf);
+        assert_eq!(index.get(&222), Some(&223_553_536));
+        assert_eq!(index.get(&111), Some(&10_000_000));
+        // 表内查无该 pid → 不在索引（查询即 None）
+        assert!(!index.contains_key(&999));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn commit_index_truncates_at_malformed_entry() {
+        // 畸形缓冲族：空表 / 头部不足最小条目长 / next 偏移越界——不 panic
+        assert!(index_private_commits(&[]).is_empty());
+        assert!(index_private_commits(&[0u8; 16]).is_empty());
+        // next 偏移(4096)越出缓冲：首条照常入索引，其后无可信条目
         let mut buf = Vec::new();
         push_snap_entry(&mut buf, 4096, 1, 1024);
-        // 表内 pid 命中正常返回（越界路径只对表外 pid 走到）
-        assert_eq!(extract_private_commit(&buf, 1), Some(1024));
-        // next 偏移(4096)越出缓冲 → 遍历中断返回 None，不 panic
-        assert_eq!(extract_private_commit(&buf, 999), None);
-        // 截短一字节（207 < MIN_ENTRY_LEN）→ 同 pid 也不可信，None；
+        assert_eq!(index_private_commits(&buf).get(&1), Some(&1024));
+        assert_eq!(index_private_commits(&buf).len(), 1);
+        // 截短一字节（207 < MIN_ENTRY_LEN）：末条不可信不入索引，首条照常；
         // 补齐到 208 立即恢复可信——字节级边界锁定 PrivatePageCount 尾偏移
-        let mut short = Vec::new();
-        push_snap_entry(&mut short, 0, 1, 1024);
-        assert_eq!(extract_private_commit(&short[..207], 1), None);
-        assert_eq!(extract_private_commit(&short, 1), Some(1024));
+        let mut two = Vec::new();
+        push_snap_entry(&mut two, 208, 1, 1024);
+        push_snap_entry(&mut two, 0, 2, 2048);
+        let index = index_private_commits(&two[..two.len() - 1]);
+        assert_eq!(index.get(&1), Some(&1024));
+        assert!(!index.contains_key(&2), "畸形条目不入索引");
+        assert_eq!(index_private_commits(&two).get(&2), Some(&2048));
     }
 
     /// 造一节 SystemProcessInformation 链表条目（只填解析所需偏移：+0
@@ -974,6 +1202,46 @@ mod tests {
             .is_empty());
     }
 
+    /// 一轮宿主采样对全部成员只读一次进程表（同轮多 pid 复用同一张表）。
+    ///
+    /// 修复前每个成员插件各读一遍全表（每 10 s 轮 N 次 NtQuerySystemInformation，
+    /// 各新分配并清零 1 MiB）；计数面 = 真实读表函数（[`query_process_table`]）。
+    #[test]
+    #[cfg(windows)]
+    fn one_host_sampling_round_reads_process_table_once() {
+        TABLE_READS.with(|reads| reads.set(0));
+        let agg = MetricsAggregator::new();
+        // 不可能存在的 pid：读表必落空但不影响计数（测试不受真实进程表影响）
+        let hosts = vec![
+            agentos_invoker::HostProcSnapshot {
+                host_key: "group:light:1".to_string(),
+                pid: Some(u32::MAX - 1),
+                alive: true,
+                uptime_secs: Some(120),
+                plugin_ids: vec!["a".to_string(), "b".to_string(), "c".to_string()],
+            },
+            agentos_invoker::HostProcSnapshot {
+                host_key: "plugin:solo".to_string(),
+                pid: Some(u32::MAX - 2),
+                alive: true,
+                uptime_secs: Some(30),
+                plugin_ids: vec!["d".to_string(), "e".to_string()],
+            },
+        ];
+        let snaps = sample_hosts(&mut Vec::new(), &hosts);
+        assert_eq!(
+            TABLE_READS.with(std::cell::Cell::get),
+            1,
+            "同一轮 5 个成员插件只应读一次进程表"
+        );
+        // 一轮读表仍给每个成员落进程态（alive/pid 照常）
+        write_host_snapshots(&agg, &snaps);
+        for plugin in ["a", "b", "c", "d", "e"] {
+            let alive = agg.query(Some(plugin), Some("process.alive"), None, &Labels::new());
+            assert_eq!(alive[0].latest, Some(1.0), "{plugin}");
+        }
+    }
+
     #[test]
     fn write_host_snapshots_writes_per_member_and_skips_last_crash() {
         let agg = MetricsAggregator::new();
@@ -986,7 +1254,8 @@ mod tests {
             uptime_secs: Some(120),
             plugin_ids: vec!["a".to_string(), "b".to_string()],
         }];
-        super::write_host_snapshots(&agg, &hosts);
+        let snaps = sample_hosts(&mut Vec::new(), &hosts);
+        write_host_snapshots(&agg, &snaps);
         // 合宿两成员各得一份进程态（共享同一宿主进程）
         for plugin in ["a", "b"] {
             let views = agg.query(Some(plugin), Some("process.alive"), None, &Labels::new());
@@ -1003,8 +1272,8 @@ mod tests {
 
     /// 宿主盒子内存富化：活 pid 采到则必为正（自身进程恒活）；不存在的 pid
     /// 与无 pid（HTTP transport）恒 None——三组有区分度输入共用同一采集面。
-    #[test]
-    fn enrich_host_boxes_rss_fills_living_pid_and_skips_pidless() {
+    #[tokio::test]
+    async fn enrich_host_boxes_rss_fills_living_pid_and_skips_pidless() {
         use agentos_core::traits::{HostBox, HostBoxKind};
         let make_box = |host_key: &str, kind: HostBoxKind, pid: Option<u32>| HostBox {
             host_key: host_key.to_string(),
@@ -1028,7 +1297,7 @@ mod tests {
             make_box("plugin:ghost", HostBoxKind::Solo, Some(u32::MAX - 1)),
             make_box("group:http:1", HostBoxKind::Group, None),
         ];
-        super::enrich_host_boxes_rss(&mut hosts);
+        enrich_host_boxes_rss(&mut hosts).await;
         // 自身进程必活：私有提交采到则必为正
         assert!(
             hosts[0].commit_mb.is_none_or(|v| v > 0.0),
@@ -1039,6 +1308,221 @@ mod tests {
         assert_eq!(hosts[1].commit_mb, None);
         // 无 pid（HTTP transport）恒 None
         assert_eq!(hosts[2].commit_mb, None);
+    }
+
+    /// 造一张 SystemProcessInformation 链表（只含解析所需偏移，末条 next=0）。
+    #[cfg(windows)]
+    fn snap_table(rows: &[(usize, u64)]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        let last = rows.len().saturating_sub(1);
+        for (i, (pid, commit)) in rows.iter().enumerate() {
+            push_snap_entry(&mut buf, if i == last { 0 } else { 208 }, *pid, *commit);
+        }
+        buf
+    }
+
+    /// 三宿主五成员的轮询输入（pid 均取不可能存在的值：跳板下探必回落宿主
+    /// pid，结果只取决于打桩进程表）。
+    #[cfg(windows)]
+    fn polling_hosts() -> Vec<agentos_invoker::HostProcSnapshot> {
+        let host = |host_key: &str, pid: Option<u32>, uptime: u64, ids: &[&str]| {
+            agentos_invoker::HostProcSnapshot {
+                host_key: host_key.to_string(),
+                pid,
+                alive: true,
+                uptime_secs: Some(uptime),
+                plugin_ids: ids.iter().map(|id| id.to_string()).collect(),
+            }
+        };
+        vec![
+            host("group:light:1", Some(4242), 10, &["a", "b"]),
+            host("plugin:solo", Some(4343), 20, &["c"]),
+            host("plugin:http", None, 30, &["d"]),
+        ]
+    }
+
+    /// 打桩读面：读一次即把 `table` 写进缓冲并回有效字节数；`reads` 计读表次数。
+    #[cfg(windows)]
+    fn fake_query<'a>(
+        table: &'a [u8],
+        reads: &'a std::cell::Cell<usize>,
+        outcome: Option<()>,
+    ) -> impl FnOnce(&mut Vec<u8>) -> Option<usize> + 'a {
+        move |buf| {
+            reads.set(reads.get() + 1);
+            outcome.map(|()| {
+                buf.clear();
+                buf.extend_from_slice(table);
+                table.len()
+            })
+        }
+    }
+
+    /// 打桩取表：用 `fake_query` 建一轮采样（接缝 = [`ProcTableSample::capture_with`]）。
+    #[cfg(windows)]
+    fn stub_capture<'a>(
+        table: &'a [u8],
+        reads: &'a std::cell::Cell<usize>,
+        outcome: Option<()>,
+    ) -> impl FnOnce() -> ProcTableSample + 'a {
+        move || ProcTableSample::capture_with(fake_query(table, reads, outcome), &mut Vec::new())
+    }
+
+    /// 取值口径：同一 pid 的 memory_commit_bytes = 进程表里该 pid 的
+    /// PrivatePageCount；同宿主成员共享一份；无 pid 的成员查无（None）而
+    /// alive/uptime 照常——一轮 5 个成员只读一次表。
+    #[test]
+    #[cfg(windows)]
+    fn member_commits_come_from_one_process_table_read() {
+        let table = snap_table(&[(4242, 11_000), (4343, 22_000), (4545, 33_000)]);
+        let reads = std::cell::Cell::new(0);
+        let snaps = sample_hosts_with(stub_capture(&table, &reads, Some(())), &polling_hosts());
+        assert_eq!(reads.get(), 1, "一轮只读一次进程表");
+        let commit = |plugin: &str| {
+            snaps
+                .iter()
+                .find(|snap| snap.plugin_id == plugin)
+                .unwrap_or_else(|| panic!("{plugin} 应有快照"))
+        };
+        // 同宿主两成员共享同一份提交量（合宿 = 同一进程）
+        assert_eq!(commit("a").memory_commit_bytes, Some(11_000));
+        assert_eq!(commit("b").memory_commit_bytes, Some(11_000));
+        assert_eq!(commit("c").memory_commit_bytes, Some(22_000));
+        // 无 pid（HTTP transport）：内存查无，alive/uptime 照常
+        let d = commit("d");
+        assert_eq!(d.memory_commit_bytes, None);
+        assert!(d.alive);
+        assert_eq!(d.uptime_secs, Some(30));
+        // 表内其余 pid 不被任何成员取用
+        assert_eq!(snaps.len(), 4);
+    }
+
+    /// 无 pid 可查的轮次（全 HTTP transport / 无宿主）不读进程表；alive/uptime 照落。
+    #[test]
+    #[cfg(windows)]
+    fn round_without_any_pid_skips_process_table_read() {
+        let reads = std::cell::Cell::new(0);
+        // 空宿主集
+        let empty = sample_hosts_with(stub_capture(&[], &reads, Some(())), &[]);
+        assert!(empty.is_empty());
+        // 有宿主但全部无 pid
+        let pidless = vec![agentos_invoker::HostProcSnapshot {
+            host_key: "plugin:http".to_string(),
+            pid: None,
+            alive: true,
+            uptime_secs: Some(7),
+            plugin_ids: vec!["d".to_string()],
+        }];
+        let snaps = sample_hosts_with(stub_capture(&[], &reads, Some(())), &pidless);
+        assert_eq!(reads.get(), 0, "没有 pid 可查就不读进程表");
+        assert_eq!(snaps.len(), 1);
+        assert!(snaps[0].alive);
+        assert_eq!(snaps[0].uptime_secs, Some(7));
+    }
+
+    /// 读表失败 / 表内查无该 pid / 表尾畸形：对应成员内存诚实缺数（None），
+    /// 其余成员照常，不 panic。
+    #[test]
+    #[cfg(windows)]
+    fn failed_or_truncated_table_leaves_commits_unset() {
+        // ① 读表失败（None）→ 全部成员查无
+        let reads = std::cell::Cell::new(0);
+        let snaps = sample_hosts_with(stub_capture(&[], &reads, None), &polling_hosts());
+        assert!(snaps.iter().all(|snap| snap.memory_commit_bytes.is_none()));
+        // ② 表里只有一个宿主 pid：另一宿主的成员查无，本宿主的照常
+        let table = snap_table(&[(4242, 11_000)]);
+        let snaps = sample_hosts_with(stub_capture(&table, &reads, Some(())), &polling_hosts());
+        let commit = |plugin: &str| {
+            snaps
+                .iter()
+                .find(|snap| snap.plugin_id == plugin)
+                .unwrap_or_else(|| panic!("{plugin} 应有快照"))
+                .memory_commit_bytes
+        };
+        assert_eq!(commit("a"), Some(11_000));
+        assert_eq!(commit("c"), None, "表内查无的 pid 诚实缺数");
+        // ③ 表尾畸形（末条截短一字节）：末条 pid 不可信不入索引，此前条目照常
+        let table = snap_table(&[(4242, 11_000), (4343, 22_000)]);
+        let snaps = sample_hosts_with(
+            stub_capture(&table[..table.len() - 1], &reads, Some(())),
+            &polling_hosts(),
+        );
+        let commit = |plugin: &str| {
+            snaps
+                .iter()
+                .find(|snap| snap.plugin_id == plugin)
+                .unwrap_or_else(|| panic!("{plugin} 应有快照"))
+                .memory_commit_bytes
+        };
+        assert_eq!(commit("a"), Some(11_000), "畸形条目之前的 pid 照常命中");
+        assert_eq!(commit("c"), None, "畸形条目处的 pid 不入索引");
+    }
+
+    /// 进程表缓冲跨轮复用（真实读表）：两轮同一缓冲——指针与长度不变、不重新
+    /// 分配；两轮都能查到自身进程的私有提交。
+    #[test]
+    #[cfg(windows)]
+    fn process_table_buffer_is_reused_across_rounds() {
+        let mut buf = Vec::new();
+        let first = ProcTableSample::capture_with(query_process_table, &mut buf);
+        let (ptr, len) = (buf.as_ptr(), buf.len());
+        assert!(len >= 1 << 20, "首读后缓冲应达到初始容量 1 MiB，got {len}");
+        let second = ProcTableSample::capture_with(query_process_table, &mut buf);
+        assert_eq!(buf.as_ptr(), ptr, "第二轮不应重新分配缓冲");
+        assert_eq!(buf.len(), len, "第二轮缓冲长度不变");
+        let self_pid = std::process::id();
+        assert!(first.commit_of(self_pid).is_some(), "首轮应查到自身进程");
+        assert!(
+            second.commit_of(self_pid).is_some(),
+            "复用缓冲的第二轮应查到自身进程"
+        );
+    }
+
+    /// 宿主盒子富化的取值口径：commit_mb = 进程表里观测 pid 的提交字节数 / 1 MiB。
+    #[test]
+    #[cfg(windows)]
+    fn host_box_commit_mb_is_table_bytes_over_mib() {
+        use agentos_core::traits::{HostBox, HostBoxKind};
+        use std::collections::HashMap;
+        let make_box = |pid: Option<u32>| HostBox {
+            host_key: "k".to_string(),
+            kind: HostBoxKind::Solo,
+            pid,
+            alive: true,
+            commit_mb: None,
+            uptime_secs: None,
+            spawned_members: vec![],
+            members: vec![],
+            slot_used: 1,
+            slot_cap: 1,
+            in_flight: 0,
+            member_in_flight: Default::default(),
+            last_call_at: None,
+            starting: false,
+            starting_members: vec![],
+        };
+        let table = ProcTableSample {
+            proc_index: None,
+            commits: HashMap::from([(4242u32, 3 * 1024 * 1024 + 512 * 1024)]),
+        };
+        let mut hosts = vec![make_box(Some(4242)), make_box(Some(99)), make_box(None)];
+        apply_host_boxes_rss(&table, &mut hosts);
+        assert_eq!(hosts[0].commit_mb, Some(3.5), "字节 / 1 MiB");
+        assert_eq!(hosts[1].commit_mb, None, "表内查无 → None");
+        assert_eq!(hosts[2].commit_mb, None, "无 pid → 不动（恒 None）");
+    }
+
+    /// 阻塞采样任务被取消/panic（JoinError）：缓冲随之丢失，本轮交回空缓冲与
+    /// 零快照——缺一轮观测，不 panic。
+    #[tokio::test]
+    async fn aborted_sampling_task_yields_empty_round() {
+        // 采集订阅在场：warn 文案的求值分支真实执行
+        let (_guard, _logs) = crate::test_env::capture_logs();
+        let task: tokio::task::JoinHandle<(Vec<u8>, Vec<ProcStateSnapshot>)> =
+            tokio::spawn(async { panic!("sampling task boom") });
+        let (buf, snaps) = join_host_sampling(task).await;
+        assert!(buf.is_empty(), "丢失的缓冲换新（空）");
+        assert!(snaps.is_empty(), "本轮不落任何快照");
     }
 
     // ── 跳板下探 ──

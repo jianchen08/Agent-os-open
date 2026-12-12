@@ -40,7 +40,6 @@ export function ModePanelBadge({ mode }: { mode: string }) {
   )
 }
 
-export default ModePanelBadge
 
 /**
  * ModeTagBadges · 模式标签集渲染（模式状态键标签集化）。

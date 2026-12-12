@@ -882,6 +882,8 @@ async fn list_and_get_message_segments_resolve_members() {
 #[tokio::test]
 async fn purge_orphan_blobs_keeps_segment_member_blobs() {
     let store = SqliteStore::open_memory().unwrap();
+    // 清扫面要求账本引用回填已完成（空库/少量 trace 即时完成）。
+    assert!(store.backfill_trace_blob_refs().await.unwrap());
     let pid = "pipe-purge";
     let assistant = json!({"role": "assistant", "content": "被删后缀"});
     store

@@ -75,6 +75,33 @@ class TestACEntryParsing:
         assert entries[1].rows[1].executor == "人类"
         assert entries[1].rows[1].severity == "warn"
 
+    def test_multi_digit_ac_id_not_truncated(self):
+        # 两位数编号整段是编号：AC-13 不能被截成 AC-1，标题不能带上余下的数字
+        text = make_feature_doc() + """
+### AC-9 第九条
+**判定条件**
+| 维度 | 契约 | 执行者 | 载体 | 阻断 |
+|---|---|---|---|---|
+| 渲染 | A 正确 | 代码 | a.test.py::t9 | block |
+### AC-12 第十二条
+**判定条件**
+| 维度 | 契约 | 执行者 | 载体 | 阻断 |
+|---|---|---|---|---|
+| 渲染 | A 正确 | 代码 | a.test.py::t12 | block |
+### AC-13 第十三条
+**判定条件**
+| 维度 | 契约 | 执行者 | 载体 | 阻断 |
+|---|---|---|---|---|
+| 渲染 | A 正确 | 代码 | a.test.py::t13 | block |
+"""
+        entries = jg.parse_ac_entries(text)
+        assert [(e.ac_id, e.title) for e in entries] == [
+            ("AC-1", "示例"),
+            ("AC-9", "第九条"),
+            ("AC-12", "第十二条"),
+            ("AC-13", "第十三条"),
+        ]
+
     def test_missing_table_recorded(self):
         text = make_feature_doc().split("**判定条件**")[0] + "### AC-1 无表\n正文而已。\n"
         entries = jg.parse_ac_entries(text)

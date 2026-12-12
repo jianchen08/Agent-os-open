@@ -13,8 +13,8 @@
    list/get/pause/resume/auto-execute/delete = 项目生命周期操作；
    名下子任务摘要读 state 聚合（task.parent_project_id）。
 4. 能力访问（chat / pipeline-state / pipeline-executor / tool-executor 内核
-   能力）经 ``_capability()`` 统一取句柄（懒 import server.plugin；测试可
-   monkeypatch）。
+   能力）经 ``_caps.get_capability()`` 统一取句柄（懒 import server.plugin；
+   测试经 set_plugin_instance 注入替身）。
 
 协议：http.handle 工具按 path 分发（plugin.json http_endpoints 声明、内核
 dispatcher 调度的标准插件 HTTP 面模式，与 agent_manager/task_form 同款）。
@@ -322,28 +322,38 @@ def set_plugin_instance(instance: Any | None) -> None:
     _plugin_instance = instance
 
 
-def _capability(name: str) -> Any:
-    """取内核能力句柄（正门注入实例优先，独占 ``__main__.plugin`` 兜底）。
+class _PluginCapabilities:
+    """能力句柄取用：正门注入实例优先，独占 ``__main__.plugin`` 兜底。
 
     独占模式下本插件由 ``python server.py`` 启动，SDK 注入 capabilities 的
     实例是 ``__main__.plugin``；``import server`` 会重新执行 server.py 顶层
     并新建第二个空 AgentOSPlugin（capabilities 永远为空），故独占路径直接
     取 ``__main__``。合宿模式下 ``__main__`` 是 host.py（无 plugin 全局），
     由 server.py 顶层经 :func:`set_plugin_instance` 正门注入成员实例。
-    测试可 monkeypatch 本函数（test_tasks_plugin 既有做法）。
-    """
-    instance: Any = _plugin_instance
-    if instance is None:
-        try:
-            import __main__  # noqa: PLC0415
 
-            instance = __main__.plugin  # type: ignore[attr-defined]
-        except Exception as exc:  # noqa: BLE001 — 路径失效统一报未注入
+    方法名沿用 SDK 正门名（get_capability）：pipeline-step-io 机械闸按该属性名
+    归约命名空间实参，句柄上的存储读取调用点因而全部进入机械判定；实例解析是
+    纯装配细节，不参与读判定。
+    """
+
+    @staticmethod
+    def get_capability(name: str) -> Any:
+        instance: Any = _plugin_instance
+        if instance is None:
+            try:
+                import __main__  # noqa: PLC0415
+
+                instance = __main__.plugin  # type: ignore[attr-defined]
+            except Exception as exc:  # noqa: BLE001 — 路径失效统一报未注入
+                raise KeyError(f"capability not injected: {name}") from exc
+        try:
+            getter = instance.get_capability
+            return getter(name)
+        except Exception as exc:  # noqa: BLE001 — 保持既有 KeyError 契约
             raise KeyError(f"capability not injected: {name}") from exc
-    try:
-        return instance.get_capability(name)
-    except Exception as exc:  # noqa: BLE001 — 保持既有 KeyError 契约
-        raise KeyError(f"capability not injected: {name}") from exc
+
+
+_caps = _PluginCapabilities()
 
 
 async def _suspend_task_pipeline(task_id: str) -> bool:
@@ -352,7 +362,7 @@ async def _suspend_task_pipeline(task_id: str) -> bool:
     run 终态 suspended → 内核回写 task.status=suspended。返回是否派发成功。
     """
     try:
-        handle = _capability("pipeline-executor")
+        handle = _caps.get_capability("pipeline-executor")
         resp = await handle.call("suspend_pipeline", {"pipeline_id": task_id})
         return bool(resp and resp.get("run_id") is not None)
     except Exception as exc:  # noqa: BLE001
@@ -368,7 +378,7 @@ async def _stop_task_pipeline(task_id: str) -> str:
     活任务停止失败不得谎报已停止。空串返回 = 引擎侧无活跃运行
     （孤儿投影形态），停止照常接受，state 行终态随写照走。
     """
-    handle = _capability("pipeline-executor")
+    handle = _caps.get_capability("pipeline-executor")
     resp = await handle.call("suspend_pipeline", {"pipeline_id": task_id})
     return str((resp or {}).get("run_id") or "") if isinstance(resp, dict) else ""
 
@@ -382,7 +392,7 @@ def _frontend_emitter() -> Any:
     from agentos_plugin_sdk.capability import FrontendEmitter  # noqa: PLC0415
 
     try:
-        return FrontendEmitter(_capability("frontend"))
+        return FrontendEmitter(_caps.get_capability("frontend"))
     except Exception:  # noqa: BLE001 — 能力缺席降级不推送（观测出口契约）
         return None
 
@@ -462,7 +472,7 @@ async def _write_cancel_terminal(task_id: str) -> None:
             task_id,
         )
         return
-    handle = _capability("pipeline-state")
+    handle = _caps.get_capability("pipeline-state")
     await handle.call(
         "update",
         {
@@ -480,7 +490,7 @@ async def _read_task_row(task_id: str) -> dict[str, Any] | None:
     task_submit 登记面用它写 ``task.owned.<子id>.*`` 登记键。
     """
     try:
-        handle = _capability("pipeline-state")
+        handle = _caps.get_capability("pipeline-state")
         rows = await handle.call("list", {})
         if not isinstance(rows, list):
             return None
@@ -530,7 +540,7 @@ async def _stale_pending_clear_fields(row: dict[str, Any] | None) -> dict[str, A
     if not child_ids:
         return {}
     try:
-        handle = _capability("pipeline-state")
+        handle = _caps.get_capability("pipeline-state")
         rows = await handle.call("list", {})
     except Exception as exc:  # noqa: BLE001
         logger.warning("[tasks http] 陈旧挂号键读面故障（本轮不清理） | err=%s", exc)
@@ -594,7 +604,7 @@ async def follow_write_cancel_terminal(task_id: str) -> None:
     current = str(row.get("task.status") or "")
     if current != "stopped":
         try:
-            handle = _capability("pipeline-state")
+            handle = _caps.get_capability("pipeline-state")
             await handle.call(
                 "update",
                 {
@@ -650,36 +660,6 @@ def derive_task_ended_at(row: dict[str, Any]) -> str:
     if str(row.get("run_status") or "") in _RUN_ENDED_STATUSES:
         return str(row.get("run_ended_at") or "")
     return ""
-
-
-async def _read_task_status(task_id: str) -> str | None:
-    """读任务管道的 task.status 投影（恢复链仲裁依据）。
-
-    读面故障（能力缺席/调用失败）→ None：仲裁降级放行（恢复链是主路径，
-    投影读失败不得拦死恢复；分歧场景由启动调和兜底）。
-    """
-    try:
-        handle = _capability("pipeline-state")
-        rows = await handle.call("list", {})
-        if not isinstance(rows, list):
-            return None
-        row = next(
-            (
-                r
-                for r in rows
-                if isinstance(r, dict) and str(r.get("pipeline_id") or "") == task_id
-            ),
-            None,
-        )
-        if row is None:
-            return None
-        # 与列表/详情同源纠偏：run 在飞而投影停在上一轮终态时以 running 裁决
-        # ——恢复守卫据实读数（stopped 被当"可恢复"放行、submit 被当"不可提交"
-        # 拒绝，两边都错在读了僵尸投影）。
-        return derive_task_status(row) or None
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("[tasks http] 投影读面故障，恢复仲裁降级放行 | task_id=%s | err=%s", task_id, exc)
-        return None
 
 
 async def _resume_task_pipeline(
@@ -791,7 +771,7 @@ async def _resume_task_pipeline(
     # overlay 同批清键，否则父续跑轮被 task_reminder 按挂号真值再次挂起。
     overlay.update(await _stale_pending_clear_fields(row))
     try:
-        handle = _capability("pipeline-executor")
+        handle = _caps.get_capability("pipeline-executor")
         # params.user_id 已退役（内核刀3）：反调面身份由内核执行上下文注入
         # （`_identity` 回带 → 桥 scope 重建），插件手传不可指派身份——内核
         # 对该键已不读，携带徒增伪造面。user_id 形参仅留日志审计。
@@ -922,7 +902,7 @@ async def auto_resume_drained_tasks() -> list[dict[str, Any]]:
         失败只告警，不影响其余任务（自愈兜底不反向阻断装载）。
     """
     try:
-        handle = _capability("pipeline-state")
+        handle = _caps.get_capability("pipeline-state")
         rows = await handle.call("list", {})
     except Exception as exc:  # noqa: BLE001 — 读面故障降级：本轮不恢复，留痕迹
         logger.warning("[tasks http] 排空自动恢复读面故障（本轮跳过） | err=%s", exc)
@@ -1018,7 +998,7 @@ async def _cascade_suspend_children(parent_task_id: str) -> int:
     """
     cascaded = 0
     try:
-        handle = _capability("pipeline-state")
+        handle = _caps.get_capability("pipeline-state")
         rows = await handle.call("list", {})
         if not isinstance(rows, list):
             return 0
@@ -1063,7 +1043,7 @@ async def _submit_task_event(
         TaskBirthError: chat capability 未注入。
     """
     try:
-        chat = _capability("chat")
+        chat = _caps.get_capability("chat")
     except KeyError as exc:
         raise TaskBirthError(f"chat capability 未注入: {exc}") from exc
 
@@ -1163,7 +1143,7 @@ async def _list_tasks_from_state() -> list[dict[str, Any]] | None:
     （调用方保持既有行为）。
     """
     try:
-        handle = _capability("pipeline-state")
+        handle = _caps.get_capability("pipeline-state")
         resp = await handle.call("list", {})
     except Exception as exc:  # noqa: BLE001 — 读面降级不崩
         logger.warning(
@@ -1380,7 +1360,7 @@ async def _invoke_task_submit_tool(inputs: dict[str, Any], user_sub: str) -> dic
             error_code 原样透传）。
     """
     try:
-        handle = _capability("tool-executor")
+        handle = _caps.get_capability("tool-executor")
     except KeyError as exc:
         raise APIError(
             status_code=503,
@@ -1575,7 +1555,7 @@ async def update_task(
 
     # 读 state 聚合行（task = pipeline）
     try:
-        handle = _capability("pipeline-state")
+        handle = _caps.get_capability("pipeline-state")
         rows = await handle.call("list", {})
     except Exception:
         rows = None
@@ -1618,7 +1598,7 @@ async def delete_task(
     """
     # state 聚合存在性判定
     try:
-        handle = _capability("pipeline-state")
+        handle = _caps.get_capability("pipeline-state")
         rows = await handle.call("list", {})
     except Exception:
         rows = None
@@ -1635,7 +1615,7 @@ async def delete_task(
             message="任务不存在或已被删除",
         )
     try:
-        exec_handle = _capability("pipeline-executor")
+        exec_handle = _caps.get_capability("pipeline-executor")
         await exec_handle.call("delete_pipeline", {"pipeline_id": task_id})
     except Exception as exc:  # noqa: BLE001 — 删除失败透传
         logger.warning(
@@ -1668,7 +1648,7 @@ async def delete_pipeline_entry(
     行可见（用户裁定 2026-11-22：删除是管道任何状态都显示的选项按钮）。
     """
     try:
-        exec_handle = _capability("pipeline-executor")
+        exec_handle = _caps.get_capability("pipeline-executor")
         await exec_handle.call("delete_pipeline", {"pipeline_id": pipeline_id})
     except Exception as exc:  # noqa: BLE001 — 删除失败透传
         logger.warning(
@@ -1695,7 +1675,7 @@ async def pause_pipeline_entry(
 ) -> dict[str, Any]:
     """暂停管道（suspend_pipeline，任意形态行；终态 run 内核幂等处理）。"""
     try:
-        handle = _capability("pipeline-executor")
+        handle = _caps.get_capability("pipeline-executor")
         resp = await handle.call("suspend_pipeline", {"pipeline_id": pipeline_id})
     except Exception as exc:  # noqa: BLE001 — 挂起失败透传
         logger.warning(
@@ -1728,7 +1708,7 @@ async def resume_pipeline_entry(
     不静默吞掉（前端 toast 展示内核描述）。
     """
     try:
-        handle = _capability("pipeline-executor")
+        handle = _caps.get_capability("pipeline-executor")
         resp = await handle.call("resume_pipeline", {"pipeline_id": pipeline_id})
     except Exception as exc:  # noqa: BLE001 — 分级转译（拒绝 409 / 故障 500）
         # 内核对孤儿/伪造 id 显式拒绝（错误消息含「拒绝派发」）→ 409 语义冲突；
@@ -2105,7 +2085,7 @@ async def _project_call(method: str, args: dict[str, Any]) -> dict[str, Any]:
     None 形态）；provider 失败经 ``error`` 键表达 → 400 APIError。
     """
     try:
-        handle = _capability("project")
+        handle = _caps.get_capability("project")
         result = await handle.call(method, args)
     except APIError:
         raise
@@ -2169,7 +2149,7 @@ def _project_to_dict(project: dict[str, Any], tasks: list[dict[str, Any]] | None
 async def _project_child_pids(project_id: str) -> list[str]:
     """项目名下子任务管道 id（state 行 task.parent_project_id 匹配）。"""
     try:
-        handle = _capability("pipeline-state")
+        handle = _caps.get_capability("pipeline-state")
         rows = await handle.call("list", {})
     except Exception as exc:  # noqa: BLE001 — 读面降级返回空，不阻断登记操作
         logger.warning("[projects] 名下子任务读取失败 | project_id=%s | err=%s", project_id, exc)
@@ -2270,7 +2250,7 @@ async def get_project(
 
     tasks_summary: list[dict[str, Any]] = []
     try:
-        handle = _capability("pipeline-state")
+        handle = _caps.get_capability("pipeline-state")
         rows = await handle.call("list", {})
         if isinstance(rows, list):
             for row in rows:
@@ -2566,28 +2546,15 @@ async def _route_task_actions(
             ),
         )
 
-    async def _submit() -> dict[str, Any]:
+    if action == "submit" and method == "POST":
         return _ok(_json_response(_pydantic_to_dict(await submit_task(tid, caller))))
-
-    async def _pause() -> dict[str, Any]:
+    if action == "pause" and method == "POST":
         return _ok(_json_response(await pause_task(tid, caller)))
-
-    async def _resume() -> dict[str, Any]:
+    if action == "resume" and method == "POST":
         return _ok(_json_response(await resume_task(tid, caller)))
-
-    async def _cancel() -> dict[str, Any]:
+    if action == "cancel" and method == "POST":
         return _ok(_json_response(await cancel_task(tid, _decode_body(raw_body), caller)))
-
-    handlers: dict[tuple[str, str], Any] = {
-        ("submit", "POST"): _submit,
-        ("pause", "POST"): _pause,
-        ("resume", "POST"): _resume,
-        ("cancel", "POST"): _cancel,
-    }
-    handler = handlers.get((action, method))
-    if handler is None:
-        return None
-    return await handler()
+    return None
 
 
 async def _route_pipelines_domain(

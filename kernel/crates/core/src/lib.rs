@@ -35,6 +35,7 @@
 pub mod config_scan;
 pub mod device_profile;
 pub mod ids;
+pub mod run_activity;
 pub mod task_activity;
 pub mod traits;
 pub mod types;

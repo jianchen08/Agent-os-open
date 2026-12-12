@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -19,7 +20,9 @@ from mode_keys import (
     find_mode_package_dir,
     find_mode_skill_dir,
     is_planning_executor_key,
+    list_package_skills,
     parse_mode_agent_key,
+    skill_frontmatter_description,
 )
 
 pytestmark = pytest.mark.unit
@@ -339,3 +342,102 @@ class TestCollectPlanningExecutors:
         monkeypatch.setenv("AGENTOS_USER_ROOT", str(tmp_path))
 
         assert collect_planning_executors() == frozenset()
+
+
+class TestSkillFrontmatterDescription:
+    """SKILL.md frontmatter 的 description 读面（技能清单的触发说明取数）。"""
+
+    @staticmethod
+    def _write_skill(root: Path, text: str) -> Path:
+        root.mkdir(parents=True, exist_ok=True)
+        path = root / "SKILL.md"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def test_single_line_and_folded_are_one_line(self, tmp_path: Path) -> None:
+        """单行原样；折行描述折成单行——清单逐条一行，不留换行。"""
+        single = self._write_skill(
+            tmp_path / "single", "---\nname: a\ndescription: 写代码时加载。\n---\n# A\n"
+        )
+        folded = self._write_skill(
+            tmp_path / "folded",
+            "---\nname: b\ndescription: >\n  第一行\n  第二行\n---\n# B\n",
+        )
+
+        assert skill_frontmatter_description(single) == "写代码时加载。"
+        assert skill_frontmatter_description(folded) == "第一行 第二行"
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "---\nname: a\n---\n# 无 description 键\n",
+            "---\nname: a\ndescription: [不是, 文本]\n---\n",
+            "---\nname: a\ndescription: '   '\n---\n",
+            "---\n---\n",
+            "# 没有 frontmatter\n正文\n",
+            "",
+        ],
+        ids=["no-key", "non-text", "blank", "empty-block", "no-frontmatter", "empty-file"],
+    )
+    def test_absent_or_non_text_description_is_none(self, tmp_path: Path, body: str) -> None:
+        assert skill_frontmatter_description(self._write_skill(tmp_path, body)) is None
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "---\nname: [unclosed\n---\n# X\n",
+            "---\nname: a\ndescription: 没有闭合\n# Y\n",
+        ],
+        ids=["bad-yaml", "unclosed"],
+    )
+    def test_malformed_block_is_none_with_warning(
+        self, tmp_path: Path, body: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """声明块坏了不炸清单：技能仍列出（SKILL.md 在位即注册），说明缺省并留痕。"""
+        path = self._write_skill(tmp_path, body)
+
+        with caplog.at_level(logging.WARNING, logger="mode_keys"):
+            assert skill_frontmatter_description(path) is None
+
+        assert any("frontmatter" in record.getMessage() for record in caplog.records)
+
+
+class TestListPackageSkills:
+    """包内技能清单聚合：skills/<name>/SKILL.md 在位即注册，按目录名排序。"""
+
+    def test_factory_coding_pack_lists_every_skill_dir_sorted(self) -> None:
+        pkg = find_mode_package_dir("coding")
+        assert pkg is not None
+        skills_dir = pkg / "skills"
+        expected = sorted(p.name for p in skills_dir.iterdir() if (p / "SKILL.md").is_file())
+
+        items = list_package_skills(pkg)
+
+        assert expected, "出厂 coding 包应带技能，否则本断言空转"
+        assert [item["name"] for item in items] == expected
+        assert all(item["description"] for item in items)
+
+    def test_only_dirs_with_skill_md_count_and_bad_frontmatter_still_listed(
+        self, tmp_path: Path
+    ) -> None:
+        for name in ("zeta", "alpha"):
+            skill = tmp_path / "skills" / name / "SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text(
+                f"---\nname: {name}\ndescription: {name} 的说明\n---\n", encoding="utf-8"
+            )
+        (tmp_path / "skills" / "not-a-skill").mkdir()  # 无 SKILL.md：不算技能
+        (tmp_path / "skills" / "README.md").write_text("散件", encoding="utf-8")
+        (tmp_path / "skills" / "SKILL.md").write_text("根层散件", encoding="utf-8")
+        broken = tmp_path / "skills" / "broken" / "SKILL.md"
+        broken.parent.mkdir()
+        broken.write_text("没有 frontmatter\n", encoding="utf-8")
+
+        assert list_package_skills(tmp_path) == [
+            {"name": "alpha", "description": "alpha 的说明"},
+            {"name": "broken", "description": None},
+            {"name": "zeta", "description": "zeta 的说明"},
+        ]
+
+    def test_missing_skills_dir_is_empty_list(self, tmp_path: Path) -> None:
+        assert list_package_skills(tmp_path) == []

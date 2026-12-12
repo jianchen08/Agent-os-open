@@ -21,10 +21,11 @@ import json
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
-from agentos_plugin_sdk.tool_result_cache import ToolResultCache, make_cache_key
+from agentos_plugin_sdk.tool_result_cache import ToolResultCache, make_cache_key, namespace_from_state
 
 # 复制 server.py 的 sys.path 机制
 _THIS_DIR = str(Path(__file__).resolve().parent)
@@ -643,3 +644,167 @@ async def test_writer_skips_oversize_resolved_result(tmp_path, monkeypatch) -> N
     tool_results = [{"__spilled__": True, "locator": "pipe-1/call_big_full"}]
     await writer.execute(make_ctx(executed, tool_results))
     assert len(_cache_now()) == 0, "超大结果不入常驻缓存"
+
+
+# ══════════════════════════════════════════════════
+# 8. spill 超限不回读：定位符记录的字节数先判
+# ══════════════════════════════════════════════════
+
+_FROZEN_NOW = 1_700_000_000.0
+_WRITER_TTL = 300
+_SPILL_PIPELINE = "pipe-1"
+_SPILL_KEY = "call_full"
+_SPILL_CALL = [{"name": "web_search", "arguments": "{}"}]
+_MAX = _writer_mod.MAX_CACHE_ENTRY_BYTES
+
+
+def _spill_tool_result(pad: str) -> dict:
+    return {"tool_name": "web_search", "success": True, "error": None, "data": {"output": pad}, "metadata": None}
+
+
+def _compact_json_text(payload: dict) -> str:
+    """spill_guard 存档形态：完整 ToolResult 的紧凑 JSON（与 serde_json::to_string 同形）。"""
+    return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+
+def _spill_result_sized(target: int, *, by: str) -> dict:
+    """构造「指定度量恰为 target」的 ToolResult。
+
+    by="bytes"：紧凑 JSON 的 UTF-8 字节数（定位符 original_bytes 的口径）；
+    by="chars"：修复前判定口径 ``len(json.dumps(result, ensure_ascii=False))``。
+    """
+
+    def measured(pad_len: int) -> int:
+        obj = _spill_tool_result("x" * pad_len)
+        if by == "bytes":
+            return len(_compact_json_text(obj).encode("utf-8"))
+        return len(json.dumps(obj, ensure_ascii=False))
+
+    obj = _spill_tool_result("x" * (target - measured(0)))
+    assert measured(len(obj["data"]["output"])) == target, "夹具自检：ASCII 填充线性，须恰好命中目标"
+    return obj
+
+
+def _spill(tmp_path: Path, monkeypatch, full: dict) -> Path:
+    """按 spill_guard 存档形态落盘（紧凑 JSON、不压缩）并把存档基准指过去。"""
+    base = _write_spill(tmp_path, _SPILL_PIPELINE, _SPILL_KEY, _compact_json_text(full), compress=False)
+    monkeypatch.setenv("AGENTOS_SPILL_BASE", str(base))
+    return base
+
+
+def _locator(full: dict) -> dict:
+    """内核 spill_guard 产出的 _full_tool_results 定位符形态。"""
+    return {
+        "__spilled__": True,
+        "tool_call_id": "call_full",
+        "locator": f"{_SPILL_PIPELINE}/{_SPILL_KEY}",
+        "original_bytes": len(_compact_json_text(full).encode("utf-8")),
+        "compressed": False,
+    }
+
+
+def _freeze_cache_clock(monkeypatch) -> None:
+    """缓存写入时钟钉在 _FROZEN_NOW（只打桩 SDK 缓存模块命名空间，不动全局 time）。"""
+    from agentos_plugin_sdk import tool_result_cache as trc
+
+    monkeypatch.setattr(trc, "time", SimpleNamespace(time=lambda: _FROZEN_NOW))
+
+
+def _spy_spill_reads(monkeypatch) -> list[Path]:
+    """记下测试期间每一次文件读取（过滤存档目录即得 spill 回读次数）。"""
+    calls: list[Path] = []
+    original = Path.read_bytes
+
+    def spy(self: Path) -> bytes:
+        calls.append(self)
+        return original(self)
+
+    monkeypatch.setattr(Path, "read_bytes", spy)
+    return calls
+
+
+def _spill_reads(calls: list[Path], base: Path) -> list[Path]:
+    return [path for path in calls if str(path).startswith(str(base))]
+
+
+def _spill_ctx(locator: dict):
+    return _identity_ctx({"pipeline_id": _SPILL_PIPELINE}, _SPILL_CALL, [locator])
+
+
+@pytest.mark.parametrize(
+    "pad",
+    [
+        pytest.param("x" * 1_100_000, id="ascii"),
+        pytest.param("中文正文" * 100_000, id="cjk-heavy"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_writer_skips_oversize_spill_without_reading(tmp_path: Path, monkeypatch, pad: str) -> None:
+    """定位符记录的存档字节数超上限：不回读存档（回读只为量长度，超限时白做）。"""
+    clear_cache()
+    full = _spill_tool_result(pad)
+    base = _spill(tmp_path, monkeypatch, full)
+    reads = _spy_spill_reads(monkeypatch)
+
+    await ToolCacheWriter(config={}).execute(make_ctx(_SPILL_CALL, [_locator(full)]))
+
+    assert _locator(full)["original_bytes"] > _MAX, "夹具自检：存档字节数须超上限"
+    assert _cache_now() == {}
+    assert _spill_reads(reads, base) == []
+
+
+@pytest.mark.asyncio
+async def test_writer_caches_unoversize_spill_with_unchanged_entry_fields(tmp_path: Path, monkeypatch) -> None:
+    """未超限：回读一次后入缓存；条目的键、内容、过期标记与访问时间逐字段如常。"""
+    clear_cache()
+    _freeze_cache_clock(monkeypatch)
+    full = _spill_tool_result("x" * 4096)
+    base = _spill(tmp_path, monkeypatch, full)
+    reads = _spy_spill_reads(monkeypatch)
+    ctx = _spill_ctx(_locator(full))
+
+    await ToolCacheWriter(config={"default_ttl": _WRITER_TTL}).execute(ctx)
+
+    key = make_cache_key(_SPILL_CALL[0], namespace=namespace_from_state(ctx.state))
+    assert list(_cache_now()) == [key]
+    assert _cache_now()[key] == (full, _FROZEN_NOW + _WRITER_TTL, _FROZEN_NOW)
+    assert len(_spill_reads(reads, base)) == 1
+
+
+@pytest.mark.parametrize(
+    ("by", "offset"),
+    [
+        pytest.param("bytes", -1, id="bytes-just-below"),
+        pytest.param("bytes", 0, id="bytes-exactly-at"),
+        pytest.param("bytes", 1, id="bytes-just-above"),
+        pytest.param("chars", -1, id="chars-just-below"),
+        pytest.param("chars", 0, id="chars-exactly-at"),
+        pytest.param("chars", 1, id="chars-just-above"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_spill_size_decision_matches_measure_after_read_at_boundaries(
+    tmp_path: Path, monkeypatch, by: str, offset: int
+) -> None:
+    """边界夹具（刚好低于/等于/高于上限；字节与修复前字符口径各三档）。
+
+    入缓存与否的结论与修复前口径（回读后按 ``len(json.dumps(...))`` 判定）一致；
+    回读只在记录字节数未超限时发生。
+    """
+    clear_cache()
+    _freeze_cache_clock(monkeypatch)
+    full = _spill_result_sized(_MAX + offset, by=by)
+    base = _spill(tmp_path, monkeypatch, full)
+    reads = _spy_spill_reads(monkeypatch)
+    ctx = _spill_ctx(_locator(full))
+
+    await ToolCacheWriter(config={"default_ttl": _WRITER_TTL}).execute(ctx)
+
+    recorded_bytes = _locator(full)["original_bytes"]
+    oversize_by_chars = len(json.dumps(full, ensure_ascii=False)) > _MAX
+    cached = bool(_cache_now())
+    assert cached is (not oversize_by_chars)
+    assert len(_spill_reads(reads, base)) == (0 if recorded_bytes > _MAX else 1)
+    if cached:
+        key = make_cache_key(_SPILL_CALL[0], namespace=namespace_from_state(ctx.state))
+        assert _cache_now()[key] == (full, _FROZEN_NOW + _WRITER_TTL, _FROZEN_NOW)

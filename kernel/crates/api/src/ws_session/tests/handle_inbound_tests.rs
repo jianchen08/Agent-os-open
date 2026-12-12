@@ -1,3 +1,4 @@
+// @feature: FP-0.2.八 多租户 | @ci: rust-test
 use super::*;
 
 use agentos_session::router::InboundRouter;
@@ -8,7 +9,10 @@ use super::super::handle_inbound;
 use super::support::ErrUserInputDispatcher;
 use super::CapturingSink;
 
-// ── 补测：handle_inbound 入站帧处理（解析/归属/心跳/路由错误）─────────
+// ── handle_inbound 入站帧处理（解析/归属/心跳/路由错误）─────────────────
+// 本文件是 handle_inbound 用例的**正本**：用例体以 `case_*` 共享函数承载，
+// dispatch_guards.rs 的同款用例是薄壳委托到这里（CD-K 测试去重 2026-12-10；
+// 断言语义单源，两处用例项各保留一份，用例总数不变）。
 
 struct NoopDispatcher;
 
@@ -55,9 +59,8 @@ async fn inbound_frames_after(
     frame_types(&frames).await
 }
 
-#[tokio::test]
-async fn inbound_heartbeat_replies_ack_without_thread_registration() {
-    // 心跳必须回 ack（前端连续收不到 ack 判死断连）；无有效 thread_id 不注册
+/// 心跳必须回 ack（前端连续收不到 ack 判死断连）；无有效 thread_id 不注册
+pub(super) async fn case_heartbeat_replies_ack_without_thread_registration() {
     let frames = inbound_frames_after(
         json!({"type": "heartbeat"}).to_string().as_str(),
         None,
@@ -75,9 +78,8 @@ async fn inbound_heartbeat_replies_ack_without_thread_registration() {
     );
 }
 
-#[tokio::test]
-async fn inbound_empty_thread_id_skips_registration_but_still_ack() {
-    // thread_id 空串不构成注册坐标（注册表不收空键），心跳语义照常
+/// thread_id 空串不构成注册坐标（注册表不收空键），心跳语义照常
+pub(super) async fn case_empty_thread_id_skips_registration_but_still_ack() {
     let coord = agentos_session::SessionCoordinator::new();
     let frames = Arc::new(Mutex::new(Vec::<String>::new()));
     coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
@@ -102,9 +104,8 @@ async fn inbound_empty_thread_id_skips_registration_but_still_ack() {
     assert!(all.iter().any(|(t, _)| t == "heartbeat_ack"));
 }
 
-#[tokio::test]
-async fn inbound_malformed_json_is_dropped_silently() {
-    // 畸形帧丢弃（限频 warn 可观测）：不 panic、无出站帧、无注册
+/// 畸形帧丢弃（限频 warn 可观测）：不 panic、无出站帧、无注册
+pub(super) async fn case_malformed_json_is_dropped_silently() {
     let coord = agentos_session::SessionCoordinator::new();
     let frames = Arc::new(Mutex::new(Vec::<String>::new()));
     coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
@@ -123,10 +124,9 @@ async fn inbound_malformed_json_is_dropped_silently() {
     assert!(coord.registry().get_user_for_thread("T1").is_none());
 }
 
-#[tokio::test]
-async fn inbound_registers_owned_thread_and_replays_once_per_connection() {
-    // 归属校验放行 → 注册 thread→user；B3 回放每连接仅一次（首个带 thread_id
-    // 的入站消息触发，此后不再重放）。
+/// 归属校验放行 → 注册 thread→user；B3 回放每连接仅一次（首个带 thread_id
+/// 的入站消息触发，此后不再重放）。
+pub(super) async fn case_registers_owned_thread_and_replays_once_per_connection() {
     let owned =
         Arc::new(ResolveMock::new(Ok(vec!["P-1".to_string()]), None)) as Arc<dyn StorageBackend>;
 
@@ -171,9 +171,8 @@ async fn inbound_registers_owned_thread_and_replays_once_per_connection() {
     );
 }
 
-#[tokio::test]
-async fn inbound_rejects_unowned_thread_registration() {
-    // 无管道关联的 thread：不注册（事件单播/回放路由不被外来 thread 劫持）
+/// 无管道关联的 thread：不注册（事件单播/回放路由不被外来 thread 劫持）
+pub(super) async fn case_rejects_unowned_thread_registration() {
     let foreign = Arc::new(ResolveMock::new(Ok(vec![]), None)) as Arc<dyn StorageBackend>;
     let coord = agentos_session::SessionCoordinator::new();
     let router = InboundRouter::new(Arc::new(NoopDispatcher));
@@ -195,11 +194,10 @@ async fn inbound_rejects_unowned_thread_registration() {
     );
 }
 
-#[tokio::test]
-async fn inbound_route_error_replies_user_input_ack_failure_frame() {
-    // 路由错误（分发失败）必须对客户端可见：回 user_input_ack(ok:false) 错误
-    // 帧（带 client_message_id/thread_id/error 原文），warn 仅留痕不再静默吞。
-    // （2026-09-29 装机 R302 实证：旧实现只写 WARN，前端「思考中」8 分钟无声。）
+/// 路由错误（分发失败）必须对客户端可见：回 user_input_ack(ok:false) 错误
+/// 帧（带 client_message_id/thread_id/error 原文），warn 仅留痕不再静默吞。
+/// （2026-09-29 装机 R302 实证：旧实现只写 WARN，前端「思考中」8 分钟无声。）
+pub(super) async fn case_route_error_replies_user_input_ack_failure_frame() {
     let coord = agentos_session::SessionCoordinator::new();
     let frames = Arc::new(Mutex::new(Vec::<String>::new()));
     coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
@@ -237,10 +235,9 @@ async fn inbound_route_error_replies_user_input_ack_failure_frame() {
     );
 }
 
-#[tokio::test]
-async fn inbound_user_input_success_replies_ack_ok_frame() {
-    // 派发受理（含直跑/入队两态）即回 user_input_ack(ok:true)——前端恒挂
-    // 超时据此撤销；无回执则「已送达」不可知，与失败路径同为盲区。
+/// 派发受理（含直跑/入队两态）即回 user_input_ack(ok:true)——前端恒挂
+/// 超时据此撤销；无回执则「已送达」不可知，与失败路径同为盲区。
+pub(super) async fn case_user_input_success_replies_ack_ok_frame() {
     let coord = agentos_session::SessionCoordinator::new();
     let frames = Arc::new(Mutex::new(Vec::<String>::new()));
     coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
@@ -274,9 +271,8 @@ async fn inbound_user_input_success_replies_ack_ok_frame() {
     assert!(ack.get("error").is_none(), "成功回执不携带 error 键: {ack}");
 }
 
-#[tokio::test]
-async fn inbound_ack_reads_client_message_id_from_data_envelope() {
-    // cmid 顶层优先、data 信封兜底（与 pipeline_id 同法，契约只增不删）
+/// cmid 顶层优先、data 信封兜底（与 pipeline_id 同法，契约只增不删）
+pub(super) async fn case_ack_reads_client_message_id_from_data_envelope() {
     let coord = agentos_session::SessionCoordinator::new();
     let frames = Arc::new(Mutex::new(Vec::<String>::new()));
     coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
@@ -306,10 +302,9 @@ async fn inbound_ack_reads_client_message_id_from_data_envelope() {
     assert_eq!(ack["client_message_id"], "cm-env-1", "信封兜底提取: {ack}");
 }
 
-#[tokio::test]
-async fn inbound_non_user_input_route_error_replies_route_error_frame() {
-    // 非 user_input 帧的路由错误回 route_error 通用错误帧（message_type 标明
-    // 来源类型），不冒用 user_input_ack 语义；帧字段尽力提取（缺为空串）。
+/// 非 user_input 帧的路由错误回 route_error 通用错误帧（message_type 标明
+/// 来源类型），不冒用 user_input_ack 语义；帧字段尽力提取（缺为空串）。
+pub(super) async fn case_non_user_input_route_error_replies_route_error_frame() {
     let coord = agentos_session::SessionCoordinator::new();
     let frames = Arc::new(Mutex::new(Vec::<String>::new()));
     coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
@@ -348,4 +343,51 @@ async fn inbound_non_user_input_route_error_replies_route_error_frame() {
         all.iter().all(|(t, _)| t != "user_input_ack"),
         "非 user_input 错误不得冒用 user_input_ack"
     );
+}
+
+// ── 用例壳：正本体见上方 case_*（与 dispatch_guards 同名用例共用一份断言）──
+
+#[tokio::test]
+async fn inbound_heartbeat_replies_ack_without_thread_registration() {
+    case_heartbeat_replies_ack_without_thread_registration().await;
+}
+
+#[tokio::test]
+async fn inbound_empty_thread_id_skips_registration_but_still_ack() {
+    case_empty_thread_id_skips_registration_but_still_ack().await;
+}
+
+#[tokio::test]
+async fn inbound_malformed_json_is_dropped_silently() {
+    case_malformed_json_is_dropped_silently().await;
+}
+
+#[tokio::test]
+async fn inbound_registers_owned_thread_and_replays_once_per_connection() {
+    case_registers_owned_thread_and_replays_once_per_connection().await;
+}
+
+#[tokio::test]
+async fn inbound_rejects_unowned_thread_registration() {
+    case_rejects_unowned_thread_registration().await;
+}
+
+#[tokio::test]
+async fn inbound_route_error_replies_user_input_ack_failure_frame() {
+    case_route_error_replies_user_input_ack_failure_frame().await;
+}
+
+#[tokio::test]
+async fn inbound_user_input_success_replies_ack_ok_frame() {
+    case_user_input_success_replies_ack_ok_frame().await;
+}
+
+#[tokio::test]
+async fn inbound_ack_reads_client_message_id_from_data_envelope() {
+    case_ack_reads_client_message_id_from_data_envelope().await;
+}
+
+#[tokio::test]
+async fn inbound_non_user_input_route_error_replies_route_error_frame() {
+    case_non_user_input_route_error_replies_route_error_frame().await;
 }

@@ -1,0 +1,2 @@
+bypass_writes: 0
+bypass_reads: 0

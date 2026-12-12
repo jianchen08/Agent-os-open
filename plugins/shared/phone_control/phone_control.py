@@ -28,12 +28,12 @@ PHONE_CONTROL_INPUT_SCHEMA: dict[str, Any] = {
         "action": {
             "type": "string",
             "enum": ["tree", "click", "input", "key", "screenshot"],
-            "description": "操控动作：tree=读元素树(source)；click=点击坐标；input=输入文本(先聚焦输入框)；key=按键(keycode)；screenshot=截图(base64)",
+            "description": "tree=读元素树；click=点坐标(x,y)；input=输入文本（先点输入框聚焦）；key=按键(keycode)；screenshot=截图(base64)",
         },
-        "x": {"type": "integer", "description": "click 目标横坐标"},
-        "y": {"type": "integer", "description": "click 目标纵坐标"},
-        "text": {"type": "string", "description": "input 要输入的文本"},
-        "keycode": {"type": "integer", "description": "key 动作的 Android keycode（如 4=返回）"},
+        "x": {"type": "integer", "description": "click 横坐标"},
+        "y": {"type": "integer", "description": "click 纵坐标"},
+        "text": {"type": "string", "description": "input 文本"},
+        "keycode": {"type": "integer", "description": "key 的 Android keycode（4=返回）"},
     },
 }
 
@@ -47,15 +47,18 @@ PHONE_CONTROL_OUTPUT_SCHEMA: dict[str, Any] = {
             "enum": ["ok", "blocked", "error"],
             "description": "ok=执行成功；blocked=安全闸拦截（交还用户）；error=调用失败",
         },
-        "data": {"type": "object", "description": "动作返回数据（tree 的元素 JSON / screenshot 的 base64 等）"},
+        "data": {
+            "type": ["object", "array", "string", "null"],
+            "description": "uia2 原样 JSON（tree=元素树；screenshot=base64 或 {raw: base64}）；仅 status=ok 时有",
+        },
     },
 }
 
 PHONE_CONTROL_RENDER = {"card": "form", "title": "PhoneControl"}
 
 PHONE_CONTROL_DESCRIPTION = (
-    "手机操控文本档：经 localhost HTTP 调 uia2-server 操控服务（元素树/点击/输入），"
-    "带分级安全闸（付款/密码/验证码/系统设置恒交还用户）"
+    "操控安卓手机（uia2-server）。安全闸：input 文本或 click 目标控件含付款/密码/验证码/系统设置类词"
+    "即 status=blocked，交还用户手动执行；click 先自动读元素树按 x/y 定位目标控件，定位不到同样 blocked。"
 )
 
 # ══ 分级安全闸 ═══════════════════════════════════════════════════

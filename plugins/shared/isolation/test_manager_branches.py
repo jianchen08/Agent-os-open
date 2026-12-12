@@ -14,22 +14,22 @@
 10. _ensure_env_healthy_or_rebuild 销毁异常、重建失败回退原环境
 11. list_environments 按 task_id 过滤、_load_active_workspace_keys 任务损坏 fail-closed
 
-隔离策略与 test_isolation_manager.py 一致：decider/providers.*/hardware_profile/
-tasks.types 用 sys.modules 伪模块注入（测试后恢复）；manager.py 经 importlib 按
-同一模块名动态加载（每测新建，无跨文件串扰）；docker SDK 用 fake client
-（monkeypatch docker.from_env），文件系统走 tmp_path 真实读写，subprocess 用替身。
+隔离策略与 test_isolation_manager.py 一致（共享装配见 test_manager_support.py）：
+decider/providers.*/hardware_profile/tasks.types 全集用 sys.modules 伪模块注入
+（测试后恢复）；manager.py 经 importlib 按同一模块名动态加载（每测新建，无跨
+文件串扰）；docker SDK 用 fake client（monkeypatch docker.from_env），文件系统
+走 tmp_path 真实读写，subprocess 用替身。
 """
+
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import importlib.util
 import os
 import subprocess
 import sys
 import types
-from enum import Enum
 from pathlib import Path
 from typing import Any
 
@@ -38,462 +38,42 @@ import pytest
 from agentos_plugin_sdk.isolation_types import (
     EnvironmentStatus,
     ExecutionResult,
-    IsolationContext,
     IsolationEnvironment,
     IsolationLevel,
     TaskType,
 )
 
+# 同目录共享装配与同构替身（裸名 import：pytest prepend 把本目录注入 sys.path）
+import test_manager_support as _ms  # noqa: E402
+
 pytestmark = pytest.mark.unit
 
-_PLUGIN_DIR = Path(__file__).resolve().parent  # plugins/shared/isolation/
+_run = _ms.run
+_load_manager = _ms.load_manager
+_async_return = _ms.async_return
+FakeProvider = _ms.FakeProvider
+ScriptedProvider = _ms.ScriptedProvider
+FakeContainer = _ms.FakeContainer
+_FakeContainerCollection = _ms.FakeContainerCollection
+FakeDockerClient = _ms.FakeDockerClient
+FakeTaskRepo = _ms.FakeTaskRepo
+_SplitRepo = _ms.SplitRepo
+_make_manager = _ms.make_manager
+_ready_env = _ms.ready_env
+_active_repo = _ms.active_repo
+_task_row = _ms.task_row
+_state_rows = _ms.state_rows
 
-_STUB_KEYS = (
-    "decider",
-    "providers",
-    "providers.base",
-    "providers.docker_provider",
-    "providers.host_provider",
-    "providers.wsl_native_provider",
-    "providers.linux_native_provider",
-    "hardware_profile",
-    "tasks",
-    "tasks.types",
-)
-
-
-# ═══════════════════════════════════════════════════════════
-# 伪依赖模块（与 test_isolation_manager.py 同构）
-# ═══════════════════════════════════════════════════════════
-
-
-def _install_stubs() -> None:
-    decider = types.ModuleType("decider")
-
-    class IsolationUnrecoverableError(Exception):
-        pass
-
-    class IsolationDecider:
-        def __init__(self, policy: Any | None = None) -> None:
-            self._policy = policy or types.SimpleNamespace(
-                isolation=IsolationLevel.HOST, approval=True
-            )
-
-        async def decide(self, tool_name=None, tool_category=None, available_providers=None) -> Any:
-            return self._policy
-
-    decider.IsolationDecider = IsolationDecider
-    decider.IsolationUnrecoverableError = IsolationUnrecoverableError
-    sys.modules["decider"] = decider
-
-    providers_pkg = types.ModuleType("providers")
-    providers_pkg.__path__ = []
-    sys.modules["providers"] = providers_pkg
-
-    base_mod = types.ModuleType("providers.base")
-
-    class IsolationProvider:
-        pass
-
-    base_mod.IsolationProvider = IsolationProvider
-    sys.modules["providers.base"] = base_mod
-
-    docker_mod = types.ModuleType("providers.docker_provider")
-
-    class DockerProvider:
-        _NAMESPACE_DESYNC_MARKERS = (
-            "error executing setns",
-            "oci runtime exec failed",
-            "unable to start container process",
-        )
-        _IO_ERROR_MARKERS = ("input/output error",)
-
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self._config = kwargs.get("config", {})
-
-        @classmethod
-        def _is_namespace_desync_error(cls, err: str | bytes | None) -> bool:
-            if not err:
-                return False
-            if isinstance(err, bytes):
-                err = err.decode("utf-8", errors="replace")
-            low = err.lower()
-            return any(m in low for m in cls._NAMESPACE_DESYNC_MARKERS)
-
-        @classmethod
-        def _is_io_error(cls, err: str | bytes | None) -> bool:
-            if not err:
-                return False
-            if isinstance(err, bytes):
-                err = err.decode("utf-8", errors="replace")
-            low = err.lower()
-            return any(m in low for m in cls._IO_ERROR_MARKERS)
-
-        def _is_wsl_docker(self) -> bool:
-            return False
-
-        def _resolve_mount_path(self, workspace: str | None) -> str | None:
-            return workspace
-
-    docker_mod.DockerProvider = DockerProvider
-    sys.modules["providers.docker_provider"] = docker_mod
-
-    host_mod = types.ModuleType("providers.host_provider")
-
-    class HostProvider:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-    host_mod.HostProvider = HostProvider
-    sys.modules["providers.host_provider"] = host_mod
-
-    wsl_mod = types.ModuleType("providers.wsl_native_provider")
-
-    class WslNativeProvider:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self._config = kwargs.get("config", {})
-
-    wsl_mod.WslNativeProvider = WslNativeProvider
-    sys.modules["providers.wsl_native_provider"] = wsl_mod
-
-    linux_mod = types.ModuleType("providers.linux_native_provider")
-
-    class LinuxNativeProvider:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self._config = kwargs.get("config", {})
-
-    linux_mod.LinuxNativeProvider = LinuxNativeProvider
-    sys.modules["providers.linux_native_provider"] = linux_mod
-
-    hp = types.ModuleType("hardware_profile")
-    hp.get_resource_profile = lambda: {
-        "max_environments": 3,
-        "container_memory": "256m",
-        "container_cpus": "0.25",
-        "memory_swap": "256m",
-        "pids_limit": 64,
-        "max_concurrent_tasks": 3,
-        "tier": "test",
-    }
-    sys.modules["hardware_profile"] = hp
-
-    tasks_pkg = types.ModuleType("tasks")
-    tasks_pkg.__path__ = []
-    sys.modules["tasks"] = tasks_pkg
-
-    class TaskStatus(str, Enum):
-        PENDING = "pending"
-        RUNNING = "running"
-        COMPLETED = "completed"
-        FAILED = "failed"
-        STOPPED = "stopped"
-        TIMEOUT = "timeout"
-        CANCELLED = "cancelled"
-
-    tasks_types = types.ModuleType("tasks.types")
-    tasks_types.TaskStatus = TaskStatus
-    sys.modules["tasks.types"] = tasks_types
+_SETNS_ERROR = "error executing setns: runc desync"
 
 
 @pytest.fixture(autouse=True)
 def _stub_env() -> Any:
     """每测安装伪依赖模块，测后恢复，避免污染同进程其它测试。"""
-    saved = {k: sys.modules.get(k) for k in _STUB_KEYS}
-    _install_stubs()
+    saved = _ms.save_modules(_ms.STUB_KEYS)
+    _ms.install_stubs()
     yield
-    for key, value in saved.items():
-        if value is None:
-            sys.modules.pop(key, None)
-        else:
-            sys.modules[key] = value
-
-
-def _load_manager() -> Any:
-    """动态加载 manager.py（与 test_isolation_manager.py 同一模块名，每测新建）。"""
-    mod_name = "isolation_manager_test"
-    if mod_name in sys.modules:
-        del sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, _PLUGIN_DIR / "manager.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _run(coro: Any) -> Any:
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
-
-
-def _async_return(value: Any) -> Any:
-    async def _fake(*args: Any, **kwargs: Any) -> Any:
-        return value
-
-    return _fake
-
-
-# ═══════════════════════════════════════════════════════════
-# 伪 Provider / 伪 docker client / 伪任务仓储
-# ═══════════════════════════════════════════════════════════
-
-
-class FakeProvider:
-    """duck-typed 隔离提供者：行为可配置。"""
-
-    def __init__(
-        self,
-        level: IsolationLevel,
-        available: bool = True,
-        status: EnvironmentStatus = EnvironmentStatus.READY,
-    ) -> None:
-        self.level = level
-        self._available = available
-        self._status = status
-        self._environments: dict[str, IsolationEnvironment] = {}
-        self.created: list[IsolationEnvironment] = []
-        self.destroyed: list[tuple[str, bool]] = []
-        self.executed: list[tuple[str, dict]] = []
-        self._exec_results: list[ExecutionResult] = []
-        self._destroy_result = True
-        self._create_error: Exception | None = None
-        self._status_override: EnvironmentStatus | None = None
-
-    async def is_available(self) -> tuple[bool, str]:
-        return self._available, ("" if self._available else "unavailable")
-
-    async def create_environment(
-        self, context: IsolationContext, container_name: str | None = None
-    ) -> IsolationEnvironment:
-        if self._create_error:
-            raise self._create_error
-        env = IsolationEnvironment(
-            env_id=container_name or f"env-{len(self.created)}",
-            level=self.level,
-            provider_type="fake",
-            status=EnvironmentStatus.READY.value,
-            context=context,
-        )
-        self._environments[env.env_id] = env
-        self.created.append(env)
-        return env
-
-    async def execute_in_environment(self, env_id: str, operation: dict) -> ExecutionResult:
-        self.executed.append((env_id, operation))
-        if self._exec_results:
-            return self._exec_results.pop(0)
-        return ExecutionResult(success=True, output={"stdout": "ok"}, metadata={})
-
-    async def destroy_environment(self, env_id: str, success: bool = True) -> bool:
-        self.destroyed.append((env_id, success))
-        self._environments.pop(env_id, None)
-        return self._destroy_result
-
-    async def get_environment_status(self, env_id: str) -> EnvironmentStatus:
-        return self._status_override or self._status
-
-
-class ScriptedProvider(FakeProvider):
-    """按脚本执行的 provider：create/exec 依序抛错或返回（None = 正常成功）。"""
-
-    def __init__(
-        self,
-        level: IsolationLevel,
-        create_script: tuple[Any, ...] = (),
-        exec_script: tuple[Any, ...] = (),
-    ) -> None:
-        super().__init__(level)
-        self._create_script = list(create_script)
-        self._exec_script = list(exec_script)
-
-    async def create_environment(
-        self, context: IsolationContext, container_name: str | None = None
-    ) -> IsolationEnvironment:
-        if self._create_script:
-            item = self._create_script.pop(0)
-            if isinstance(item, Exception):
-                raise item
-        return await super().create_environment(context, container_name=container_name)
-
-    async def execute_in_environment(self, env_id: str, operation: dict) -> ExecutionResult:
-        if self._exec_script:
-            item = self._exec_script.pop(0)
-            if isinstance(item, Exception):
-                raise item
-            return item
-        return await super().execute_in_environment(env_id, operation)
-
-
-class FakeContainer:
-    """伪 docker 容器：状态/挂载/探针/异常均可配置。"""
-
-    def __init__(
-        self,
-        name: str,
-        status: str = "exited",
-        mounts: list[dict] | None = None,
-        start_error: Exception | None = None,
-        stop_error: Exception | None = None,
-        remove_error: Exception | None = None,
-        exec_results: list[tuple[int, bytes]] | None = None,
-        exec_error: Exception | None = None,
-        cid: str = "cid-1",
-    ) -> None:
-        self.name = name
-        self.status = status
-        self.attrs = {"Mounts": mounts or []}
-        self.id = cid
-        self.started = False
-        self.stopped = False
-        self.removed = False
-        self._start_error = start_error
-        self._stop_error = stop_error
-        self._remove_error = remove_error
-        self._exec_results = exec_results or []
-        self._exec_error = exec_error
-
-    def start(self, **kwargs: Any) -> None:
-        if self._start_error:
-            raise self._start_error
-        self.started = True
-        self.status = "running"
-
-    def stop(self, timeout: int = 5) -> None:
-        if self._stop_error:
-            raise self._stop_error
-        self.stopped = True
-        self.status = "stopped"
-
-    def remove(self, **kwargs: Any) -> None:
-        if self._remove_error:
-            raise self._remove_error
-        self.removed = True
-
-    def reload(self) -> None:
-        pass
-
-    def exec_run(self, cmd: list[str], **kwargs: Any) -> tuple[int, bytes]:
-        if self._exec_error is not None:
-            raise self._exec_error
-        if self._exec_results:
-            return self._exec_results.pop(0)
-        return (0, b"")
-
-
-class _FakeContainerCollection:
-    def __init__(self, containers: list[FakeContainer]) -> None:
-        self._containers = containers
-
-    def list(self, all: bool = True) -> list[FakeContainer]:
-        return list(self._containers)
-
-    def get(self, name: str) -> FakeContainer:
-        import docker.errors as de
-
-        for c in self._containers:
-            if c.name == name:
-                return c
-        raise de.NotFound("no such container")
-
-
-class FakeDockerClient:
-    def __init__(self, containers: list[FakeContainer] | None = None) -> None:
-        self._containers = containers or []
-        self.containers = _FakeContainerCollection(self._containers)
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class FakeTaskRepo:
-    """同时支持 _load_active_workspace_keys（list_all 只读快照）与
-    _resolve_workspace_key（.get(task_id)）的伪任务仓储（公共面形态）。"""
-
-    def __init__(self, tasks: dict[str, Any]) -> None:
-        self._tasks = tasks
-
-    def list_all(self) -> list[Any]:
-        return list(self._tasks.values())
-
-    def get(self, task_id: str) -> Any:
-        return self._tasks.get(task_id)
-
-
-def _task_row(pipeline_id: str, ws_path: str | None = None) -> dict[str, Any]:
-    """构造 pipeline_state 聚合行（``task.ws_meta`` 坐标可选）。"""
-    row: dict[str, Any] = {"pipeline_id": pipeline_id}
-    if ws_path is not None:
-        row["task.ws_meta"] = {"path": ws_path}
-    return row
-
-
-def _state_rows(rows: list[dict[str, Any]]) -> Any:
-    """伪 pipeline_state 聚合行读面（async () -> list[dict] 契约形态）。"""
-
-    async def _provide() -> list[dict[str, Any]]:
-        return list(rows)
-
-    return _provide
-
-
-class _SplitRepo:
-    """get() 可用但无公共任务快照接口的伪仓储（模拟任务存储加载失败）。"""
-
-    def __init__(self, getmap: dict[str, Any]) -> None:
-        self._getmap = getmap
-
-    def get(self, task_id: str) -> Any:
-        return self._getmap.get(task_id)
-
-
-def _make_manager(
-    mod: Any,
-    providers: dict[IsolationLevel, Any] | None = None,
-    policy: Any | None = None,
-) -> Any:
-    if providers is None:
-        providers = {
-            IsolationLevel.HOST: FakeProvider(IsolationLevel.HOST),
-            IsolationLevel.CONTAINER: FakeProvider(IsolationLevel.CONTAINER),
-        }
-    if policy is None:
-        policy = types.SimpleNamespace(isolation=IsolationLevel.CONTAINER, approval=False)
-    decider_cls = sys.modules["decider"].IsolationDecider
-    return mod.IsolationManager(providers=providers, decider=decider_cls(policy))
-
-
-def _ready_env(
-    level: IsolationLevel = IsolationLevel.CONTAINER, env_id: str = "cua-ws-a"
-) -> IsolationEnvironment:
-    return IsolationEnvironment(
-        env_id=env_id,
-        level=level,
-        provider_type="fake",
-        status=EnvironmentStatus.READY.value,
-        context=IsolationContext(task_id="t1", task_type=TaskType.ATOMIC, isolation_level=level),
-    )
-
-
-def _active_repo(*active_ws: str) -> FakeTaskRepo:
-    """构造含活跃任务与一个终态任务的伪 task_repository。"""
-    tasks: dict[str, Any] = {}
-    for i, ws in enumerate(active_ws):
-        tasks[f"task-{i}"] = types.SimpleNamespace(
-            status=sys.modules["tasks.types"].TaskStatus.RUNNING,
-            metadata={"ws_meta": {"path": f"/proj/{ws}"}},
-        )
-    tasks["task-terminal"] = types.SimpleNamespace(
-        status=sys.modules["tasks.types"].TaskStatus.COMPLETED,
-        metadata={"ws_meta": {"path": "/proj/done-ws"}},
-    )
-    return FakeTaskRepo(tasks)
-
-
-_SETNS_ERROR = "error executing setns: runc desync"
+    _ms.restore_modules(saved)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -1084,10 +664,10 @@ class TestExecuteInIsolationEdges:
         """建环境抛 IsolationUnrecoverableError → 原样上抛且不计 ws 失败计数。"""
         mod = _load_manager()
         provider = FakeProvider(IsolationLevel.CONTAINER)
-        provider._create_error = sys.modules["decider"].IsolationUnrecoverableError("engine down")
+        provider._create_error = sys.modules["_libs.isolation_decider"].IsolationUnrecoverableError("engine down")
         mgr = _make_manager(mod, providers={IsolationLevel.CONTAINER: provider})
         mgr._find_existing_container = _async_return(None)  # type: ignore[method-assign]
-        with pytest.raises(sys.modules["decider"].IsolationUnrecoverableError):
+        with pytest.raises(sys.modules["_libs.isolation_decider"].IsolationUnrecoverableError):
             _run(
                 mgr.execute_in_isolation(
                     task_id="t1",

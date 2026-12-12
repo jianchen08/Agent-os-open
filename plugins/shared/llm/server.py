@@ -35,11 +35,11 @@ from agentos_plugin_sdk.bootstrap import bootstrap_plugin
 
 _paths = bootstrap_plugin(__file__)  # 插件目录 + plugins/shared 根（http_json）入 sys.path
 
-# 合宿裸名隔离：router_factory/wire_client 必须在 exec 期绑定（成员目录在
+# 合宿裸名隔离：router_factory 与共享件出口引用必须在 exec 期绑定（成员目录在
 # sys.path 首位、他人裸名已遮蔽）。钩子/懒加载运行期再 import 会命中先加载
 # 成员的 exceptions/key_pool 等同名模块（2026-11-09 云端/MuMu 实证 ImportError）。
+import _root_api  # noqa: E402
 import router_factory  # noqa: E402
-import wire_client  # noqa: E402
 from _config_models import (  # noqa: E402
     ModelConfigLoaderShim,
     get_config,
@@ -53,9 +53,19 @@ from _root_api import (  # noqa: E402
     json_response as _json_response,
     ok as _ok,
 )
-from adapter import StreamCancelledError  # noqa: E402  取消控制流异常单源（adapter 中断面）
-from provider_adapters import resolve_replay_reasoning  # noqa: E402
 from streaming import StreamTranslator, map_finish_reason  # noqa: E402
+
+# 线材机器共享件（批 4 单源）模块绑定：经 _root_api 出口取包模块对象
+# （PEP 562 转发；exec 期绑定满足合宿裸名隔离口径）。
+_wire_stack = _root_api._llm_wire_stack
+
+# 取消控制流异常单源 + rc 回放档位解析 + 网关诊断开关
+StreamCancelledError = _wire_stack.StreamCancelledError
+resolve_replay_reasoning = _wire_stack.resolve_replay_reasoning
+
+# 线材机器共享件（批 4 单源）：取消控制流异常单源 + rc 回放档位解析 + 网关诊断开关
+StreamCancelledError = _wire_stack.StreamCancelledError
+resolve_replay_reasoning = _wire_stack.resolve_replay_reasoning
 
 from agentos_plugin_sdk import AgentOSPlugin  # noqa: E402
 
@@ -103,6 +113,11 @@ async def _on_load(params: dict[str, Any]) -> None:
     config = plugin.get_config()
     logger.info("LLM service loaded, config keys: %s", list(config.keys()) if config else "(empty)")
 
+    # 诊断面单写者（批 4，AC-7）：声明本进程为网关，开启共享件诊断面
+    # （payload 落盘 / chunk 流动日志 / 速度统计仅网关进程产出；落盘仍受
+    # SDK diagnostics_settings 的 payload_diag 用户旋钮二次门控）。幂等。
+    _wire_stack.enable_gateway_diagnostics()
+
     # 注入配置到 _config_models shim（供 router_factory/adapter 的懒加载路径复用）
     set_config(config)
 
@@ -115,7 +130,7 @@ async def _on_load(params: dict[str, Any]) -> None:
     # 共享 httpx 客户端池（F12 池化语义平移）：进程级单例连接复用——无池化时
     # 逐调用建连，半死连接残留即报 Unclosed（装机日志单日 140 次）。幂等，
     # 重复 on_load 复用活池。
-    wire_client._get_client()
+    _wire_stack.wire._get_client()  # noqa: SLF001 —— 共享件私有单例的进程级初始化点
     _adapter = None
 
 
@@ -161,7 +176,7 @@ async def _on_unload(params: dict[str, Any]) -> None:
     global _adapter
     _adapter = None
     # 共享池全路径关闭（连接与缓冲随 unload 释放，不留半开会话）
-    await wire_client.aclose_shared_client()
+    await _wire_stack.aclose_shared_client()
 
 
 def _ensure_adapter() -> Any:
@@ -428,6 +443,12 @@ class _PartialAccumulator:
             ],
             "usage": None,
         }
+
+    def reset(self) -> None:
+        """输出完即清（§8 条款 2）：释放累积缓冲，跨请求零保留。"""
+        self._text_parts.clear()
+        self._thinking_parts.clear()
+        self._tool_calls.clear()
 
 
 def _partial_result(
@@ -953,6 +974,8 @@ async def llm_complete_stream(
             usage=getattr(response, "usage", None),
         )
     finally:
+        # 输出完即清（内存定案 §8 条款 2）：半截快照已随返回值交付，请求结束即释放累积缓冲
+        outbound.accumulator.reset()
         if publisher is not None:
             await publisher.stop()
         if poll_task is not None:

@@ -5,12 +5,13 @@
  * （utils/interactionModes——human_interaction_tool 插件 ui.interaction_modes
  * 声明覆盖，内置三模式默认件兜底，未知模式通用兜底+数据形状增强），
  * 本组件不再按 mode 硬编码渲染分支。
+ * 产物入口（判断材料区）同为声明门控（SR-F8）：可见性 = 声明含 'artifacts' 词 ∧ 载荷在场。
  * 零 store/service 依赖，完全由 props 驱动。
  */
 
 import { useEffect, useMemo, useState } from 'react'
 import { ArrowRight, Check, Loader2, MessageSquare, X } from '@/assets/icons'
-import { MarkdownRenderer } from '@/components/shared/markdown/MarkdownRenderer'
+import { LazyMarkdown } from '@/components/shared/markdown/LazyMarkdown'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -21,7 +22,8 @@ import {
 } from '@/components/ui/dialog'
 import { approvalDeadlineMs, formatRemaining } from '@/utils/approvalCountdown'
 import { resolveInteractionLayout } from '@/utils/interactionModes'
-import type { InteractionOption, PendingInteraction } from '@/stores/interactionStore'
+import { ArtifactList, JudgmentMaterialsPage } from './InteractionMaterials'
+import type { InteractionOption, PendingInteraction, JudgmentArtifact } from '@/stores/interactionStore'
 
 export interface InteractionCardProps {
   interaction: PendingInteraction
@@ -32,6 +34,8 @@ export interface InteractionCardProps {
   onRespondText: (text: string) => void
   onNavigateToTab: () => void
   onDismiss: () => void
+  /** 产物直点通道（FP-INTERACT AC-4）：浮层注入，点击产物项直接打开目标；缺省无操作 */
+  onOpenArtifact?: (artifact: JudgmentArtifact) => void
   isSubmitting: boolean
 }
 
@@ -69,12 +73,20 @@ export function InteractionCard({
   onRespondText,
   onNavigateToTab,
   onDismiss,
+  onOpenArtifact,
   isSubmitting,
 }: InteractionCardProps) {
   const [textInput, setTextInput] = useState('')
   const [detailOption, setDetailOption] = useState<InteractionOption | null>(null)
+  const [judgmentOpen, setJudgmentOpen] = useState(false)
   const isDone = interaction.status !== 'pending'
+  // 判断材料可用性（FP-INTERACT AC-2）：带产物/判定条件的判断卡才显示材料区与展开入口
   const { features, textInputPlaceholder } = resolveInteractionLayout(interaction)
+  // 判断材料区可见性（SR-F8 声明驱动）：声明含 'artifacts' 词 ∧ 载荷在场
+  // （产物/判定条件）。产物入口由递送方声明门控，数据只是载荷——声明缺席
+  // 零渲染零入口（SR-F7 声明禁用即消失），'artifacts' 不做数据形状增强。
+  const showMaterials =
+    features.has('artifacts') && !!(interaction.artifacts?.length || interaction.judgmentCriteria)
   const secondsLeft = useApprovalCountdown(interaction)
   // BUG-60：决策窗（300s）耗尽即超时态——后端已按拒绝裁决（Soft-block），
   // 选项置灰禁用防僵尸卡（按钮可点但后端无监听者，误导用户仍可审批）
@@ -156,7 +168,7 @@ export function InteractionCard({
           </p>
         )}
         {interaction.description && (
-          <MarkdownRenderer
+          <LazyMarkdown
             className="mt-1 text-sm text-muted-foreground"
             content={interaction.description}
           />
@@ -168,16 +180,16 @@ export function InteractionCard({
         {/* 消息区（message 特性）：initialMessage 优先 markdown，缺省展示描述文本 */}
         {features.has('message') && !isDone && (
           <div className="mb-3 max-h-[50vh] space-y-2 overflow-y-auto overscroll-contain rounded">
-            {interaction.initialMessage && <MarkdownRenderer content={interaction.initialMessage} />}
+            {interaction.initialMessage && <LazyMarkdown content={interaction.initialMessage} />}
             {!interaction.initialMessage && interaction.description && (
-              <MarkdownRenderer content={interaction.description} />
+              <LazyMarkdown content={interaction.description} />
             )}
           </div>
         )}
         {/* 对话初始消息（非 message 特性但有 initialMessage 载荷，如 conversation） */}
         {!features.has('message') && interaction.initialMessage && (
           <div className="mb-3 max-h-[40vh] overflow-y-auto overscroll-contain rounded">
-            <MarkdownRenderer content={interaction.initialMessage} />
+            <LazyMarkdown content={interaction.initialMessage} />
           </div>
         )}
 
@@ -186,8 +198,38 @@ export function InteractionCard({
           <div className="h-2 w-full rounded-full bg-muted">
             <div
               className="h-2 rounded-full bg-status-info transition-all"
+              // eslint-disable-next-line no-restricted-syntax -- 动态百分比宽度，Tailwind 静态类无法表达
               style={{ width: `${Math.min(100, Math.max(0, interaction.progress))}%` }}
             />
+          </div>
+        )}
+
+        {/* 判断材料区（FP-INTERACT AC-2/AC-4）：产物项本身即入口，点击直接打开，
+            不经判断页中转；screenshot 降级档点击展示 reason（AC-7 跑不起来的原因）。
+            判断页展开入口（AC-2 双层结构）与材料区并排 */}
+        {showMaterials && !isDone && (
+          <div className="mb-3">
+            <div className="mb-2 flex items-center justify-between gap-2">
+              <span className="text-muted-foreground text-xs font-semibold">判断材料</span>
+              <button
+                type="button"
+                data-testid="judgment-toggle"
+                onClick={() => setJudgmentOpen((v) => !v)}
+                className="text-muted-foreground hover:text-foreground rounded px-1.5 py-0.5 text-xs transition-colors"
+              >
+                {judgmentOpen ? '收起判断页' : '展开判断页'}
+              </button>
+            </div>
+            {!!interaction.artifacts?.length && (
+              <div data-testid="judgment-artifacts">
+                <ArtifactList artifacts={interaction.artifacts} onOpenArtifact={onOpenArtifact} />
+              </div>
+            )}
+            {judgmentOpen && (
+              <div className="mt-2">
+                <JudgmentMaterialsPage interaction={interaction} onOpenArtifact={onOpenArtifact} />
+              </div>
+            )}
           </div>
         )}
 
@@ -199,7 +241,7 @@ export function InteractionCard({
             data-testid="options-list"
             className="flex max-h-[40vh] flex-wrap gap-2 overflow-y-auto overscroll-contain"
           >
-            {interaction.options!.map((opt, i) => {
+            {interaction.options?.map((opt, i) => {
               // 后端协议要求 options 携带稳定 id；LLM 传参差异可能缺失。
               // 人工确认属核心流程，回传展示文案会因 label 重复选错项——
               // 缺 id 的选项一律禁用并提示（fail-closed），不做回退猜测。
@@ -236,7 +278,7 @@ export function InteractionCard({
         {/* 快捷回复芯片（suggestions 特性，options 缺席时） */}
         {hasSuggestions && !isDone && (
           <div className="flex flex-wrap gap-2">
-            {interaction.suggestions!.map((suggestion, i) => (
+            {interaction.suggestions?.map((suggestion, i) => (
               <Button
                 key={i}
                 variant="outline"
@@ -308,7 +350,7 @@ export function InteractionCard({
           </DialogHeader>
           <div data-testid="dialog-scroll-area" className="max-h-[60vh] overflow-y-auto overscroll-contain">
             {detailOption?.description && (
-              <MarkdownRenderer content={detailOption.description} />
+              <LazyMarkdown content={detailOption.description} />
             )}
           </div>
           <DialogFooter>

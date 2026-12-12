@@ -104,4 +104,3 @@ export const StreamLiveLine: FC<StreamLiveLineProps> = ({
   )
 }
 
-export default StreamLiveLine

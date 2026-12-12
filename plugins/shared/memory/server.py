@@ -18,7 +18,9 @@ import os
 import sys
 from typing import Any
 
-sys.path.insert(0, os.path.dirname(__file__))
+from agentos_plugin_sdk.bootstrap import bootstrap_plugin
+
+bootstrap_plugin(__file__)  # 插件目录 + plugins/shared 根（_root_api / http_json）入 sys.path
 
 # 加载本目录 tool.py 的 MemoryTool：显式路径 + 唯一模块名（不用裸
 # `from tool import ...`——同一进程里其它插件目录的 tool.py 会抢先占用
@@ -128,6 +130,82 @@ async def memory(**kwargs: dict[str, Any]) -> dict[str, Any]:
     # {"error": ...} 会被归一层包成 success 伪信封，再撞 output_schema
     # （required: success）fail-closed，真错误被 schema 错掩蔽。
     return result.output if result.success else {"success": False, "error": result.error}
+
+
+# ── HTTP 面：脚本/运维导入入口（auth=user；可信身份=内核注入头）──────────────
+from _root_api import (  # noqa: E402
+    decode_body as _decode_body,
+    json_response as _json_response,
+    ok as _ok,
+)
+
+_HTTP_PREFIX = "/ext/memory_tool"
+_USER_HEADER = "x-agentos-user"
+
+
+def _header_value(headers: dict[str, str], name: str) -> str:
+    """大小写不敏感取请求头（内核注入小写键，透传键大小写不定）。"""
+    for key, value in headers.items():
+        if key.lower() == name:
+            return str(value).strip()
+    return ""
+
+
+async def _handle_import_text(raw_body: str, headers: dict[str, str]) -> dict[str, Any]:
+    """POST /ext/memory_tool/import_text：经 MemoryTool 把文本作为知识入库。
+
+    身份只认内核注入的 ``x-agentos-user``，缺失即 403——写库身份不接受调用方
+    自报。返回 200（成功，含 degraded 部分成功）/ 400（请求体不合契约）/
+    503（后端失败，error 带真实原因）。
+    """
+    user_id = _header_value(headers, _USER_HEADER)
+    if not user_id:
+        return _ok(_json_response({"error": "missing trusted identity"}, 403))
+    try:
+        body = _decode_body(raw_body, strict_object=True)
+    except ValueError as exc:
+        return _ok(_json_response({"error": str(exc)}, 400))
+    content = body.get("content")
+    name = body.get("name")
+    if not isinstance(content, str) or not content.strip():
+        return _ok(_json_response({"error": "content must be a non-empty string"}, 400))
+    if not isinstance(name, str) or not name.strip():
+        return _ok(_json_response({"error": "name must be a non-empty string"}, 400))
+    t = MemoryTool(memory_backend=_get_memory_backend())
+    t.set_trusted_user_id(user_id)
+    result = await t.execute({"action": "import_text", "content": content, "name": name})
+    if not result.success:
+        return _ok(_json_response({"success": False, "error": result.error}, 503))
+    return _ok(_json_response(result.output, 200))
+
+
+@plugin.tool(
+    name="http.handle",
+    schema={
+        "type": "object",
+        "properties": {
+            "path": {"type": "string"},
+            "method": {"type": "string"},
+            "plugin_id": {"type": "string"},
+            "raw_body": {"type": "string"},
+            "headers": {"type": "object"},
+            "query": {"type": "object"},
+        },
+    },
+    description="HTTP endpoint handler for /ext/memory_tool/** (memory import)",
+)
+async def http_handle(
+    path: str = "",
+    method: str = "GET",
+    plugin_id: str = "",
+    raw_body: str = "",
+    headers: dict[str, str] | None = None,
+    query: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """按 path 分发到记忆导入端点；未命中 404。"""
+    if path == f"{_HTTP_PREFIX}/import_text" and method == "POST":
+        return await _handle_import_text(raw_body, headers or {})
+    return _ok(_json_response({"error": "not found", "path": path}, 404))
 
 
 if __name__ == "__main__":

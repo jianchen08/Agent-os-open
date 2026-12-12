@@ -272,7 +272,9 @@ def test_dispatch_issue_posts_task_submit() -> None:
         )
     )
     assert body == {"task_id": "task-789"}
-    assert captured["tool_name"] == "task_submit" and captured["plugin_id"] == "task_submit_tool"
+    # task_submit 已并入 tasks 插件：派发载荷按名解析，不再携已退役的
+    # task_submit_tool plugin_id（废弃值零残留锁）
+    assert captured["tool_name"] == "task_submit" and "plugin_id" not in captured
     args = captured["args"]
     assert args["target_type"] == "agent"
     assert args["target_id"] == "mode_coding/programming_orchestrator_agent_v2"

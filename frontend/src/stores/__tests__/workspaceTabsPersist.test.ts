@@ -1,5 +1,6 @@
+/** @feature FP-T12 前端适配 | @ci: frontend-test */
 /** fileEditorRegistry 与 layoutModeStore 工作区标签持久化的最小冒烟测试 */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { userScopedKey as pk } from '@/utils/userScopedStorage'
 
 describe('workspaceTabsPersist', () => {
@@ -12,7 +13,21 @@ describe('workspaceTabsPersist', () => {
   })
 
   describe('fileEditorRegistry', () => {
-    it('registerFileEditor 应当 write-through 到 localStorage', async () => {
+    beforeEach(() => {
+      vi.useFakeTimers()
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    /** 跑完挂起的尾随写后读落盘原文（落盘是窗口内合并的尾随写） */
+    function readPersistedRaw(): string | null {
+      vi.runOnlyPendingTimers()
+      return localStorage.getItem(pk('file-editor-registry'))
+    }
+
+    it('registerFileEditor 在尾随写到点后持久化到 localStorage', async () => {
       const mod = await import('../fileEditorRegistry')
       mod.registerFileEditor('tab-1', {
         filePath: 'src/main.py',
@@ -22,7 +37,7 @@ describe('workspaceTabsPersist', () => {
         containerTaskId: '_local',
       })
 
-      const raw = localStorage.getItem(pk('file-editor-registry'))
+      const raw = readPersistedRaw()
       expect(raw).toBeTruthy()
       const parsed = JSON.parse(raw!)
       expect(parsed['tab-1']).toBeDefined()
@@ -42,11 +57,11 @@ describe('workspaceTabsPersist', () => {
       })
       mod.updateFileEditorData('tab-2', { content: 'new' })
 
-      const parsed = JSON.parse(localStorage.getItem(pk('file-editor-registry'))!)
+      const parsed = JSON.parse(readPersistedRaw()!)
       expect(parsed['tab-2'].content).toBe('new')
     })
 
-    it('removeFileEditorData 应当从 localStorage 同步删除', async () => {
+    it('removeFileEditorData 后落盘内容不再含该页签', async () => {
       const mod = await import('../fileEditorRegistry')
       mod.registerFileEditor('tab-3', {
         filePath: 'a.txt',
@@ -56,7 +71,7 @@ describe('workspaceTabsPersist', () => {
       })
       mod.removeFileEditorData('tab-3')
 
-      const parsed = JSON.parse(localStorage.getItem(pk('file-editor-registry'))!)
+      const parsed = JSON.parse(readPersistedRaw()!)
       expect(parsed['tab-3']).toBeUndefined()
     })
   })

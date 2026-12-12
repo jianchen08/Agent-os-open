@@ -218,14 +218,23 @@ describe('GlobalInteractionOverlay 关闭与最小化', () => {
     expect(useInteractionStore.getState().pendingInteractions).toHaveLength(1)
 
     fireEvent.keyDown(document, { key: 'Escape' })
-    expect(useInteractionStore.getState().pendingInteractions).toHaveLength(0)
+    const items = useInteractionStore.getState().pendingInteractions
+    expect(items).toHaveLength(1)
+    expect(items[0].status).toBe('dismissed')
     expect(screen.queryByTestId('interaction-card')).not.toBeInTheDocument()
   })
 
-  it('关闭按钮移除当前交互', () => {
+  it('关闭按钮折叠当前交互（AC-5 未决策可重看：留列表不丢失）', () => {
     render(<GlobalInteractionOverlay />)
     fireEvent.click(screen.getByTitle('关闭'))
-    expect(useInteractionStore.getState().pendingInteractions).toHaveLength(0)
+    const items = useInteractionStore.getState().pendingInteractions
+    expect(items).toHaveLength(1)
+    expect(items[0].status).toBe('dismissed')
+    // 徽标承载重看入口：点击恢复折叠条目
+    fireEvent.click(screen.getByText('1 个待处理交互'))
+    expect(
+      useInteractionStore.getState().pendingInteractions.find((i) => i.requestId === 'req-1')?.status,
+    ).toBe('pending')
   })
 
   it('最小化按钮收起为徽标；恢复后徽标点击还原卡片', () => {
@@ -236,6 +245,24 @@ describe('GlobalInteractionOverlay 关闭与最小化', () => {
 
     fireEvent.click(screen.getByText('1 个待处理交互'))
     expect(useInteractionStore.getState().isMinimized).toBe(false)
+  })
+
+  it('多 pending 场景：折叠条目经控制栏「折叠 N」按钮重看（SF-1/AC-5）', () => {
+    setInteractions([makeInteraction(), makeInteraction({ requestId: 'req-2' })])
+    render(<GlobalInteractionOverlay />)
+    // ESC 折叠当前卡（req-1），仍有待处理卡（req-2）
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(
+      useInteractionStore.getState().pendingInteractions.find((i) => i.requestId === 'req-1')?.status,
+    ).toBe('dismissed')
+    // 仍有 pending 卡 → 徽标不出现，控制栏出现重看入口（SF-1 缺口回归锚）
+    expect(screen.queryByText('1 个待处理交互')).not.toBeInTheDocument()
+    const reopenBtn = screen.getByTitle('重看折叠的交互')
+    expect(reopenBtn).toHaveTextContent('折叠 1')
+    fireEvent.click(reopenBtn)
+    expect(
+      useInteractionStore.getState().pendingInteractions.find((i) => i.requestId === 'req-1')?.status,
+    ).toBe('pending')
   })
 
   // 遮罩仅视觉不拦截的指针分层契约见「浮层底部停靠」组（ADR 2026-09-29）。

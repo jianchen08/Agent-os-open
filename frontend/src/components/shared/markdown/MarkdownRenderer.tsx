@@ -28,7 +28,8 @@ import { ErrorSeverity, ErrorType, reportError } from '@/services/errorReporting
 import { openFile } from '@/services/fileOpener'
 import { resolveWikiTarget, projectionGuideMessage } from './backlinksProjection'
 import { markdownMemoComparator } from './shared'
-import { WIKI_URL_PREFIX, wikilinkRemarkPlugins } from './wikilinkAdapter'
+import { wikilinkRemarkPlugins } from './wikilinkAdapter'
+import { WIKI_URL_PREFIX } from './wikilinkSyntax'
 import type { PluggableList } from 'unified'
 
 export interface MarkdownRendererProps {

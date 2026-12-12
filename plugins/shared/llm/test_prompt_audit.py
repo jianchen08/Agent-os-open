@@ -18,6 +18,9 @@ import pytest
 _PLUGIN_DIR = Path(__file__).resolve().parent
 if str(_PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_DIR))
+_SHARED_ROOT = _PLUGIN_DIR.parent
+if str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
 
 pytestmark = pytest.mark.unit
 
@@ -29,16 +32,14 @@ def adapter_mod(monkeypatch, tmp_path):
     for mod_name in list(sys.modules):
         if mod_name == "adapter" or mod_name.startswith("adapter."):
             del sys.modules[mod_name]
-    # provider_adapters 子包在 adapter import 链里可能已 import，一并清
-    for mod_name in list(sys.modules):
-        if mod_name == "provider_adapters" or mod_name.startswith("provider_adapters."):
-            del sys.modules[mod_name]
     # 解析锁定：本插件目录置 sys.path[0]——车道共跑方（multimodal 等同名
     # adapter.py 目录）在采集期即可能占住前位，模块级 insert 挡不住
     _s = str(_PLUGIN_DIR)
     while _s in sys.path:
         sys.path.remove(_s)
     sys.path.insert(0, _s)
+    if str(_SHARED_ROOT) not in sys.path:
+        sys.path.insert(0, str(_SHARED_ROOT))
     import adapter  # noqa: PLC0415
 
     return importlib.reload(adapter)

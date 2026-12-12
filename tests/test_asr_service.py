@@ -116,7 +116,7 @@ def _patch_client_session(mock_resp):
     def fake_session_ctor():
         return mock_session
 
-    return patch("multimodal.asr.aiohttp.ClientSession", side_effect=fake_session_ctor), mock_session
+    return patch("aiohttp.ClientSession", side_effect=fake_session_ctor), mock_session
 
 
 def test_transcribe_success():
@@ -444,7 +444,7 @@ def _patch_client_session_sequence(responses: list):
         session.__aexit__ = AsyncMock(return_value=None)
         return session
 
-    return patch("multimodal.asr.aiohttp.ClientSession", side_effect=fake_session_ctor), posted
+    return patch("aiohttp.ClientSession", side_effect=fake_session_ctor), posted
 
 
 def test_chain_default_first_then_fallback_deduped():

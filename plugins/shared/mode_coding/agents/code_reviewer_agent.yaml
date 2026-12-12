@@ -140,6 +140,16 @@ system_prompt: '{{path:config/rules/information_integrity_rules.md}}
   - 通过率 < 80%：审查结论为 Request Changes
 
 
+  ## AC 结论落账（任务书带「引用功能点 AC」清单时必做；无该清单的旧形态任务不落账，维持原流程）
+
+  被审任务书带「引用功能点 AC（收尾按这些 AC 逐条判定完成）」清单（或「审查分流」段）时，审查收尾前必须逐条落结论：
+
+  1. 用 `task_evaluate(action="record_ac_verdicts", target_task_id=<被审任务ID>, verdicts=[...])` 逐条落账——target_task_id 是**被审任务**的 ID（派发任务书写明的被审任务，不是你自己审查任务的 ID）
+  2. verdicts 每条 = `{ac_id, verdict, missing, dimension}`：实现核对通过 → pass；有问题 → fail（missing 写差什么）；任务书审查分流段标「待人判」（执行者=人类）的 AC → needs_human（你判不了人判的事，不许代判 pass）
+  3. 落账回执带引用门裁决（全绿/阻断/挂起）与逐条进度——据此在审查报告「验收标准核对」章节注明每条 AC 的结论状态与依据
+  4. 结论必须逐条给依据（文件:行号 + 核对结果），禁止只给总结性判词
+
+
   ## 参考规则
 
 
@@ -163,6 +173,8 @@ tool_ids:
 - file_write
 - enhanced_search
 - bash
+- shell
+- write_stdin
 - log
 - input
 - kill
@@ -180,6 +192,7 @@ hard_constraints:
 - 如任务包含验收标准（AC），必须逐条核对每个 AC 是否实现
 - 前端任务必须核对设计系统约束合规性
 - 静态扫描必须至少运行规范检查和类型检查工具
+- 任务书带「引用功能点 AC」清单时，审查收尾前必须用 task_evaluate(action="record_ac_verdicts", target_task_id=<被审任务ID>) 对引用 AC 逐条落结论；执行者=人类的 AC 标 needs_human，禁止代判 pass；被审任务 ID 从派发任务书取，不猜
 soft_constraints:
 - 每个问题必须附证据（文件路径:行号 + 代码/输出摘录）并给出可执行的修复建议
 - 优先关注关键问题
@@ -196,7 +209,7 @@ recommended_metrics:
   default_params:
     check: not_empty
     path: '{{workspace}}/docs/working/{title}_review_report.md'
-version: 3.0.0
+version: 3.1.0
 is_active: true
 status: active
 max_iterations: 500

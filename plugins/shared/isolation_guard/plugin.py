@@ -43,10 +43,10 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
+from _libs.isolation_decider import IsolationDecider
 from _libs.pipeline_base.plugin import IInputPlugin, PluginContext, PluginResult
 from _libs.pipeline_base.types import StateKeys
 from _root_api import ensure_isolation_path as _ensure_isolation_path
-from decider import IsolationDecider
 
 from agentos_plugin_sdk.isolation_types import IsolationLevel
 from agentos_plugin_sdk.tool_result_protocol import (
@@ -57,6 +57,14 @@ from agentos_plugin_sdk.tool_result_protocol import (
 #: 动态工具薄转发壳（与 security_check / level_guard / duplicate_check 同一常量口径）。
 #: 跨插件不可共享裸模块（播种副本约束），故各插件自持同名常量。
 DYNAMIC_FORWARD_TOOL = "call_tool"
+
+#: 命令执行类工具 → 工作目录参数名。隔离缺省（容器挂载点 /workspace）只对
+#: 这类工具代填工作目录；其余工具目录语义各异不代填。新增命令工具在此登记。
+COMMAND_TOOL_WORKDIR_FIELDS: dict[str, str] = {
+    "bash": "working_dir",   # 旧四工具面
+    "shell": "workdir",      # shell_tool 二进制边车（FP-EXEC B1）
+}
+COMMAND_TOOL_NAMES = frozenset(COMMAND_TOOL_WORKDIR_FIELDS)
 
 
 def _effective_isolation_tool(tc: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -1035,8 +1043,9 @@ class IsolationGuard(IInputPlugin):
                             inner["_container_workdir"] = container_workdir
                         if exec_backend and target in capable:
                             inner["_exec_backend"] = exec_backend
-                        if target == "bash" and not inner.get("working_dir"):
-                            inner["working_dir"] = "/workspace"
+                        workdir_field = COMMAND_TOOL_WORKDIR_FIELDS.get(target)
+                        if workdir_field and not inner.get(workdir_field):
+                            inner[workdir_field] = "/workspace"
                         outer = dict(outer)
                         outer["arguments"] = inner
                         new_tc["args"] = outer
@@ -1059,9 +1068,10 @@ class IsolationGuard(IInputPlugin):
                     args["_container_workdir"] = container_workdir
                 if exec_backend and tc.get("name", "") in capable:
                     args["_exec_backend"] = exec_backend
-                if tc.get("name") == "bash" and not args.get("working_dir"):
-                    # bash 专属缺省：容器挂载点约定 /workspace
-                    args["working_dir"] = "/workspace"
+                workdir_field = COMMAND_TOOL_WORKDIR_FIELDS.get(call_name)
+                if workdir_field and not args.get(workdir_field):
+                    # 命令执行类缺省：容器挂载点约定 /workspace
+                    args[workdir_field] = "/workspace"
                 new_tc["args"] = args
                 injected = True
             injected_calls.append(new_tc)
@@ -1219,7 +1229,7 @@ class IsolationGuard(IInputPlugin):
         # host，由 security_check 按 root_task 策略触发审批（require_confirmation）。
         # 例外：主会话绑定了 workspace 且隔离级别为 isolated（会话级隔离语义，
         # 原 session_isolation 插件吸收）→ 允许进容器，与子任务同语义。
-        if tool_name == "bash" and self._is_main_agent(ctx.state):
+        if tool_name in COMMAND_TOOL_NAMES and self._is_main_agent(ctx.state):
             if metadata_workspace and metadata_isolation == "isolated":
                 if self._docker_available:
                     logger.info(
@@ -1257,7 +1267,7 @@ class IsolationGuard(IInputPlugin):
         # 规则触发用户审批。
         if (
             policy_isolation == IsolationLevel.CONTAINER
-            and tool_name == "bash"
+            and tool_name in COMMAND_TOOL_NAMES
             and tool_args
             and self._has_host_path(tool_args)
             # native-win 执行档：命令本来就在 Windows 宿主路径上运行（MXC
@@ -1457,7 +1467,7 @@ class IsolationGuard(IInputPlugin):
         Returns:
             是否包含宿主机路径
         """
-        for key in ("command", "working_dir"):
+        for key in ("command", "working_dir", "cmd", "workdir"):
             val = tool_args.get(key)
             if isinstance(val, str) and cls._HOST_PATH_RE.search(val):
                 return True

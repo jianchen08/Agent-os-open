@@ -17,7 +17,7 @@
     "tools": [
       {
         "name": "file_read",
-        "description": "读取文件内容；路径为目录时返回该目录条目列表（名称/类型/大小）。查看工作空间或目录结构直接用本工具，读文件/列目录/看图不要用 Shell 命令代替；图片（png/jpeg/gif/webp/bmp，≤20MB）与 docx/pdf 也可直接读。大图直喂会被模型 API 端视觉编码器缩放、丢失文字细节：系统按当前模型视觉输入上限自动把超规格图片做原生分辨率网格切分（原图+分块一次性注入，无缩放损失，分块带行列拼合标注；图块进上下文后成为前缀的一部分，后续轮次前缀缓存命中复用，不产生额外调用）",
+        "description": "读文件；路径是目录时返回条目列表（名称/类型/大小）。读文件、列目录、看图都用本工具，不要用 Shell 代替。图片（png/jpeg/gif/webp/bmp）与 docx/pdf 可直接读。返回原文不带行号；大文件用 offset/limit/tail 只取需要的窗口。",
         "render": {
           "card": "read"
         },
@@ -26,37 +26,28 @@
           "properties": {
             "path": {
               "type": "string",
-              "description": "文件或目录路径（相对路径或绝对路径）。目录=返回该目录条目列表，查看工作空间/目录结构直接用本工具"
-            },
-            "start_line": {
-              "type": "integer",
-              "description": "起始行号（从1开始），仅读取指定行范围（仅文件模式生效）",
-              "default": 1
-            },
-            "end_line": {
-              "type": "integer",
-              "description": "结束行号（从1开始，包含该行），仅读取指定行范围（仅文件模式生效）"
+              "description": "文件或目录路径；目录=列条目"
             },
             "offset": {
               "type": "integer",
-              "description": "起始行号（1-based）。start_line 的业界别名，两者同给时 start_line 优先"
+              "description": "起始行号（1 起）"
             },
             "limit": {
               "type": "integer",
-              "description": "返回行数上限（与 end_line 二选一，end_line 优先）；换算：end_line = 起始行 + limit - 1"
+              "description": "读取行数（缺省读到文件末）"
             },
             "tail": {
               "type": "integer",
-              "description": "仅读取文件最后 N 行（仅文件模式生效）"
+              "description": "只读最后 N 行"
             },
             "include_hidden": {
               "type": "boolean",
-              "description": "目录模式：是否包含隐藏项（以.开头），默认 false",
+              "description": "目录模式：含隐藏项（. 开头）",
               "default": false
             },
             "pattern": {
               "type": "string",
-              "description": "目录模式：文件名匹配模式（glob 语法，如 *.py）"
+              "description": "目录模式：文件名 glob（如 *.py）"
             }
           },
           "required": [
@@ -67,16 +58,20 @@
           "type": "object",
           "properties": {
             "file": {
-              "type": "string"
+              "type": "string",
+              "description": "文件路径：宿主绝对路径（容器路由为容器内路径）"
             },
             "lines": {
-              "type": "integer"
+              "type": "integer",
+              "description": "返回的行数（容器路由为文件总行数）"
             },
             "size": {
-              "type": "integer"
+              "type": "integer",
+              "description": "磁盘字节数"
             },
             "content": {
-              "type": "string"
+              "type": "string",
+              "description": "文件文本（docx/pdf=转换后的 markdown；图片=摘要注记）"
             },
             "items": {
               "type": "array",
@@ -96,13 +91,22 @@
                   "size": {
                     "type": "integer"
                   }
-                }
+                },
+                "required": [
+                  "name",
+                  "type",
+                  "size"
+                ]
               },
               "description": "目录模式：条目列表（名称/类型/字节大小）"
             },
             "count": {
               "type": "integer",
               "description": "目录模式：条目数"
+            },
+            "container": {
+              "type": "string",
+              "description": "容器路由时的容器 id"
             },
             "converted": {
               "type": "boolean",
@@ -163,7 +167,7 @@
       },
       {
         "name": "file_write",
-        "description": "写入/编辑文件",
+        "description": "写入/编辑文件。覆盖已有文件或做局部替换前先 file_read 取原文；成功即落盘，不要再 file_read 回验。",
         "ui": {
           "chat_card": {
             "icon": "edit",
@@ -227,39 +231,25 @@
             },
             "content": {
               "type": "string",
-              "description": "文件内容"
+              "description": "write/append 的内容（缺省空串，write 会清空文件）"
             },
             "action": {
               "type": "string",
               "enum": [
                 "write",
                 "search_replace",
-                "insert",
-                "delete_lines",
                 "append"
               ],
-              "description": "编辑操作类型",
+              "description": "编辑动作，局部改动优先 search_replace。write=整文件覆盖；append=追加末尾；search_replace=按 old_str 精确替换为 new_str（新增行=把 old_str 换成「old_str+新行」；删除=new_str 留空）。write/append 自动建父目录；search_replace 须文件已存在",
               "default": "write"
-            },
-            "start_line": {
-              "type": "integer",
-              "description": "起始行号（write/insert/delete_lines 使用）"
-            },
-            "end_line": {
-              "type": "integer",
-              "description": "结束行号（write/delete_lines 使用）"
-            },
-            "line": {
-              "type": "integer",
-              "description": "插入位置行号（insert 使用）"
             },
             "old_str": {
               "type": "string",
-              "description": "要搜索的原始文本（search_replace 使用）"
+              "description": "search_replace 待替换原文：须与文件逐字一致（含缩进）；多处匹配会全部替换，只改一处须带足上下文保证唯一"
             },
             "new_str": {
               "type": "string",
-              "description": "替换后的新文本（search_replace 使用）"
+              "description": "search_replace 替换后的文本（缺省=删除匹配处）"
             }
           },
           "required": [
@@ -272,17 +262,19 @@
           "properties": {
             "file": {
               "type": "string",
-              "description": "写盘后的宿主绝对路径（前端卡片「打开文件」用；args.path 是写入前的原始参数，可能为相对路径打不开）"
+              "description": "写盘后的宿主绝对路径（容器路由为容器内路径；前端「打开文件」用）"
             },
             "action": {
               "type": "string",
               "description": "本次执行的写动作"
             },
             "added": {
-              "type": "integer"
+              "type": "integer",
+              "description": "新增行数（write/append）"
             },
             "removed": {
-              "type": "integer"
+              "type": "integer",
+              "description": "删除行数（恒 0；删除走 search_replace）"
             },
             "replacements": {
               "type": "integer",
@@ -290,17 +282,30 @@
             },
             "size": {
               "type": "integer",
-              "description": "写后磁盘字节数（前端 file_card 大小徽标数据源）"
+              "description": "写后磁盘字节数"
             },
             "delta_bytes": {
               "type": "integer",
-              "description": "内容变化字节数（写后磁盘字节 − 写前磁盘字节；新建按写前 0 计）"
+              "description": "内容变化字节数（写后−写前；新建按写前 0 计）"
             },
             "created": {
               "type": "boolean",
-              "description": "是否为新建文件（True=写入前文件不存在）。产物新增/修改分类判据"
+              "description": "是否新建（写入前文件不存在）"
+            },
+            "container": {
+              "type": "string",
+              "description": "容器路由时的容器 id"
             }
-          }
+          },
+          "required": [
+            "file",
+            "action",
+            "added",
+            "removed",
+            "size",
+            "delta_bytes",
+            "created"
+          ]
         },
         "render": {
           "card": "file_card"
@@ -308,69 +313,69 @@
       },
       {
         "name": "enhanced_search",
-        "description": "代码/文件搜索（search_type=filename 按文件名搜、text 按内容搜）。遍历为深度优先，自动跳过 node_modules/.git/target 等依赖与构建产物目录（.gitignore 同款口径，这些目录内文件不可搜；直接以该类目录为 path 起搜可进入）；其余目录受 timeout_seconds 墙钟预算约束（默认 60s），超时只返回已遍历到的部分——空结果≠文件不存在，可能只是尚未遍历到。未命中时优先把 path 缩小到更具体的目录重搜，或调大 timeout_seconds，勿仅凭一次空结果断定文件不存在。",
+        "description": "搜文件内容或文件名。自动跳过 node_modules/.git/target 等依赖与构建产物目录，要搜它们就把 path 指到该目录。超时只回已遍历到的部分：空结果≠文件不存在，先缩小 path 或调大 timeout_seconds 重搜。省 token：只要位置就设 context_lines=0，命中多时用 file_pattern 收窄或调小 max_results。",
         "render": {
           "card": "search"
         },
         "input_schema": {
+          "type": "object",
           "properties": {
-            "case_sensitive": {
-              "default": false,
-              "description": "是否区分大小写",
-              "type": "boolean"
-            },
-            "context_lines": {
-              "default": 2,
-              "description": "上下文行数",
-              "type": "integer"
-            },
-            "file_pattern": {
-              "description": "文件过滤模式（如 *.py）",
-              "type": "string"
-            },
-            "max_depth": {
-              "default": 20,
-              "description": "最大递归深度",
-              "type": "integer"
-            },
-            "max_results": {
-              "default": 100,
-              "description": "最大结果数",
-              "type": "integer"
-            },
-            "path": {
-              "default": ".",
-              "description": "搜索起始路径",
-              "type": "string"
-            },
             "query": {
               "type": "string",
-              "description": "搜索关键词或正则表达式（字面子串匹配，use_regex=true 才是正则；不支持 * 通配符，filename 搜索直接用文件名子串，勿带 * 或 ?）"
+              "description": "搜索词：默认按字面子串匹配，use_regex=true 才按正则；不支持 * ? 通配符（filename 搜索也用文件名子串）"
+            },
+            "path": {
+              "type": "string",
+              "description": "搜索起始路径",
+              "default": "."
             },
             "search_type": {
-              "default": "text",
-              "description": "搜索类型：text=内容搜索，filename=文件名搜索",
+              "type": "string",
               "enum": [
                 "text",
                 "filename"
               ],
-              "type": "string"
+              "description": "text=搜内容；filename=搜文件名",
+              "default": "text"
             },
-            "timeout_seconds": {
-              "default": 60.0,
-              "description": "遍历墙钟预算（秒），超时返回部分结果",
-              "type": "number"
+            "file_pattern": {
+              "type": "string",
+              "description": "文件过滤模式（如 *.py）"
+            },
+            "case_sensitive": {
+              "type": "boolean",
+              "description": "是否区分大小写",
+              "default": false
             },
             "use_regex": {
-              "default": false,
-              "description": "是否使用正则表达式",
-              "type": "boolean"
+              "type": "boolean",
+              "description": "是否按正则匹配",
+              "default": false
+            },
+            "context_lines": {
+              "type": "integer",
+              "description": "上下文行数",
+              "default": 2
+            },
+            "max_results": {
+              "type": "integer",
+              "description": "最大结果数",
+              "default": 100
+            },
+            "max_depth": {
+              "type": "integer",
+              "description": "最大递归深度",
+              "default": 20
+            },
+            "timeout_seconds": {
+              "type": "number",
+              "description": "遍历墙钟预算（秒），超时返回部分结果",
+              "default": 60.0
             }
           },
           "required": [
             "query"
-          ],
-          "type": "object"
+          ]
         },
         "output_schema": {
           "type": "object",
@@ -381,22 +386,48 @@
                 "type": "object",
                 "properties": {
                   "file_path": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "命中文件路径（宿主绝对路径）"
                   },
                   "line_number": {
-                    "type": "integer"
+                    "type": "integer",
+                    "description": "命中行号（1 起；filename 与二进制命中为 0）"
                   },
                   "content": {
-                    "type": "string"
+                    "type": "string",
+                    "description": "命中行原文（filename=文件名；二进制命中=不展开提示）"
+                  },
+                  "context_before": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "命中行之前的上下文行（context_lines=0 时为空）"
+                  },
+                  "context_after": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "命中行之后的上下文行（context_lines=0 时为空）"
                   }
-                }
+                },
+                "required": [
+                  "file_path",
+                  "line_number",
+                  "content",
+                  "context_before",
+                  "context_after"
+                ]
               }
             },
             "count": {
-              "type": "integer"
+              "type": "integer",
+              "description": "命中条数"
             },
             "truncated": {
-              "type": "boolean"
+              "type": "boolean",
+              "description": "结果是否被 max_results 或超时截断（true=不完整）"
             },
             "message": {
               "type": "string",
@@ -412,7 +443,7 @@
       },
       {
         "name": "create_directory",
-        "description": "创建目录",
+        "description": "创建目录（已存在视为成功）",
         "render": {
           "card": "file"
         },
@@ -448,7 +479,7 @@
       },
       {
         "name": "copy_file",
-        "description": "复制文件",
+        "description": "复制文件或目录",
         "render": {
           "card": "form"
         },
@@ -457,7 +488,7 @@
           "properties": {
             "source": {
               "type": "string",
-              "description": "源文件或目录路径（与 copies 二选一）"
+              "description": "源文件或目录（与 copies 二选一）"
             },
             "destination": {
               "type": "string",
@@ -476,11 +507,11 @@
                   }
                 }
               },
-              "description": "批量复制列表（与 source/destination 二选一）"
+              "description": "多项复制（与 source/destination 二选一）"
             },
             "overwrite": {
               "type": "boolean",
-              "description": "是否覆盖已存在的目标（默认 false）",
+              "description": "目标已存在时是否覆盖（默认 false）",
               "default": false
             }
           },
@@ -528,7 +559,7 @@
       },
       {
         "name": "move_file",
-        "description": "移动文件",
+        "description": "移动/重命名文件或目录",
         "render": {
           "card": "form"
         },
@@ -560,7 +591,7 @@
             },
             "overwrite": {
               "type": "boolean",
-              "description": "是否覆盖已存在的目标（默认 false）",
+              "description": "目标已存在时是否覆盖（默认 false）",
               "default": false
             }
           },
@@ -608,7 +639,7 @@
       },
       {
         "name": "delete_file",
-        "description": "删除文件",
+        "description": "删除文件或目录",
         "render": {
           "card": "form"
         },
@@ -617,23 +648,23 @@
           "properties": {
             "path": {
               "type": "string",
-              "description": "要删除的文件或目录路径（与 paths 二选一）"
+              "description": "要删的文件或目录（与 paths 二选一）"
             },
             "paths": {
               "type": "array",
               "items": {
                 "type": "string"
               },
-              "description": "批量删除路径列表"
+              "description": "多个路径（与 path 二选一）"
             },
             "recursive": {
               "type": "boolean",
-              "description": "是否递归删除目录（默认 false）",
+              "description": "删目录时是否递归（默认 false；非递归只删空目录）",
               "default": false
             },
             "force": {
               "type": "boolean",
-              "description": "是否强制删除（包括只读文件，默认 false）",
+              "description": "只读文件也删（默认 false）",
               "default": false
             }
           },

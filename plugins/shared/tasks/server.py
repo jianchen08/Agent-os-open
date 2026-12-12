@@ -8,8 +8,10 @@ tasks 域逻辑承载于 service.py（组合 _task_crud/_task_state/_task_cleanu
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import sys
+from pathlib import Path
 from typing import Any
 
 from agentos_plugin_sdk.bootstrap import bootstrap_plugin
@@ -28,6 +30,24 @@ if _paths.group_root not in sys.path:
 # http_api 内部懒 import server.plugin 取能力句柄，此处顶层 import 无环。
 import events as task_events  # noqa: E402,PLC0415
 import http_api  # noqa: E402,PLC0415
+
+# 启动期对账（run 簿记 × 任务投影分歧）：顶层 import——能力句柄实参经本模块
+# 字面量取值（pipeline-state/service-registry/event-bus），模块函数随装载被
+# 静态分析可达（函数内 import 会让句柄来源不可归约）。
+import reconcile  # noqa: E402,PLC0415
+
+# 提交面实现（三插件合并：原 task_submit/tool.py → submit_tool.py 承载
+# TaskSubmitTool，任务书派发/验收指标装配职责迁入，工具名 task_submit 不变）。
+import submit_tool  # noqa: E402,PLC0415
+
+# 判定面实现（三插件合并：原 task_reminder/plugin.py → task_reminder_impl.py）。
+import task_reminder_impl as reminder_impl  # noqa: E402,PLC0415
+
+# 评估工具实现（task_evaluate 职责迁入，插件本体退役）：exec 期绑定本插件
+# tool 模块——不得改为运行期 `from tool import …`（合宿静息态裸名槽位是
+# 其他成员的同名模块，运行期 import 会解析错位）。
+import tool as tool_mod  # noqa: E402,PLC0415 — 评估工具实现（task_evaluate 职责迁入）
+import verdict as verdict_plane  # noqa: E402,PLC0415 — 判定面裁决模块（装配期注入管理面）
 from task_types import TaskStatus  # noqa: E402
 from tasks.service import TaskService  # noqa: E402
 
@@ -158,6 +178,112 @@ async def _on_domain_event(params: dict) -> None:
 @plugin.on_load
 async def _on_load(params: dict[str, Any]) -> None:
     """Initialize task service on load."""
+    _setup_eval_executor()
+    # 提交面注入（原 task_submit/server.py on_load 语义迁入）：
+    # chat.send_message 派发器（提交成功后创建任务执行管道）、state 读面、
+    # agent_manager.agent.get 跨插件查询。能力句柄懒解析。
+
+    async def _send(params: dict[str, Any]) -> dict[str, Any]:
+        handle = plugin.get_capability("chat")
+        return await handle.call("send_message", params)
+
+    submit_tool.set_chat_sender(_send)
+
+    async def _submit_read_state_rows() -> list[dict[str, Any]]:
+        handle = plugin.get_capability("pipeline-state")
+        rows = await handle.call("list", {})
+        return rows if isinstance(rows, list) else []
+
+    async def _submit_read_state_rows_point(
+        pipeline_ids: list[str], keys: list[str]
+    ) -> list[dict[str, Any]]:
+        handle = plugin.get_capability("pipeline-state")
+        rows = await handle.call("get", {"pipeline_ids": pipeline_ids, "keys": keys})
+        return rows if isinstance(rows, list) else []
+
+    submit_tool.set_state_reader(_submit_read_state_rows)
+    submit_tool.set_state_point_reader(_submit_read_state_rows_point)
+
+    # agent_registry 查询接 agent_manager 插件的 agent.get 服务
+    # （tool-executor 显式 plugin_id 跨插件通道）。结果信封：
+    # {"success": bool, "data": {"found": bool, "config": dict}}。
+    # 未命中（found=false）→ None；服务不可用/信封违约 → 抛异常——调用方
+    # 把异常翻译成"配置服务不可用"，不与"Agent 不存在"（None）混淆。
+    async def _agent_lookup(agent_id: str) -> dict[str, Any] | None:
+        handle = plugin.get_capability("tool-executor")
+        if handle is None:
+            raise RuntimeError("tool-executor capability 未注入，agent 配置查询不可用")
+        result = await handle.call(
+            "invoke",
+            {
+                "plugin_id": "agent_manager",
+                "tool_name": "agent.get",
+                "args": {"agent_id": agent_id},
+            },
+        )
+        if not isinstance(result, dict) or not result.get("success"):
+            raise RuntimeError(f"agent_manager agent.get 服务调用失败: {result!r}")
+        data = result.get("data")
+        if not isinstance(data, dict) or not data.get("found"):
+            return None
+        config = data.get("config")
+        if not isinstance(config, dict):
+            raise RuntimeError(
+                f"agent_manager agent.get 信封违约（found=true 但 config 非 dict）: {data!r}"
+            )
+        return config
+
+    submit_tool.set_agent_registry_lookup(_agent_lookup)
+
+    # project.* 服务调用方（T6a：登记簿读面收口项目域主 project_manager，
+    # capability handle 直连 provides namespace=project）。
+    async def _project_service(method: str, args: dict[str, Any]) -> dict[str, Any]:
+        handle = plugin.get_capability("project")
+        return await handle.call(method, args)
+
+    submit_tool.set_project_service(_project_service)
+
+    # workspace.prepare_task 服务（workspace_lifecycle 插件 provides namespace
+    # ``workspace``）：出生协议第三段的工作空间同步创建。本插件只做信封收口
+    # （ok=false / 非法信封 → 抛异常），坐标四形态决策归 workspace_lifecycle。
+    async def _prepare_workspace(
+        *, pipeline_id: str, state: dict[str, Any], execution_context: dict[str, Any]
+    ) -> dict[str, Any]:
+        handle = plugin.get_capability("workspace")
+        resp = await handle.call(
+            "prepare_task",
+            {
+                "pipeline_id": pipeline_id,
+                "state": state,
+                "execution_context": execution_context,
+            },
+        )
+        if not isinstance(resp, dict):
+            raise RuntimeError(f"workspace.prepare_task 返回非法信封: {resp!r}")
+        if not resp.get("ok"):
+            raise RuntimeError(str(resp.get("error") or "工作空间创建失败（原因未随行）"))
+        updates = resp.get("state_updates")
+        if not isinstance(updates, dict):
+            raise RuntimeError(f"workspace.prepare_task 未返回工作空间坐标: {resp!r}")
+        return updates
+
+    submit_tool.set_workspace_preparer(_prepare_workspace)
+
+
+    # 判定面 state 读面注入（原 task_reminder/server.py on_load 语义迁入）
+    async def _reminder_read_state_rows() -> list[dict[str, Any]]:
+        handle = plugin.get_capability("pipeline-state")
+        rows = await handle.call("list", {})
+        return rows if isinstance(rows, list) else []
+
+    async def _reminder_read_state_rows_point(pipeline_ids: list[str], keys: list[str]) -> list[dict[str, Any]]:
+        handle = plugin.get_capability("pipeline-state")
+        rows = await handle.call("get", {"pipeline_ids": pipeline_ids, "keys": keys})
+        return rows if isinstance(rows, list) else []
+
+    reminder_impl.set_state_reader(_reminder_read_state_rows)
+    reminder_impl.set_state_point_reader(_reminder_read_state_rows_point)
+
     global _service
     config = plugin.get_config()
     # data_dir 仅在插件配置显式给出时覆盖（存储优先级第 1 级）；未配置时
@@ -217,10 +343,6 @@ async def _on_load(params: dict[str, Any]) -> None:
     # 启动期簿记×投影分歧对账（runs 退役收尾，ADR 2026-10-08-runs-retire-completion）：
     # 纯告警不裁决（谁终态谁随写）——发现分歧只发 WARNING，不写终态不派发事件。
     # 读面故障降级留痕（reconcile_startup 内部处理），不阻断装载。
-    # 未回执补发面（ADR 2026-10-28 D2）：终态域事件在插件不在场窗口被丢弃 →
-    # 装载对账重发已落定的终态事件 + 回执 + 纠正父侧 owned 脏镜像。
-    import reconcile  # noqa: PLC0415
-
     divergences: list[dict[str, Any]] = []
     try:
         state_cap = plugin.get_capability("pipeline-state")
@@ -524,6 +646,160 @@ async def projects_list() -> dict[str, Any]:
 # ──────────────────────────────────────────────
 # HTTP 面（/ext/task_service/**）
 # ──────────────────────────────────────────────
+
+
+
+
+
+def _setup_eval_executor() -> None:
+    """评估执行面注入（task_evaluate 职责迁入，闭包接线与旧插件逐字同构）。
+
+    读：评估输入从 state 读（pipeline-state.list）。写：评估终态（task.status/
+    task.ended_at）经 pipeline-state.update 落 state 单一真值。执行器：
+    PipelineEvaluationExecutor（tool 型执行，agent 型派评估子管道继承任务
+    工作区）。能力句柄懒解析（协程内 get_capability），on_load 早于
+    capability 注入完成也能在真正派发时拿到。
+    """
+    from _executor import PipelineEvaluationExecutor  # noqa: PLC0415
+
+    async def _read_state_rows() -> list[dict[str, Any]]:
+        handle = plugin.get_capability("pipeline-state")
+        rows = await handle.call("list", {})
+        return rows if isinstance(rows, list) else []
+
+    async def _write_task_state(pipeline_id: str, fields: dict[str, Any]) -> None:
+        handle = plugin.get_capability("pipeline-state")
+        await handle.call("update", {"pipeline_id": pipeline_id, "fields": fields})
+
+    async def _chat_send(params: dict[str, Any]) -> dict[str, Any]:
+        handle = plugin.get_capability("chat")
+        return await handle.call("send_message", params)
+
+    async def _tool_call(tool_name: str, args: dict[str, Any]) -> Any:
+        """经内核 tool-executor 执行工具（bash_check 用，异步不占本宿主事件循环）。"""
+        handle = plugin.get_capability("tool-executor")
+        return await handle.call("invoke", {"tool_name": tool_name, "args": args})
+
+    tool_mod.set_state_reader(_read_state_rows)
+    tool_mod.set_state_writer(_write_task_state)
+    tool_mod.set_verdict_plane(verdict_plane)
+    _executor_singleton = PipelineEvaluationExecutor(
+        chat_send=_chat_send,
+        state_rows=_read_state_rows,
+        tool_call=_tool_call,
+    )
+    tool_mod.set_default_executor(_executor_singleton)
+
+
+from functools import lru_cache  # noqa: E402,PLC0415
+
+
+@lru_cache(maxsize=1)
+def reminder_get_instance() -> Any:
+    """判定面单例（原 task_reminder/server.py get_instance 迁入，懒构建缓存）。"""
+    config = plugin.get_config()
+    return reminder_impl.TaskReminder(config=config)
+
+
+@plugin.tool(
+    name="pipeline_task_gate",
+    schema={
+        "type": "object",
+        "properties": {
+            "state": {"type": "object", "description": "Pipeline state dict"},
+            "config": {"type": "object", "default": {}, "description": "Plugin config overrides"},
+        },
+        "required": ["state"],
+    },
+    description="Execute Task Reminder pipeline plugin",
+)
+@plugin.step("pipeline_task_gate")
+async def task_reminder_execute(state: dict, config: dict | None = None) -> dict:
+    """判定面入口（原 pipeline_task_reminder 步骤，管道步骤名已改 pipeline_task_gate）。
+
+    双注册：``plugin.tool`` 保住 invoke_entry 的工具语义直引面；``plugin.step``
+    是具名步骤的调用面——步骤名 ≠ 插件 id 时内核按 manifest 具名分发到 SDK
+    steps 表，仅注册 tool 则调用即 STEP_NOT_FOUND。
+    """
+    from agentos_plugin_sdk.pipeline_types import PluginContext, create_initial_state  # noqa: PLC0415
+
+    merged_state = create_initial_state(**state)
+    ctx = PluginContext(state=merged_state, config=config or {})
+    result = await reminder_get_instance().execute(ctx)
+
+    # Core 插件返回 dict，Input/Output 返回 PluginResult/OutputResult
+    if isinstance(result, dict):
+        return result
+
+    data: dict = {"state_updates": result.state_updates}
+    if getattr(result, "skip_remaining", False):
+        data["skip_remaining"] = True
+    return data
+
+
+@plugin.on_unload
+async def _reminder_on_unload(_params: dict[str, Any]) -> None:
+    """判定面单例缓存清理（原 task_reminder/server.py on_unload 迁入）。"""
+    reminder_get_instance.cache_clear()
+
+
+
+
+_MANIFEST_DOC = json.loads((Path(__file__).resolve().parent / "plugin.json").read_text(encoding="utf-8"))
+
+
+def _manifest_tool_schema(tool_name: str) -> dict[str, Any]:
+    """工具注册 schema 单源 = manifest 声明（G2 严格比对同口径，注册面不另抄一份）。"""
+    return next(
+        t["input_schema"] for t in _MANIFEST_DOC["capabilities"]["tools"] if t["name"] == tool_name
+    )
+
+
+@plugin.tool(
+    name="task_submit",
+    schema=_manifest_tool_schema("task_submit"),
+    description="任务提交工具，将任务提交给指定 Agent 执行（三插件合并后由 task_service 承载，工具名不变）",
+)
+async def task_submit(**kwargs: object) -> dict[str, Any]:
+    """任务提交（原 task_submit_tool 插件职责迁入，工具名与信封语义不变）。"""
+    tool = submit_tool.TaskSubmitTool()
+    result = await tool.execute(dict(kwargs))
+    if result.success:
+        return result.output
+    # 失败载荷必须显式 success=False：内核 invoker 归一化只认显式 success 键
+    # （task_manage 同构），裸 {"error": …} 会被包成 success=true 信封——
+    # tasks/http_api 等按 success 判定的消费方会把拒绝载荷当成功 data 返回。
+    # 同时透传 error_code 与结构化 metadata（H3/M2：编排键不存在/完备性失败
+    # 等错误携 {missing_fields, orchestration_key, suggestion,
+    # available_orchestrations} 等可编程字段——错误是值，不只给人读文本；
+    # error 键语义不变，additive）。
+    payload: dict[str, Any] = {"success": False, "error": result.error}
+    if result.error_code:
+        payload["error_code"] = result.error_code
+    payload.update(
+        {k: v for k, v in (result.metadata or {}).items() if v is not None}
+    )
+    return payload
+
+
+@plugin.tool(
+    name="task_evaluate",
+    schema=_manifest_tool_schema("task_evaluate"),
+    description="任务评估工具，评估任务的验收指标是否满足",
+)
+async def task_evaluate(**kwargs: object) -> dict[str, Any]:
+    """任务评估（原 task_evaluate_tool 插件职责迁入，工具名与信封语义不变）。"""
+    tool = tool_mod.TaskEvaluateTool()
+    result = await tool.execute(kwargs)
+    # 返回完整 ToolExecutionResult 信封（success/output/metadata）：metadata 携带
+    # result=completed / task_failed 等副作用信号，是内核 tool_core 任务级副作用
+    # 派生（task_evaluation_completed / has_task_failed）的唯一载体——剥成裸
+    # output 会静默丢失评估证据（信封由内核归一层消费，LLM 面仍只见 output）。
+    if hasattr(result, "to_dict") and callable(result.to_dict):
+        return result.to_dict()
+    if result.success:
+        return result.output
+    return {"success": False, "error": result.error}
 
 
 @plugin.tool(

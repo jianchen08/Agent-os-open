@@ -30,10 +30,10 @@ llm_core 发送前解析。
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import builtins
 import importlib.util
+import json
 import sys
 import time
 from pathlib import Path
@@ -43,6 +43,13 @@ from typing import Any
 import pytest
 
 pytestmark = pytest.mark.unit
+
+# plugins/shared（_libs 命名空间包根）：活性锁装配单源 LoopTicker 所在。
+_SHARED_ROOT = str(Path(__file__).resolve().parents[1])
+if _SHARED_ROOT not in sys.path:
+    sys.path.insert(0, _SHARED_ROOT)
+
+from _libs.testing.loop_liveness import LoopTicker as _Ticker  # noqa: E402
 
 
 def _load_plugin_under_test() -> ModuleType:
@@ -813,6 +820,96 @@ def test_detect_text_attachments_non_string_content_skipped(content):
     assert blocks == [] and seen == {}
 
 
+# ── 读取面（state.reads 尾部窗口）────────────────────────────
+
+
+def _manifest_reads() -> list[str]:
+    manifest_path = Path(__file__).resolve().parent / "plugin.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    return list(manifest["state"]["reads"])
+
+
+def test_state_reads_declares_tail_window_not_full_messages():
+    """读取面契约：state.reads 声明 messages_tail:50（尾部窗口）而非裸 messages。
+
+    等价性依据（PL-4 交付说明 §2）：messages 为 append-only + 每轮 prepare
+    检出即登记清空未登记集 ⇒ 未登记 user 消息必然位于最近追加的尾部连续段；
+    全部槽位 op 生产者逐一核对（host_context/duplicate_check 只改写最近消息、
+    context_window_guard 只删旧消息、model_prompt_adapter 头部插非 user 消息、
+    恢复路径消息已登记）。引擎 messages_tail:N 语义：切片投喂进同名键
+    messages、N ≥ 数组长度即全量（invoker/shared.rs resolve_read_entry_with_base）。
+    """
+    reads = _manifest_reads()
+    assert "messages_tail:50" in reads
+    assert "messages" not in reads, "裸 messages = 全量投喂，读取面未收窄"
+
+
+async def test_tail_window_slice_behaves_identical_to_full_history(
+    tmp_path, monkeypatch
+):
+    """窗口等价基准：同一历史分别以全量与尾部 50 条切片投喂，execute 输出
+    逐字段一致（state_updates 三键：multimodal_content / has_multimodal /
+    multimodal_seen）。
+
+    场景：窗口外旧 user 附件已登记（seen 防重发 → 两种投喂都不再注入），
+    窗口内新 user 附件未登记 → 两种投喂都检出同一内容块、登记集同序增长。
+    """
+    monkeypatch.setenv("UPLOADS_DIR", str(tmp_path))
+    (tmp_path / "old.txt").write_text("旧附件内容", encoding="utf-8")
+    (tmp_path / "new.txt").write_text("新附件内容", encoding="utf-8")
+    pre = MultimodalPreprocessor()
+
+    filler = [{"role": "assistant", "content": f"历史填充 {i}"} for i in range(70)]
+    old_msg = {"role": "user", "content": "旧消息 [old.txt](/uploads/old.txt)"}
+    new_msg = {"role": "user", "content": "新消息 [new.txt](/uploads/new.txt)"}
+
+    # 第一轮 prepare：只有旧消息 → 检出登记（模拟旧消息已被早先轮次处理）
+    first = await pre.execute(
+        SimpleNamespace(state={"messages": [old_msg, *filler]})
+    )
+    seen = first.state_updates["multimodal_seen"]
+    assert len(seen) == 1
+
+    # 新消息到达后同一 run 的下一轮 prepare：全量投喂（现状读取面形态）
+    # vs 尾部 50 条切片（目标读取面形态，引擎 messages_tail 语义）
+    history = [old_msg, *filler, new_msg]
+    full_second = await pre.execute(
+        SimpleNamespace(state={"messages": history, "multimodal_seen": seen})
+    )
+    tail_second = await pre.execute(
+        SimpleNamespace(
+            state={"messages": history[-50:], "multimodal_seen": seen}
+        )
+    )
+    assert full_second.state_updates == tail_second.state_updates
+    assert [b["type"] for b in tail_second.state_updates["multimodal_content"]] == [
+        "text"
+    ]
+    assert "新附件内容" in tail_second.state_updates["multimodal_content"][0]["text"]
+    assert len(tail_second.state_updates["multimodal_seen"]) == len(seen) + 1
+
+
+async def test_tail_window_multiple_new_messages_all_detected(tmp_path, monkeypatch):
+    """窗口内多条新 user 消息（单迭代并发追加形态）→ 尾部切片与全量同检出。"""
+    monkeypatch.setenv("UPLOADS_DIR", str(tmp_path))
+    for name in ("m1.txt", "m2.txt"):
+        (tmp_path / name).write_text(f"{name} 内容", encoding="utf-8")
+    pre = MultimodalPreprocessor()
+    filler = [{"role": "assistant", "content": f"填充 {i}"} for i in range(48)]
+    messages = [
+        *filler,
+        {"role": "user", "content": "一 [m1.txt](/uploads/m1.txt)"},
+        {"role": "user", "content": "二 [m2.txt](/uploads/m2.txt)"},
+    ]
+
+    full = await pre.execute(SimpleNamespace(state={"messages": messages}))
+    tail = await pre.execute(
+        SimpleNamespace(state={"messages": messages[-50:]})
+    )
+    assert full.state_updates == tail.state_updates
+    assert len(tail.state_updates["multimodal_content"]) == 2
+
+
 # ── 模块自举行（plugins/shared 入 sys.path）──────────────────────────
 
 
@@ -855,48 +952,9 @@ class TestSharedRootBootstrap:
 # 体积量级（前端上传闸 10MB 级）读+解码可达秒级，阻塞超 watchtick 阈值即整组
 # ``os._exit(1)``。锁面 = 读取段出事件循环（心跳 tick 间隔不出现 ≥0.1s 空窗）。
 
+# （阈值归本文件：装配单源收敛不弱化断言强度。）
 _MAX_TICK_GAP = 0.1
 _BLOCK_SECS = 0.3
-
-
-class _Ticker:
-    """心跳协程：记录 tick 间隔 + 被测段收尾时刻（末段计入，防整段停滞漏判）。"""
-
-    def __init__(self, interval: float = 0.01) -> None:
-        self._interval = interval
-        self._ticks: list[float] = []
-        self._stop: asyncio.Event | None = None
-        self._task: asyncio.Task[None] | None = None
-        self._end = 0.0
-
-    async def __aenter__(self) -> _Ticker:
-        self._stop = asyncio.Event()
-        self._task = asyncio.create_task(self._run())
-        await asyncio.sleep(self._interval * 3)
-        return self
-
-    async def __aexit__(self, *_exc: Any) -> None:
-        assert self._stop is not None
-        assert self._task is not None
-        self._end = time.monotonic()
-        self._stop.set()
-        await self._task
-
-    async def _run(self) -> None:
-        assert self._stop is not None
-        while not self._stop.is_set():
-            self._ticks.append(time.monotonic())
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self._interval)
-            except TimeoutError:
-                continue
-
-    @property
-    def max_gap(self) -> float:
-        points = [*self._ticks, self._end]
-        return max(
-            (b - a for a, b in zip(points, points[1:], strict=False)), default=0.0
-        )
 
 
 def _slow_open(delay: float) -> Any:

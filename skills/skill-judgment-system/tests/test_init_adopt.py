@@ -92,15 +92,14 @@ def test_adopt_new_violation_still_red(tmp_path):
 def test_adopt_backfills_frontmatter_preserving_body(tmp_path):
     """补 frontmatter：无 fm 文件获得 fm 且正文原样保留；已有 fm 文件字节不动。"""
     root = make_legacy_project(tmp_path)
+    existing = root / "docs" / "adr" / "old-decision.md"
+    before = existing.read_bytes()  # 文本模式写入的行尾随平台（Windows 为 CRLF）：断言字节全等而非字面量
     assert run_init("--adopt", cwd=root).returncode == 0
     text = (root / "docs" / "笔记.md").read_text(encoding="utf-8")
     assert text.startswith("---\n"), "无 fm 存量应补 fm"
     assert "# 老笔记" in text, "原正文必须原样保留"
     assert "type:" in text and "status:" in text and "doc_id:" in text
-    untouched = (root / "docs" / "adr" / "old-decision.md").read_bytes()
-    assert untouched.startswith(
-        "---\ndoc_id: old-decision\n".encode()
-    ), "已有 fm 的文件不应被改写"
+    assert existing.read_bytes() == before, "已有 fm 的文件不应被改写"
 
 
 def test_adopt_idempotent(tmp_path):

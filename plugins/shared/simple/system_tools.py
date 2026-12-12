@@ -24,14 +24,9 @@ READ_EXECUTION_DETAIL_SCHEMA: dict[str, Any] = {
         "level": {
             "type": "string",
             "enum": ["skeleton", "L1", "L0"],
-            "description": "skeleton=骨架, L1=压缩块, L0=原始记录",
+            "description": "skeleton=骨架（patch 流+错误锚点）；L1=摘要（压缩块，无则轮次摘要）；L0=原始记录",
         },
-        "iteration": {"type": "integer", "description": "目标轮次"},
-        "fields": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "L0层专用字段过滤",
-        },
+        "iteration": {"type": "integer", "description": "L1/L0：只看第 N 个对话轮次（1-based）；skeleton 不用"},
     },
     "required": ["pipeline_run_id", "level"],
 }
@@ -57,7 +52,6 @@ async def read_execution_detail(
     pipeline_run_id: str,
     level: str,
     iteration: int | None = None,
-    fields: list[str] | None = None,
     allowed_pipelines: list[str] | None = None,
     **kwargs: Any,
 ) -> dict[str, Any]:
@@ -80,7 +74,6 @@ async def read_execution_detail(
         iteration: 旧参数（按 iteration 过滤）。新版内核消息表无 iteration 字段，
             只有 seq_in_branch；为向后兼容保留，传入时映射为「第 iteration 个轮次」
             （1-based），用以框定 L1/L0 的轮次范围。None 表示不按轮次过滤。
-        fields: L0 层字段过滤（保留兼容；当前实现返回全字段）。
         allowed_pipelines: 查询边界（复盘管道 state 登记的被复盘管道集合，
             §10.5-2）。非 None 且非空时 pipeline_run_id 不在集合内即拒绝
             （不发内核查询）；None 或空（未登记）保持旧行为放行——单任务

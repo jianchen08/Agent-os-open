@@ -96,7 +96,7 @@ class _Hub:
 def _install(monkeypatch: pytest.MonkeyPatch, hub: _Hub) -> None:
     import http_api
 
-    monkeypatch.setattr(http_api, "_capability", hub.get)
+    monkeypatch.setattr(http_api._caps, "get_capability", hub.get)
 
 
 def _row(pid: str, **extra: Any) -> dict[str, Any]:

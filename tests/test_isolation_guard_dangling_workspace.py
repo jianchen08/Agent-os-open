@@ -42,7 +42,7 @@ def _reset_env_caller() -> Any:
 
 
 def _make_guard() -> IsolationGuard:
-    with patch("decider.IsolationDecider"), \
+    with patch("_libs.isolation_decider.IsolationDecider"), \
          patch.object(IsolationGuard, "_detect_docker", return_value=(True, "")):
         return IsolationGuard(config={"providers": {"wsl_native": {"enabled": False}, "linux_native": {"enabled": False}}})
 

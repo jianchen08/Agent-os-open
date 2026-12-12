@@ -3,12 +3,25 @@
  * 2026-08 清理：handleStateChange（state_change 事件）已删除——后端无该事件发射源。
  */
 import { invalidatePipelineStates } from '@/hooks/queries/usePipelineRunsQuery'
-import { useContextUsageStore } from '@/stores/contextUsageStore'
+import { useContextUsageStore, type CumulativeUsage } from '@/stores/contextUsageStore'
 import { useNotificationStore } from '@/stores/notificationStore'
 import { finalizePartsForInterrupt, usePipelineMessageStore } from '@/stores/pipelineMessageStore'
 import { loggers } from '@/utils/logger'
 import { terminatePipeline } from './handlers/utils'
 import { resolvePipelineId } from './router'
+import type { SystemLevel } from '@/types/messageParts'
+import type { Message } from '@/types/models'
+
+/** WS 事件原始载荷（snake_case 信封；字段存在性由消费端逐个收窄，不在信封层猜） */
+interface WsEventData {
+  type?: string
+  data?: Record<string, unknown>
+  pipeline_id?: string
+  [key: string]: unknown
+}
+
+/** 载荷字符串字段读取：非字符串一律空串（展示面字段） */
+const eventStr = (value: unknown): string => (typeof value === 'string' ? value : '')
 
 /** 处理 WS 重连补漏。重连时对每个 streaming 管道执行 backfill 增量补漏，
  * 拉回断线期间后端 replay 缓冲累积的消息（useRealtimeEvents 只补激活会话主管道，
@@ -27,16 +40,16 @@ export async function handleReconnected(): Promise<void> {
   // 活跃消息的收口交给下方宽限复查/backfill/90s 兜底。
   const messagesByPipeline = pipelineStore.messagesByPipeline
   for (const [pipelineId, messages] of Object.entries(messagesByPipeline)) {
-    const stuckMessages = (messages as any[]).filter(
-      (m: any) =>
+    const stuckMessages = messages.filter(
+      (m) =>
         m.status !== 'streaming' &&
-        (m.parts || []).some((p: any) => p.type === 'thinking' && p.state === 'streaming'),
+        (m.parts || []).some((p) => p.type === 'thinking' && p.state === 'streaming'),
     )
     for (const msg of stuckMessages) {
-      const updatedParts = (msg.parts as any[]).map((p: any) =>
-        p.state === 'streaming' ? { ...p, state: 'done' as const } : p,
+      const updatedParts = (msg.parts || []).map((p) =>
+        'state' in p && p.state === 'streaming' ? { ...p, state: 'done' as const } : p,
       )
-      pipelineStore.updateMessage(pipelineId, msg.id, { parts: updatedParts } as any)
+      pipelineStore.updateMessage(pipelineId, msg.id, { parts: updatedParts })
     }
   }
 
@@ -101,25 +114,25 @@ export async function handleReconnected(): Promise<void> {
   // 无任何变化（无 chunk 恢复、无 new_message/stream_end 收尾）且仍 streaming
   // 才标真·丢失；有活动则留给流式收尾事件 / 90s 单消息兜底处理。
   const INTERRUPTED_GRACE_MS = 20_000
-  const streamingSig = (msgs: any[]) =>
+  const streamingSig = (msgs: Message[]) =>
     msgs
-      .filter((m: any) => m.role === 'assistant' && m.status === 'streaming')
-      .map((m: any) =>
+      .filter((m) => m.role === 'assistant' && m.status === 'streaming')
+      .map((m) =>
         `${m.id}:${(m.content || '').length}:${(m.parts || [])
-          .map((p: any) => `${p.type}${(p.content || '').length}`)
+          .map((p) => `${p.type}${('content' in p ? p.content : '').length}`)
           .join(',')}`)
       .join('|')
   const sigAtReconnect = new Map<string, string>()
   for (const pipelineId of streamingPipelineIds) {
     const messages = pipelineStore.messagesByPipeline[pipelineId] || []
-    sigAtReconnect.set(pipelineId, streamingSig(messages as any[]))
+    sigAtReconnect.set(pipelineId, streamingSig(messages))
   }
   setTimeout(() => {
     const store = usePipelineMessageStore.getState()
     for (const pipelineId of streamingPipelineIds) {
-      const messages = (store.messagesByPipeline[pipelineId] || []) as any[]
+      const messages = store.messagesByPipeline[pipelineId] || []
       const stillStreaming = messages.filter(
-        (m: any) => m.role === 'assistant' && m.status === 'streaming',
+        (m) => m.role === 'assistant' && m.status === 'streaming',
       )
       if (stillStreaming.length === 0) {
         // 宽限窗内已收尾（new_message/stream_end/backfill 任一路径）：
@@ -141,13 +154,13 @@ export async function handleReconnected(): Promise<void> {
         store.updateMessage(pipelineId, msg.id, {
           status: 'interrupted',
           parts: finalizePartsForInterrupt(msg.parts || []),
-        } as any)
+        })
         store.appendPart(pipelineId, msg.id, {
           type: 'system',
           content: '（输出被中断，内容可能不完整）',
           level: 'warning',
           notificationType: 'stream_interrupted',
-        } as any)
+        })
       }
       // 清理 streamingState（只清本管道，不再顺带清 threadId）
       terminatePipeline(pipelineId)
@@ -174,17 +187,19 @@ export async function handleReconnected(): Promise<void> {
  * 后端 emit_notification 生成 record_id（唯一 id 来源），事件 payload 带上它；前端用它作
  * 消息 id，与后端落库的 record_id 一致，刷新后按 id 自然去重（与 AI 消息同款 id 契约）。
  */
-export function handleSystemNotification(eventData: any): void {
+export function handleSystemNotification(eventData: WsEventData): void {
   const pipelineId = resolvePipelineId(eventData)
-  const data = eventData?.data || eventData
-  const content = data?.content || ''
-  const level = data?.level || 'info'
-  const notificationType = data?.notificationType || ''
-  const notificationId = data?.notification_id || ''
+  const data = (eventData?.data || eventData) as Record<string, unknown> | undefined
+  const content = eventStr(data?.content)
+  // 词汇收窄：事件级仅认三档（非法值落 info，不透传任意值进 SystemPart）
+  const levelRaw = eventStr(data?.level) || 'info'
+  const level = (['info', 'warning', 'error'].includes(levelRaw) ? levelRaw : 'info') as SystemLevel
+  const notificationType = eventStr(data?.notificationType)
+  const notificationId = eventStr(data?.notification_id)
   // record_id 是后端 emit_notification 生成的【唯一 id 来源】，事件必须携带。
   // 缺失说明后端未正确生成 id —— 直接报错，不做兜底（兜底会掩盖后端 bug，
   // 且无法与 track 落库的 record_id 对齐，导致刷新后重复渲染）。
-  const recordId = data?.record_id
+  const recordId = eventStr(data?.record_id)
   if (!recordId) {
     loggers.websocket.error(
       '[系统通知] record_id 缺失，拒绝创建气泡（后端 emit_notification 必须生成 record_id）: pipeline=%s content=%.40s',
@@ -201,7 +216,7 @@ export function handleSystemNotification(eventData: any): void {
   // 内存级去重：同一 record_id 的 system 事件只创建一次（防重复投递）。
   // record_id 即消息 id，与后端落库 record_id 一致，刷新时由 initFromAPI 的
   // id 对账（isCoveredByApi）处理流式气泡 vs API 记录的去重。
-  const alreadyExists = existingMsgs.some((m: any) => m.id === recordId)
+  const alreadyExists = existingMsgs.some((m) => m.id === recordId)
   if (alreadyExists) return
 
   loggers.websocket.debug(
@@ -213,16 +228,18 @@ export function handleSystemNotification(eventData: any): void {
     // id 用后端 record_id（== track 落库 record_id），刷新后 API 返回同 id，
     // isCoveredByApi 按 id 去重，不再产生「流式气泡 + API 记录」两条。
     id: recordId,
+    // system 气泡归属该管道的会话（映射缺失挂空串——system 消息无会话导航语义）
+    sessionId: pipelineStore.pipelineSessionMap[pipelineId] ?? '',
     role: 'system',
     content,
     timestamp: new Date().toISOString(),
     // seq 只用事件携带的权威值（无则挂空排序末尾，对账纠正）——不本地拼 localMax+1
-    sequence: data?.sequence,
+    sequence: typeof data?.sequence === 'number' ? data.sequence : undefined,
     parts: [
       {
         type: 'system',
         content,
-        level: level as any,
+        level,
         notificationType,
         sequence: 0,
       },
@@ -236,7 +253,7 @@ export function handleSystemNotification(eventData: any): void {
       notification_type: notificationType,
       notification_id: notificationId,
     },
-  } as any)
+  })
 }
 
 /**
@@ -289,25 +306,30 @@ function checkCacheDrop(pipelineId: string, prevRatio: number, nextRatio: number
   }
 }
 
-export function handleCostUpdate(eventData: any): void {
+export function handleCostUpdate(eventData: WsEventData): void {
   const pipelineId = resolvePipelineId(eventData)
   if (!pipelineId) return
-  const data = eventData?.data || eventData
-  const totalTokens = data?.total_tokens || 0
+  const data = (eventData?.data || eventData) as Record<string, unknown> | undefined
+  const numOf = (value: unknown): number => (typeof value === 'number' ? value : 0)
+  const optNumOf = (value: unknown): number | undefined =>
+    typeof value === 'number' ? value : undefined
+  const totalTokens = numOf(data?.total_tokens)
   // 后端 tool_execute 轮已过滤，前端再兜底防 0 值覆盖
   if (totalTokens <= 0) return
   const prevUsage = useContextUsageStore.getState().getUsage(pipelineId)
   useContextUsageStore.getState().updateUsage(pipelineId, {
     total_tokens: totalTokens,
-    input_tokens: data?.input_tokens || 0,
-    output_tokens: data?.output_tokens || 0,
-    cached_tokens: data?.cached_tokens,
-    missed_tokens: data?.missed_tokens,
-    cache_hit_ratio: data?.cache_hit_ratio,
-    cumulative: data?.cumulative,
+    input_tokens: numOf(data?.input_tokens),
+    output_tokens: numOf(data?.output_tokens),
+    cached_tokens: optNumOf(data?.cached_tokens),
+    missed_tokens: optNumOf(data?.missed_tokens),
+    cache_hit_ratio: optNumOf(data?.cache_hit_ratio),
+    cumulative: data?.cumulative as CumulativeUsage | undefined,
   })
-  if (typeof data?.cache_hit_ratio === 'number' && prevUsage) {
-    checkCacheDrop(pipelineId, prevUsage.hitRatio, data.cache_hit_ratio)
+  const nextRatio = data?.cache_hit_ratio
+  if (typeof nextRatio === 'number' && prevUsage) {
+    checkCacheDrop(pipelineId, prevUsage.hitRatio, nextRatio)
   }
-  invalidatePipelineStates()
+  // FE-10：携带变更管道坐标 → 重拉走 ids= 点拉（只拉变更管道）
+  invalidatePipelineStates([pipelineId])
 }

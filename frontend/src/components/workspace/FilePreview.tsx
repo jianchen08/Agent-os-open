@@ -9,7 +9,13 @@
  * @module components/workspace/FilePreview
  */
 
-import { useCallback, useMemo, useState } from 'react'
+import {
+  useCallback,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { FileQuestion, Download, ZoomIn, ZoomOut, RotateCw } from '@/assets/icons'
 import { codeHighlightStyle } from '@/components/shared/markdown/codeHighlightStyle'
 import { MarkdownRenderer } from '@/components/shared/markdown/MarkdownRenderer'
@@ -19,6 +25,7 @@ import {
   getLanguageForFileName,
   PrismSyntaxHighlighter,
 } from '@/components/shared/markdown/prismLanguages'
+import { useElementRendered } from '@/hooks/useElementRendered'
 import { cn } from '@/lib/utils'
 import { WORKSPACE_SERVICE_ENDPOINTS } from '@/services/api/endpoints.generated'
 
@@ -80,6 +87,88 @@ export interface FilePreviewProps {
 }
 
 /**
+ * Markdown 预览（渲染态 + 一键切源码）
+ *
+ * 正文按需挂载：面板无渲染盒时卸载正文（隐藏面板不占 Markdown 的 fiber/DOM），
+ * 重新可见时按当前内容恢复。切换态与滚动位置归本组件，卸载正文不丢。
+ */
+function MarkdownPreview({
+  fileName,
+  content,
+  className,
+  onDownload,
+}: {
+  fileName: string
+  content: string
+  className?: string
+  onDownload: () => void
+}) {
+  /** markdown 预览态 / 源码态（默认渲染态） */
+  const [markdownSource, setMarkdownSource] = useState(false)
+  const {
+    ref: bodyRef,
+    node: bodyNode,
+    rendered,
+  } = useElementRendered<HTMLDivElement>()
+  /** 最近一次可见时的滚动位置：正文卸载后容器内容塌缩，恢复正文时回填 */
+  const scrollRef = useRef({ top: 0, left: 0 })
+
+  useLayoutEffect(() => {
+    if (rendered && bodyNode.current) {
+      bodyNode.current.scrollTop = scrollRef.current.top
+      bodyNode.current.scrollLeft = scrollRef.current.left
+    }
+  }, [rendered, bodyNode])
+
+  return (
+    <div className={cn('flex h-full flex-col', className)}>
+      <div className="border-border bg-muted/30 flex items-center justify-between border-b px-4 py-2">
+        <div className="flex items-center gap-2">
+          <span className="text-foreground text-sm font-medium">{fileName}</span>
+          <span className="text-muted-foreground text-xs">Markdown</span>
+        </div>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => setMarkdownSource((prev) => !prev)}
+            className="text-muted-foreground hover:text-foreground text-xs transition-colors"
+            title={markdownSource ? '切到渲染预览' : '查看 Markdown 源码'}
+            data-testid="file-preview-markdown-toggle"
+          >
+            {markdownSource ? '预览' : '源码'}
+          </button>
+          <button
+            type="button"
+            onClick={onDownload}
+            className="text-muted-foreground hover:text-foreground flex items-center gap-1 text-xs transition-colors"
+            title="下载文件"
+          >
+            <Download className="h-3.5 w-3.5" />
+            下载
+          </button>
+        </div>
+      </div>
+      <div
+        ref={bodyRef}
+        className="min-h-0 flex-1 overflow-auto p-4"
+        data-testid="file-preview-markdown"
+        onScroll={(e) => {
+          scrollRef.current = { top: e.currentTarget.scrollTop, left: e.currentTarget.scrollLeft }
+        }}
+      >
+        {rendered ? (
+          markdownSource ? (
+            <pre className="font-mono text-xs whitespace-pre-wrap">{content}</pre>
+          ) : (
+            <MarkdownRenderer content={content} />
+          )
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+/**
  * 判断预览类型
  *
  * @param filePath - 文件路径
@@ -119,8 +208,6 @@ export function FilePreview({
 }: FilePreviewProps) {
   const [zoomLevel, setZoomLevel] = useState(100)
   const [rotation, setRotation] = useState(0)
-  /** markdown 预览态 / 源码态（默认渲染态） */
-  const [markdownSource, setMarkdownSource] = useState(false)
 
   const fileName = useMemo(() => {
     const lastSlash = Math.max(filePath.lastIndexOf('/'), filePath.lastIndexOf('\\'))
@@ -229,41 +316,12 @@ export function FilePreview({
   /** Markdown 预览（渲染态 + 一键切源码） */
   if (previewType === 'markdown') {
     return (
-      <div className={cn('flex h-full flex-col', className)}>
-        <div className="border-border bg-muted/30 flex items-center justify-between border-b px-4 py-2">
-          <div className="flex items-center gap-2">
-            <span className="text-foreground text-sm font-medium">{fileName}</span>
-            <span className="text-muted-foreground text-xs">Markdown</span>
-          </div>
-          <div className="flex items-center gap-3">
-            <button
-              type="button"
-              onClick={() => setMarkdownSource((prev) => !prev)}
-              className="text-muted-foreground hover:text-foreground text-xs transition-colors"
-              title={markdownSource ? '切到渲染预览' : '查看 Markdown 源码'}
-              data-testid="file-preview-markdown-toggle"
-            >
-              {markdownSource ? '预览' : '源码'}
-            </button>
-            <button
-              type="button"
-              onClick={handleDownload}
-              className="text-muted-foreground hover:text-foreground flex items-center gap-1 text-xs transition-colors"
-              title="下载文件"
-            >
-              <Download className="h-3.5 w-3.5" />
-              下载
-            </button>
-          </div>
-        </div>
-        <div className="min-h-0 flex-1 overflow-auto p-4" data-testid="file-preview-markdown">
-          {markdownSource ? (
-            <pre className="font-mono text-xs whitespace-pre-wrap">{content}</pre>
-          ) : (
-            <MarkdownRenderer content={content} />
-          )}
-        </div>
-      </div>
+      <MarkdownPreview
+        fileName={fileName}
+        content={content}
+        className={className}
+        onDownload={handleDownload}
+      />
     )
   }
 

@@ -119,6 +119,7 @@ export interface WebviewWidgetProps {
  * 件四角随即出现方块底（实测：宿主 `color-scheme:dark` + 未声明 → 角部
  * 残留近白画布底）。theme.sync 携 scheme 重推，主题切换即时纠正。
  */
+// eslint-disable-next-line react-refresh/only-export-components -- 纯 bootstrap 脚本生成函数，ContentCardRenderer 复用（有意归置）
 export function bootstrapJs(
   instanceToken: string,
   sessionId: string | null,
@@ -182,6 +183,7 @@ const CSP_SOURCE_RE = /^https?:\/\/[A-Za-z0-9.-]+(?::(\d+|\*))?$/
  * 归一化页面声明的 CSP 扩展：非法条目逐条丢弃（坏声明不崩渲染，renderIntent
  * 同款 fail-closed 口径）；非数组 imgSrc 整字段丢弃。归一后按 CSP 语义去重。
  */
+// eslint-disable-next-line react-refresh/only-export-components -- 纯归一化函数（CSP 声明面单测直接消费），随渲染器同文件导出
 export function normalizeCspExtension(raw: unknown): WebviewCspExtension | null {
   if (!raw || typeof raw !== 'object') return null
   const imgSrc = (raw as Record<string, unknown>).imgSrc
@@ -200,6 +202,7 @@ export function normalizeCspExtension(raw: unknown): WebviewCspExtension | null 
  * 由默认基线 + 可选扩展合成 CSP meta。扩展只落 img-src（normalizeCspExtension
  * 已过滤形态），基线三类高危向恒锁死；无扩展时与 CSP_META 逐字节一致。
  */
+// eslint-disable-next-line react-refresh/only-export-components -- 纯合成函数（CSP meta 单测直接消费），随渲染器同文件导出
 export function buildCspMeta(ext?: WebviewCspExtension | null): string {
   const imgSources = ext?.imgSrc?.length ? ` ${ext.imgSrc.join(' ')}` : ''
   return (
@@ -249,6 +252,7 @@ export interface ExternalFrameState {
 }
 
 /** 只接受 http(s) 绝对 URL：非法形态按错误处理，不把任意 scheme 塞进 iframe.src。 */
+// eslint-disable-next-line react-refresh/only-export-components -- 纯归一化函数（外部帧 URL 单测直接消费），随渲染器同文件导出
 export function normalizeExternalFrameUrl(raw: unknown): string | null {
   if (typeof raw !== 'string' || raw === '') return null
   try {
@@ -354,6 +358,8 @@ export function WebviewWidget({
       pluginVars: override ? null : (activePluginTheme?.variables ?? null),
     }
     // sessionStacks 引用变化（入栈/出栈）即重算；getActiveSessionTheme 读栈顶
+    // 依赖仅作失效信号、不在回调体直接引用，豁免 exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 同上
   }, [activeSessionId, sessionStacks, globalThemeConfig, activePluginTheme])
 
   const endpoint = useMemo(() => {
@@ -447,7 +453,7 @@ export function WebviewWidget({
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [endpoint, attempt, csp, transparent])
+  }, [endpoint, attempt, csp, transparent, externalFramePath, instanceToken])
 
   // 收 iframe 上行消息（校验 origin + 协议 + 实例令牌）→ 按 method 路由到后端
   // handler 在 window 上注册，不依赖 iframeRef 是否就绪（实际 sendDown 用 optional chaining）
@@ -834,6 +840,8 @@ export function WebviewWidget({
   return (
     <div
       className={autoHeight ? 'relative w-full' : 'relative h-full w-full'}
+      // 自适应高度/宽度为插件上行 resize 的运行期像素值，静态类名无法承载
+      // eslint-disable-next-line no-restricted-syntax -- 同上
       style={
         autoHeight
           ? {
@@ -852,11 +860,9 @@ export function WebviewWidget({
         onLoad={() => setWebviewReady(true)}
         // transparent 声明（悬浮叠加形态）改透明底：插件页自带圆角透出宿主，
         // 缺省 canvas 底（全页面形态需要不透明画布）
-        className={`absolute inset-0 border-0 ${transparent ? 'bg-transparent' : 'bg-[var(--web-canvas)]'}`}
-        style={{ width: '100%', height: '100%' }}
+        className={`absolute inset-0 h-full w-full border-0 ${transparent ? 'bg-transparent' : 'bg-[var(--web-canvas)]'}`}
       />
     </div>
   )
 }
 
-export default WebviewWidget

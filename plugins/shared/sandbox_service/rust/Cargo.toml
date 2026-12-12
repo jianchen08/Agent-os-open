@@ -1,0 +1,35 @@
+[package]
+name = "sandbox_service"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+description = "灵汐 AgentOS 沙箱服务二进制边车（Codex exec-server 薄入口 + sandbox.* 服务）"
+publish = false
+
+[[bin]]
+name = "sandbox_service"
+path = "src/main.rs"
+
+[dependencies]
+codex-exec-server = { path = "../../../../third_party/codex/exec-server" }
+codex-http-client = { path = "../../../../third_party/codex/http-client" }
+serde_json = "1"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "process",
+    "io-util",
+    "io-std",
+    "sync",
+    "time",
+] }
+
+# 与 third_party/codex 根同源补丁：exec-server 依赖 tokio-tungstenite 的
+# openai fork（workspace 依赖锁定），外部工作区必须重复 patch 才能解析到同一实现。
+[patch.crates-io]
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
+
+[profile.release]
+lto = "thin"
+strip = true

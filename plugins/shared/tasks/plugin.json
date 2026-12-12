@@ -8,10 +8,11 @@
     "project.delete",
     "project.create",
     "project.remove_folder",
-    "project.purge_legacy_dirs"
+    "project.purge_legacy_dirs",
+    "workspace"
   ],
   "name": "Task Service",
-  "version": "1.2.5",
+  "version": "1.2.9",
   "plugin_type": "system",
   "language": "python",
   "host_type": "sidecar",
@@ -19,19 +20,374 @@
   "state": {
     "writes": [
       "task.*",
+      "evaluation.ac_verdicts",
       "run.plugin_errors"
     ],
     "volatile_keys": [
       "task.status"
+    ],
+    "reads": [
+      "_plugin_error_stats",
+      "acceptance_criteria",
+      "agent_level",
+      "context.todo_text",
+      "conversation_mode",
+      "core_type",
+      "eval_tool_only_count",
+      "evaluate_reminder_count",
+      "evaluate_reminder_run",
+      "evaluate_reminder_total",
+      "evaluation.ac_verdicts",      "evaluation.detected_result",
+      "evaluation.metric_id",
+      "evaluation.mode",
+      "iteration",
+      "llm_empty_exhausted",
+      "llm_repetition_detected",
+      "max_reminders",
+      "messages_tail:50",
+      "pipeline_id",
+      "plugin_configs",
+      "raw_result",
+      "raw_tool_calls",
+      "reject_count",
+      "reject_reason",
+      "reminder_seen_result_fp",
+      "run_id",
+      "run_started_at",
+      "stall_last_signatures",
+      "stall_window_count",
+      "submitted_task_ids",
+      "task.acceptance_criteria",      "task.id",
+      "task.status",
+      "task_evaluation_completed"
     ]
   },
   "persistent_fields": [
     "task.error",
     "task.failure_class",
-    "task.failure_reason"
+    "task.failure_reason",
+    "task.status",
+    "evaluate_reminder_count",
+    "evaluate_reminder_run",
+    "evaluate_reminder_total",
+    "eval_tool_only_count",
+    "reminder_seen_result_fp",
+    "evaluation.detected_result",
+    "stall_window_count",
+    "stall_last_signatures",
+    "task.stall_evidence"
   ],
   "capabilities": {
-    "tools": [],
+    "tools": [
+      {
+        "name": "task_evaluate",
+        "description": "\u4efb\u52a1\u8bc4\u4f30\u5de5\u5177\uff0c\u8bc4\u4f30\u4efb\u52a1\u7684\u9a8c\u6536\u6307\u6807\u662f\u5426\u6ee1\u8db3",
+        "render": {
+          "card": "form",
+          "title": "\u4efb\u52a1\u8bc4\u4f30"
+        },
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "evaluate_single",
+                "auto_complete",
+                "record_ac_verdicts"
+              ],
+              "description": "\u8bc4\u4f30\u6a21\u5f0f\uff1aevaluate_single-\u8bc4\u4f30\u5355\u4e2a\u6307\u6807(\u9700\u63d0\u4f9bmetric_id)\uff0c\u6240\u6709\u6307\u6807\u9010\u4e00\u901a\u8fc7\u540e\u4efb\u52a1\u81ea\u52a8\u5b8c\u6210\uff1bauto_complete-\u8bc4\u4f30\u6240\u6709\u672a\u901a\u8fc7\u7684\u6307\u6807(\u5df2\u901a\u8fc7\u7684\u81ea\u52a8\u8df3\u8fc7)\uff0c\u9ed8\u8ba4\uff1brecord_ac_verdicts-\u5ba1\u67e5\u65b9/\u6267\u884c\u65b9\u9010 AC \u7ed3\u8bba\u843d\u8d26(\u9700\u63d0\u4f9btarget_task_id\u4e0everdicts)\uff0c\u843d\u5230\u88ab\u5ba1\u4efb\u52a1\u7684\u8bc4\u4f30\u8bb0\u5f55\u4f4d\uff0c\u4e0d\u8fdb\u8bc4\u4f30\u94fe\u4e0d\u5b8c\u6210\u4efb\u52a1",
+              "default": "auto_complete"
+            },
+            "metric_id": {
+              "type": "string",
+              "description": "\u8bc4\u4f30\u6307\u6807ID\uff0c\u4ec5\u5728evaluate_single\u6a21\u5f0f\u65f6\u5fc5\u586b"
+            },
+            "summary": {
+              "type": "string",
+              "description": "\u4efb\u52a1\u5b8c\u6210\u6458\u8981\uff08\u63a8\u8350\u586b\u5199\uff09\u3002\u5185\u5bb9\u5e94\u5305\u542b\uff1a1) \u5b8c\u6210\u4e86\u4ec0\u4e48\u5de5\u4f5c\uff08\u7b80\u8981\u8bf4\u660e\u5b9e\u73b0\u601d\u8def\u548c\u505a\u4e86\u54ea\u4e9b\u6539\u52a8\uff09\uff1b2) \u4ea7\u51fa\u4e86\u4ec0\u4e48\uff08\u6587\u4ef6\u3001\u914d\u7f6e\u3001\u6570\u636e\u7b49\u4ea7\u7269\uff09\uff1b3) \u4ea7\u7269\u7684\u5b58\u653e\u8def\u5f84\uff08\u76f8\u5bf9\u8def\u5f84\uff0c\u5982 src/auth/login.py\u3001config/rules.yaml\uff09\u3002\u793a\u4f8b\uff1a'\u5b9e\u73b0\u4e86\u7528\u6237\u767b\u5f55\u529f\u80fd\uff0c\u65b0\u589e JWT \u8ba4\u8bc1\u6a21\u5757\u3002\u4ea7\u51fa\uff1asrc/auth/login.py\u3001src/auth/jwt_handler.py\u3001tests/test_login.py\u3002'\u8bc4\u4f30\u5668\u5c06\u4f9d\u636e\u6b64\u6458\u8981\u4e86\u89e3\u4efb\u52a1\u6210\u679c\u5e76\u9a8c\u8bc1\u4ea7\u7269\u3002"
+            },
+            "target_task_id": {
+              "type": "string",
+              "description": "\u88ab\u5ba1\u4efb\u52a1 ID\uff08record_ac_verdicts \u5fc5\u586b\uff0c\u5b8c\u6574\u6216 12 \u4f4d\u77ed id\uff09\uff1a\u7ed3\u8bba\u843d\u5230\u8be5\u4efb\u52a1\u7684\u8bc4\u4f30\u8bb0\u5f55\u4f4d\uff0c\u6536\u5c3e\u5f15\u7528\u95e8\u6309\u5b83\u88c1\u51b3\uff1b\u7f3a\u7701\u4e0d\u63a8\u65ad\u3002"
+            },
+            "verdicts": {
+              "type": "array",
+              "description": "\u9010 AC \u7ed3\u8bba\u6e05\u5355\uff08record_ac_verdicts \u5fc5\u586b\uff09\uff1a\u6bcf\u6761\u5bf9\u5e94\u88ab\u5ba1\u4efb\u52a1\u5f15\u7528\u7684\u4e00\u6761\u529f\u80fd\u70b9 AC\u3002",
+              "items": {
+                "type": "object",
+                "required": [
+                  "ac_id",
+                  "verdict"
+                ],
+                "properties": {
+                  "ac_id": {
+                    "type": "string",
+                    "description": "\u88ab\u5224 AC \u7f16\u53f7\uff08\u987b\u5728\u88ab\u5ba1\u4efb\u52a1 ac_refs \u5f15\u7528\u9762\u5185\uff09"
+                  },
+                  "verdict": {
+                    "type": "string",
+                    "enum": [
+                      "pass",
+                      "fail",
+                      "needs_human"
+                    ],
+                    "description": "\u9010\u6761\u7ed3\u8bba\uff1apass=\u6ee1\u8db3\uff1bfail=\u672a\u6ee1\u8db3\uff08\u914d missing\uff09\uff1bneeds_human=\u5f85\u4eba\u5224\uff08\u4eba\u7c7b\u6267\u884c\u8005 AC \u7531\u5ba1\u67e5\u65b9\u6807\u8bb0\uff09"
+                  },
+                  "missing": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "description": "\u672a\u6ee1\u8db3\u65f6\u7684\u7f3a\u5931\u9879\uff08pass \u53ef\u7701\uff09"
+                  },
+                  "dimension": {
+                    "type": "string",
+                    "description": "\u5224\u5b9a\u6761\u4ef6\u7ef4\u5ea6\uff08\u53ef\u9009\uff09"
+                  },
+                  "source": {
+                    "type": "string",
+                    "enum": [
+                      "review",
+                      "human"
+                    ],
+                    "description": "\u7ed3\u8bba\u6765\u6e90\uff1a\u5ba1\u67e5\u65b9=review\uff08\u9ed8\u8ba4\uff09\uff1b\u4eba\u5224\u56de\u704c=human\uff1bgate \u4e3a\u95e8\u63a7\u4fdd\u7559\uff08\u5ba1\u67e5\u65b9\u58f0\u660e\u5373\u62d2\uff09\uff1b\u6267\u884c\u8005\u81ea\u8bb0\u4ee3\u7801\u6267\u884c\u8005 AC \u65f6\u5f3a\u5236 gate"
+                  }
+                }
+              }
+            }
+          },
+          "required": []
+        },
+        "output_schema": {
+          "type": "object",
+          "required": [
+            "task_id",
+            "overall_passed",
+            "summary",
+            "metrics"
+          ],
+          "properties": {
+            "task_id": {
+              "type": "string"
+            },
+            "overall_passed": {
+              "type": "boolean"
+            },
+            "summary": {
+              "type": "string"
+            },
+            "metrics": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "metric_id",
+                  "passed"
+                ],
+                "properties": {
+                  "metric_id": {
+                    "type": "string"
+                  },
+                  "passed": {
+                    "type": "boolean"
+                  },
+                  "score": {
+                    "type": [
+                      "number",
+                      "null"
+                    ]
+                  },
+                  "message": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "error": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "issues": {
+                    "type": "array"
+                  },
+                  "suggestions": {
+                    "type": "array"
+                  },
+                  "report_path": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      {
+        "name": "task_submit",
+        "description": "\u4efb\u52a1\u63d0\u4ea4\u5de5\u5177\uff0c\u5c06\u4efb\u52a1\u63d0\u4ea4\u7ed9\u6307\u5b9a Agent \u6267\u884c",
+        "render": {
+          "card": "task_card",
+          "title": "\u4efb\u52a1\u63d0\u4ea4"
+        },
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "target_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "\u76ee\u6807 Agent ID\uff08\u5fc5\u586b\uff09\u3002\u5982\u679c\u7cfb\u7edf\u63d0\u4f9b\u4e86 Agent \u6620\u5c04\u8868\uff0c\u76f4\u63a5\u4f7f\u7528\u6620\u5c04\u8868\u4e2d\u7684 ID\uff0c\u4e0d\u8981\u7528 resource_search \u641c\u7d22"
+            },
+            "goal": {
+              "type": "string",
+              "description": "\u4efb\u52a1\u76ee\u6807\uff08\u5fc5\u586b\uff0c\u4e00\u6bb5\u8bdd\uff09\uff1a\u672a\u7ed9 goal_title \u65f6\u6807\u9898=\u9996\u884c\uff08\u8d85 60 \u5b57\u622a\u65ad\u52a0\u2026\uff09\u3001\u63cf\u8ff0=\u5168\u6587\uff1b\u7ed9\u4e86 goal_title/goal_description \u5c31\u4ee5\u5b83\u4eec\u4e3a\u51c6\uff0c\u672c\u5b57\u6bb5\u53ea\u586b\u4e00\u53e5\u6458\u8981\u3002\u53ea\u5199\u76ee\u6807\u548c\u80cc\u666f\uff0c\u7981\u6b62\u5199\u6267\u884c\u6b65\u9aa4/\u5de5\u5177\u9009\u62e9/\u6d41\u7a0b\u987a\u5e8f\uff1b\u5f15\u7528\u6587\u4ef6\u53ea\u5199\u8def\u5f84\uff08\u5982 docs/report.md\uff09\uff0c\u8ba9\u4e0b\u7ea7 Agent \u81ea\u8bfb\uff0c\u4e0d\u8981\u590d\u5236\u6587\u4ef6\u5185\u5bb9",
+              "minLength": 1
+            },
+            "goal_title": {
+              "type": "string",
+              "minLength": 1,
+              "description": "\u4efb\u52a1\u6807\u9898\uff08\u53ef\u9009\u7ec6\u63a7\uff0c\u4e0e goal_description \u6210\u5bf9\uff09\uff1a\u7ed9\u51fa\u540e\u6807\u9898\u4ee5\u5b83\u4e3a\u51c6\uff0c\u4f18\u5148\u4e8e goal \u9996\u884c"
+            },
+            "goal_description": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 2000,
+              "description": "\u4efb\u52a1\u63cf\u8ff0\uff08\u53ef\u9009\u7ec6\u63a7\uff0c1-2000 \u5b57\u7b26\uff0c\u4e0e goal_title \u6210\u5bf9\uff09\uff1a\u7ed9\u51fa\u540e\u63cf\u8ff0\u4ee5\u5b83\u4e3a\u51c6\uff0c\u4f18\u5148\u4e8e goal \u5168\u6587"
+            },
+            "acceptance_criteria": {
+              "type": "object",
+              "description": "\u9a8c\u6536\u6807\u51c6\uff08\u53ef\u9009\uff0c\u63a8\u8350\u586b\u5199\uff09\u3002\u6241\u5e73\u767d\u8bdd\u5b57\u6bb5\uff0c\u4efb\u9009\u7ec4\u5408\uff1a\n- files\uff1a\u4ea7\u51fa\u6587\u4ef6\u76f8\u5bf9\u8def\u5f84\u6570\u7ec4\uff0c\u9010\u6587\u4ef6\u68c0\u67e5\u5b58\u5728\u4e14\u975e\u7a7a\uff0c\u5982 [\"chapters/chapter_025.md\"]\n- command\uff1a\u9a8c\u6536\u547d\u4ee4\uff08\u9000\u51fa\u7801 0 = \u901a\u8fc7\uff09\uff0c\u5982 \"pytest tests/ -q\"\n- ac_refs\uff1a\u5f15\u7528\u529f\u80fd\u70b9 AC \u6e05\u5355\uff08\u5b57\u7b26\u4e32\u6570\u7ec4\uff09\uff0c\u9010\u6761\u6307\u5411\u771f\u5b9e\u5b58\u5728\u7684\u529f\u80fd\u70b9 AC\uff0c\u4e09\u79cd\u5199\u6cd5\u4efb\u9009\uff1a[[docs/req/<FP>/<FP>.md]] AC-n\u3001docs/req/<FP>/<FP>.md#AC-n\u3001docs/req/<FP>/<FP>.md AC-n\uff1b\u5982 [\"docs/req/M-ENGINE/FP-TASK/FP-TASK.md#AC-5\"]\n\u793a\u4f8b\uff1a{\"files\": [\"chapters/chapter_025.md\"], \"command\": \"pytest tests/ -q\", \"ac_refs\": [\"docs/req/M-ENGINE/FP-TASK/FP-TASK.md#AC-5\"]}\n\u4e0d\u8981\u5199\u6307\u6807\u540d\u6216\u5d4c\u5957\u5bf9\u8c61\uff1bac_refs \u5f15\u7528\u4e0d\u53ef\u89e3\u6790\u4f1a\u62d2\u7edd\u63d0\u4ea4\u3002"
+            },
+            "project_id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{12}$",
+              "description": "\u6302\u9760\u9879\u76ee ID\uff08\u53ef\u9009\uff0c12 \u4f4d hex\uff09\uff1a\u4efb\u52a1\u5728\u9879\u76ee\u6587\u4ef6\u5939\u4e0b\u6267\u884c\uff1b\u7f3a\u7701\u4e3a\u72ec\u7acb\u4efb\u52a1\u3002"
+            },
+            "parent_task_id": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{12}$",
+              "description": "\u7236\u4efb\u52a1 ID\uff0812 \u4f4d hex\uff09\uff1a\u5efa\u4efb\u52a1\u94fe\u5b50\u4efb\u52a1\u65f6\u5173\u8054\u7236\u4efb\u52a1\u3002"
+            },
+            "workspace": {
+              "type": "string",
+              "description": "\u4efb\u52a1\u8981\u8bfb\u5199\u7684\u9879\u76ee\u76ee\u5f55\uff08\u6839\u4efb\u52a1\u53ef\u586b\uff0c\u666e\u901a\u5b50\u4efb\u52a1\u7ee7\u627f\u7236\u4efb\u52a1\uff09\u3002\u53ea\u8868\u793a'\u5728\u54ea\u4e2a\u76ee\u5f55\u5e72\u6d3b'\uff0c\u4e0d\u8981\u7528\u5b83\u8868\u8fbe\u63a5\u7eed\uff1a\u540c\u4e00\u4efb\u52a1\u94fe\u7eed\u4f5c\u7528 task_manage(action='continue')\uff0c\u6362 agent \u6cbf\u7528\u5de5\u4f5c\u7a7a\u95f4\u7528 inherit_from\u3002\u62d3\u6251\u770b workspace_mode\uff0c\u9694\u79bb\u770b isolation_level\u3002"
+            },
+            "workspace_mode": {
+              "type": "string",
+              "enum": [
+                "worktree",
+                "plain"
+              ],
+              "description": "\u5de5\u4f5c\u7a7a\u95f4\u62d3\u6251\uff08\u6839\u4efb\u52a1\u53ef\u9009\uff0c\u9ed8\u8ba4 plain\uff09\uff1aplain=\u76f4\u63a5\u5728\u76ee\u6807\u76ee\u5f55\u5de5\u4f5c\uff1bworktree=\u5728\u76ee\u6807\u9879\u76ee\u4e0a\u5efa git worktree \u9694\u79bb\u64cd\u4f5c\uff0c\u4ec5\u5e76\u884c\u6539\u52a8\u540c\u4e00\u6587\u4ef6\u57df\u65f6\u9009\u3002\u4e0e isolation_level \u72ec\u7acb\uff1b\u666e\u901a\u5b50\u4efb\u52a1\u7ee7\u627f\u7236\u4efb\u52a1\u3002"
+            },
+            "isolation_level": {
+              "type": "string",
+              "enum": [
+                "non_isolated",
+                "isolated"
+              ],
+              "description": "\u6267\u884c\u73af\u5883\u9694\u79bb\uff08\u6839\u4efb\u52a1\u53ef\u9009\uff0c\u9ed8\u8ba4\u53d6\u7cfb\u7edf\u914d\u7f6e\uff09\uff1anon_isolated=\u5bbf\u4e3b\u6267\u884c\uff1bisolated=\u5bb9\u5668\u6267\u884c\u3002\u53ea\u51b3\u5b9a\u6267\u884c\u73af\u5883\uff0c\u4e0d\u51b3\u5b9a\u5de5\u4f5c\u7a7a\u95f4\u62d3\u6251\uff1b\u666e\u901a\u5b50\u4efb\u52a1\u7ee7\u627f\u7236\u4efb\u52a1\u3002"
+            },
+            "execution_profile": {
+              "type": "string",
+              "enum": [
+                "linux-bash",
+                "native-win"
+              ],
+              "description": "\u6267\u884c\u6863\uff08\u6839\u4efb\u52a1\u53ef\u9009\uff0c\u9ed8\u8ba4 linux-bash\uff09\uff1alinux-bash=Linux \u5bb9\u5668\uff1bnative-win=Windows \u539f\u751f\uff08\u4ec5 Windows \u5e73\u53f0\u652f\u6301\uff0c\u5176\u5b83\u5e73\u53f0\u6d3e\u53d1\u671f\u62d2\u7edd\uff09\u3002\u666e\u901a\u5b50\u4efb\u52a1\u7ee7\u627f\u7236\u4efb\u52a1\u3002"
+            },
+            "inherit_from": {
+              "type": "string",
+              "description": "\u6e90\u4efb\u52a1 ID\uff1a\u6362 agent/\u6362\u76ee\u6807\u4f46\u8981\u6cbf\u7528\u5176\u5de5\u4f5c\u7a7a\u95f4\u65f6\u586b\uff08\u6574\u4efd\u627f\u63a5 worktree/\u5206\u652f/\u57fa\u5ea7\uff0c\u4e0a\u4e0b\u6587\u91cd\u65b0\u5f00\u59cb\uff09\uff1b\u540c\u4e00\u4efb\u52a1\u94fe\u7eed\u4f5c\u7528 task_manage(action='continue')\u3002"
+            },
+            "mode": {
+              "type": "string",
+              "description": "\u6a21\u5f0f\u8eab\u4efd\u952e\uff08\u53ef\u9009\uff0c\u5c0f\u5199 [a-z][a-z0-9_]{0,63}\uff09\u3002\u5e26 mode \u2192 \u5b50\u4efb\u52a1\u51fa\u751f\u5373\u53d7\u8be5\u6a21\u5f0f\u5305\u63a7\u5236\uff1b\u6267\u884c\u7f16\u6392\u7531\u76ee\u6807 Agent \u81ea\u5b9a\uff0c\u65e0\u9700\u6307\u5b9a\u3002\u6821\u9a8c\uff1a\u76ee\u6807\u6267\u884c\u8005\u4e3a mode_X/<stem> \u65f6 mode \u5fc5\u987b=X\uff1b\u9879\u76ee\u767b\u8bb0\u4e86 mode_tags \u65f6 mode \u5fc5\u987b \u2208 \u8be5\u96c6\u5408\u3002"
+            },
+            "allowed_paths": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "\u6388\u6743\u6539\u52a8\u8def\u5f84\u6e05\u5355\uff08\u53ef\u9009\uff0c\u76f8\u5bf9\u5de5\u4f5c\u533a\uff0c\u76ee\u5f55\u524d\u7f00\u5339\u914d\uff09\uff0c\u5982 [\"plugins/shared/task_submit/\"]\uff1b\u8bc4\u4f30\u4fa7\u636e\u6b64\u68c0\u6d4b\u8d8a\u754c\u6539\u52a8\uff0c\u7f3a\u7701\u4e0d\u7ea6\u675f\u3002"
+            },
+            "signed_acceptance_tests": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "description": "\u7b7e\u53d1\u9a8c\u6536\u6d4b\u8bd5\u6587\u4ef6\u8def\u5f84\uff08\u76f8\u5bf9\u4ed3\u5e93\u6839\uff09"
+                  },
+                  "frozen_version": {
+                    "type": "string",
+                    "description": "\u7b7e\u53d1\u65f6\u51bb\u7ed3\u7684\u6d4b\u8bd5\u7248\u672c\u6807\u8bc6"
+                  },
+                  "issuer": {
+                    "type": "string",
+                    "description": "\u7b7e\u53d1\u65b9\u6807\u8bc6\uff08\u9a8c\u6536\u6d4b\u8bd5\u7531\u8c01\u7b7e\u53d1\uff09"
+                  }
+                },
+                "required": [
+                  "path",
+                  "frozen_version",
+                  "issuer"
+                ]
+              },
+              "description": "\u7b7e\u53d1\u9a8c\u6536\u6d4b\u8bd5\u6e05\u5355\uff08\u53ef\u9009\uff0cpath/frozen_version/issuer \u4e09\u952e\uff09\uff1a\u4f9b\u8bc4\u4f30\u4fa7\u6838\u5bf9\u9a8c\u6536\u6d4b\u8bd5\u672a\u88ab\u7b7e\u53d1\u540e\u4fee\u6539\u3002"
+            }
+          },
+          "required": [
+            "goal",
+            "target_id"
+          ]
+        },
+        "output_schema": {
+          "type": "object",
+          "required": [
+            "task_id",
+            "title",
+            "status",
+            "message"
+          ],
+          "properties": {
+            "task_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string",
+              "description": "\u4efb\u52a1\u6295\u5f71\u771f\u5b9e\u72b6\u6001\uff08\u63d0\u4ea4\u8fd4\u56de\u65f6\u4e3a\u51fa\u751f\u6001 pending\uff1b\u7ec8\u6001\u7531\u8bc4\u4f30\u95f8\u95e8\u5199 completed/failed\uff09"
+            },
+            "message": {
+              "type": "string"
+            },
+            "target_id": {
+              "type": "string"
+            },
+            "pipeline_id": {
+              "type": "string"
+            },
+            "workspace": {
+              "type": "string"
+            },
+            "warning": {
+              "type": "string",
+              "description": "\u7ba1\u9053\u672a\u521b\u5efa\u964d\u7ea7"
+            },
+            "project_id": {
+              "type": "string",
+              "description": "\u6302\u9760\u9879\u76ee id\uff08\u672a\u6302\u9879\u76ee\u4e3a\u7a7a\uff09"
+            }
+          }
+        }
+      }
+    ],
     "route_signals": [],
     "lifecycle_hooks": [
       "on_load",
@@ -212,7 +568,7 @@
       },
       {
         "name": "projects.list",
-        "description": "List registered projects (登记行直读：id/title/path/status/workflow_state/auto_execute；与 /ext/task_service/projects 同源)",
+        "description": "List registered projects (\u767b\u8bb0\u884c\u76f4\u8bfb\uff1aid/title/path/status/workflow_state/auto_execute\uff1b\u4e0e /ext/task_service/projects \u540c\u6e90)",
         "input_schema": {
           "properties": {},
           "type": "object"
@@ -220,7 +576,7 @@
       },
       {
         "name": "http.handle",
-        "description": "HTTP endpoint handler for /ext/task_service/** (tasks 21 端点 + projects 7 端点)",
+        "description": "HTTP endpoint handler for /ext/task_service/** (tasks 21 \u7aef\u70b9 + projects 7 \u7aef\u70b9)",
         "input_schema": {
           "type": "object",
           "properties": {
@@ -245,6 +601,15 @@
           }
         }
       }
+    ],
+    "steps": [
+      {
+        "name": "pipeline_task_gate",
+        "description": "\u5224\u5b9a\u9762\uff1a\u5b8c\u6210\u5ea6\u63a2\u6d4b/\u8bc4\u4f30\u63d0\u9192/AC \u6536\u5c3e\u95e8\u63a7\uff08\u539f pipeline_task_reminder\uff0c\u4e09\u63d2\u4ef6\u5408\u5e76\u6539\u540d\uff09"
+      }
+    ],
+    "stop_reasons": [
+      "llm_degeneration"
     ]
   },
   "permissions": {},
@@ -262,7 +627,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 8,
-      "description": "tasks 域：任务列表（query: status/priority/session_id/limit/offset/skip）——channel_api 拆迁落户"
+      "description": "tasks \u57df\uff1a\u4efb\u52a1\u5217\u8868\uff08query: status/priority/session_id/limit/offset/skip\uff09\u2014\u2014channel_api \u62c6\u8fc1\u843d\u6237"
     },
     {
       "route_id": "tasks_create",
@@ -272,7 +637,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "tasks 域：创建任务（agent_id 必填，GAP-1 经 chat 建执行管道）"
+      "description": "tasks \u57df\uff1a\u521b\u5efa\u4efb\u52a1\uff08agent_id \u5fc5\u586b\uff0cGAP-1 \u7ecf chat \u5efa\u6267\u884c\u7ba1\u9053\uff09"
     },
     {
       "route_id": "tasks_debug_all",
@@ -282,7 +647,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "tasks 域：调试用全量任务"
+      "description": "tasks \u57df\uff1a\u8c03\u8bd5\u7528\u5168\u91cf\u4efb\u52a1"
     },
     {
       "route_id": "tasks_create_root",
@@ -292,7 +657,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "tasks 域：手动创建根任务（project_id 可选挂靠项目）"
+      "description": "tasks \u57df\uff1a\u624b\u52a8\u521b\u5efa\u6839\u4efb\u52a1\uff08project_id \u53ef\u9009\u6302\u9760\u9879\u76ee\uff09"
     },
     {
       "route_id": "task_get",
@@ -302,7 +667,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 8,
-      "description": "tasks 域：任务详情"
+      "description": "tasks \u57df\uff1a\u4efb\u52a1\u8be6\u60c5"
     },
     {
       "route_id": "task_update",
@@ -312,7 +677,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "tasks 域：更新任务（读 state 聚合行，update 语义已退役）"
+      "description": "tasks \u57df\uff1a\u66f4\u65b0\u4efb\u52a1\uff08\u8bfb state \u805a\u5408\u884c\uff0cupdate \u8bed\u4e49\u5df2\u9000\u5f79\uff09"
     },
     {
       "route_id": "task_delete",
@@ -322,7 +687,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "tasks 域：删除任务（容器软删/非容器硬删）"
+      "description": "tasks \u57df\uff1a\u5220\u9664\u4efb\u52a1\uff08\u5bb9\u5668\u8f6f\u5220/\u975e\u5bb9\u5668\u786c\u5220\uff09"
     },
     {
       "route_id": "task_submit",
@@ -332,7 +697,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 2,
-      "description": "tasks 域：提交任务执行（注入模式重跑任务管道）"
+      "description": "tasks \u57df\uff1a\u63d0\u4ea4\u4efb\u52a1\u6267\u884c\uff08\u6ce8\u5165\u6a21\u5f0f\u91cd\u8dd1\u4efb\u52a1\u7ba1\u9053\uff09"
     },
     {
       "route_id": "task_evaluate",
@@ -342,7 +707,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 2,
-      "description": "tasks 域：评估任务（已退役，恒 410；评估走 task_evaluate 工具）"
+      "description": "tasks \u57df\uff1a\u8bc4\u4f30\u4efb\u52a1\uff08\u5df2\u9000\u5f79\uff0c\u6052 410\uff1b\u8bc4\u4f30\u8d70 task_evaluate \u5de5\u5177\uff09"
     },
     {
       "route_id": "task_pause",
@@ -352,7 +717,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 2,
-      "description": "tasks 域：暂停任务（suspend_pipeline）"
+      "description": "tasks \u57df\uff1a\u6682\u505c\u4efb\u52a1\uff08suspend_pipeline\uff09"
     },
     {
       "route_id": "task_resume",
@@ -362,7 +727,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 2,
-      "description": "tasks 域：恢复任务（resume_pipeline）"
+      "description": "tasks \u57df\uff1a\u6062\u590d\u4efb\u52a1\uff08resume_pipeline\uff09"
     },
     {
       "route_id": "task_cancel",
@@ -372,7 +737,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 2,
-      "description": "tasks 域：取消任务（挂起管道 + lineage 级联）"
+      "description": "tasks \u57df\uff1a\u53d6\u6d88\u4efb\u52a1\uff08\u6302\u8d77\u7ba1\u9053 + lineage \u7ea7\u8054\uff09"
     },
     {
       "route_id": "task_phase_status",
@@ -382,7 +747,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 8,
-      "description": "tasks 域：任务当前阶段"
+      "description": "tasks \u57df\uff1a\u4efb\u52a1\u5f53\u524d\u9636\u6bb5"
     },
     {
       "route_id": "task_phase_complete_prepare",
@@ -392,7 +757,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "tasks 域：完成准备阶段"
+      "description": "tasks \u57df\uff1a\u5b8c\u6210\u51c6\u5907\u9636\u6bb5"
     },
     {
       "route_id": "task_phase_complete_execute",
@@ -402,7 +767,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "tasks 域：完成执行阶段"
+      "description": "tasks \u57df\uff1a\u5b8c\u6210\u6267\u884c\u9636\u6bb5"
     },
     {
       "route_id": "task_phase_output",
@@ -412,7 +777,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 8,
-      "description": "tasks 域：获取阶段输出（占位）"
+      "description": "tasks \u57df\uff1a\u83b7\u53d6\u9636\u6bb5\u8f93\u51fa\uff08\u5360\u4f4d\uff09"
     },
     {
       "route_id": "task_ac_list",
@@ -422,7 +787,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 8,
-      "description": "tasks 域：获取任务验收标准（占位）"
+      "description": "tasks \u57df\uff1a\u83b7\u53d6\u4efb\u52a1\u9a8c\u6536\u6807\u51c6\uff08\u5360\u4f4d\uff09"
     },
     {
       "route_id": "task_ac_evaluate_all",
@@ -432,7 +797,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 2,
-      "description": "tasks 域：评估所有验收标准（占位）"
+      "description": "tasks \u57df\uff1a\u8bc4\u4f30\u6240\u6709\u9a8c\u6536\u6807\u51c6\uff08\u5360\u4f4d\uff09"
     },
     {
       "route_id": "task_ac_evaluate",
@@ -442,7 +807,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 2,
-      "description": "tasks 域：评估单个验收标准（占位）"
+      "description": "tasks \u57df\uff1a\u8bc4\u4f30\u5355\u4e2a\u9a8c\u6536\u6807\u51c6\uff08\u5360\u4f4d\uff09"
     },
     {
       "route_id": "task_ac_result",
@@ -452,7 +817,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 8,
-      "description": "tasks 域：获取验收标准评估结果（占位）"
+      "description": "tasks \u57df\uff1a\u83b7\u53d6\u9a8c\u6536\u6807\u51c6\u8bc4\u4f30\u7ed3\u679c\uff08\u5360\u4f4d\uff09"
     },
     {
       "route_id": "projects_list",
@@ -462,7 +827,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 8,
-      "description": "projects 域：长期任务列表（= 容器任务，query: limit/offset/page/status/session_id）——接真"
+      "description": "projects \u57df\uff1a\u957f\u671f\u4efb\u52a1\u5217\u8868\uff08= \u5bb9\u5668\u4efb\u52a1\uff0cquery: limit/offset/page/status/session_id\uff09\u2014\u2014\u63a5\u771f"
     },
     {
       "route_id": "projects_create",
@@ -472,7 +837,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "projects 域：创建长期任务（= 创建容器任务 + workspace 关联）"
+      "description": "projects \u57df\uff1a\u521b\u5efa\u957f\u671f\u4efb\u52a1\uff08= \u521b\u5efa\u5bb9\u5668\u4efb\u52a1 + workspace \u5173\u8054\uff09"
     },
     {
       "route_id": "project_get",
@@ -482,7 +847,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 8,
-      "description": "projects 域：长期任务详情（含子任务摘要）"
+      "description": "projects \u57df\uff1a\u957f\u671f\u4efb\u52a1\u8be6\u60c5\uff08\u542b\u5b50\u4efb\u52a1\u6458\u8981\uff09"
     },
     {
       "route_id": "project_toggle_auto_execute",
@@ -492,7 +857,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "projects 域：切换自动执行（持久化 metadata.auto_execute）"
+      "description": "projects \u57df\uff1a\u5207\u6362\u81ea\u52a8\u6267\u884c\uff08\u6301\u4e45\u5316 metadata.auto_execute\uff09"
     },
     {
       "route_id": "project_pause",
@@ -502,7 +867,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "projects 域：暂停长期任务（挂起管道尽力 + 状态机 STOPPED）"
+      "description": "projects \u57df\uff1a\u6682\u505c\u957f\u671f\u4efb\u52a1\uff08\u6302\u8d77\u7ba1\u9053\u5c3d\u529b + \u72b6\u6001\u673a STOPPED\uff09"
     },
     {
       "route_id": "project_resume",
@@ -512,7 +877,7 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "projects 域：恢复长期任务（状态机 running + 恢复管道尽力）"
+      "description": "projects \u57df\uff1a\u6062\u590d\u957f\u671f\u4efb\u52a1\uff08\u72b6\u6001\u673a running + \u6062\u590d\u7ba1\u9053\u5c3d\u529b\uff09"
     },
     {
       "route_id": "project_delete",
@@ -522,9 +887,9 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "projects 域：删除长期任务（容器任务软删除）"
+      "description": "projects \u57df\uff1a\u5220\u9664\u957f\u671f\u4efb\u52a1\uff08\u5bb9\u5668\u4efb\u52a1\u8f6f\u5220\u9664\uff09"
     },
-  {
+    {
       "route_id": "pipeline_delete",
       "method": "DELETE",
       "path": "/ext/task_service/pipelines/{pipeline_id}",
@@ -532,9 +897,9 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "pipelines 域：删除管道（任意形态行含会话管道，级联清理执行数据）"
+      "description": "pipelines \u57df\uff1a\u5220\u9664\u7ba1\u9053\uff08\u4efb\u610f\u5f62\u6001\u884c\u542b\u4f1a\u8bdd\u7ba1\u9053\uff0c\u7ea7\u8054\u6e05\u7406\u6267\u884c\u6570\u636e\uff09"
     },
-  {
+    {
       "route_id": "pipeline_pause",
       "method": "POST",
       "path": "/ext/task_service/pipelines/{pipeline_id}/pause",
@@ -542,9 +907,9 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "pipelines 域：暂停管道（suspend_pipeline，任意形态行）"
+      "description": "pipelines \u57df\uff1a\u6682\u505c\u7ba1\u9053\uff08suspend_pipeline\uff0c\u4efb\u610f\u5f62\u6001\u884c\uff09"
     },
-  {
+    {
       "route_id": "pipeline_resume",
       "method": "POST",
       "path": "/ext/task_service/pipelines/{pipeline_id}/resume",
@@ -552,14 +917,14 @@
       "handler_capability": "http.handle",
       "timeout_ms": 60000,
       "max_concurrency": 4,
-      "description": "pipelines 域：恢复管道（resume_pipeline，任意形态行）"
+      "description": "pipelines \u57df\uff1a\u6062\u590d\u7ba1\u9053\uff08resume_pipeline\uff0c\u4efb\u610f\u5f62\u6001\u884c\uff09"
     }
   ],
   "config_files": [
     {
       "id": "long_term_task",
       "path": "config/plugins/tasks/long_term_task.yaml",
-      "label": "长期任务配置"
+      "label": "\u957f\u671f\u4efb\u52a1\u914d\u7f6e"
     }
   ],
   "export_fields": [
@@ -581,7 +946,10 @@
     "task.failure_reason",
     "agent.id",
     "task.subtasks_pending.*",
-    "run_ended_at"
+    "run_ended_at",
+    "evaluation.detected_result",
+    "lineage.origin_session_id"
   ],
-  "host_group": "light_stable"
+  "host_group": "light_stable",
+  "invoke_entry": "pipeline_task_gate"
 }

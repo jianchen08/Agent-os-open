@@ -153,6 +153,14 @@ apiClient.interceptors.response.use(
     return response
   },
   async (error: AxiosError) => {
+    // 主动取消不是错误（query 层经 AbortSignal 取消在途请求）：不重试、不上报、
+    // 原样透传取消原因——取消后重试会把已放弃的请求重新出网，错误面只留给真实
+    // 故障。判定读 axios 取消协议的 __CANCEL__ 标记（CanceledError 自带，
+    // isCancel 即判此值），不依赖模块导出面。
+    if ((error as { __CANCEL__?: unknown })?.__CANCEL__ === true) {
+      return Promise.reject(error)
+    }
+
     const originalRequest = error.config as
       | (InternalAxiosRequestConfig & {
           _retry?: boolean
@@ -231,6 +239,9 @@ apiClient.interceptors.response.use(
 
     // 构建API错误对象
     // 处理 detail 可能是对象的情况（后端返回结构化错误）
+    // HACK 存量 any 豁免：响应体三态（内核信封/旧后端/纯字符串）仅做形状探测，
+    // 改判别式联合属接口面重写，超出本次修复范围；下游全部 typeof 守卫消费。
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const responseData = error.response?.data as any
     let errorMessage: string
 

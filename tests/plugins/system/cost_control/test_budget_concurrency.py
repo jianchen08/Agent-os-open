@@ -118,7 +118,7 @@ async def test_record_usage_rejects_usage_above_task_limit() -> None:
 
     审计 P1-2：第二次 record 触发 BudgetExceededException 且被拒用量不写入。
     """
-    from exceptions import BudgetExceededException
+    from agentos_plugin_sdk.exceptions import BudgetExceededException
 
     bm = _make_manager()
     await bm.check_budget(estimated_tokens=600, task_id="task_cc_2")
@@ -134,7 +134,7 @@ async def test_record_usage_rejects_usage_above_task_limit() -> None:
 @pytest.mark.asyncio
 async def test_record_usage_rejects_usage_above_session_limit() -> None:
     """record_usage 超过会话上限必须拒绝（P1-2 的 session 面）。"""
-    from exceptions import BudgetExceededException
+    from agentos_plugin_sdk.exceptions import BudgetExceededException
 
     bm = _make_manager()
     await bm.check_budget(estimated_tokens=700, session_id="sess_cc_2")
@@ -149,7 +149,7 @@ async def test_record_usage_rejects_usage_above_session_limit() -> None:
 @pytest.mark.asyncio
 async def test_record_usage_without_check_still_enforces_limit() -> None:
     """无 check 直接 record 超限同样必须拒绝（硬上限与预留路径无关）。"""
-    from exceptions import BudgetExceededException
+    from agentos_plugin_sdk.exceptions import BudgetExceededException
 
     bm = _make_manager()
     with pytest.raises(BudgetExceededException):
@@ -164,7 +164,7 @@ async def test_record_usage_without_check_still_enforces_limit() -> None:
 @pytest.mark.asyncio
 async def test_check_record_normal_accumulate_and_reset() -> None:
     """正常路径：check→record 正确累计；reset 清零用量且释放预留。"""
-    from exceptions import BudgetExceededException
+    from agentos_plugin_sdk.exceptions import BudgetExceededException
 
     bm = _make_manager()
     await bm.check_budget(estimated_tokens=300, task_id="task_cc_4")
@@ -253,7 +253,7 @@ async def test_concurrent_global_workers_never_exceed_daily_budget() -> None:
     F-COST-2 核心断言：8 个并发 check 中最多 3 个放行、第 4 个即拒
     （全局 reserved 计入占用），超限在 check 阶段拦截。
     """
-    from exceptions import QuotaExhaustedException
+    from agentos_plugin_sdk.exceptions import QuotaExhaustedException
 
     bm = _make_global_manager(monthly_limit=100_000)
     checked, succeeded = await _run_concurrent_global_workers(bm)
@@ -278,7 +278,7 @@ async def test_check_rejected_when_global_daily_exhausted() -> None:
     意图：全局限额是「使用即中断」的硬边界——到达预算后续调用在 check 阶段
     就被拒，避免 token 已花才补救。
     """
-    from exceptions import QuotaExhaustedException
+    from agentos_plugin_sdk.exceptions import QuotaExhaustedException
 
     bm = _make_global_manager(monthly_limit=100_000)
     await bm.check_budget(estimated_tokens=GLOBAL_DAILY_LIMIT)
@@ -291,7 +291,7 @@ async def test_check_rejected_when_global_daily_exhausted() -> None:
 @pytest.mark.asyncio
 async def test_check_rejected_when_global_monthly_exhausted() -> None:
     """全局月限到达即中断（月限面的对称守护，与日限同机制）。"""
-    from exceptions import QuotaExhaustedException
+    from agentos_plugin_sdk.exceptions import QuotaExhaustedException
 
     bm = _make_global_manager(daily_limit=100_000, monthly_limit=GLOBAL_MONTHLY_LIMIT_TIGHT)
     await bm.check_budget(estimated_tokens=GLOBAL_MONTHLY_LIMIT_TIGHT)
@@ -309,7 +309,7 @@ async def test_global_reservation_cleared_on_daily_reset() -> None:
     直至超限被拒（此时 usage 仍为 0——纯预留驱动）；跨天重置后
     _global_daily_reserved 一并清零，新 check 不被幽灵预留拖累。
     """
-    from exceptions import QuotaExhaustedException
+    from agentos_plugin_sdk.exceptions import QuotaExhaustedException
 
     bm = _make_global_manager(monthly_limit=100_000)
     # 仅 check 不 record：累积全局日预留 3×300=900（usage 仍为 0）

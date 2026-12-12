@@ -252,6 +252,11 @@ class CompressionConfig:
 # 分层压缩器
 # ═══════════════════════════════════════════════════════════
 
+# 压缩输出解析失败 / 空响应的自动重试上限（首次 + 重试一次；2026-12-10
+# 用户裁定：解析重试可以多一次）。只覆盖输出不可用类失败；LLM 调用过程
+# 异常（信封失败/流中断）是另一类失败，不在此重试。
+_COMPRESSION_PARSE_MAX_ATTEMPTS = 2
+
 
 class ContextCompressor:
     """上下文压缩器。
@@ -506,7 +511,8 @@ L2 是 L1 的紧凑概括（每个字段一两句话）。降级才有意义。
         Returns:
             压缩结果字典；空消息返回空结果字典（含空键）；
             LLM 空响应、输出里必需块缺失 / 截断 / 解析失败返回 None
-            （fail-closed，具体原因留在 ``last_error``）；
+            （fail-closed，具体原因留在 ``last_error``；空响应与解析失败
+            自动重试一次，两次仍不合格才返回 None）；
             LLM 调用异常抛 RuntimeError。
 
         Raises:
@@ -526,24 +532,45 @@ L2 是 L1 的紧凑概括（每个字段一两句话）。降级才有意义。
         fork_messages = self._build_fork_messages(messages, system_message, prior_blocks)
 
         try:
-            response = await self._call_llm(fork_messages)
-            self._record_call_metrics(response)
-            if not response or not response.strip():
-                self.last_error = "压缩模型返回空响应"
-                logger.warning("[ContextCompressor] LLM 返回空响应，跳过压缩")
-                return None
-
-            # 按标签分块、逐块独立解析：过程块与快照块是必需块，其余块坏了
-            # 只丢该产物（dropped）
-            try:
-                parsed, dropped = parse_compression_output(response)
-            except CompressionOutputError as exc:
-                self.last_error = str(exc)
-                logger.warning(
-                    "[ContextCompressor] 压缩输出解析失败: %s | 出错位置附近: %s",
-                    exc,
-                    exc.excerpt,
-                )
+            # 解析失败 / 空响应自动重试一次（2026-12-10 用户裁定：根因修复
+            # 之外的残余失败路径兜底）。重试复用同一 fork 消息队列（同批次
+            # 重问，不改输入、不重排消息）；失败路径不产生任何落库/块消息/
+            # 段冻结，成功路径只按最终一次产出装配——天然不会二次压缩。
+            parsed: dict[str, Any] = {}
+            dropped: dict[str, str] = {}
+            for attempt in range(1, _COMPRESSION_PARSE_MAX_ATTEMPTS + 1):
+                response = await self._call_llm(fork_messages)
+                self._record_call_metrics(response)
+                if not response or not response.strip():
+                    self.last_error = "压缩模型返回空响应"
+                    logger.warning(
+                        "[ContextCompressor] LLM 返回空响应（第 %d/%d 次尝试），跳过压缩",
+                        attempt,
+                        _COMPRESSION_PARSE_MAX_ATTEMPTS,
+                    )
+                    continue
+                try:
+                    parsed, dropped = parse_compression_output(response)
+                    self.last_error = None  # 重试成功：清掉前次失败原因
+                    break
+                except CompressionOutputError as exc:
+                    self.last_error = str(exc)
+                    if attempt < _COMPRESSION_PARSE_MAX_ATTEMPTS:
+                        logger.warning(
+                            "[ContextCompressor] 压缩输出解析失败（第 %d 次，自动重试一次）: %s | 出错位置附近: %s",
+                            attempt,
+                            exc,
+                            exc.excerpt,
+                        )
+                        continue
+                    logger.warning(
+                        "[ContextCompressor] 压缩输出解析失败（已重试一次，放弃）: %s | 出错位置附近: %s",
+                        exc,
+                        exc.excerpt,
+                    )
+                    return None
+            else:
+                # 循环走满仍未产出（空响应未恢复）——last_error 已置，按失败降级
                 return None
             for why in dropped.values():
                 logger.warning("[ContextCompressor] 本批丢弃解析失败的产物块: %s", why)

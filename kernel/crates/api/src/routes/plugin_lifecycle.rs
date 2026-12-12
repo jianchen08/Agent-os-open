@@ -40,7 +40,7 @@ pub async fn plugins_hosts_handler(
         Some(invoker) => invoker.host_boxes_snapshot().await,
         None => HostBoxesSnapshot::default(),
     };
-    crate::metrics::proc_state::enrich_host_boxes_rss(&mut snapshot.hosts);
+    crate::metrics::proc_state::enrich_host_boxes_rss(&mut snapshot.hosts).await;
     let boxed_ids: std::collections::HashSet<String> = snapshot
         .hosts
         .iter()

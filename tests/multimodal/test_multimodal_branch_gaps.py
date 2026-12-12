@@ -261,7 +261,7 @@ def _patch_session(post_enter: AsyncMock | None = None, resp: Any = None):
     session.__aenter__ = AsyncMock(return_value=session)
     session.__aexit__ = AsyncMock(return_value=None)
 
-    return patch("asr.aiohttp.ClientSession", return_value=session)
+    return patch("aiohttp.ClientSession", return_value=session)
 
 
 def _make_resp(status: int, payload: dict) -> Any:

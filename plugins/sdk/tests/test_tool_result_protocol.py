@@ -45,6 +45,42 @@ def test_fixture_parity(vector: dict[str, Any]) -> None:
     assert msgs == vector["expected_msgs"]
 
 
+def _load_v2_vectors() -> list[dict[str, Any]]:
+    data = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    vectors = data["v2_roundtrip_vectors"]
+    assert len(vectors) >= 4, "v2 往返向量异常（被清空即红）"
+    return vectors
+
+
+@pytest.mark.parametrize("vector", _load_v2_vectors(), ids=lambda v: v["name"])
+def test_v2_roundtrip_vectors_semantics(vector: dict[str, Any]) -> None:
+    """FP-TOOLRES-V2 v2 往返向量（三形态 + fail-safe）与 serialize_for_content
+    三分支同口径（AC-2 双车道锚：内核 store 侧消费同一向量做形态判定/往返，
+    本测用 Python 侧派生语义逐向量核对）。向量期望值为 v1 写法参照手写，
+    不由任一车道实现输出反推。
+    """
+    form = vector["form"]
+    expected = vector["content"]
+    envelope = vector["msg"]["tool_result"]
+    # 夹具自洽：msg.content 与期望 content 同文（向量 = v1 形态参照）。
+    assert vector["msg"]["content"] == expected
+    data = envelope["data"]
+    if form == "key":
+        # 键直通：data.content 为字符串且逐字相等。
+        assert isinstance(data, dict) and isinstance(data.get("content"), str)
+        assert data["content"] == expected
+    elif form == "err":
+        # 失败形态："Error: " + (error ?? "unknown")，与 build_tool_result_ops 同口径。
+        error = envelope["error"]
+        assert f"Error: {error or 'unknown'}" == expected
+    elif form == "yaml":
+        # YAML 派生：serialize_for_content(data) 逐字等于 content。
+        assert serialize_for_content(data) == expected
+    else:
+        # fail-safe（verbatim）：派生 != 原文，不置哨兵、content 原样保留。
+        assert serialize_for_content(data) != expected
+
+
 def test_entry_shape_and_call_id_optional() -> None:
     """entry 形状：七键 + call_id 存在时含之、缺席时不造键。"""
     with_id = tool_result_entry("bash_execute", call_id="c1", success=False, error="权限不足")

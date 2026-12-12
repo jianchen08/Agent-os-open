@@ -28,6 +28,7 @@ tier1:
     - _libs               # 共享测试与管道基类（含 dangerous_targets 等安全模块）
     - _root_api           # 共享根显式出口 API
     - _llm_streaming.py   # LLM 流式翻译共享件
+    - _llm_wire_stack     # LLM 线材机器共享件（llm/llm_core 共用单一真源，㉛批2）
     - atomic_io.py        # 原子写共享件
     - db_read.py          # 只读 DB 访问共享件
     - hlc_clock.py        # HLC 时钟共享件

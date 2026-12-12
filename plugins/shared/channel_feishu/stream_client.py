@@ -21,11 +21,16 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import aiohttp
+if TYPE_CHECKING:
+    import aiohttp
 
 logger = logging.getLogger(__name__)
+
+# aiohttp 惰性导入契约：模块装载不带 aiohttp（Q17 §3 懒导入候选 2，
+# 通道未配置的部署纯白付），仅在真正建连/收帧的方法内首调导入；
+# 缺依赖时在首调建连处抛 ImportError（原模块级导入同一报错，时点后移）。
 
 # 类型别名
 MessageCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -91,6 +96,8 @@ class FeishuStreamClient:
         获取 tenant_access_token → 获取 WebSocket endpoint → 建立连接 → 开始接收循环。
         """
         self._running = True
+        import aiohttp  # noqa: PLC0415 — 惰性：建连首调才导入（模块装载不带 aiohttp）
+
         # 显式超时契约：total 只约束 HTTP 请求面（token/endpoint/消息 POST），
         # WS 升级完成后 aiohttp 重置读超时、不受 total 影响（长连接收循环
         # 不被误杀）；缺省会继承库默认 total=300s，故障请求挂起 5 分钟不可感知。
@@ -306,6 +313,8 @@ class FeishuStreamClient:
         """
         if self._ws is None:
             return
+
+        import aiohttp  # noqa: PLC0415 — 惰性：仅在已建连的收循环里取 WSMsgType（首调后零开销）
 
         async for msg in self._ws:
             if msg.type == aiohttp.WSMsgType.TEXT:

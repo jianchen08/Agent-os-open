@@ -123,6 +123,7 @@ def _manifest_id_map(shared_disk: Path, tracked: set[str]) -> tuple[dict[str, st
     ids: dict[str, str] = {}
     problems: list[str] = []
     import json
+
     for name in sorted(tracked):
         mf = shared_disk / name / "plugin.json"
         if not mf.is_file():
@@ -182,7 +183,9 @@ def main(argv: list[str] | None = None) -> int:
         description="插件分级清单一致性对账闸（Tier1 清单 ↔ plugins/shared 两面，ADR 2026-11-07 刀 4）"
     )
     parser.add_argument("--repo", type=Path, default=_REPO_DEFAULT, help="仓库根（默认脚本所在仓）")
-    parser.add_argument("--manifest", type=Path, default=None, help="Tier1 清单路径（默认 <repo>/config/kernel/plugin_tiers.yaml）")
+    parser.add_argument(
+        "--manifest", type=Path, default=None, help="Tier1 清单路径（默认 <repo>/config/kernel/plugin_tiers.yaml）"
+    )
     parser.add_argument("--shared-root", type=Path, default=None, help="共享根（默认 <repo>/plugins/shared）")
     args = parser.parse_args(argv)
 

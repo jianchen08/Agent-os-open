@@ -36,3 +36,73 @@ cost_class = "paid"
 strength = "unverified"
 quota_model = "GLM coding plan 额度（用户侧 1.5x 促销）；无头实际落 GLM-5.3；额度读取面=官方 glm-plan-usage（M1.5 接账本）"
 quota_model_as_of = "2026-10-16"
+
+# ── FP-EXTAGENT 第一批接入（真值 docs/req/M-AGENTS/FP-EXTAGENT/design.md §二/§四.1）──
+# 九家启动定义照抄 ACP registry 条目；strength=unverified（基准题定档前 S2 禁接，
+# 定档实测后与 SKILL.md 定档表同刀改档）。凭据面零字段——各家凭据经子进程环境
+# 继承传递（引擎 spawn 不洗环境），登录态属各家自有机制（design.md §4.3）。
+
+[providers.codebuddy]
+name = "CodeBuddy Code"
+command = "npx"
+args = ["-y", "@tencent-ai/codebuddy-code", "--acp"]
+backend = "acp"
+strength = "unverified"
+
+[providers.qwen]
+name = "Qwen Code"
+command = "npx"
+args = ["-y", "@qwen-code/qwen-code", "--acp"]
+backend = "acp"
+strength = "unverified"
+
+[providers.kimi]
+name = "Kimi Code"
+command = "npx"
+args = ["-y", "@moonshot-ai/kimi-code", "acp"]
+backend = "acp"
+strength = "unverified"
+
+[providers.qoder]
+name = "Qoder CLI"
+command = "npx"
+args = ["-y", "@qoder-ai/qodercli", "--acp"]
+backend = "acp"
+strength = "unverified"
+
+[providers.minimax]
+name = "MiniMax Code"
+command = "npx"
+args = ["-y", "@minimax-ai/code-acp", "acp"]
+backend = "acp"
+strength = "unverified"
+
+# registry 0.73.0 条目旗标 = --acp（官方 CI 验证）；仓内旧记录 --experimental-acp
+# 已作废（design.md §四.1 矛盾裁定，B3 实机复验后回填记账）。
+[providers.gemini]
+name = "Gemini CLI"
+command = "gemini"
+args = ["--acp"]
+backend = "acp"
+strength = "unverified"
+
+[providers.claude]
+name = "Claude Code"
+command = "npx"
+args = ["-y", "@agentclientprotocol/claude-agent-acp"]
+backend = "acp"
+strength = "unverified"
+
+[providers.codex]
+name = "Codex"
+command = "npx"
+args = ["-y", "@agentclientprotocol/codex-acp"]
+backend = "acp"
+strength = "unverified"
+
+[providers.cursor]
+name = "Cursor"
+command = "cursor-agent"
+args = ["acp"]
+backend = "acp"
+strength = "unverified"

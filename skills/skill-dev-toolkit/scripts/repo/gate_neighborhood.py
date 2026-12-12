@@ -45,9 +45,11 @@ HOPS_ENV = "AGENTOS_GATE_HOPS"
 DEFAULT_HOPS = 1
 
 #: 增量检查集下传旋钮：check_pre_commit 把检查集落盘后经 run_gates 子进程环境
-#: 下传（env 自动透传，run_gates 零改动）；支持子集模式的检查器
-#: （check_doc_paths / check_test_traceability / ruff_commit_face）读取并把执法面
-#: 收敛到检查集。未设 = 全量模式（CI 车道 / nightly / 手动）。
+#: 下传（env 自动透传，run_gates 零改动）；支持子集模式的检查器与执行壳
+#: （check_doc_paths / check_test_traceability / check_doc_frontmatter / ruff_commit_face /
+#: eslint_commit_face / gate_kernel_fmt / gate_sdk_lint）读取并把执法面收敛到检查集。
+#: 未设 = 全量模式（CI 车道 / nightly / 手动）。旋钮在位即提交通道：D 族文档闸据此
+#: 切到暂存面（judgment_gate.staged_scope），判 git index 而非工作区。
 CHECK_SET_ENV = "AGENTOS_GATE_CHECK_SET_FILE"
 
 
@@ -79,15 +81,64 @@ def dump_check_set(check_set: Iterable[str], directory: Path) -> Path:
 #: - working-index-fresh docs/working INDEX 快照新鲜度（索引新鲜度族）
 #: - graph-check         全景图聚合+校验（聚合面 = 全仓提取源，非检查集可裁）
 #: - kernel-clippy       全 crate 编译型检查，无法按文件裁（分钟级）；CI rust-lint 车道承载
-#: - frontend-lint       增量化收益有限（实测只跑改动文件仍 ~240 秒：约 190 秒是 TS program
-#:                       与配置加载的固定开销），做不到提交期「秒级」；CI frontend-test
-#:                       车道承载（前端面变更即点亮）
+#: - frontend-lint-type  type-aware 升档（recommendedTypeChecked，TS Program 全量构建
+#:                       分钟级）；CI frontend-test 车道 + nightly 承载
+#:
+#: frontend-lint 已回到提交通道（2026-11-30 用户裁定，落地 ADR
+#: 2026-11-25 被否方案 5 的「后续」）：配置两层化后子集模式走快车道变更集
+#: （无 parserOptions.project，秒级，零容忍），全量模式原样保留——分流实现在
+#: run_gates frontend-lint 门禁 shell + scripts/eslint_commit_face.py。
 FULL_ONLY_GATES = frozenset(
-    {"doc-baseline-sync", "working-index-fresh", "graph-check", "kernel-clippy", "frontend-lint"}
+    {
+        "doc-baseline-sync",
+        "working-index-fresh",
+        "graph-check",
+        "kernel-clippy",
+        "frontend-lint-type",
+    }
 )
 
 #: docs 车道提交通道保留的门禁（可增量格：只跑检查集命中的面）。
 _DOC_COMMIT_GATES: tuple[str, ...] = ("doc-paths", "traceability-gate", "doc-frontmatter")
+
+#: 提交通道门禁的提交面形态登记（ADR 2026-12-10-commit-channel-staged-scope；
+#: 元门禁 V9 核对真值）。提交通道 = :data:`LANE_GATES` − :data:`FULL_ONLY_GATES`，
+#: 其中每个门禁都必须在此登记，否则不得进提交通道。
+#:
+#: 用户裁定（2026-12-10）：提交时只跑与本次提交相关的检查，不扫整个目录。提交通道里
+#: 内容一律取提交后的现实（git index = 暂存 blob；磁盘与索引一致时等价读盘）——别人
+#: 的未跟踪草稿、未暂存改动不进判定。整面扫工作区的门禁一律不进提交通道：判不了
+#: 暂存面就移 :data:`FULL_ONLY_GATES`，由 CI 车道承载。两种形态只差文件集：
+#: - ``staged``：文件集 = git index 全面（提交后将被存在的文件全集）——跨文档判定
+#:   （路径存在性、AC 依赖、配置引用）要读没被本次改动的好文档，不能按检查集裁；
+#: - ``subset``：文件集 = 检查集（暂存 ∪ 邻域）∩ 索引面——逐文件判定
+#:   （lint / 格式 / frontmatter）。
+COMMIT_FACE: dict[str, str] = {
+    "doc-paths": "staged",
+    "traceability-gate": "staged",  # 暂存 blob / HEAD blob 面（tracked + staged），不读工作区
+    "doc-frontmatter": "subset",  # 候选 = 暂存 diff ∩ 检查集；正文取暂存 blob
+    "ac-completeness": "staged",
+    "carrier-exists": "staged",
+    "ac-dependencies": "staged",
+    "ac-judgment-coverage": "staged",
+    "plugins-lint": "subset",  # ruff_commit_face：检查集内 .py 按索引内容
+    "scripts-lint": "subset",
+    "config-static": "staged",
+    "frontend-lint": "subset",  # eslint_commit_face：未暂存改动按索引内容喂 stdin
+    "kernel-fmt": "subset",  # gate_kernel_fmt：检查集内 .rs 取暂存 blob 喂 rustfmt
+    "sdk-lint": "subset",  # gate_sdk_lint：检查集内 .py 按索引内容
+}
+
+#: 提交通道形态取值域（整面扫工作区的门禁不进提交通道）。
+COMMIT_FACE_KINDS = frozenset({"staged", "subset"})
+
+
+def commit_channel_gate_ids() -> frozenset[str]:
+    """提交通道门禁全集（LANE_GATES − FULL_ONLY_GATES 的现算值，供 V9 与测试核对）。"""
+    out: set[str] = set()
+    for _name, _rules, gate_ids in LANE_GATES:
+        out.update(g for g in gate_ids if g not in FULL_ONLY_GATES)
+    return frozenset(out)
 
 # 车道映射真源（唯一一份；check_pre_commit re-export 保持 pc.classify_lanes 既有接口与
 # 测试不变）。每条 = (车道名, 触发匹配器, 门禁 id)。匹配器三种形态：
@@ -105,19 +156,31 @@ LANE_GATES: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
             "graph-check",
             "doc-frontmatter",
             "working-index-fresh",
+            # AC 判断体系 D 族四闸（FP-JUDGMENT，gate-change ADR
+            # docs/decisions/2026-12-09-ac-judgment-coverage-gate.md）：
+            # docs/req 判定条件改动必须重验完整性/载体存在/依赖/测试绑定。
+            "ac-completeness",
+            "carrier-exists",
+            "ac-dependencies",
+            "ac-judgment-coverage",
         ),
     ),
     (
         "tests",
         ("tests/*", "test_*.py", "*/test_*.py", "*.test.ts", "*.test.tsx", "*/tests/*"),
-        ("traceability-gate",),
+        (
+            "traceability-gate",
+            # 测试文件改动重验 AC 判断点绑定与质量判据（载体指向 tests/ 的
+            # 功能点判定条件随测试面演化——删函数/改名即翻红，逼同步回改文档）。
+            "ac-judgment-coverage",
+        ),
     ),
     ("kernel", ("kernel/",), ("kernel-fmt", "kernel-clippy")),
     ("plugins", ("plugins/shared/",), ("plugins-lint",)),
     ("sdk", ("plugins/sdk/",), ("sdk-lint",)),
     ("scripts", ("scripts/",), ("scripts-lint",)),
     ("config", ("config/",), ("config-static",)),
-    ("frontend", ("frontend/",), ("frontend-lint",)),
+    ("frontend", ("frontend/",), ("frontend-lint", "frontend-lint-type")),
 )
 
 _DOC_SUFFIX = ".md"

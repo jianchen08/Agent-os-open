@@ -1,5 +1,5 @@
 # 工具隔离策略配置（出厂播种资产：版本声明见下——用户副本严格大于才保留）
-version: 2
+version: 3
 # 优先级：tools（工具名精确匹配）> categories（分类匹配）> default
 #
 # 设计原则：
@@ -26,6 +26,14 @@ tools:
   # --- 命令执行类（强制容器隔离）---
   # 这些工具在容器内执行任意命令，必须隔离；容器不可用即拒绝，不降级到 non_isolated
   bash:
+    isolation: isolated
+    execution: command_in_container
+    disk_quota: "100m"
+    network: restricted
+
+  # shell_tool 二进制边车（FP-EXEC B1）：与 bash 同为命令执行类，
+  # 同一隔离策略；write_stdin 只操作既有会话，不单独注入隔离字段。
+  shell:
     isolation: isolated
     execution: command_in_container
     disk_quota: "100m"

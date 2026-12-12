@@ -43,7 +43,7 @@ sys.path.insert(0, str(_PLUGIN_DIR))
 
 # 裸名逐出：constants/config/exceptions 等平铺名遍布各插件，车道共跑时被别的
 # 插件占位会让平铺 import 打到错误实现。
-for _bare in ("constants", "exceptions", "budget_manager", "tokenizer", "config"):
+for _bare in ("constants", "exceptions", "budget_manager", "config"):
     sys.modules.pop(_bare, None)
 
 from constants import CostControl  # noqa: E402

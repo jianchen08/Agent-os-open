@@ -52,7 +52,7 @@ beforeEach(() => {
 })
 
 describe('NotificationItem 文本选区不触发条目导航', () => {
-  it('拖选正文产生选区后派发的 click：不触发导航回调', () => {
+  it('拖选正文产生选区后派发的 click：不触发导航回调', async () => {
     const onClick = vi.fn()
     render(
       <NotificationItemComponent
@@ -60,7 +60,7 @@ describe('NotificationItem 文本选区不触发条目导航', () => {
         onClick={onClick}
       />,
     )
-    const message = screen.getByTestId('notif-markdown')
+    const message = await screen.findByTestId('notif-markdown')
     selectText(message)
 
     fireEvent.click(message)
@@ -116,7 +116,7 @@ describe('NotificationItem 文本选区不触发条目导航', () => {
 })
 
 describe('NotificationCenter 拖选文字不关面板', () => {
-  it('拖选通知正文：面板保持打开、不跳交互浮层', () => {
+  it('拖选通知正文：面板保持打开、不跳交互浮层', async () => {
     useInteractionStore.setState({
       pendingInteractions: [makePendingInteraction()],
     })
@@ -129,7 +129,7 @@ describe('NotificationCenter 拖选文字不关面板', () => {
     // 打开面板（单列时间线，条目直接可见）
     fireEvent.click(screen.getByTestId('notification-center-trigger'))
 
-    const message = screen.getByTestId('notif-markdown')
+    const message = await screen.findByTestId('notif-markdown')
     selectText(message)
     fireEvent.click(message)
 

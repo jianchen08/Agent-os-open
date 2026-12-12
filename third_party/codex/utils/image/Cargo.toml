@@ -1,0 +1,26 @@
+[package]
+name = "codex-utils-image"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+
+[dependencies]
+base64 = { workspace = true }
+blake3 = { workspace = true }
+image = { version = "=0.25.9", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+moxcms = { version = "=0.7.11", features = ["options"] }
+png = { version = "=0.18.1", features = ["zlib-rs"] }
+codex-utils-cache = { workspace = true }
+mime_guess = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true, features = ["jpeg", "png", "gif", "webp"] }
+
+[lib]
+doctest = false
+

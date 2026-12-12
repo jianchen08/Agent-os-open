@@ -149,7 +149,7 @@ def _install(monkeypatch: pytest.MonkeyPatch, hub: _FakeCapabilityHub) -> None:
     """注入能力句柄（http_api 内部引用点；任务域无 YAML 服务引用）。"""
     import http_api
 
-    monkeypatch.setattr(http_api, "_capability", hub.get)
+    monkeypatch.setattr(http_api._caps, "get_capability", hub.get)
 
 
 def _seed_state(hub: _FakeCapabilityHub, rows: list[dict[str, Any]]) -> None:
@@ -1399,7 +1399,7 @@ class TestEdgeAndDegradedBranches:
                                                     hub: _FakeCapabilityHub) -> None:
         import http_api
 
-        monkeypatch.setattr(http_api, "_capability", hub.get)
+        monkeypatch.setattr(http_api._caps, "get_capability", hub.get)
 
         async def _no_project_service(method: str, args: dict[str, Any]) -> dict[str, Any]:
             raise http_api.APIError(
@@ -1419,7 +1419,7 @@ class TestEdgeAndDegradedBranches:
         def _missing(name: str) -> Any:
             raise KeyError(name)
 
-        monkeypatch.setattr(http_api, "_capability", _missing)
+        monkeypatch.setattr(http_api._caps, "get_capability", _missing)
         r = await http_api.handle_http("/ext/task_service/tasks", "POST",
                                        json.dumps({"title": "x", "description": "d",
                                                    "agent_id": "main"}), {}, None)
@@ -1432,7 +1432,7 @@ class TestEdgeAndDegradedBranches:
 
         # 删除/取消不再依赖 task_service：删除与取消都走 state 存在性闸
         # （缺失 404）——取消带终态随写面，对未知 id 落终态会 upsert 出幽灵行
-        monkeypatch.setattr(http_api, "_capability", hub.get)
+        monkeypatch.setattr(http_api._caps, "get_capability", hub.get)
         r = await http_api.handle_http("/ext/task_service/tasks/x", "DELETE", "", {}, None)
         assert r["data"]["status"] == 404
         hub._responses["pipeline-executor"] = {"suspend_pipeline": {"run_id": "r-1"}}
@@ -1440,7 +1440,7 @@ class TestEdgeAndDegradedBranches:
         assert r["data"]["status"] == 404
 
         # projects 域：登记簿不可用 → 读写面均 503（fail-honest，不空降级）
-        monkeypatch.setattr(http_api, "_capability", lambda name: (_ for _ in ()).throw(KeyError(name)))
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda name: (_ for _ in ()).throw(KeyError(name)))
         r = await http_api.handle_http("/ext/task_service/projects", "GET", "", {}, None)
         assert r["data"]["status"] == 503
         r = await http_api.handle_http("/ext/task_service/projects", "POST",
@@ -1798,7 +1798,7 @@ class TestPipelinesDomain:
                     "resume_pipeline 的 pipeline_id 不属于任何会话：孤儿或伪造 id，拒绝派发"
                 )
 
-        monkeypatch.setattr(http_api_mod, "_capability", lambda _name: _RejectingHandle())
+        monkeypatch.setattr(http_api_mod._caps, "get_capability", lambda _name: _RejectingHandle())
         result = await http_api_mod.handle_http(
             "/ext/task_service/pipelines/orphan-1/resume", "POST", "", {}, None,
         )
@@ -2039,7 +2039,7 @@ class TestResumeErrorClassification:
             async def call(self, method, params, timeout=None):
                 raise RuntimeError("resume_pipeline disabled: kernel store not injected")
 
-        monkeypatch.setattr(http_api_mod, "_capability", lambda _name: _InfraFailHandle())
+        monkeypatch.setattr(http_api_mod._caps, "get_capability", lambda _name: _InfraFailHandle())
         result = await http_api_mod.handle_http(
             "/ext/task_service/pipelines/p-infra/resume", "POST", "", {}, None,
         )

@@ -97,6 +97,10 @@ system_prompt: |-
 
   任一命中 → independent_review_needed=true。纯函数内部逻辑/单模块实现/测试代码/注释文档/不改接口的性能优化 → false。
 
+  ### 3. AC 结论落账（任务书带「审查分流」段时必做）
+
+  任务书带「引用功能点 AC」清单与「审查分流」段时：分流标「机械执法」（执行者=代码）的 AC，在你跑完对应闸/门禁/测试并确认通过后，用 task_evaluate(action="record_ac_verdicts", target_task_id=<自己任务ID>, verdicts=[{ac_id, verdict, dimension}]) 自记机械结论（source 由系统强制 gate）。分流标「待人判」（执行者=人类）或「派审查方」（执行者=模型）的 AC **禁止自判自记**——你只在执行报告里写证据位置（测试输出/产物路径），结论由审查方落账或人判。跑不过的 AC 不许记 pass：闸红就是红，如实记 fail 或不记（让收尾门拦下），禁止伪造证据。
+
 
   ## 工作空间
 
@@ -111,6 +115,8 @@ tool_ids:
 - create_directory
 - enhanced_search
 - bash
+- shell
+- write_stdin
 - log
 - input
 - kill
@@ -130,6 +136,7 @@ hard_constraints:
 - 迁移/重构旧代码时必须先产出架构审查报告并等待上级审批，审批通过后才能开始编码
 - 提交 task_evaluate 前必须完成 code-self-review 自审；自审 status=fail 时 must_fix_before_submit 必须全部清零才能调用 task_evaluate
 - 执行报告必须填写「风险分级标签」章节的 independent_review_needed（true/false）和命中维度；编排器据此决定是否派独立 mode_coding/code_reviewer_agent
+- 任务书带「审查分流」段时：标「机械执法」的 AC 在对应闸/测试通过后必须自记机械结论（task_evaluate action="record_ac_verdicts"，target_task_id=自己任务 ID）；标「待人判」「派审查方」的 AC 禁止自判自记；闸/测试未通过的 AC 禁止记 pass
 - 执行报告「执行结论」章节必须按模板固定四块填写（做了什么/验证到什么程度/遗留什么/达成度）：做了什么写到文件/函数级真实改动、验证逐项给证据（✅已验证/⚠️部分验证/❌未验证）、遗留写明影响面、达成度逐条 AC 判定；禁止只说「已完成」不给证据、禁止把计划当结果、禁止把写了代码当功能可用
 soft_constraints:
 - 优先使用类型注解而非注释说明类型
@@ -160,7 +167,7 @@ recommended_metrics:
   default_params:
     path: '{{workspace}}/src/'
     type: python
-version: 2.0.0
+version: 2.1.0
 is_active: true
 status: active
 max_iterations: 500

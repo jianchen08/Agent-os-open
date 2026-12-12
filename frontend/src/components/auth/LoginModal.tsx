@@ -675,4 +675,3 @@ export function LoginModal({ open, onClose, dismissible = true }: LoginModalProp
   )
 }
 
-export default LoginModal

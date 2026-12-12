@@ -29,6 +29,7 @@ interface CompressionRef {
   seq_range?: unknown
 }
 
+// eslint-disable-next-line react-refresh/only-export-components -- 纯解析函数（MessageList 与单测共用），与按钮同文件归置
 export function readCompressionRef(message: Message): {
   segmentId: string
   count: number
@@ -113,4 +114,3 @@ export function CompressionOriginalsButton({
   )
 }
 
-export default CompressionOriginalsButton

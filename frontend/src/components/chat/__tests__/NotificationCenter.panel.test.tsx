@@ -366,7 +366,7 @@ describe('NotificationCenter 关闭路径', () => {
 })
 
 describe('NotificationCenter 阻塞式模态框', () => {
-  it('有 message 且带进度：渲染 markdown 正文、进度条与百分比', () => {
+  it('有 message 且带进度：渲染 markdown 正文、进度条与百分比', async () => {
     useNotificationStore.setState({
       activeBlockingNotification: makeNotification({
         id: 'b1',
@@ -382,7 +382,7 @@ describe('NotificationCenter 阻塞式模态框', () => {
     const dialog = screen.getByRole('dialog')
     expect(dialog).toBeInTheDocument()
     expect(dialog).toHaveTextContent('等待确认')
-    expect(screen.getByTestId('notif-markdown')).toHaveTextContent('需要你确认')
+    expect(await screen.findByTestId('notif-markdown')).toHaveTextContent('需要你确认')
     expect(screen.getByText('42%')).toBeInTheDocument()
   })
 

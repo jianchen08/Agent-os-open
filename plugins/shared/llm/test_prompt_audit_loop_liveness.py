@@ -32,6 +32,7 @@ for _d in (str(_DIR), str(_SHARED)):
 import adapter as adapter_mod  # noqa: E402
 import router_factory  # noqa: E402
 from _libs.testing.loop_liveness import MAX_TICK_GAP, LoopTicker  # noqa: E402
+from _root_api import _llm_wire_stack  # noqa: E402  线材机器共享件（批 4 单源）
 
 _BLOCK_SECS = 0.3
 
@@ -52,7 +53,7 @@ def _patch_router(monkeypatch: pytest.MonkeyPatch) -> None:
 
 async def _direct_call(monkeypatch: pytest.MonkeyPatch, **kwargs: Any) -> Any:
     _patch_router(monkeypatch)
-    monkeypatch.setattr(adapter_mod.wire_client, "stream_chat", _fake_stream)
+    monkeypatch.setattr(_llm_wire_stack, "stream_chat", _fake_stream)
     slot = SimpleNamespace(api_base="http://x", api_key="k")
     return await adapter_mod.KeyPoolAdapter._direct_call_with_slot(
         None,
@@ -68,7 +69,7 @@ async def test_direct_call_prompt_audit_keeps_event_loop_ticking(
 ) -> None:
     """prompt 审计序列化（假身 0.3s）不得阻塞事件循环。"""
     monkeypatch.setattr(adapter_mod, "_log_prompt_body", _slow)
-    monkeypatch.setattr(adapter_mod.wire_client, "build_body", lambda *_a, **_k: {"model": "m"})
+    monkeypatch.setattr(_llm_wire_stack, "build_body", lambda *_a, **_k: {"model": "m"})
 
     async with LoopTicker() as ticker:
         result = await _direct_call(monkeypatch, stream=True)
@@ -82,7 +83,7 @@ async def test_direct_call_build_body_keeps_event_loop_ticking(
 ) -> None:
     """wire body 构建（大历史 json 序列化）不得阻塞事件循环。"""
     monkeypatch.setattr(adapter_mod, "_log_prompt_body", lambda *_a, **_k: None)
-    monkeypatch.setattr(adapter_mod.wire_client, "build_body", _slow)
+    monkeypatch.setattr(_llm_wire_stack, "build_body", _slow)
 
     async with LoopTicker() as ticker:
         result = await _direct_call(monkeypatch, stream=True)
@@ -108,10 +109,10 @@ async def test_completion_provider_adapter_keeps_event_loop_ticking(
         return messages
 
     monkeypatch.setattr(
-        adapter_mod._BaseLLMAdapter, "_adapt_messages_before_send_sync", _slow_adapt
+        _llm_wire_stack.WireStreamAdapter, "_adapt_messages_before_send_sync", _slow_adapt
     )
 
-    ad = object.__new__(adapter_mod._BaseLLMAdapter)
+    ad = object.__new__(_llm_wire_stack.WireStreamAdapter)
 
     async def _fake_non_streaming(*_args: Any, **_kwargs: Any) -> str:
         return "ok"
@@ -145,9 +146,9 @@ async def test_completion_preserves_adapter_error_semantics(
         raise RuntimeError("adapter boom")
 
     monkeypatch.setattr(
-        adapter_mod._BaseLLMAdapter, "_adapt_messages_before_send_sync", _boom_adapt
+        _llm_wire_stack.WireStreamAdapter, "_adapt_messages_before_send_sync", _boom_adapt
     )
-    ad = object.__new__(adapter_mod._BaseLLMAdapter)
+    ad = object.__new__(_llm_wire_stack.WireStreamAdapter)
 
     with pytest.raises(RuntimeError, match="adapter boom"):
         await ad.completion(
@@ -166,7 +167,7 @@ async def test_direct_call_preserves_prompt_audit_error_semantics(
         raise OSError("audit write failed")
 
     monkeypatch.setattr(adapter_mod, "_log_prompt_body", _boom)
-    monkeypatch.setattr(adapter_mod.wire_client, "build_body", lambda *_a, **_k: {"model": "m"})
+    monkeypatch.setattr(_llm_wire_stack, "build_body", lambda *_a, **_k: {"model": "m"})
 
     with pytest.raises(OSError, match="audit write failed"):
         await _direct_call(monkeypatch, stream=True)

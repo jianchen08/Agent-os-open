@@ -40,8 +40,6 @@ export interface MessageStateCard {
   span: [number, number]
 }
 
-export { stripBySpan, matchStateCardStyleId } from '@/services/schema/messageStateCard'
-
 async function fetchLatestPayload(pipelineId: string): Promise<StateUpdatesPayload | null> {
   const res = await apiClient.get<{ state_updates: StateUpdatesPayload | null }>(
     `${PIPELINE_STATE_MARKER_PARSE_ENDPOINTS.state_marker_latest}?pipeline_id=${encodeURIComponent(pipelineId)}`,

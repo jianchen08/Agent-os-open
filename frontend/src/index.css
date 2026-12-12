@@ -10,7 +10,6 @@
 @import './styles/enhancements.css';
 @import './styles/component-optimizations.css';
 @import './styles/markdown.css';
-@import './styles/render-windowing.css';
 
 @import "tailwindcss";
 @config "../tailwind.config.js";

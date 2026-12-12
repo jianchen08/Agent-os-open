@@ -285,17 +285,22 @@ class AgentOSPlugin:
         return self._capabilities[name]
 
     def get_config(self) -> dict[str, Any]:
-        """获取内核注入的插件配置。"""
+        """获取内核注入的插件配置（剔除调用瞬态键后的视图）。
+
+        调用瞬态入参（``inputs`` / ``_step_method`` / ``_pipe_hook``）只经调用参数
+        传递，不出现在这里，也不留在实例里。
+        """
         return self._injected_config
 
     async def _apply_call_config(self, config: Any, tool_name: str | None = None) -> None:
         """每调用分发单点（McpServer 回调）：刷新配置视图并按需触发钩子。
 
         ``config`` 为内核本次调用现算下发的注入配置（用户空间叠加后的生效
-        视图）。剔除调用瞬态键后与基线对比：不同则更新 ``_injected_config``
-        并按注册顺序调用 ``on_config_changed`` 钩子（sync/async 均可）；
-        相同或非 dict（旧内核不携带 config）静默跳过。钩子内异常不让其
-        中断本次工具调用——配置感知是旁路增强，主流程失败面必须隔离。
+        视图）。``_injected_config``（即 ``get_config()`` 的内容）取剔除调用
+        瞬态键后的视图——瞬态入参只经调用参数传递，不留在实例里；该视图与
+        基线对比，不同则按注册顺序调用 ``on_config_changed`` 钩子（sync/async
+        均可）；相同或非 dict（旧内核不携带 config）静默跳过。钩子内异常不让
+        其中断本次工具调用——配置感知是旁路增强，主流程失败面必须隔离。
 
         ``tool_name`` 为本次调用工具名（McpServer 接缝统一携带）：独占形态
         全体工具同属本插件，本参数仅接缝对齐合宿路由签名，此处不消费。
@@ -303,7 +308,7 @@ class AgentOSPlugin:
         if not isinstance(config, dict):
             return
         view = {k: v for k, v in config.items() if k not in CALL_CONFIG_TRANSIENT_KEYS}
-        self._injected_config = config
+        self._injected_config = view
         if self._config_view_baseline is not None and view == self._config_view_baseline:
             return
         self._config_view_baseline = view

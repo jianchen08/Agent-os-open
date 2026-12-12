@@ -52,6 +52,10 @@ class TestClassifyLanes:
             "graph-check",
             "doc-frontmatter",
             "working-index-fresh",
+            "ac-completeness",
+            "carrier-exists",
+            "ac-dependencies",
+            "ac-judgment-coverage",
         )
 
     def test_kernel_commit_selects_kernel_gates(self):
@@ -77,6 +81,10 @@ class TestClassifyLanes:
             "graph-check",
             "doc-frontmatter",
             "working-index-fresh",
+            "ac-completeness",
+            "carrier-exists",
+            "ac-dependencies",
+            "ac-judgment-coverage",
             "kernel-fmt",
             "kernel-clippy",
             "plugins-lint",

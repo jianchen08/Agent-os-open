@@ -6,6 +6,12 @@
 进程死后无法验尸。本模块以 10s 级采样把 内核/electron/python(sidecar) 三族
 进程的 RSS 与整机水位落 JSONL 运维日志，内核 RSS 单采样间隔内跳变超阈即时
 告警——下一次内存事件可以在时发作时定位到进程与分钟。
+
+渲染进程观测（OB-1，2026-12-10）：电子壳家族内按 Chromium ``--type=renderer``
+标记认定渲染进程，行内增记私有提交 ``private_mb`` 与峰值工作集 ``peak_ws_mb``
+（同一次 ``memory_info()`` 取值的 Windows 扩展字段，零额外系统调用）；跳变
+告警从只盯内核扩到渲染进程私有提交。依据 =
+``docs/working/perf_20261209/WP-A_渲染进程原生内存取证.md`` §14.9 P1。
 """
 
 from __future__ import annotations
@@ -25,6 +31,12 @@ logger = logging.getLogger(__name__)
 # 采样目标：按进程名子串匹配（大小写不敏感）。python 匹配覆盖全部 sidecar
 # （含 dev 内核侧），灵汐 匹配 electron 主进程/渲染层/GPU 子进程。
 TARGET_NAME_KEYS = ("agentos-kernel", "灵汐", "python")
+# 电子壳家族键（TARGET_NAME_KEYS 内 electron 主/渲染/GPU 进程名的共同子串）；
+# 渲染进程认定只在该家族内做 cmdline 读，不触碰 python/内核族。
+ELECTRON_FAMILY_KEY = "灵汐"
+# Chromium 渲染进程命令行标记。GPU/utility 同为电子壳主进程的子进程，ppid
+# 区分不了；--type=renderer 是 Chromium 自身的权威标记。
+RENDERER_TYPE_FLAG = "--type=renderer"
 # 单采样间隔 RSS 跳变告警阈（MB）：正常 10s 内单进程波动远低于此值。
 JUMP_ALERT_DELTA_MB = 300.0
 # 运维日志轮转阈：超过即改名 .1 保留一代，防止无界增长。
@@ -41,20 +53,52 @@ def filter_target(name: str) -> bool:
     return any(key.lower() in low for key in TARGET_NAME_KEYS)
 
 
+def is_renderer_process(name: str, cmdline: list[str] | None) -> bool:
+    """是否渲染进程：电子壳家族名 + Chromium 渲染器命令行标记。"""
+    if ELECTRON_FAMILY_KEY not in (name or ""):
+        return False
+    return RENDERER_TYPE_FLAG in (cmdline or [])
+
+
 def collect_sample() -> dict[str, Any]:
-    """采样一次：整机水位 + 目标进程 RSS 列表（按 RSS 降序，截断至上限）。"""
+    """采样一次：整机水位 + 目标进程 RSS 列表（按 RSS 降序，截断至上限）。
+
+    渲染进程行额外带 ``private_mb``（私有提交）与 ``peak_ws_mb``（峰值工作
+    集），字段取自同一次 ``memory_info()`` 的 Windows 扩展属性——零额外系统
+    调用；取不到（平台无该字段 / 取值被拒）时不输出该键。
+    """
     vm = psutil.virtual_memory()
     procs: list[dict[str, Any]] = []
-    for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+    # 内存只对命中目标名的进程取（逐进程取内存代价高，不做全表预取）；取值被拒
+    # 或进程僵死记 RSS 0，取值期进程消失则丢弃该行。cmdline 读同样只在电子壳
+    # 家族内发生（渲染进程认定），非目标进程零额外取值。
+    for proc in psutil.process_iter(["pid", "name"]):
         try:
             info = proc.info
             name = info.get("name") or ""
             if not filter_target(name):
                 continue
-            mem = info.get("memory_info")
+            cmdline: list[str] | None = None
+            if ELECTRON_FAMILY_KEY in name:
+                try:
+                    cmdline = proc.cmdline()
+                except (psutil.AccessDenied, psutil.ZombieProcess):
+                    cmdline = None
+            try:
+                mem = proc.memory_info()
+            except (psutil.AccessDenied, psutil.ZombieProcess):
+                mem = None
             rss_mb = round((mem.rss if mem else 0) / (1024 * 1024), 1)
-            procs.append({"pid": info.get("pid"), "name": name, "rss_mb": rss_mb})
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            row: dict[str, Any] = {"pid": info.get("pid"), "name": name, "rss_mb": rss_mb}
+            if mem is not None and is_renderer_process(name, cmdline):
+                private = getattr(mem, "private", None)
+                peak_wset = getattr(mem, "peak_wset", None)
+                if private is not None:
+                    row["private_mb"] = round(private / (1024 * 1024), 1)
+                if peak_wset is not None:
+                    row["peak_ws_mb"] = round(peak_wset / (1024 * 1024), 1)
+            procs.append(row)
+        except psutil.NoSuchProcess:
             continue
     procs.sort(key=lambda item: item["rss_mb"], reverse=True)
     return {
@@ -87,6 +131,16 @@ def find_kernel_rss_mb(sample: dict[str, Any]) -> float | None:
     return None
 
 
+def find_renderer_private_mb(sample: dict[str, Any]) -> float | None:
+    """样本中渲染进程私有提交的最大值；无渲染进程行（或无该字段）返回 None。
+
+    多渲染进程取最大：跳变阈按单进程冲高标定（WP-A §14.2 实测 +540–600MB/次），
+    取最大可避免多窗口叠加造成口径漂移。
+    """
+    values = [float(proc["private_mb"]) for proc in sample.get("procs", []) if proc.get("private_mb") is not None]
+    return max(values) if values else None
+
+
 class MemWatch:
     """细粒度内存观测循环（独立于 PerformanceMonitor 的 5s 面板采样面）。"""
 
@@ -103,6 +157,7 @@ class MemWatch:
             log_path = base / "agentos" / "logs" / "mem_watch.jsonl"
         self._log_path = log_path
         self._prev_kernel_rss_mb: float | None = None
+        self._prev_renderer_private_mb: float | None = None
         self._task: asyncio.Task | None = None
 
     async def start(self) -> None:
@@ -118,23 +173,41 @@ class MemWatch:
                 pass
         self._task = None
 
+    def _check_jumps(self, sample: dict[str, Any]) -> None:
+        """单采样间隔跳变检查：内核 RSS 与渲染进程私有提交两条线。
+
+        渲染进程沿用内核同一 300MB 口径（JUMP_ALERT_DELTA_MB）：WP-A §14.2
+        实测渲染进程冲高幅度 +540–600MB/10s、正常 V8 锯齿远低于此——300MB
+        能全部接住已知冲高且不会刷屏；盯私有提交而非 RSS（冲高的本体是
+        提交量变化，RSS 还叠加被裁出工作集的抖动，见 §14.9 P1）。
+        """
+        kernel_rss = find_kernel_rss_mb(sample)
+        if kernel_rss is not None and detect_jump(self._prev_kernel_rss_mb, kernel_rss):
+            logger.warning(
+                "mem_watch 跳变告警: 内核 RSS %sMB -> %sMB（单采样间隔增量超 %sMB）",
+                self._prev_kernel_rss_mb,
+                kernel_rss,
+                JUMP_ALERT_DELTA_MB,
+            )
+        self._prev_kernel_rss_mb = kernel_rss
+        renderer_private = find_renderer_private_mb(sample)
+        if renderer_private is not None and detect_jump(self._prev_renderer_private_mb, renderer_private):
+            logger.warning(
+                "mem_watch 跳变告警: 渲染进程私有提交 %sMB -> %sMB（单采样间隔增量超 %sMB）",
+                self._prev_renderer_private_mb,
+                renderer_private,
+                JUMP_ALERT_DELTA_MB,
+            )
+        self._prev_renderer_private_mb = renderer_private
+
     async def _loop(self) -> None:
         while True:
-            # 采样下放线程池：collect_sample 经 psutil.process_iter 同步扫全系统
-            # 进程（Windows 实测单轮 ~1.7s），直跑在本循环上会阻塞合宿宿主事件
-            # 循环——工具请求 handler 与本循环同线程排队，实测形成每请求 ~1.4s
-            # 恒定地板（py-spy 45s 窗 857 样本 88% 落在该调用，2026-12-01 定案）。
+            # 采样下放线程池：collect_sample 经 psutil 同步扫全系统进程名，
+            # 直跑在本循环上会阻塞合宿宿主事件循环（工具请求 handler 与本循环
+            # 同线程排队）。
             sample = await asyncio.to_thread(collect_sample)
             self._record(sample)
-            kernel_rss = find_kernel_rss_mb(sample)
-            if kernel_rss is not None and detect_jump(self._prev_kernel_rss_mb, kernel_rss):
-                logger.warning(
-                    "mem_watch 跳变告警: 内核 RSS %sMB -> %sMB（单采样间隔增量超 %sMB）",
-                    self._prev_kernel_rss_mb,
-                    kernel_rss,
-                    JUMP_ALERT_DELTA_MB,
-                )
-            self._prev_kernel_rss_mb = kernel_rss
+            self._check_jumps(sample)
             await asyncio.sleep(self._interval)
 
     def _record(self, sample: dict[str, Any]) -> None:

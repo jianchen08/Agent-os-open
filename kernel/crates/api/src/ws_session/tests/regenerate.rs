@@ -1094,3 +1094,143 @@ async fn regenerate_rolls_pipeline_state_back_to_target_step_baseline() {
 
     registry.remove("default", "regRollback");
 }
+
+#[tokio::test]
+async fn ledger_resolution_unaffected_by_v2_tool_messages() {
+    // FP-TOOLRES-V2 AC-5 账本回溯不受损：同管道 v2 编码 tool 消息在场不干扰
+    // resolve_target_via_ledger（槽位指纹 miss → 账本回溯定位 user 原文）。
+    // tool 消息的账本 op.blob_id（v1 形态寻址）对 v2 盘面是幻影引用（保守方向，
+    // 活引用集只增）；blob 原文直读消费面硬性只认 role=user，user 消息不经
+    // v2 编码、其 blob_id 与库内一致，指纹验证不受损。
+    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    let store: Arc<dyn StorageBackend> = sqlite.clone();
+    let original = json!({"role": "user", "content": "第一问",
+                              "metadata": {"client_message_id": "cmid-v2"}});
+    let assistant = json!({"role": "assistant", "content": "旧回复"});
+    let tool = json!({
+        "role": "tool", "tool_call_id": "call_1",
+        "content": "output: done\nstatus: ok\n",
+        "tool_result": {"call_id": "call_1", "tool_name": "bash_execute",
+                        "success": true, "error": null,
+                        "data": {"status": "ok", "output": "done"},
+                        "metadata": null, "duration_ms": 5.0},
+    });
+    store
+        .apply_messages_ops_to_table(
+            "regV2",
+            "default",
+            &[
+                json!({"op": "set", "seq": 0, "msg": original, "_run_id": "run-regV2"}),
+                json!({"op": "set", "seq": 1, "msg": assistant, "_run_id": "run-regV2"}),
+                json!({"op": "set", "seq": 2, "msg": tool, "_run_id": "run-regV2"}),
+            ],
+        )
+        .await
+        .unwrap();
+    // 压缩链路改写 seq 0（无 _run_id → 槽位 run 锚丢失 + 指纹变异）：槽位查找
+    // 必 miss，regenerate 只能走账本回溯——v2 tool 消息就在这条时间线上。
+    let rewritten = json!({"role": "user", "content": "<compressed>第一问</compressed>",
+                              "metadata": {"client_message_id": "cmid-v2"}});
+    store
+        .apply_messages_ops_to_table(
+            "regV2",
+            "default",
+            &[json!({"op": "set", "seq": 0, "msg": rewritten})],
+        )
+        .await
+        .unwrap();
+    let claimed = agentos_core::ids::compute_message_id(&original);
+    // 账本锚：v1 字节 blob + op 实录（journal op_ledger_entry 同构形状）。
+    let ledger_blob_bytes = serde_json::to_string(&original).unwrap();
+    let ledger_blob_id = store
+        .store_blob(ledger_blob_bytes.as_bytes(), "application/json")
+        .await
+        .unwrap();
+    store
+        .append_trace(TraceEntry {
+            trace_id: "t_ledger_regV2".to_string(),
+            pipeline_id: "regV2".to_string(),
+            seq: 0,
+            plugin_id: "user_input".to_string(),
+            patch_type: agentos_core::types::PatchType::StateUpdate,
+            patch_data: json!({"messages": {"_ops": [
+                {"op": "set", "seq": 0, "message_id": claimed, "blob_id": ledger_blob_id},
+            ]}}),
+            created_at: "2026-12-11T00:00:00Z".to_string(),
+        })
+        .await
+        .unwrap();
+    store
+        .record_run_start(
+            "regV2",
+            "default",
+            "run-regV2",
+            "cfg",
+            "2026-12-11T00:00:00+00:00",
+        )
+        .await
+        .unwrap();
+    store
+        .create_session(&session_record(Some("regV2")))
+        .await
+        .unwrap();
+    store
+        .link_pipeline_session("regV2", "T1", "default")
+        .await
+        .unwrap();
+    // 前提自证：tool 消息槽位 blob 已是 v2 编码（哨兵在场）——本测试对 v2 在场
+    // 前提有区分度（v1 字节下本测试同样应绿，v2 在场才锁住受影响面）。
+    let tool_blob_id = sqlite
+        .get_slot_messages_by_pipeline("regV2", "default", MessageQueryOpts::default())
+        .unwrap()
+        .into_iter()
+        .find(|r| r.seq_in_branch == 2)
+        .map(|r| r.blob_id.expect("tool 槽位有 blob"))
+        .unwrap();
+    let tool_blob = store.get_blob(&tool_blob_id).await.unwrap();
+    let tool_blob_text = String::from_utf8(tool_blob).unwrap();
+    assert!(
+        tool_blob_text.contains("\"_trcf\":\"yaml\""),
+        "前提：tool 消息 blob 已 v2 编码: {tool_blob_text}"
+    );
+
+    let mut state = crate::routes::AppState::new();
+    state.store = Some(store.clone());
+    seed_default_user(&*store, "u1").await;
+    let dispatcher = EngineDispatcher::new(state);
+    dispatcher
+        .dispatch_regenerate("u1", "T1", "regV2", &claimed, None)
+        .await
+        .expect("v2 tool 消息在场不干扰账本回溯");
+
+    let rows = store
+        .get_messages_by_pipeline("regV2", MessageQueryOpts::default())
+        .await
+        .unwrap();
+    let seqs: Vec<u32> = rows.iter().map(|r| r.seq_in_branch).collect();
+    assert_eq!(seqs, vec![0], "目标之后槽位（含 v2 tool 消息）全部截断");
+    assert_eq!(
+        rows[0].content_preview.as_deref(),
+        Some("第一问"),
+        "原文恢复"
+    );
+    assert_eq!(
+        rows[0]
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("client_message_id"))
+            .and_then(|v| v.as_str()),
+        Some("cmid-v2"),
+        "账本原文 metadata 恢复（cmid 幂等键）"
+    );
+    let traces = store
+        .get_step_traces_by_thread("T1", "default")
+        .await
+        .unwrap();
+    let rollback = traces
+        .iter()
+        .find(|t| t.patch_type == agentos_core::types::PatchType::Rollback)
+        .expect("rollback trace 在场");
+    assert_eq!(rollback.patch_data["resolution"], "trace_ledger");
+    assert_eq!(rollback.patch_data["ledger_trace_id"], "t_ledger_regV2");
+}

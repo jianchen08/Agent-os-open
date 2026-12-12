@@ -159,6 +159,8 @@ tool_ids:
 - file_read
 - file_write
 - bash
+- shell
+- write_stdin
 - log
 - input
 - kill

@@ -41,9 +41,10 @@ class TestEnumContracts:
             assert retired not in gm.DOC_TYPES
 
     def test_doc_statuses_match_spec(self):
-        # 文档类型规范 §六：状态五值（deprecated = 废弃三处置落位）
+        # FP-DOCS AC-4「状态枚举」六值：记录三态（draft/active/final）
+        # + 废弃三处置落位（deprecated/superseded/archived）
         assert gm.DOC_STATUSES == frozenset(
-            {"draft", "active", "superseded", "archived", "deprecated"}
+            {"draft", "active", "final", "superseded", "archived", "deprecated"}
         )
 
     def test_frontmatter_fields_whitelist(self):

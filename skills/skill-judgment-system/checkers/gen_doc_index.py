@@ -9,8 +9,8 @@
 执法面两档（同一 CLI 契约，AC-9）：
 - 默认（CI/手动）：全树磁盘枚举，源=工作区文件；
 - ``--staged``（pre-commit hook）：git index 面（提交后将被存在的文件集），
-  源=暂存内容——未跟踪散件不进面、不阻断与 docs 无关的提交；hook 场景
-  重生成索引后须重新暂存（工作区 INDEX 与暂存源比对）。
+  源=暂存内容、比对对象=暂存的 INDEX——未跟踪散件、未暂存改动不进判定，
+  不阻断与 docs 无关的提交；hook 场景重生成索引后须重新暂存。
 
 CLI 契约（FP-DOCS AC-9，生成器同守）：
     python3 gen_doc_index.py                # 门禁：INDEX 与源一致=0 / stale=1 / 环境错=2
@@ -113,18 +113,23 @@ def expected_index(root: Path, staged: bool = False) -> str:
 def run_gate(root: Path, *, json_flag: bool = False, staged: bool = False) -> int:
     """门禁：现存 INDEX 与期望内容不一致 → 红（提示 --write）。
 
-    hook（--staged）场景：源=暂存面、比对对象=工作区 INDEX——重生成后须
-    重新暂存；未跟踪散件不在源面，不阻断与 docs 无关的提交。"""
+    hook（--staged）场景：源=暂存面、比对对象=暂存的 INDEX（同为「提交后将成为
+    现实的内容」）——工作区 INDEX 的未暂存改动不进判定；INDEX 尚未入库（首次
+    生成）按空面处理。重生成后须重新暂存；未跟踪散件不在源面，不阻断与 docs
+    无关的提交。"""
     result = jg.ScanResult(checker="doc-index")
     entries = collect(root, staged)
     result.scanned = len(entries)
     expected = render(entries)
-    current_path = root / INDEX_REL
-    try:
-        current = current_path.read_text(encoding="utf-8", errors="replace") if current_path.is_file() else ""
-    except OSError as exc:
-        print(f"doc-index: 环境错: INDEX 不可读: {exc}", file=sys.stderr)
-        return 2
+    if staged:
+        current = jg.read_index_doc(root, INDEX_REL) if jg.index_has(root, INDEX_REL) else ""
+    else:
+        current_path = root / INDEX_REL
+        try:
+            current = current_path.read_text(encoding="utf-8", errors="replace") if current_path.is_file() else ""
+        except OSError as exc:
+            print(f"doc-index: 环境错: INDEX 不可读: {exc}", file=sys.stderr)
+            return 2
     stale = current != expected
     if stale:
         result.violations.append(

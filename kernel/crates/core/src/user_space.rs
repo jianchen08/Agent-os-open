@@ -338,6 +338,41 @@ pub struct ModeSeedEntry {
     pub seeded_version: String,
     /// 播种基线：`相对路径（/ 分隔）→ 内容 SHA-256（hex）`。
     pub files: std::collections::BTreeMap<String, String>,
+    /// 内容已证明与基线一致的文件的大小 + 修改时间快照（启动提速 K2）：
+    /// 未定制判定先比这一对，命中即跳过读文件与哈希（与 git index 同构的
+    /// `size+mtime` 未变假设）。旧账本无此字段（`#[serde(default)]` 为空）→
+    /// 这些文件回退内容哈希，对账后按「哈希已证明一致」的文件补齐。
+    ///
+    /// 已定制文件的元数据**绝不入账**——否则下轮 meta 命中会把用户内容当
+    /// 出厂物静默覆盖。
+    #[serde(default)]
+    pub file_meta: std::collections::BTreeMap<String, SeedFileStat>,
+}
+
+/// 一个基线文件的 `size + mtime` 快照（修改时间为 Unix 毫秒）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SeedFileStat {
+    /// 文件字节数。
+    pub size: u64,
+    /// 修改时间（Unix 毫秒）。
+    pub mtime_ms: u64,
+}
+
+impl SeedFileStat {
+    /// 从文件元数据取快照；mtime 不可得（平台不支持/早于 Unix 纪元）→ None，
+    /// 调用方回退内容哈希。
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let mtime_ms = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_millis() as u64;
+        Some(Self {
+            size: meta.len(),
+            mtime_ms,
+        })
+    }
 }
 
 /// 单个模式种子的一轮对账结论（启动日志与后续读面的结构载体）。
@@ -471,14 +506,22 @@ fn enumerate_factory_seeds(plugin_dirs: &[PathBuf]) -> Vec<(String, String, Path
         .collect()
 }
 
-/// 递归计算目录内全部文件的内容哈希：`相对路径（/ 分隔）→ SHA-256（hex）`。
-fn compute_dir_hashes(
-    dir: &Path,
-) -> Result<std::collections::BTreeMap<String, String>, ModeSeedError> {
+/// 一个目录的播种基线：内容哈希 + 各文件的 `size+mtime` 快照。
+type DirBaseline = (
+    std::collections::BTreeMap<String, String>,
+    std::collections::BTreeMap<String, SeedFileStat>,
+);
+
+/// 递归计算目录内全部文件的内容哈希与元数据快照。
+///
+/// 返回 `(相对路径（/ 分隔）→ SHA-256（hex）, 相对路径 → size+mtime)`；
+/// 元数据取不到的文件只入哈希表（对账时回退内容哈希）。
+fn compute_dir_hashes(dir: &Path) -> Result<DirBaseline, ModeSeedError> {
     fn walk(
         dir: &Path,
         prefix: &str,
-        out: &mut std::collections::BTreeMap<String, String>,
+        hashes: &mut std::collections::BTreeMap<String, String>,
+        meta: &mut std::collections::BTreeMap<String, SeedFileStat>,
     ) -> Result<(), ModeSeedError> {
         let entries = std::fs::read_dir(dir)
             .map_err(|e| ModeSeedError::Io(format!("{}: {e}", dir.display())))?;
@@ -490,18 +533,31 @@ fn compute_dir_hashes(
                 format!("{prefix}/{}", entry.file_name().to_string_lossy())
             };
             if path.is_dir() {
-                walk(&path, &rel, out)?;
+                walk(&path, &rel, hashes, meta)?;
             } else if path.is_file() {
                 let content = std::fs::read(&path)
                     .map_err(|e| ModeSeedError::Io(format!("{}: {e}", path.display())))?;
-                out.insert(rel, sha256_hex(&content));
+                if let Some(stat) = file_stat(&path) {
+                    meta.insert(rel.clone(), stat);
+                }
+                hashes.insert(rel, sha256_hex(&content));
             }
         }
         Ok(())
     }
-    let mut out = std::collections::BTreeMap::new();
-    walk(dir, "", &mut out)?;
-    Ok(out)
+    let mut hashes = std::collections::BTreeMap::new();
+    let mut meta = std::collections::BTreeMap::new();
+    walk(dir, "", &mut hashes, &mut meta)?;
+    Ok((hashes, meta))
+}
+
+/// 读一个文件的 `size+mtime` 快照；stat 失败或 mtime 不可得 → None（回退哈希）。
+fn file_stat(path: &Path) -> Option<SeedFileStat> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    SeedFileStat::from_metadata(&meta)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -563,23 +619,156 @@ fn validate_ledger_paths(
     Ok(())
 }
 
-/// 未定制判定（H1 细化，2026-09-15）：**账本清单内**文件逐一存在且哈希一致。
-/// 账本外文件（用户自加的卡/agent/笔记等）不参与判定——它们不是出厂物，
-/// 其存在不构成对出厂基线的偏离。账本内任一文件被改/被删 → 已定制。
-/// 调用方须先经 [`validate_ledger_paths`] 校验账本路径。
-fn is_uncustomized(user_dir: &Path, entry: &ModeSeedEntry) -> Result<bool, ModeSeedError> {
-    for (rel, expected) in &entry.files {
-        let path = user_dir.join(rel);
-        if !path.is_file() {
-            return Ok(false);
-        }
-        let content = std::fs::read(&path)
-            .map_err(|e| ModeSeedError::Io(format!("{}: {e}", path.display())))?;
-        if sha256_hex(&content) != *expected {
-            return Ok(false);
+/// 未定制判定（H1 细化，2026-09-15）：**账本清单内**文件逐一存在且内容与
+/// 基线一致。账本外文件（用户自加的卡/agent/笔记等）不参与判定——它们不是
+/// 出厂物，其存在不构成对出厂基线的偏离。账本内任一文件被改/被删 → 已定制。
+///
+/// 快速路径（启动提速 K2）：账本记有该文件 `size+mtime` 且与当前 stat 一致
+/// → 视为内容未变，跳过读文件与哈希（与 git index 同构的未变假设；无快照
+/// 的旧账本/stat 失败的文件照旧读内容比对）。
+///
+/// 返回 `(是否未定制, 内容已证明一致文件的 size+mtime 快照)`——第二项供
+/// 调用方补齐账本（已定制文件的快照绝不入账）。调用方须先经
+/// [`validate_ledger_paths`] 校验账本路径。
+fn is_uncustomized(
+    user_dir: &Path,
+    entry: &ModeSeedEntry,
+) -> Result<(bool, std::collections::BTreeMap<String, SeedFileStat>), ModeSeedError> {
+    // 逐文件判定彼此独立（只读、互不依赖），按账本键序切片并行；归并按输入序，
+    // 错误取输入序第一个——与串行实现等价，只是把「上万个 metadata() 的等待」
+    // 重叠起来（该段耗时绝大部分是等文件系统，不是 CPU）。
+    let items: Vec<(&str, &str)> = entry
+        .files
+        .iter()
+        .map(|(rel, hash)| (rel.as_str(), hash.as_str()))
+        .collect();
+    let verdicts = judge_files_parallel(user_dir, entry, &items);
+    let mut uncustomized = true;
+    let mut verified_meta = std::collections::BTreeMap::new();
+    for ((rel, _), verdict) in items.iter().zip(verdicts) {
+        match verdict {
+            FileVerdict::Ok(Some(observed)) => {
+                verified_meta.insert((*rel).to_string(), observed);
+            }
+            FileVerdict::Ok(None) => {}
+            FileVerdict::Customized => uncustomized = false,
+            FileVerdict::Failed(message) => return Err(ModeSeedError::Io(message)),
         }
     }
-    Ok(true)
+    Ok((uncustomized, verified_meta))
+}
+
+/// 单文件判定结果（并行回收用）。`Ok(None)` = 内容对但取不到可入账的 stat 快照。
+enum FileVerdict {
+    Ok(Option<SeedFileStat>),
+    Customized,
+    Failed(String),
+}
+
+/// 逐文件判定的并行外壳：线程数取可用并行度的一半（下限 1、上限 8），按账本键序
+/// 切片，回收顺序固定 → 判定与错误面都与串行版本一致。
+fn judge_files_parallel(
+    user_dir: &Path,
+    entry: &ModeSeedEntry,
+    items: &[(&str, &str)],
+) -> Vec<FileVerdict> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get() / 2)
+        .unwrap_or(1)
+        .clamp(1, 8)
+        .min(items.len().max(1));
+    #[cfg(test)]
+    let workers = if TEST_FORCE_SEQUENTIAL.load(std::sync::atomic::Ordering::Relaxed) {
+        1
+    } else {
+        workers
+    };
+    if workers <= 1 || items.is_empty() {
+        return items
+            .iter()
+            .map(|(rel, expected)| judge_seed_file(user_dir, entry, rel, expected))
+            .collect();
+    }
+    let chunk = items.len().div_ceil(workers);
+    let mut verdicts = Vec::with_capacity(items.len());
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|slice| {
+                scope.spawn(move || {
+                    slice
+                        .iter()
+                        .map(|(rel, expected)| judge_seed_file(user_dir, entry, rel, expected))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for handle in handles {
+            verdicts.extend(handle.join().expect("模式种子对账线程 panic"));
+        }
+    });
+    verdicts
+}
+
+/// 单文件判定：stat 快照命中即免读内容；文件缺失/类型不符记「已定制」；读失败按
+/// IO 错误上报（由调用方决定是否阻断启动）。
+fn judge_seed_file(
+    user_dir: &Path,
+    entry: &ModeSeedEntry,
+    rel: &str,
+    expected: &str,
+) -> FileVerdict {
+    let path = user_dir.join(rel);
+    let observed = match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => SeedFileStat::from_metadata(&meta),
+        Ok(_) => return FileVerdict::Customized,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileVerdict::Customized,
+        Err(e) => return FileVerdict::Failed(format!("{}: {e}", path.display())),
+    };
+    if let (Some(known), Some(current)) = (entry.file_meta.get(rel), observed) {
+        if *known == current {
+            return FileVerdict::Ok(Some(current));
+        }
+    }
+    let content = match read_for_compare(&path) {
+        Ok(content) => content,
+        Err(e) => return FileVerdict::Failed(format!("{}: {e}", path.display())),
+    };
+    if sha256_hex(&content) != *expected {
+        FileVerdict::Customized
+    } else {
+        FileVerdict::Ok(observed)
+    }
+}
+
+/// 未定制判定的唯一内容读点（生产零开销；测试经 [`content_read_count`]
+/// 观测「快路径是否真的跳过了读文件」）。
+fn read_for_compare(path: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(test)]
+    CONTENT_READS.with(|c| c.set(c.get() + 1));
+    std::fs::read(path)
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONTENT_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn content_read_count() -> usize {
+    CONTENT_READS.with(|c| c.get())
+}
+
+/// 测试旋钮：内容读计数是**线程局部**的（计数断言按测试线程隔离），并行工作
+/// 线程的读不进本线程计数——需要断言读次数的用例把判定强制成顺序路径；生产
+/// 恒并行，本开关只在 `cfg(test)` 下存在。
+#[cfg(test)]
+static TEST_FORCE_SEQUENTIAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+fn force_sequential_for_counts() {
+    TEST_FORCE_SEQUENTIAL.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// 静默升级（H1，2026-09-15）：按新出厂清单逐文件落盘——账本内文件替换、
@@ -596,8 +785,9 @@ fn upgrade_seed_files(
     old_ledger: &std::collections::BTreeMap<String, String>,
     seeded_version: &str,
 ) -> Result<ModeSeedEntry, ModeSeedError> {
-    let factory_files = compute_dir_hashes(seed_dir)?;
+    let (factory_files, _) = compute_dir_hashes(seed_dir)?;
     let mut files = std::collections::BTreeMap::new();
+    let mut file_meta = std::collections::BTreeMap::new();
     for (rel, hash) in &factory_files {
         let user_path = user_dir.join(rel);
         let factory_owned = old_ledger.contains_key(rel) || !user_path.is_file();
@@ -614,11 +804,17 @@ fn upgrade_seed_files(
                 ))
             })?;
             files.insert(rel.clone(), hash.clone());
+            // 快照取**落盘后的用户副本**（copy 的 mtime 语义各平台不一，不能
+            // 复用出厂侧 stat），供下轮对账走 size+mtime 快路径。
+            if let Some(stat) = file_stat(&user_path) {
+                file_meta.insert(rel.clone(), stat);
+            }
         }
     }
     Ok(ModeSeedEntry {
         seeded_version: seeded_version.to_string(),
         files,
+        file_meta,
     })
 }
 
@@ -637,8 +833,10 @@ pub fn reconcile_mode_seeds(
         let user_dir = user_modes_dir.join(&mode_id);
         if !user_dir.is_dir() {
             copy_tree_staged(&seed_dir, &user_dir)?;
+            let (files, file_meta) = compute_dir_hashes(&user_dir)?;
             let entry = ModeSeedEntry {
-                files: compute_dir_hashes(&user_dir)?,
+                files,
+                file_meta,
                 seeded_version: seed_version.clone(),
             };
             upsert_mode_seed_entry(user_modes_dir, &mode_id, entry)?;
@@ -652,8 +850,10 @@ pub fn reconcile_mode_seeds(
             // 手工副本：补账不替换（最小惊讶）。seeded_version 取副本 manifest
             // version——取不到回落出厂 version，保证下轮不把手工副本判"可升级"。
             let version = read_manifest_version(&user_dir).unwrap_or_else(|| seed_version.clone());
+            let (files, file_meta) = compute_dir_hashes(&user_dir)?;
             let entry = ModeSeedEntry {
-                files: compute_dir_hashes(&user_dir)?,
+                files,
+                file_meta,
                 seeded_version: version.clone(),
             };
             upsert_mode_seed_entry(user_modes_dir, &mode_id, entry)?;
@@ -677,7 +877,8 @@ pub fn reconcile_mode_seeds(
             }
             std::cmp::Ordering::Greater => {
                 validate_ledger_paths(&entry.files)?;
-                if is_uncustomized(&user_dir, entry)? {
+                let (uncustomized, verified_meta) = is_uncustomized(&user_dir, entry)?;
+                if uncustomized {
                     let from = entry.seeded_version.clone();
                     let new_entry =
                         upgrade_seed_files(&seed_dir, &user_dir, &entry.files, &seed_version)?;
@@ -688,6 +889,18 @@ pub fn reconcile_mode_seeds(
                         to: seed_version,
                     });
                 } else {
+                    // 旧账本首轮升级为带 size+mtime 的格式：把本轮**内容已证明
+                    // 一致**的文件快照补进账本，下轮起这些文件免读；已定制文件
+                    // 的快照绝不记录（否则下轮 meta 命中会误判未定制）。无变化
+                    // 不写盘。
+                    let refreshed = ModeSeedEntry {
+                        seeded_version: entry.seeded_version.clone(),
+                        files: entry.files.clone(),
+                        file_meta: verified_meta,
+                    };
+                    if refreshed != *entry {
+                        upsert_mode_seed_entry(user_modes_dir, &mode_id, refreshed)?;
+                    }
                     outcomes.push(ModeSeedOutcome::UpgradeAvailable {
                         mode_id,
                         seeded_version: entry.seeded_version.clone(),
@@ -2114,5 +2327,137 @@ mod tests {
     fn tests_guard() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // ── K2（启动提速）：账本 size+mtime 快照与未变文件免读内容 ──
+
+    /// 播种写入的账本必须同时含全部基线文件的 size+mtime 快照，且与磁盘
+    /// 实际元数据一致（否则快路径永不命中，优化名存实亡）。
+    #[test]
+    fn mode_seed_ledger_records_file_size_and_mtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (f, u) = (factory_modes(tmp.path()), user_modes(tmp.path()));
+        write_seed(&f, "mode_coding", "1.0.0", "chain: v1\n");
+        reconcile_mode_seeds(&factory_seeds(&f), &u).unwrap();
+
+        let entry = &load_mode_seed_ledger(&u).unwrap()["mode_coding"];
+        assert_eq!(
+            entry.file_meta.len(),
+            entry.files.len(),
+            "全部基线文件都应有 size+mtime 快照"
+        );
+        let meta = std::fs::metadata(u.join("mode_coding/profile.yaml")).unwrap();
+        assert_eq!(
+            entry.file_meta["profile.yaml"],
+            SeedFileStat::from_metadata(&meta).unwrap()
+        );
+    }
+
+    /// 快路径：size+mtime 未变的文件不读内容；只有被改动的文件走内容哈希。
+    #[test]
+    fn mode_seed_meta_hit_skips_content_read() {
+        force_sequential_for_counts();
+        let tmp = tempfile::tempdir().unwrap();
+        let (f, u) = (factory_modes(tmp.path()), user_modes(tmp.path()));
+        write_seed(&f, "mode_coding", "1.0.0", "chain: v1\n");
+        reconcile_mode_seeds(&factory_seeds(&f), &u).unwrap();
+
+        // 用户只改 profile.yaml（plugin.json / assets/extra.txt 原样）
+        std::fs::write(u.join("mode_coding/profile.yaml"), "chain: mine\n").unwrap();
+        write_seed(&f, "mode_coding", "2.0.0", "chain: v2\n");
+
+        let before = content_read_count();
+        let outcomes = reconcile_mode_seeds(&factory_seeds(&f), &u).unwrap();
+        assert_eq!(
+            content_read_count() - before,
+            1,
+            "只有被改的文件需要读内容（其余走 size+mtime 快路径）"
+        );
+        assert!(matches!(
+            outcomes[0],
+            ModeSeedOutcome::UpgradeAvailable { .. }
+        ));
+    }
+
+    /// 旧格式账本（无 file_meta）向后兼容：回退内容哈希判定「已定制」；对账
+    /// 后把**内容已证明一致**的文件补进快照（下一轮免读），被改文件永不入
+    /// 快照（否则下轮 meta 命中会误判未定制并静默覆盖用户内容）。
+    #[test]
+    fn mode_seed_legacy_ledger_falls_back_to_hash_then_upgrades_format() {
+        force_sequential_for_counts();
+        let tmp = tempfile::tempdir().unwrap();
+        let (f, u) = (factory_modes(tmp.path()), user_modes(tmp.path()));
+        write_seed(&f, "mode_coding", "1.0.0", "chain: v1\n");
+        reconcile_mode_seeds(&factory_seeds(&f), &u).unwrap();
+
+        // 把账本改写成 K2 之前的格式：只有 seeded_version + files
+        let ledger_path = u.join(MODE_SEEDS_LEDGER_FILENAME);
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ledger_path).unwrap()).unwrap();
+        for entry in legacy.as_object_mut().unwrap().values_mut() {
+            entry.as_object_mut().unwrap().remove("file_meta");
+        }
+        std::fs::write(&ledger_path, serde_json::to_string(&legacy).unwrap()).unwrap();
+
+        std::fs::write(u.join("mode_coding/profile.yaml"), "chain: mine\n").unwrap();
+        write_seed(&f, "mode_coding", "2.0.0", "chain: v2\n");
+
+        // 首轮：无快照 → 三个文件全部读内容比对
+        let before = content_read_count();
+        assert!(matches!(
+            reconcile_mode_seeds(&factory_seeds(&f), &u).unwrap()[0],
+            ModeSeedOutcome::UpgradeAvailable { .. }
+        ));
+        assert_eq!(content_read_count() - before, 3, "旧账本只能全量比对哈希");
+
+        // 账本已升级格式：一致文件补快照，被改文件不记录
+        let entry = &load_mode_seed_ledger(&u).unwrap()["mode_coding"];
+        assert_eq!(entry.file_meta.len(), 2);
+        assert!(!entry.file_meta.contains_key("profile.yaml"));
+
+        // 次轮：未变文件免读，只剩被改文件读内容；账本无变化不重写
+        write_seed(&f, "mode_coding", "3.0.0", "chain: v3\n");
+        let ledger_before = std::fs::read_to_string(&ledger_path).unwrap();
+        let before = content_read_count();
+        assert!(matches!(
+            reconcile_mode_seeds(&factory_seeds(&f), &u).unwrap()[0],
+            ModeSeedOutcome::UpgradeAvailable { .. }
+        ));
+        assert_eq!(content_read_count() - before, 1);
+        assert_eq!(
+            std::fs::read_to_string(&ledger_path).unwrap(),
+            ledger_before
+        );
+    }
+
+    /// 快路径只信 size+mtime 双一致：mtime 被还原（如拷贝工具保留时间戳）
+    /// 但文件大小变化 → 快照不命中 → 仍走内容哈希判出已定制。
+    #[test]
+    fn mode_seed_size_change_with_same_mtime_is_detected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (f, u) = (factory_modes(tmp.path()), user_modes(tmp.path()));
+        write_seed(&f, "mode_coding", "1.0.0", "chain: v1\n");
+        reconcile_mode_seeds(&factory_seeds(&f), &u).unwrap();
+
+        let profile = u.join("mode_coding/profile.yaml");
+        let original = std::fs::metadata(&profile).unwrap().modified().unwrap();
+        std::fs::write(&profile, "chain: mine!\n").unwrap(); // 长度不同
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&profile)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(original))
+            .unwrap();
+        write_seed(&f, "mode_coding", "2.0.0", "chain: v2\n");
+
+        assert!(matches!(
+            reconcile_mode_seeds(&factory_seeds(&f), &u).unwrap()[0],
+            ModeSeedOutcome::UpgradeAvailable { .. }
+        ));
+        assert_eq!(
+            std::fs::read_to_string(&profile).unwrap(),
+            "chain: mine!\n",
+            "用户内容不得被静默覆盖"
+        );
     }
 }

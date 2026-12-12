@@ -34,11 +34,16 @@ import {
   abortKeyOf,
   fetchKindOf,
 } from '@/stores/pipelineMessageFetchWindows'
-import { buildPersistedSnapshot } from '@/stores/pipelineMessagePersistence'
+import { createPipelinePartitionStrategy } from '@/stores/pipelineMessagePersistence'
 // retry removed per audit: 内部 API 不应内置重试，429/5xx 重试统一由 axios interceptor 管理
 import { decideClaim } from '@/streaming/claim'
 import { createDeferredIndexedDbStorage } from '@/utils/indexedDbStorage'
 import { loggers } from '@/utils/logger'
+import {
+  ensurePipelineHydrated,
+  evictUnusedPipelines,
+  touchPipeline,
+} from './pipelineMessageCache'
 import { markMessageHydrated, waitForMessageHydration } from './pipelineMessageHydration'
 import {
   buildTransientPlaceholder,
@@ -56,6 +61,7 @@ import { reconcileFromAPI } from './pipelineMessageReconcile'
 import {
   clearAwaitingReplyFlag,
   PIPELINE_MESSAGE_ACCOUNT_RESET,
+  PIPELINE_MESSAGES_STORAGE_NAME,
   markAwaitingReplyFlag,
   setInitialLoadingFlag,
   setGenerationSettledFlag,
@@ -120,10 +126,17 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
           : state.pipelines,
       }
     })
+    // FE-9：激活即在使用 → 刷新活跃位；管道若只存盘（diskOnly）先按需读盘
+    touchPipeline(pipelineId)
+    void ensurePipelineHydrated(pipelineId)
   },
 
   /** 添加消息到指定管道，自动去重和排序 */
   addMessage: (pipelineId: string, message: Message) => {
+    // FE-9：后台管道收到事件 = 在用 → 刷新活跃位 + diskOnly 时按需读盘（历史
+    // 与本次写由 mergeHydratedWithLive 的活存优先语义合并，不双插不覆盖）
+    touchPipeline(pipelineId)
+    void ensurePipelineHydrated(pipelineId)
     set((state) => {
       const pipelineMessages = state.messagesByPipeline[pipelineId] || []
       const realMessageId = (message as Message & { message_id?: string }).message_id || message.id
@@ -186,6 +199,9 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
    *  乐观 user 消息自发送瞬间就在主数组（单一消息数组）——
    *  认领即原地升级，无 pending 区。 */
   claimUserMessage: (pipelineId, cmid, userRecord) => {
+    // FE-9：认领 = 该管道在使用（消息落定点）→ 活跃位 + diskOnly 按需读盘
+    touchPipeline(pipelineId)
+    void ensurePipelineHydrated(pipelineId)
     const state = get()
     // 主数组候选：优先同 cmid（认领过的 recordId 幂等判据在裁决内）
     const mainMsgs = state.messagesByPipeline[pipelineId] || []
@@ -274,6 +290,9 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
   ensureInjectedUserMessage: (pipelineId, userRecord) => {
     const recordId = userRecord.id
     if (!recordId) return
+    // FE-9：注入消息 = 该管道在使用 → 活跃位 + diskOnly 按需读盘
+    touchPipeline(pipelineId)
+    void ensurePipelineHydrated(pipelineId)
     set((stateInner) => {
       const msgs = stateInner.messagesByPipeline[pipelineId] || []
       // 幂等：recordId 或同内容同 seq 已存在 → 跳过（重复事件不双插）
@@ -556,6 +575,9 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
     // 同步 context key：无管道运行中时回 idle（ADR §3.4）
     const stillRunning = Object.keys(get().streamingState).length > 0
     useContextKeys.getState().setPipelineRunning(stillRunning)
+    // FE-9：流式收尾 → 该管道退出流式保护，重新裁决常驻上限
+    touchPipeline(pipelineId)
+    void evictUnusedPipelines()
   },
 
   /** 查询指定管道是否正在流式传输 */
@@ -642,6 +664,8 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
 
   /** 冷启动：从 API 写入最新消息并设置双游标 合并策略 — API 权威替换本地缓存；未被 API 覆盖的「飞行中」本页消息（乐观 user / 流式占位 / 刚完成回复）在新鲜度窗口内保留。 */
   initFromAPI: (pipelineId: string, messages: Message[], hasMoreOlder?: boolean) => {
+    // FE-9：权威写入 = 在使用（含段对账/工具结果回取等直连 fetchMessages 的路径）
+    touchPipeline(pipelineId)
     set((state) => {
       const sorted = [...messages].sort(compareMessages)
       const existing = state.messagesByPipeline[pipelineId]
@@ -722,6 +746,8 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
 
   /** 向上翻页：将更早消息插入头部并更新 topCursor */
   prependMessages: (pipelineId: string, messages: Message[], hasMoreOlder?: boolean) => {
+    // FE-9：翻页 = 在使用
+    touchPipeline(pipelineId)
     set((state) => {
       if (messages.length === 0) {
         return {
@@ -776,6 +802,8 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
 
   /** 断线补漏：追加缺失消息到底部并更新 bottomCursor */
   appendMessages: (pipelineId: string, messages: Message[]) => {
+    // FE-9：补漏 = 在使用
+    touchPipeline(pipelineId)
     set((state) => {
       if (messages.length === 0) return state
       const sorted = [...messages].sort(compareMessages)
@@ -930,6 +958,7 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
             }
           }
         }
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any -- 请求失败的错误对象按鸭子字段取 response.status / code / message
       } catch (err: any) {
         // abort 收场（含底层请求因取消而失败）：取消是预期语义而非故障，
         // 静默返回——不走失败日志、不上抛（上层把失败一律当故障通知用户）
@@ -975,6 +1004,10 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
     // auto 会误判"未对账"走全量 init，缓存恢复路径被跳过。
     // init（显式强制全量）不需要缓存，跳过等待直接请求。
     if (mode !== 'init') await waitForMessageHydration()
+    // FE-9：打开即使用 → 刷新活跃位；diskOnly 管道先按需读盘再决策（先读盘、
+    // 再按既有语义与 API 合并），决策基于回填后的本地缓存。
+    touchPipeline(pipelineId)
+    await ensurePipelineHydrated(pipelineId)
     const state = get()
     const existingCount = (state.messagesByPipeline[pipelineId] || []).length
 
@@ -1024,6 +1057,8 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
       if (get().loadErrorByPipeline[pipelineId]) {
         get().setLoadError(pipelineId, false)
       }
+      // FE-9：新管道进场后重新裁决常驻上限（有界 LRU 触发点）
+      void evictUnusedPipelines()
       return { ok: true }
     } catch (error) {
       return { ok: false, error }
@@ -1160,24 +1195,19 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
     return msg.parts.findIndex((p) => p.type === 'tool_call' && (p as ToolCallPart).callId === callId)
   },
 }),
-  // 持久化策略（迁移到 IndexedDB 后）：
+  // 持久化策略：
+  // - 按管道分键落盘：一条管道一个 IndexedDB 键 + 一份清单；节流 flush 只序列化并写出
+  //   有变更的管道（判脏 = 消息数组引用与元数据值未变），未变更管道零序列化零写入
   // - 单管道最多 250 条（PERSIST_MAX_MESSAGES_PER_PIPELINE）
   // - 全局总体积上限 100 MB（PERSIST_MAX_TOTAL_BYTES），超限按 LRU 淘汰最不活跃管道
-  // - 无 TTL：被淘汰或缺失的管道由 API 冷启动重新加载覆盖
+  // - 无 TTL：被淘汰或缺失的管道由 API 冷启动重新加载
   {
-    name: 'pipeline-messages',
+    name: PIPELINE_MESSAGES_STORAGE_NAME,
     version: 1,
-    // 延迟序列化 storage（2026-11-12 内存修复）：旧路径（createJSONStorage）在
-    // 每次 setState 都全量序列化两遍（partialize 内体积估算 + 落盘序列化），
-    // 流式期间每秒数十次，GB 级短命字符串分配是渲染进程内存突刺主因。
-    // 现改为 setItem 只登记最新 state 引用，节流 flush 时才裁剪 + 序列化 + 落盘。
-    // IndexedDB 容错降级语义不变（见 indexedDbStorage）。
-    storage: createDeferredIndexedDbStorage<PipelineMessageState>((value) => ({
-      state: buildPersistedSnapshot(value.state) as unknown as PipelineMessageState,
-      version: value.version,
-    })),
-    // partialize 恒等（引用登记，零拷贝）：真正的快照裁剪（条数 + 总体积 LRU、
-    // 排除运行时状态）在 storage 的 finalize（flush 时）经 buildPersistedSnapshot 执行。
+    // 延迟序列化：setItem 只登记最新 state 引用，裁剪 + 序列化 + 落盘都在节流 flush 时
+    // 按 createPipelinePartitionStrategy 的计划执行；IndexedDB 容错降级见 indexedDbStorage
+    storage: createDeferredIndexedDbStorage<PipelineMessageState>(undefined, createPipelinePartitionStrategy),
+    // partialize 恒等（引用登记）：快照裁剪在 flush 时执行，运行时状态不进快照
     partialize: (state) => state,
     // 恢复时合并默认状态（运行时状态用默认值）
     merge: (persisted, current) => {
@@ -1190,7 +1220,11 @@ export const usePipelineMessageStore = create<PipelineMessageState>()(
       if (p.messagesByPipeline) {
         for (const [pid, msgs] of Object.entries(p.messagesByPipeline)) {
           if (!msgs) continue
-          cleanedMessages[pid] = msgs.filter((m) => m.status !== 'streaming')
+          // 无 streaming 消息时保留原数组引用：与持久化分键的已落盘基线同身份，
+          // 刷新后的首个 flush 不会因引用全换而全量重写
+          cleanedMessages[pid] = msgs.some((m) => m.status === 'streaming')
+            ? msgs.filter((m) => m.status !== 'streaming')
+            : msgs
         }
       }
       return {

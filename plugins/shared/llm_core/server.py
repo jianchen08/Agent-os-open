@@ -34,9 +34,10 @@ sys.path.insert(0, _paths.plugin_dir)
 # sys.path 首位、他人裸名已被遮蔽；钩子运行期再 `from plugin import` 会命中
 # 先加载成员的 plugin.py（2026-11-09 云端/MuMu 实证 ImportError）。
 # 适配服务面（双服务面角色二，批 3）：同插件同进程第二入口——方言注册表 +
-# wire 机器所有者（复制改造件，锚点见 llm_wire/llm_stream/llm_adapter 文件头）。
+# wire 机器消费者（线材机器单一真源 = 共享件 ``_llm_wire_stack``，经
+# ``_root_api`` 显式出口消费；适配面诊断开关保持缺省关）。
+import _root_api  # noqa: E402
 import llm_adapter  # noqa: E402
-import llm_wire  # noqa: E402
 from plugin import LLMCore, set_capability_caller  # noqa: E402
 
 from agentos_plugin_sdk import AgentOSPlugin  # noqa: E402
@@ -95,7 +96,7 @@ async def _on_unload(params: dict) -> None:
     get_instance.cache_clear()
     # 适配面：单例槽位清空 + wire 连接池整池关闭（不留半开会话）
     llm_adapter.reset_face()
-    await llm_wire.aclose_shared_client()
+    await _root_api._llm_wire_stack.aclose_shared_client()
 
 
 @plugin.tool(

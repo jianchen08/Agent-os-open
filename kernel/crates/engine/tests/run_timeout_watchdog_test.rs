@@ -1,4 +1,4 @@
-// @feature: 管道引擎 run 超时执法（timeout_seconds 墙钟看门狗）| @vision: V1 可观测可干预
+// @feature: FP-0.2.〇 管道引擎 run 超时执法（timeout_seconds 墙钟看门狗）| @vision: V1 可观测可干预
 //! run 主循环对 `state.timeout_seconds`（agent_config_load 注入，stop_check 同源
 //! 语义：单次 run 执行 ≤ timeout_seconds）的引擎层执法：
 //!
@@ -16,18 +16,22 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use agentos_core::traits::{PluginInvoker, StorageBackend};
 use agentos_core::types::{
-    MessageRecord, PipelineConfig, PluginContext, PluginError, PluginResult, RunRecord,
-    StepLibrary, TenantContext, ToolExecutionResult, TraceEntry,
+    PipelineConfig, PluginContext, PluginError, PluginResult, StepLibrary, TenantContext,
+    ToolExecutionResult,
 };
 use agentos_engine::compiler::compile_pipeline;
 use agentos_engine::PipelineExecutor;
 use async_trait::async_trait;
 use serde_json::{json, Value};
+
+mod common;
+
+use common::RecordingStorage;
 
 /// 冻结注入 Invoker：对 `hang_plugin` 的调用先置位 entered（测试同步点：预算
 /// 包装已武装）再永久挂起（模拟 LLM 流停滞 / sidecar 卡死——装机 2026-10-15
@@ -92,153 +96,6 @@ impl PluginInvoker for WatchdogInvoker {
         _hook: agentos_core::traits::LifecycleHook,
         _context: &agentos_core::traits::HookContext,
     ) -> Result<(), PluginError> {
-        Ok(())
-    }
-}
-
-/// 录制型 StorageBackend：持久化空操作 + 录制 upsert_state_fields 批次
-/// （断言终态 run_status=failed + run_ended_at 真实落库面）。
-#[derive(Default)]
-struct RecordingStorage {
-    upserts: Mutex<Vec<(String, Value)>>,
-}
-
-impl RecordingStorage {
-    fn upsert_keys_snapshot(&self) -> Vec<(String, Value)> {
-        self.upserts.lock().unwrap().clone()
-    }
-}
-
-#[async_trait]
-impl StorageBackend for RecordingStorage {
-    async fn get_run(&self, _run_id: &str) -> Result<RunRecord, agentos_core::types::StorageError> {
-        Err(agentos_core::types::StorageError::NotFound("null".into()))
-    }
-    async fn get_messages_by_pipeline(
-        &self,
-        _pipeline_id: &str,
-        _opts: agentos_core::traits::MessageQueryOpts,
-    ) -> Result<Vec<MessageRecord>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn get_blob(&self, _blob_id: &str) -> Result<Vec<u8>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn append_trace(
-        &self,
-        _entry: TraceEntry,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn store_blob(
-        &self,
-        _data: &[u8],
-        _mime_type: &str,
-    ) -> Result<String, agentos_core::types::StorageError> {
-        Ok("null".to_string())
-    }
-    async fn create_session(
-        &self,
-        _session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn get_session(
-        &self,
-        _thread_id: &str,
-    ) -> Result<Option<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn list_sessions(
-        &self,
-        _filter: agentos_core::traits::SessionListFilter,
-    ) -> Result<Vec<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn update_session(
-        &self,
-        _session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn delete_session(
-        &self,
-        _thread_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        Ok(Vec::new())
-    }
-    async fn link_pipeline_session(
-        &self,
-        _pipeline_id: &str,
-        _session_id: &str,
-        _tenant_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn list_pipeline_ids_by_thread(
-        &self,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn get_step_traces_by_thread(
-        &self,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Vec<TraceEntry>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn create_user(
-        &self,
-        _user: &agentos_core::types::UserRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn get_user_by_id(
-        &self,
-        _user_id: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Err(agentos_core::types::StorageError::NotFound("null".into()))
-    }
-    async fn list_users(
-        &self,
-    ) -> Result<Vec<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn get_user_by_username(
-        &self,
-        _username: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Err(agentos_core::types::StorageError::NotFound("null".into()))
-    }
-    async fn update_last_login(
-        &self,
-        _user_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn update_user_password(
-        &self,
-        _user_id: &str,
-        _password_hash: &str,
-        _must_change_password: bool,
-    ) -> Result<bool, agentos_core::types::StorageError> {
-        unreachable!("RecordingStorage 不提供口令更新")
-    }
-    async fn delete_user(&self, _user_id: &str) -> Result<bool, agentos_core::types::StorageError> {
-        Ok(false)
-    }
-    async fn upsert_state_fields(
-        &self,
-        pipeline_id: &str,
-        _tenant_id: &str,
-        fields: &serde_json::Map<String, Value>,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        let mut upserts = self.upserts.lock().unwrap();
-        for (key, value) in fields {
-            upserts.push((format!("{pipeline_id}:{key}"), value.clone()));
-        }
         Ok(())
     }
 }

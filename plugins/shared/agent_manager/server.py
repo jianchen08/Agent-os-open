@@ -31,10 +31,11 @@
 - agent.list            列表（双来源聚合；服务面无 caller token，模式注册表缺席时注明）
 - agent.config-validate yaml 语法校验（不写盘）
 - mode.list             模式目录条目 [{mode,name,description,pipelines:[{name,context}],
-                        chain:{entry},icon,theme,plan_spec,planning_executors}]
+                        chain:{entry},icon,theme,plan_spec,planning_executors,skills}]
                         （{{mode_catalog}} 占位符渲染的取数单源，设计 D5/D10；
                         icon/theme/plan_spec/planning_executors 随载荷透出供
-                        选择器/主题/骨架第零步/闸门聚合消费，不进目录文本）
+                        选择器/主题/骨架第零步/闸门聚合消费，不进目录文本；
+                        skills = 包内技能清单聚合，供智能体得知该模式可用技能）
 
 行为契约（照 kernel/crates/api/src/routes.rs 现实现逐项搬移，一项不丢）：
 - 两轮匹配：顶层 <id>.yaml 优先 → 递归文件名匹配 → config_id 回退（server.rs find_agent_yaml）
@@ -53,12 +54,14 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import hashlib
 import json
 import logging
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -83,6 +86,7 @@ from _root_api import (  # noqa: E402  # noqa: E402
     is_planning_executor_key,
     is_skill_name,
     json_response as _json_response,
+    list_package_skills,
     ok as _ok,
     parse_mode_agent_key as _parse_mode_agent_key,
     user_plugins_dir as _user_plugins_dir,  # noqa: E402
@@ -216,9 +220,7 @@ def fetch_mode_agents(token: str | None) -> tuple[list[dict[str, Any]], str | No
         with _open_no_proxy(req, _SCHEMA_TIMEOUT_SECONDS) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
     except (OSError, ValueError) as exc:  # URLError/HTTPError/超时 ⊆ OSError；JSON ⊆ ValueError
-        logger.warning(
-            "[agent_manager] /api/v1/schema 取数失败（降级仅系统表）| error=%s", exc
-        )
+        logger.warning("[agent_manager] /api/v1/schema 取数失败（降级仅系统表）| error=%s", exc)
         return [], f"schema fetch failed: {exc}"
     entries = payload.get("mode_agents") if isinstance(payload, dict) else None
     if not isinstance(entries, list):
@@ -320,9 +322,7 @@ def compute_etag(raw: str) -> str:
 # ══ 业务语义（routes.rs agents_handler / get / put 逐项对齐）══
 
 
-def _agent_list_item(
-    parsed: dict[str, Any], fallback_id: str, item_id: str | None = None
-) -> dict[str, Any] | None:
+def _agent_list_item(parsed: dict[str, Any], fallback_id: str, item_id: str | None = None) -> dict[str, Any] | None:
     """yaml dict → 列表条目（config_id/name 身份字段语义单点，系统/模式两源共用）。
 
     config_id 链 = yaml config_id → yaml id → fallback_id（模式面 fallback 为键
@@ -353,9 +353,7 @@ def _agent_matches(item: dict[str, Any], agent_type: str | None, needle: str) ->
     if agent_type is not None and item["agent_type"] != agent_type:
         return False
     if needle:
-        haystack = (
-            item["name"] + "\n" + item["config_id"] + "\n" + item["description"]
-        ).lower()
+        haystack = (item["name"] + "\n" + item["config_id"] + "\n" + item["description"]).lower()
         if needle not in haystack:
             return False
     return True
@@ -384,9 +382,7 @@ def list_agents(agent_type: str | None = None, search: str | None = None) -> dic
     return {"items": items, "total": len(items)}
 
 
-def _mode_agent_items(
-    entries: list[dict[str, Any]], agent_type: str | None, needle: str
-) -> list[dict[str, Any]]:
+def _mode_agent_items(entries: list[dict[str, Any]], agent_type: str | None, needle: str) -> list[dict[str, Any]]:
     """schema mode_agents 注册表 → 列表条目（用户副本内容优先，坏条目跳过）。"""
     items: list[dict[str, Any]] = []
     for entry in entries:
@@ -452,12 +448,29 @@ _MODE_DECL_ENUMS = {
     "pipeline_source": {"registry"},
 }
 _MODE_DECL_KNOWN = {
-    "mode", "name", "description", "pipelines", "panel_page_id",
-    "presenter", "tool_card", "material", "persona",
-    "theme", "icon", "plan_spec", "planning_executors",
-    "chain", "suite", "material_scope",
-    "levers", "verifier_families", "weights", "budget",
-    "default", "inject_tools", "inject_tool_ids",
+    "mode",
+    "name",
+    "description",
+    "pipelines",
+    "panel_page_id",
+    "presenter",
+    "tool_card",
+    "material",
+    "persona",
+    "theme",
+    "icon",
+    "plan_spec",
+    "planning_executors",
+    "chain",
+    "suite",
+    "material_scope",
+    "levers",
+    "verifier_families",
+    "weights",
+    "budget",
+    "default",
+    "inject_tools",
+    "inject_tool_ids",
     # 任务级门禁声明（L0 通用层，2026-10-28 方案 §3.2 / ADR 2026-10-27 步骤 2）：
     # 与 verifier_families 分工（后者服务自进化 suite 回归）。base 引用的指标 id
     # 单源在 evaluation 插件的指标清单（config_files 注入面），漂移由
@@ -522,8 +535,7 @@ def validate_mode_declaration(data: Any) -> tuple[dict[str, Any] | None, str]:
         return None, err
     presenter = data.get("presenter")
     if presenter is not None and (
-        not isinstance(presenter, dict)
-        or presenter.get("source") not in _MODE_DECL_ENUMS["presenter_source"]
+        not isinstance(presenter, dict) or presenter.get("source") not in _MODE_DECL_ENUMS["presenter_source"]
     ):
         return None, f"presenter.source 须为 {sorted(_MODE_DECL_ENUMS['presenter_source'])} 之一"
     tool_card = data.get("tool_card")
@@ -531,9 +543,7 @@ def validate_mode_declaration(data: Any) -> tuple[dict[str, Any] | None, str]:
         return None, f"tool_card 须为 {sorted(_MODE_DECL_ENUMS['tool_card'])} 之一"
     persona = data.get("persona")
     if persona is not None and (
-        not isinstance(persona, dict)
-        or not isinstance(persona.get("from"), str)
-        or not persona.get("from", "").strip()
+        not isinstance(persona, dict) or not isinstance(persona.get("from"), str) or not persona.get("from", "").strip()
     ):
         return None, "persona 须为 {replace: bool, from: <execution_context 键>}"
     # theme/icon（批 G⑤ 声明面开启，消费在 G-B 前端）：可选非空字符串，
@@ -551,10 +561,7 @@ def validate_mode_declaration(data: Any) -> tuple[dict[str, Any] | None, str]:
     if "plan_spec" in data:
         plan_spec = data["plan_spec"]
         if not is_skill_name(plan_spec):
-            return None, (
-                "plan_spec 须为技能名形态（如 skill-solution-software；"
-                "不声明 = 不写该键）"
-            )
+            return None, ("plan_spec 须为技能名形态（如 skill-solution-software；不声明 = 不写该键）")
     # planning_executors（批 B4 plan 态白名单注册化）：可选字符串列表，元素 =
     # plan 态可派发执行者键（mode_X/<stem> 或系统 agent 裸名，形态闸与
     # mode_keys 聚合消费同源 is_planning_executor_key）。零声明 = 不写该键
@@ -563,15 +570,10 @@ def validate_mode_declaration(data: Any) -> tuple[dict[str, Any] | None, str]:
     if "planning_executors" in data:
         declared = data["planning_executors"]
         if not isinstance(declared, list) or not declared:
-            return None, (
-                "planning_executors 须为非空列表（不声明 = 不写该键，缺省 = 零贡献）"
-            )
+            return None, ("planning_executors 须为非空列表（不声明 = 不写该键，缺省 = 零贡献）")
         for key in declared:
             if not is_planning_executor_key(key):
-                return None, (
-                    "planning_executors[] 执行者键须为 mode_X/<stem> 或系统 agent "
-                    f"裸名形态: {key!r}"
-                )
+                return None, (f"planning_executors[] 执行者键须为 mode_X/<stem> 或系统 agent 裸名形态: {key!r}")
     # default（出生默认模式，M1 并入刀）：可选布尔；至多一包可标 true，
     # 多标在 _scan_mode_declarations 聚合层整批复决（fail-closed）。
     if "default" in data and not isinstance(data["default"], bool):
@@ -589,10 +591,7 @@ def validate_mode_declaration(data: Any) -> tuple[dict[str, Any] | None, str]:
         if not isinstance(declared_tools, list) or not declared_tools:
             return None, "inject_tool_ids 须为非空列表（不声明 = 零贡献）"
         for name in declared_tools:
-            if not (
-                isinstance(name, str)
-                and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", name)
-            ):
+            if not (isinstance(name, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,63}", name)):
                 return None, f"inject_tool_ids[] 工具 id 形态非法: {name!r}"
     # foreground_selectable（R10③ 补充裁定 2026-10-14）：可选布尔；false =
     # 不出现在前台模式选择面选项（默认兜底/后台型模式），缺省 = 可选。
@@ -601,8 +600,13 @@ def validate_mode_declaration(data: Any) -> tuple[dict[str, Any] | None, str]:
     return data, ""
 
 
-def _scan_mode_declarations() -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
+def _scan_mode_declarations(
+    root: Path | None = None,
+) -> tuple[list[tuple[str, dict[str, Any]]], list[str]]:
     """出厂模式包 mode.yaml 扫描 + schema 校验（聚合读面与目录取数单点）。
+
+    root 缺省取 `_factory_modes_dir()`（测试注入缝同一语义；显式传入供
+    mode.list 缓存保证指纹与实际计算读同一个根）。
 
     返回 ((包目录名, 声明), errors)：包目录名即插件 id（前端端点路由消费，
     与 mode 键独立保留）。单包校验失败 = 该包缺位 + errors 记原因
@@ -611,7 +615,7 @@ def _scan_mode_declarations() -> tuple[list[tuple[str, dict[str, Any]]], list[st
     """
     decls: list[tuple[str, dict[str, Any]]] = []
     errors: list[str] = []
-    root = _factory_modes_dir()
+    root = _factory_modes_dir() if root is None else root
     if root.is_dir():
         for pkg in sorted(root.glob("mode_*")):
             # 包资格 = mode.yaml 在位：共享根 mode_ 前缀还有平铺文件
@@ -634,10 +638,7 @@ def _scan_mode_declarations() -> tuple[list[tuple[str, dict[str, Any]]], list[st
     default_pkgs = [name for name, decl in decls if decl.get("default") is True]
     if len(default_pkgs) > 1:
         errors.extend(f"{name}: default 多标（至多一个默认模式）" for name in default_pkgs)
-        decls = [
-            (name, {k: v for k, v in decl.items() if k != "default"})
-            for name, decl in decls
-        ]
+        decls = [(name, {k: v for k, v in decl.items() if k != "default"}) for name, decl in decls]
     return decls, errors
 
 
@@ -650,8 +651,7 @@ def _declared_pipelines(decl: dict[str, Any]) -> list[dict[str, str]]:
     return [
         {"name": item["name"], "context": item["context"]}
         for item in pipelines
-        if isinstance(item, dict) and isinstance(item.get("name"), str)
-        and isinstance(item.get("context"), str)
+        if isinstance(item, dict) and isinstance(item.get("name"), str) and isinstance(item.get("context"), str)
     ]
 
 
@@ -687,6 +687,97 @@ def aggregate_modes() -> dict[str, Any]:
     return {"modes": modes, "total": len(modes), "errors": errors}
 
 
+# ══ mode.list 模式目录缓存（PL-5：按注册表指纹缓存，注册表变更即失效）══
+#
+# 取数面 = 出厂模式包磁盘声明（mode_<name>/mode.yaml + skills/<name>/SKILL.md
+# 的 frontmatter description），进程内文件面、与租户/用户无关（用户自建包
+# 双根接管不在本读面）。注册表无版本/修订面（内核 mode_registry 状态机已
+# 退役，/api/v1/schema 的 mode_agents 按需聚合），故缓存键 = 注册表内容指纹：
+# 包目录名 + mode.yaml 全文 sha256 + 技能目录名 + SKILL.md 全文 sha256。
+# 指纹逐调用现算（当前七包 12 技能 ≈ 3ms，远低于现算 25.7ms/59ms），命中即
+# 返回深拷贝，调用方改动不回污缓存；失效边界 = 指纹覆盖的文件集（含增删），
+# 包外资源（plugin.json/agents/ 等）不进 mode.list 载荷、由各消费面自持。
+_MODE_LIST_CACHE_LOCK = threading.Lock()
+_MODE_LIST_CACHE: tuple[tuple[Any, ...], list[dict[str, Any]]] | None = None
+
+
+def _mode_registry_fingerprint(root: Path) -> tuple[Any, ...]:
+    """模式目录注册表内容指纹（mode.list 缓存键；任何字节/条目变化即变）。
+
+    与取数面同口径枚举：`mode_*` 目录（mode.yaml 在位为包资格）+ 包内
+    `skills/<name>/SKILL.md`（约定目录即注册）。mode.yaml 与 SKILL.md 取全文
+    摘要——载荷只消费二者内容，内容哈希可捕获 mtime+size 不变的重写。
+    任一读失败按该条目缺位记录（与取数面 fail-closed 语义一致：坏包/坏技能
+    不贡献载荷，指纹只需可判别状态）。
+    """
+    items: list[Any] = [str(root)]
+    try:
+        with os.scandir(root) as scan:
+            pkg_entries = sorted(
+                (entry for entry in scan if entry.name.startswith("mode_") and entry.is_dir()),
+                key=lambda entry: entry.name,
+            )
+    except OSError:
+        return tuple(items)  # 根目录缺失/不可读 = 空注册表（取数面同语义）
+    for pkg in pkg_entries:
+        decl_digest: str | None = None
+        try:
+            with open(os.path.join(pkg.path, "mode.yaml"), "rb") as decl:
+                decl_digest = hashlib.sha256(decl.read()).hexdigest()
+        except OSError:
+            pass  # 无/不可读 mode.yaml：该包不进取数面，摘要 None 亦为稳定状态
+        items.append((pkg.name, decl_digest))
+        try:
+            with os.scandir(os.path.join(pkg.path, "skills")) as skill_scan:
+                skill_entries = sorted(
+                    (entry for entry in skill_scan if entry.is_dir()),
+                    key=lambda entry: entry.name,
+                )
+        except OSError:
+            continue  # 无 skills/ 目录 = 空技能清单
+        for skill in skill_entries:
+            skill_digest: str | None = None
+            try:
+                with open(os.path.join(skill.path, "SKILL.md"), "rb") as skill_md:
+                    skill_digest = hashlib.sha256(skill_md.read()).hexdigest()
+            except OSError:
+                pass  # 无 SKILL.md = 该目录不是技能（约定目录即注册）
+            if skill_digest is not None:
+                items.append((pkg.name, skill.name, skill_digest))
+    return tuple(items)
+
+
+def _compute_mode_list(root: Path) -> list[dict[str, Any]]:
+    """现算模式目录条目（list_modes 的未缓存计算体；取数语义见其 docstring）。"""
+    decls, _errors = _scan_mode_declarations(root)
+    entries: list[dict[str, Any]] = []
+    for pkg_name, decl in decls:
+        chain = decl.get("chain")
+        entry = chain.get("entry") if isinstance(chain, dict) else None
+        desc = decl.get("description")
+        icon = decl.get("icon")
+        theme = decl.get("theme")
+        plan_spec = decl.get("plan_spec")
+        planning_executors = decl.get("planning_executors")
+        entries.append(
+            {
+                "mode": decl["mode"],
+                "name": decl["name"],
+                "description": desc if isinstance(desc, str) else None,
+                "pipelines": _declared_pipelines(decl),
+                "chain": {"entry": entry if isinstance(entry, str) else None},
+                "icon": icon if isinstance(icon, str) else None,
+                "theme": theme if isinstance(theme, str) else None,
+                "plan_spec": plan_spec if isinstance(plan_spec, str) else None,
+                "planning_executors": planning_executors if isinstance(planning_executors, list) else None,
+                "default": decl.get("default") is True,
+                # 技能清单与 mode.yaml 读自同一个包目录（双根胜负只有一套）
+                "skills": list_package_skills(root / pkg_name),
+            }
+        )
+    return sorted(entries, key=lambda e: e["mode"])
+
+
 def list_modes() -> list[dict[str, Any]]:
     """模式目录条目（mode.list 服务取数面，{{mode_catalog}} 渲染单一真值）。
 
@@ -701,30 +792,28 @@ def list_modes() -> list[dict[str, Any]]:
     渲染缓存前缀稳定依赖此）。description 未声明 = None，chain.entry 未声明 =
     None，pipelines 未声明 = 空列表（渲染侧回落共享 autonomous），icon/theme/
     plan_spec/planning_executors 未声明 = None，default 未声明 = False。
+    skills = 包内技能清单聚合（`skills/<name>/SKILL.md` 在位即注册，免声明；
+    取数与 mode.yaml 同一个包目录）——模式插件据此告诉智能体该模式有哪些技能
+    可用；随载荷透出、不进目录文本，无 skills/ 目录 = 空列表。
+
+    缓存：键 = `_mode_registry_fingerprint`（注册表内容哈希，注册表变更即失效，
+    无需重启/事件接线）；命中返回深拷贝（调用方改动不回污缓存）。现算前后各取
+    一次指纹，仅两次一致才入缓存——计算期间注册表被改写的载荷不落缓存。锁只用
+    于缓存读写；插件宿主内 async 工具直接跑事件循环，另加锁防护多线程直调。
+    缓存与租户无关（取数面为出厂包磁盘文件，无租户坐标）。
     """
-    decls, _errors = _scan_mode_declarations()
-    entries: list[dict[str, Any]] = []
-    for _pkg_name, decl in decls:
-        chain = decl.get("chain")
-        entry = chain.get("entry") if isinstance(chain, dict) else None
-        desc = decl.get("description")
-        icon = decl.get("icon")
-        theme = decl.get("theme")
-        plan_spec = decl.get("plan_spec")
-        planning_executors = decl.get("planning_executors")
-        entries.append({
-            "mode": decl["mode"],
-            "name": decl["name"],
-            "description": desc if isinstance(desc, str) else None,
-            "pipelines": _declared_pipelines(decl),
-            "chain": {"entry": entry if isinstance(entry, str) else None},
-            "icon": icon if isinstance(icon, str) else None,
-            "theme": theme if isinstance(theme, str) else None,
-            "plan_spec": plan_spec if isinstance(plan_spec, str) else None,
-            "planning_executors": planning_executors if isinstance(planning_executors, list) else None,
-            "default": decl.get("default") is True,
-        })
-    return sorted(entries, key=lambda e: e["mode"])
+    global _MODE_LIST_CACHE
+    root = _factory_modes_dir()
+    fingerprint = _mode_registry_fingerprint(root)
+    with _MODE_LIST_CACHE_LOCK:
+        cached = _MODE_LIST_CACHE
+        if cached is not None and cached[0] == fingerprint:
+            return copy.deepcopy(cached[1])
+    entries = _compute_mode_list(root)
+    if _mode_registry_fingerprint(root) == fingerprint:
+        with _MODE_LIST_CACHE_LOCK:
+            _MODE_LIST_CACHE = (fingerprint, copy.deepcopy(entries))
+    return entries
 
 
 # 字段声明原样搬内核 agents_schema_handler（来源 .agent_template_spec.yaml）
@@ -764,9 +853,7 @@ AGENT_SCHEMA_FIELDS: list[dict[str, Any]] = [
 ]
 
 
-def _read_config_payload(
-    config_id: str, path: Path, *, source: str, readonly: bool
-) -> tuple[int, dict[str, Any]]:
+def _read_config_payload(config_id: str, path: Path, *, source: str, readonly: bool) -> tuple[int, dict[str, Any]]:
     """读 agent yaml 共用体（掩码 + 磁盘原文 etag + 来源/只读标注）。"""
     try:
         raw = path.read_text(encoding="utf-8")
@@ -833,9 +920,7 @@ def put_agent_config(agent_id: str, body: dict[str, Any]) -> tuple[int, dict[str
         return 500, {"error": f"read agent config {path}: {exc}"}
     current_etag = compute_etag(raw)
     if not (isinstance(if_match, str) and if_match == current_etag):
-        return 409, {
-            "error": f"ETag mismatch: current={current_etag}, given={if_match!r}"
-        }
+        return 409, {"error": f"ETag mismatch: current={current_etag}, given={if_match!r}"}
 
     # 先备份原文件（同目录，内核 with_extension("yaml.bak") 同构：<stem>.yaml.bak），
     # 再以原子替换写入新内容（write_text 直写有崩溃窗口 = agent 配置截断）。
@@ -878,7 +963,7 @@ def _put_mode_agent_config(
         return 404, {"error": f"agent config not found: {agent_id}"}
 
     # 路径越界 fail-closed：写目标必须落在本模式包用户副本 agents/ 内
-    #（解析器回归防御——键形态校验之外的第二道闸）。
+    # （解析器回归防御——键形态校验之外的第二道闸）。
     try:
         copy.resolve().relative_to(agents_dir.resolve())
     except (OSError, ValueError):
@@ -936,7 +1021,8 @@ def _git_commit_user_copy(user_root: Path, file_path: Path, agent_id: str) -> No
     except (OSError, ValueError):
         logger.warning(
             "[agent_manager] 用户副本不在用户根内，跳过 git 提交 | agent=%s file=%s",
-            agent_id, file_path,
+            agent_id,
+            file_path,
         )
         return
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
@@ -947,19 +1033,28 @@ def _git_commit_user_copy(user_root: Path, file_path: Path, agent_id: str) -> No
         try:
             proc = subprocess.run(
                 ["git", "-C", str(user_root), *args],
-                capture_output=True, text=True, errors="replace",
-                timeout=8, env=env, check=False,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=8,
+                env=env,
+                check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.warning(
                 "[agent_manager] 用户仓 git %s 执行失败（不阻断）| agent=%s error=%s",
-                subcommand, agent_id, exc,
+                subcommand,
+                agent_id,
+                exc,
             )
             return
         if proc.returncode != 0:
             logger.warning(
                 "[agent_manager] 用户仓 git %s 未成功（不阻断）| agent=%s stdout=%s stderr=%s",
-                subcommand, agent_id, proc.stdout.strip(), proc.stderr.strip(),
+                subcommand,
+                agent_id,
+                proc.stdout.strip(),
+                proc.stderr.strip(),
             )
             return
 
@@ -1003,6 +1098,7 @@ def _preview_context_from_config(cfg: dict[str, Any]) -> dict[str, Any]:
     dynamic_vars 取 items（enabled 缺省 True，非空列表才装载）、约束渲染
     "- [必须] "/"- [建议] " 行（无 constraints 中转）、agent_name 取 display_name。
     """
+
     def _items(key: str) -> list[Any]:
         block = cfg.get(key)
         if isinstance(block, dict) and block.get("enabled", True):
@@ -1055,15 +1151,14 @@ async def preview_agent_prompt(agent_id: str) -> tuple[int, dict[str, Any]]:
             {
                 "tool_name": "prompt.preview",
                 "plugin_id": "pipeline_prompt_build",
-                "args": {
-                    "context": _preview_context_from_config(loaded.get("config") or {})
-                },
+                "args": {"context": _preview_context_from_config(loaded.get("config") or {})},
             },
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning(
             "[agent_manager] prompt.preview 服务调用失败 | agent_id=%s error=%s",
-            agent_id, exc,
+            agent_id,
+            exc,
         )
         return 502, {"error": f"prompt preview service unavailable: {exc}"}
     data = envelope.get("data") if isinstance(envelope, dict) else None
@@ -1078,14 +1173,10 @@ async def preview_agent_prompt(agent_id: str) -> tuple[int, dict[str, Any]]:
 _CONFIG_PATH_RE = re.compile(r"^/ext/agent_manager/agents/(?P<id>[^/]+)/config$")
 # 模式包 agent 配置路由：{mode_id}/{stem} 两个单段参数组合寻址（键含 `/`，与
 # 系统键在 URL 段数上不相交；manifest 侧为同形模板，寻址段数互斥无歧义）。
-_MODE_CONFIG_PATH_RE = re.compile(
-    r"^/ext/agent_manager/agents/(?P<mode>[^/]+)/(?P<stem>[^/]+)/config$"
-)
+_MODE_CONFIG_PATH_RE = re.compile(r"^/ext/agent_manager/agents/(?P<mode>[^/]+)/(?P<stem>[^/]+)/config$")
 # 组装预览路由：系统键单段 / 模式键两段，与 config 路由同构（字面尾段区分）。
 _PREVIEW_PATH_RE = re.compile(r"^/ext/agent_manager/agents/(?P<id>[^/]+)/prompt-preview$")
-_MODE_PREVIEW_PATH_RE = re.compile(
-    r"^/ext/agent_manager/agents/(?P<mode>[^/]+)/(?P<stem>[^/]+)/prompt-preview$"
-)
+_MODE_PREVIEW_PATH_RE = re.compile(r"^/ext/agent_manager/agents/(?P<mode>[^/]+)/(?P<stem>[^/]+)/prompt-preview$")
 
 
 @plugin.tool(
@@ -1118,9 +1209,9 @@ async def http_handle(
         if path == "/ext/agent_manager/agents" and method == "GET":
             agent_type = q.get("agent_type") or None
             # 聚合读面：复用 caller bearer token 取模式包注册表（取不到降级注明）。
-            return _ok(_json_response(
-                aggregate_agents(agent_type, search=q.get("search"), token=_bearer_token(headers))
-            ))
+            return _ok(
+                _json_response(aggregate_agents(agent_type, search=q.get("search"), token=_bearer_token(headers)))
+            )
 
         if path == "/ext/agent_manager/agents/schema" and method == "GET":
             return _ok(_json_response({"fields": AGENT_SCHEMA_FIELDS}))
@@ -1217,7 +1308,9 @@ async def agent_get(agent_id: str = "") -> dict[str, Any]:
         parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
     except (OSError, yaml.YAMLError) as exc:
         # 配置存在但不可读/损坏：对外与 not-found 同形（契约不变），留痕供排查
-        logger.warning("[agent_manager] agent 配置读取失败（按 not-found 返回）| agent_id=%s path=%s error=%s", agent_id, path, exc)
+        logger.warning(
+            "[agent_manager] agent 配置读取失败（按 not-found 返回）| agent_id=%s path=%s error=%s", agent_id, path, exc
+        )
         return {"found": False, "config": None}
     if not isinstance(parsed, dict):
         parsed = {}
@@ -1249,8 +1342,8 @@ async def agent_list(agent_type: str = "") -> dict[str, Any]:
     name="mode.list",
     schema={"type": "object", "properties": {}},
     description=(
-        "List mode catalog entries [{mode, name, description, pipelines: [{name, context}], chain: {entry}, icon, theme, plan_spec, planning_executors, default}] "
-        "sorted by mode key (single source for the {{mode_catalog}} prompt placeholder)"
+        "List mode catalog entries [{mode, name, description, pipelines: [{name, context}], chain: {entry}, icon, theme, plan_spec, planning_executors, default, skills: [{name, description}]}] "
+        "sorted by mode key (single source for the {{mode_catalog}} prompt placeholder); skills = the mode package's own skills (what the agent can load in that mode)"
     ),
 )
 async def mode_list() -> dict[str, Any]:
@@ -1293,7 +1386,8 @@ async def agent_config_validate(**kwargs: Any) -> dict[str, Any]:
 async def _on_load(_params: dict[str, Any]) -> None:
     logger.info(
         "agent_manager started (agents dir: %s, factory modes: %s)",
-        _agents_dir(), _factory_modes_dir(),
+        _agents_dir(),
+        _factory_modes_dir(),
     )
 
 

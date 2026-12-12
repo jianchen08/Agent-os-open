@@ -29,13 +29,8 @@ import dataclasses
 import urllib.parse
 from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import requests
-from authlib.common.security import generate_token
-from authlib.integrations.base_client.errors import OAuthError as AuthlibOAuthError
-from authlib.integrations.requests_client import OAuth2Session
-from authlib.oauth2.rfc7636 import create_s256_code_challenge
 from mcp.shared.auth import OAuthClientMetadata
 from oauth_errors import (
     DEFAULT_TIMEOUT_SECS,
@@ -45,6 +40,14 @@ from oauth_errors import (
     OAuthError,
 )
 from pydantic import AnyUrl
+
+if TYPE_CHECKING:
+    import requests
+    from authlib.integrations.requests_client import OAuth2Session
+
+# 重依赖惰性导入契约：requests / authlib 链（含 joserfc/bcrypt 传递依赖，
+# Q17 实测全家约 +10MB）在首次 OAuth 流程才经使用点导入；模块装载不带它们，
+# 缺依赖时在使用点抛 ImportError（原模块级导入同一报错，时点后移）。
 
 __all__ = [
     "DEFAULT_TIMEOUT_SECS",
@@ -130,12 +133,17 @@ def require_http_url(url: str, what: str) -> str:
 
 def make_pkce_pair() -> tuple[str, str]:
     """生成 PKCE(S256) 对：``(code_verifier, code_challenge)``（Authlib rfc7636）。"""
+    from authlib.common.security import generate_token  # noqa: PLC0415 — 惰性：首调才导入
+    from authlib.oauth2.rfc7636 import create_s256_code_challenge  # noqa: PLC0415 — 同上
+
     verifier = generate_token(64)
     return verifier, create_s256_code_challenge(verifier)
 
 
 def make_state() -> str:
     """CSRF 状态值（回调必须原样带回且命中挂起表）。"""
+    from authlib.common.security import generate_token  # noqa: PLC0415 — 惰性：首调才导入
+
     return generate_token(32)
 
 
@@ -162,6 +170,8 @@ def build_authorization_url(
     持有——Authlib 的 S256 变换已在 challenge 计算处发生，此处不重算）。
     """
     require_http_url(authorization_endpoint, "授权端点")
+    from authlib.integrations.requests_client import OAuth2Session  # noqa: PLC0415 — 惰性：首调才导入
+
     client = OAuth2Session(client_id=client_id, redirect_uri=redirect_uri)
     url, _state = client.create_authorization_url(
         authorization_endpoint,
@@ -181,6 +191,8 @@ def build_authorization_url(
 
 def _client_session(client_id: str, client_secret: str | None, redirect_uri: str | None) -> OAuth2Session:
     """Authlib 会话两档（见模块 docstring：显式设档防缺省 Basic）。"""
+    from authlib.integrations.requests_client import OAuth2Session  # noqa: PLC0415 — 惰性：首调才导入
+
     if client_secret:
         return OAuth2Session(
             client_id=client_id,
@@ -250,6 +262,9 @@ def _token_request(call: Any) -> dict[str, Any]:
     - 其余 requests 异常（连接/超时）→ TOKEN_REQUEST_FAILED（传输失败）；
     - ``ValueError``（200 非 JSON 响应体）→ TOKEN_RESPONSE_INVALID。
     """
+    import requests  # noqa: PLC0415 — 惰性：首调才导入（except 面需真实异常类）
+    from authlib.integrations.base_client.errors import OAuthError as AuthlibOAuthError  # noqa: PLC0415 — 同上
+
     try:
         document = call()
     except AuthlibOAuthError as exc:

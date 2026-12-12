@@ -36,6 +36,10 @@ _s = str(_PLUGIN_DIR)
 while _s in sys.path:
     sys.path.remove(_s)
 sys.path.insert(0, _s)
+# 共享根（_root_api 出口 / _llm_wire_stack 共享件可达）
+_SHARED_ROOT = _PLUGIN_DIR.parent
+if str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
 
 
 def _load(filename: str, mod_name: str) -> Any:
@@ -205,7 +209,7 @@ def test_final_system_guard_on_empty_list_returns_zero(norm: Any) -> None:
 
 def test_minimax_adapter_nonfirst_system_to_user_strips_name() -> None:
     """MiniMax 不允许非首位 system：转 user 并摘 name；rc 回放与角色修复正交。"""
-    from provider_adapters.minimax import MiniMaxAdapter
+    from _llm_wire_stack.provider_adapters.minimax import MiniMaxAdapter
 
     adapter = MiniMaxAdapter()
     out = adapter.adapt_messages_before_send(
@@ -225,7 +229,7 @@ def test_minimax_adapter_nonfirst_system_to_user_strips_name() -> None:
 
 def test_minimax_adapter_leaves_non_system_and_returns_new_list() -> None:
     """非 system 消息不动（rc 原样回传）；返回新列表、输入不被改写（纯函数契约，≥2 组输入）。"""
-    from provider_adapters.minimax import MiniMaxAdapter
+    from _llm_wire_stack.provider_adapters.minimax import MiniMaxAdapter
 
     adapter = MiniMaxAdapter()
     original = [

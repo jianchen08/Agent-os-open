@@ -26,6 +26,7 @@ import {
   type ApprovalCategory,
   type ApprovalItemInput,
 } from '@/utils/approvalGroups'
+import { startVisiblePolling } from '@/utils/visiblePolling'
 import type { WidgetDeclaration } from '@/services/schema/ContributionRegistry'
 
 /** 结构化选项（提交契约：只提交 id，label 仅展示，semantics 驱动 review 标准按钮） */
@@ -233,14 +234,14 @@ export function useApprovalQueue({ declarations, space = 'fullscreen' }: UseAppr
     // 在场」的首拉可见——WS 首事件丢失即永久不可见。轮询与卡片通道
     // （useInteractionHandler INTERACTION_PENDING_POLL_INTERVAL_MS）同源同频；
     // 与 approval_inbox_changed 事件重拉幂等（mergeApprovalItems 按 requestId 去重），
-    // 后端若补上广播，两者并存互不冲突。
-    const pollTimer = window.setInterval(
-      () => setInboxTick((t) => t + 1),
-      INTERACTION_PENDING_POLL_INTERVAL_MS,
+    // 后端若补上广播，两者并存互不冲突。页面隐藏期间不发（无人观看的空转
+    // 请求），转回可见立即补一次；WS 实时入队不受可见性影响。
+    const stopPolling = startVisiblePolling(INTERACTION_PENDING_POLL_INTERVAL_MS, () =>
+      setInboxTick((t) => t + 1),
     )
     return () => {
       cancelled = true
-      window.clearInterval(pollTimer)
+      stopPolling()
     }
   }, [eventDecls, inboxTick])
 

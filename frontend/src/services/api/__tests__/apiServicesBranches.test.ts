@@ -16,6 +16,12 @@
  * 返回值映射断言可观察输出。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { API_ENDPOINTS } from '@/constants/api'
+import * as authApi from '../auth'
+import { ARTIFACTS_ENDPOINTS, HINDSIGHT_MEMORY_SERVICE_ENDPOINTS, MULTIMODAL_SERVICE_ENDPOINTS } from '../endpoints.generated'
+import * as filesApi from '../files'
+import * as memoryApi from '../memory'
+import * as pipelinesApi from '../pipelines'
 
 const getMock = vi.fn()
 const postMock = vi.fn()
@@ -33,13 +39,6 @@ vi.mock('../client', () => {
   }
   return { default: mockClient, apiClient: mockClient }
 })
-
-import { API_ENDPOINTS } from '@/constants/api'
-import * as authApi from '../auth'
-import { ARTIFACTS_ENDPOINTS, HINDSIGHT_MEMORY_SERVICE_ENDPOINTS, MULTIMODAL_SERVICE_ENDPOINTS } from '../endpoints.generated'
-import * as filesApi from '../files'
-import * as memoryApi from '../memory'
-import * as pipelinesApi from '../pipelines'
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -226,18 +225,22 @@ describe('pipelines API — fetchPipelineRuns', () => {
 })
 
 describe('pipelines API — state 摘要映射', () => {
-  it('fetchPipelineStates 缺 items 时返回空数组', async () => {
+  it('fetchPipelineStates 缺 items 时 items 为 undefined（FP-PSLIST 起返回整响应体，锚在顶层）', async () => {
     getMock.mockResolvedValue({ data: {} })
-    await expect(pipelinesApi.fetchPipelineStates()).resolves.toEqual([])
+    await expect(pipelinesApi.fetchPipelineStates()).resolves.toEqual({})
   })
 
-  it('fetchPipelineStates 走 state 端点并返回条目', async () => {
+  it('fetchPipelineStates 走 state 端点并返回整响应体（items + server_time）', async () => {
     getMock.mockResolvedValue({
-      data: { items: [{ pipeline_id: 'p1', source: 'memory', state: { run_status: 'running' } }] },
+      data: {
+        items: [{ pipeline_id: 'p1', source: 'memory', state: { run_status: 'running' } }],
+        server_time: '2026-12-10T00:00:00+00:00',
+      },
     })
     const res = await pipelinesApi.fetchPipelineStates()
     expect(getMock.mock.calls[0][0]).toBe(API_ENDPOINTS.PIPELINES.STATE)
-    expect(res[0].pipeline_id).toBe('p1')
+    expect(res.items?.[0].pipeline_id).toBe('p1')
+    expect(res.server_time).toBe('2026-12-10T00:00:00+00:00')
   })
 
   it.each(['running', 'suspended', 'completed', 'failed', 'cancelled'] as const)(

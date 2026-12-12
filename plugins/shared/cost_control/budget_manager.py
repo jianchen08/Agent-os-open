@@ -12,7 +12,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Any
 
-from exceptions import BudgetExceededException, QuotaExhaustedException
+from agentos_plugin_sdk.exceptions import BudgetExceededException, QuotaExhaustedException
 
 from config import CostControlConfig, get_cost_control_config
 

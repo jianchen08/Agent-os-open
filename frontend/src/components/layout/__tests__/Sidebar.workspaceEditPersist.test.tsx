@@ -8,8 +8,8 @@
  *
  * store 方法 mock（真实现走网络）；Sidebar + 编辑模态框真实渲染。
  */
-import { cleanup, fireEvent, screen, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, configure, fireEvent, screen, waitFor } from '@testing-library/react'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Sidebar } from '@/components/layout/Sidebar'
 import { openDropdownMenu } from '@/components/session/__tests__/sessionTestUtils'
 import { getSessions, getThreadSchema } from '@/services/api/session'
@@ -19,6 +19,16 @@ import type * as sessionMod from '@/services/api/session'
 import type { ThreadField } from '@/services/api/session'
 import type * as errorReportingMod from '@/services/errorReporting'
 import type { Session } from '@/types'
+
+// 编辑模态框里的 RjsfForm 表单引擎已改懒加载：首次触发动态 import 时 vitest
+// 要现场转换 @rjsf/antd 的 antd 模块图（每 worker 一次，约 6–15s），默认
+// 1s 异步窗与 10s 测试窗都盖不住——两窗同步抬高（断言语义不变）
+configure({ asyncUtilTimeout: 30000 })
+vi.setConfig({ testTimeout: 60000, hookTimeout: 90000 })
+// 首载成本由 beforeAll 预热承担，测试体内 findBy/交互不再等待转换
+beforeAll(async () => {
+  await import('@/services/schema/RjsfForm')
+})
 
 vi.mock('@/services/errorReporting', async (importOriginal) => {
   const actual = await importOriginal<errorReportingMod>()

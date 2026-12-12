@@ -16,6 +16,7 @@ import apiClient from '@/services/api/client'
 import { PIPELINE_HOST_CONTEXT_ENDPOINTS } from '@/services/api/endpoints.generated'
 import { ErrorSeverity, ErrorType, reportError } from '@/services/errorReporting'
 import { globalWS } from '@/services/websocket/GlobalWebSocket'
+import { startVisiblePolling } from '@/utils/visiblePolling'
 
 export interface HostSelectionItem {
   name: string
@@ -50,6 +51,9 @@ const ENDPOINTS = {
   subscribe: PIPELINE_HOST_CONTEXT_ENDPOINTS.selection_subscribe,
   clear: PIPELINE_HOST_CONTEXT_ENDPOINTS.selection_clear,
 }
+
+/** 低频重申订阅周期 */
+const HOST_RESUBSCRIBE_INTERVAL_MS = 30_000
 
 /** 预览图 URL（经插件代理宿主 preview_endpoint；v=签名，选中变化时刷新缓存） */
 export function hostPreviewUrl(index: number, signature: string): string {
@@ -91,10 +95,11 @@ function hookWsEvents(): void {
   })
   // 低频重申订阅：sidecar 重载（插件热更新等）会清空其内存订阅表且无前端可感知
   // 信号——30s 重发一次 subscribe（幂等微请求），页面自愈无需手动刷新。
+  // 页面隐藏期间不发（无人观看的空转请求），转回可见立即补一次。
   // 非核心失败不阻断自愈循环，但禁静默：经统一错误上报链给降级提示；
   // 连续失败期间只报一次（episode 去重，恢复成功重置），避免 30s 刷屏。
   let resubscribeFailing = false
-  window.setInterval(() => {
+  startVisiblePolling(HOST_RESUBSCRIBE_INTERVAL_MS, () => {
     if (!currentThread) return
     apiClient
       .post(ENDPOINTS.subscribe, { thread_id: currentThread })
@@ -112,7 +117,7 @@ function hookWsEvents(): void {
           source: 'frontend',
         })
       })
-  }, 30_000)
+  })
   globalWS.subscribe(WS_SERVER_EVENTS.HOST_SELECTION_CHANGED, (payload: unknown) => {
     const data = (payload as { data?: HostSelectionState & { thread_id?: string } })?.data
     if (!data) return

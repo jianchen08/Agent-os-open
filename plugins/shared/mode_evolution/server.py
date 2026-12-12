@@ -205,15 +205,13 @@ _EVAL_QUERY_SCHEMA = {
         "domain": {
             "type": "string",
             "enum": ["suite", "screen", "health"],
-            "description": "查询域（必填枚举）：suite=题集展开为 task_submit 批次清单"
-                           "（用 tier/cases）；screen=轨迹库先行筛选证据量（用 "
-                           "title_substring）；health=流程健康度与 P0-P3 进化裁决"
-                           "（全账本口径，只用 mode 一个参数）",
+            "description": "查询域：suite=题集展开（用 tier/cases）；"
+                           "screen=轨迹筛选（用 title_substring）；"
+                           "health=健康度与进化裁决（只用 mode）",
         },
         "mode": {
             "type": "string",
-            "description": "任务模式（全仓一个含义=模式包 id；suite/screen 经该模式"
-                           "插件的 mode.get_profile 服务解析，health 为调用定位参数）",
+            "description": "模式包 id（必填）",
         },
         "tier": {
             "type": "string",
@@ -229,50 +227,13 @@ _EVAL_QUERY_SCHEMA = {
         },
     },
     "required": ["domain", "mode"],
-    "oneOf": [
-        {
-            "properties": {
-                "domain": {"const": "suite"},
-                "mode": {},
-                "tier": {},
-                "cases": {},
-            },
-            "required": ["domain"],
-            "additionalProperties": False,
-        },
-        {
-            "properties": {
-                "domain": {"const": "screen"},
-                "mode": {},
-                "title_substring": {},
-            },
-            "required": ["domain"],
-            "additionalProperties": False,
-        },
-        {
-            "properties": {
-                "domain": {"const": "health"},
-                "mode": {},
-            },
-            "required": ["domain"],
-            "additionalProperties": False,
-        },
-    ],
 }
 
 _EVAL_QUERY_DESCRIPTION = (
-    "评测查询面（三读合一）。"
-    "domain='suite'：按模式取题集展开为 task_submit 批次清单（模式 profile 经服务"
-    "调用获取，你无需知道题集路径；派发由你用自己的 task_submit 执行）。最小示例："
-    "eval_query(domain='suite', mode='coding', tier='smoke')。"
-    "domain='screen'：轨迹库先行筛选——假设失败簇对轨迹样本库核查证据量（命中 ≥2 条"
-    "失败轨迹才允许立项；不足先复跑确认或继续采集，省真实题集运行预算；"
-    "verdict='insufficient' 是裁决不是错误）。最小示例："
-    "eval_query(domain='screen', mode='coding', title_substring='导出')。"
-    "domain='health'：流程健康度（轮次/提案命中率/杠杆账）+ 自进化指标 P0-P3 裁决"
-    "（学习率/迁移/保留率/方差/效率/回滚/一票否决，看 evolution.verdict 字段；"
-    "熔断 verdict='vetoed' 后停止提案）。最小示例："
-    "eval_query(domain='health', mode='coding')。"
+    "评测查询面。suite=按模式取题集，展开为 task_submit 批次清单（派发由你自己执行）；"
+    "screen=按题名子串筛轨迹库，核查失败簇证据量（命中 ≥2 条失败轨迹才允许立项；"
+    "verdict='insufficient' 是裁决不是错误）；"
+    "health=流程健康度与 P0-P3 自进化裁决（看 evolution.verdict；'vetoed' 后停止提案）。"
 )
 
 
@@ -335,7 +296,7 @@ ROUND_TYPES = ("treatment", "control")
     schema={
         "type": "object",
         "properties": {
-            "mode": {"type": "string"},
+            "mode": {"type": "string", "description": "模式包 id"},
             "model": {"type": "string",
                       "description": "本轮执行模型 id（重放键：基线绑定模型口径落账）"},
             "round_type": {"type": "string", "enum": list(ROUND_TYPES),
@@ -437,7 +398,8 @@ async def eval_summarize(mode: str, results: list[dict[str, Any]],
     name="eval_run_heldout",
     schema={
         "type": "object",
-        "properties": {"mode": {"type": "string"}},
+        "properties": {"mode": {"type": "string",
+                                "description": "模式包 id（缺省 coding）"}},
             },
     description="held-out 隐藏集派发（题面保密：本工具内部派发任务，你只拿到 case↔task 映射；"
                 "用 task_manage 查终态后喂 eval_summarize(mode=<同名>) 聚合）",
@@ -490,50 +452,44 @@ _PROPOSAL_SCHEMA = {
         "action": {
             "type": "string",
             "enum": ["submit", "apply", "reject"],
-            "description": "提案动作（必填枚举）：submit=提交物料更改提案（冻结面/"
-                           "白名单/原子性/base 校验，不过即拒）；apply=应用已受理"
-                           "提案（content 写主仓目标文件并 pathspec commit，应用前"
-                           "复核）；reject=驳回提案记账（已应用提案被用户裁决回滚"
-                           "同样走本 action，outcome=reverted 存档保留供审计）",
+            "description": "submit=提交提案；apply=应用已受理提案；reject=驳回/回滚记账",
         },
         "layer": {
             "type": "string",
             "enum": ["L1", "L2", "L3"],
-            "description": "仅 action='submit'：提案层",
+            "description": "submit 必填：提案层",
         },
         "target": {
             "type": "string",
-            "description": "仅 action='submit'：目标物料路径",
+            "description": "submit 必填：目标物料路径",
         },
         "change_type": {
             "type": "string",
-            "description": "仅 action='submit'：变更类型",
+            "description": "submit 必填：变更类型",
         },
         "content": {
             "type": "string",
-            "description": "仅 action='submit'：变更内容全文",
+            "description": "submit 必填：变更内容全文",
         },
         "motivation": {
             "type": "string",
-            "description": "仅 action='submit'：动机/杠杆说明",
+            "description": "submit 必填：动机/杠杆说明",
         },
         "base_hash": {
             "type": "string",
-            "description": "仅 action='submit'：基线 git short HEAD（可选，防漂移）",
+            "description": "仅 submit：基线 git short HEAD（防漂移）",
         },
         "proposal_id": {
             "type": "string",
-            "description": "仅 action='apply'/'reject'：提案 id（submit 返回的 "
-                           "proposal_id）",
+            "description": "apply/reject 必填：提案 id（submit 回执给出）",
         },
         "message": {
             "type": "string",
-            "description": "仅 action='apply'：commit message（缺省 "
-                           "'evolve: apply <proposal_id>'）",
+            "description": "仅 apply：commit message（缺省 'evolve: apply <proposal_id>'）",
         },
         "reason": {
             "type": "string",
-            "description": "仅 action='reject'：驳回/回滚原因",
+            "description": "reject 必填：驳回/回滚原因",
         },
         "category": {
             "type": "string",
@@ -548,64 +504,17 @@ _PROPOSAL_SCHEMA = {
                 "system_fault",
                 "user_veto",
             ],
-            "description": "仅 action='reject'：驳回/回滚分类（判定证据账：归因"
-                           "准确率与 P3 一票否决的数据源；缺省 other）",
+            "description": "仅 reject：驳回/回滚分类（缺省 other）",
         },
     },
     "required": ["action"],
-    "oneOf": [
-        {
-            "properties": {
-                "action": {"const": "submit"},
-                "layer": {},
-                "target": {},
-                "change_type": {},
-                "content": {},
-                "motivation": {},
-                "base_hash": {},
-            },
-            "required": ["action", "layer", "target", "change_type",
-                         "content", "motivation"],
-            "additionalProperties": False,
-        },
-        {
-            "properties": {
-                "action": {"const": "apply"},
-                "proposal_id": {},
-                "message": {},
-            },
-            "required": ["action", "proposal_id"],
-            "additionalProperties": False,
-        },
-        {
-            "properties": {
-                "action": {"const": "reject"},
-                "proposal_id": {},
-                "reason": {},
-                "category": {},
-            },
-            "required": ["action", "proposal_id", "reason"],
-            "additionalProperties": False,
-        },
-    ],
 }
 
 _PROPOSAL_DESCRIPTION = (
-    "提案动作面（三写合一）。"
-    "action='submit'：提交物料更改提案（冻结面/白名单/原子性/base 校验，不过即拒；"
-    "target 落 mode_roleplay 三内容目录 yaml = 出厂内容提案，安检经 card 质检服务"
-    "（判定单源 card_lint）：结构+suspicious 阻断、HTML 标注落账）。最小示例："
-    "proposal(action='submit', layer='L2', "
-    "target='config/agents/main/agentos.yaml', change_type='tool_ids', "
-    "content='<变更全文>', motivation='<动机>')。"
-    "action='apply'：应用已受理提案——content 写入主仓目标文件（系统自动校验并热"
-    "生效）并 pathspec commit；出厂内容提案落 mode_roleplay 内容目录，装机生效须 "
-    "bump 种子插件版本（提示随 note，实际 bump 人审批准环节执行）。最小示例："
-    "proposal(action='apply', proposal_id='p20260101_120000')。"
-    "action='reject'：驳回提案：记录原因与分类（失败经验入账）；已应用的提案被"
-    "用户裁决回滚时同样走本 action（outcome=reverted，存档保留供审计）。最小示例："
-    "proposal(action='reject', proposal_id='p20260101_120000', "
-    "reason='<原因>', category='prediction_miss')。"
+    "提案动作面。submit=提交物料更改提案（冻结面/白名单/原子性/base 校验，不过即拒）；"
+    "apply=应用已受理提案（写目标文件并 pathspec commit；出厂内容提案装机生效须 bump "
+    "种子插件版本，见 note）；"
+    "reject=驳回提案记账，已应用提案被用户回滚也用它（outcome=reverted）。"
 )
 
 # 驳回分类账（ADR 2026-09-16）：外因识别/判断力失败/用户否决等裁决证据

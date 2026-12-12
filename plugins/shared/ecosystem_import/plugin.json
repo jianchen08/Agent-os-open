@@ -15,7 +15,7 @@
     "tools": [
       {
         "name": "ecosystem_translate",
-        "description": "把外部 Agent 插件目录（Codex，或 Claude Code 三形态：插件目录/市场条目/裸技能目录）翻译成 IR 摘要：插件身份/技能清单/MCP 事实位/agents 与 commands 与 hooks 事实摘要/许可证闸门结论与 license_file 事实位。只读，不写任何文件。MCP 服务器只报告事实位与安装提示——安装由 ecosystem_apply 的 apply_mcp=true 完成。",
+        "description": "把外部 Agent 插件目录（Codex；Claude Code 三形态自动识别）翻译成只读摘要：插件身份、技能清单、MCP/agents/commands/hooks 事实位、许可证闸门结论。不写任何文件；MCP 只报事实位，安装用 ecosystem_apply(apply_mcp=true)。",
         "render": {
           "card": "generic",
           "title": "外部生态翻译"
@@ -25,7 +25,7 @@
           "properties": {
             "source_dir": {
               "type": "string",
-              "description": "外部插件目录绝对路径（Codex：含 .codex-plugin/plugin.json；Claude Code：插件目录/市场根/裸技能根，形态自动识别）"
+              "description": "外部插件目录绝对路径（Codex 含 .codex-plugin/plugin.json；Claude Code 形态自动识别）"
             },
             "kind": {
               "type": "string",
@@ -34,11 +34,11 @@
                 "claude_code"
               ],
               "default": "codex",
-              "description": "来源生态类型：codex=Codex 插件；claude_code=Claude Code（三形态自动识别）"
+              "description": "来源生态：codex（缺省）| claude_code"
             },
             "entry": {
               "type": "string",
-              "description": "Claude Code 市场条目名（仅形态 2 使用；缺省取第一条）"
+              "description": "仅 claude_code 市场形态：条目名（缺省第一条）"
             }
           },
           "required": [
@@ -226,13 +226,25 @@
               "items": {
                 "type": "string"
               }
+            },
+            "success": {
+              "type": "boolean",
+              "description": "仅失败信封出现：false"
+            },
+            "error": {
+              "type": "string",
+              "description": "失败原因"
+            },
+            "error_code": {
+              "type": "string",
+              "description": "机器可读错误码（如 SOURCE_NOT_FOUND / KIND_UNSUPPORTED）"
             }
           }
         }
       },
       {
         "name": "ecosystem_apply",
-        "description": "把外部插件的技能整目录落地到用户根 skills/ 并登记来源/版本/许可证/commit。支持 Codex 与 Claude Code（三形态）。治理闸门 fail-closed：许可证、内容审查、技能 id 安全、同名存在任一不过即整批拒且零写入；未声明许可证可显式经 allow_undeclared_license 放行并留痕（已知排除的许可证不受该开关影响）。apply_mcp=true 时同刀把源 .mcp.json 的非 OAuth 服务器条目合并进当前配置根（同名以源为准、其余保留），OAuth 条目跳过并如实上报；实际写入的服务器名记入溯源登记册 mcp_written。",
+        "description": "把外部插件（Codex；Claude Code 三形态）的技能整目录落地到用户根 skills/，并登记来源/版本/许可证。治理闸门 fail-closed：许可证、内容审查、技能 id 安全、同名存在任一不过即整批拒且零写入。apply_mcp=true 时把源 .mcp.json 的非 OAuth 服务器合并进当前配置根（同名以源为准），OAuth 条目跳过并上报。",
         "render": {
           "card": "generic",
           "title": "外部生态落地"
@@ -242,7 +254,7 @@
           "properties": {
             "source_dir": {
               "type": "string",
-              "description": "外部插件目录绝对路径（Codex：含 .codex-plugin/plugin.json；Claude Code：插件目录/市场根/裸技能根，形态自动识别）"
+              "description": "外部插件目录绝对路径（Codex 含 .codex-plugin/plugin.json；Claude Code 形态自动识别）"
             },
             "kind": {
               "type": "string",
@@ -251,16 +263,16 @@
                 "claude_code"
               ],
               "default": "codex",
-              "description": "来源生态类型：codex=Codex 插件；claude_code=Claude Code（三形态自动识别）"
+              "description": "来源生态：codex（缺省）| claude_code"
             },
             "entry": {
               "type": "string",
-              "description": "Claude Code 市场条目名（仅形态 2 使用；缺省取第一条）"
+              "description": "仅 claude_code 市场形态：条目名（缺省第一条）"
             },
             "force": {
               "type": "boolean",
               "default": false,
-              "description": "覆盖同名已落地技能（默认 false：目标已存在即拒，不静默覆盖）"
+              "description": "覆盖同名已落地技能（缺省 false：已存在即拒）"
             },
             "on_skill_reject": {
               "type": "string",
@@ -269,17 +281,17 @@
                 "skip"
               ],
               "default": "abort",
-              "description": "批内技能闸门失败策略：abort=任一技能失败即整批拒、零写入（默认）；skip=跳过该技能并如实上报，其余照常落地（显式选择）"
+              "description": "技能闸门失败策略：abort=任一失败整批拒、零写入（缺省）；skip=跳过该技能并上报，其余照常落地"
             },
             "allow_undeclared_license": {
               "type": "boolean",
               "default": false,
-              "description": "显式放行未声明许可证（默认 false 拒收）；只覆盖「缺席」，已知且被清单排除的许可证（如 Proprietary）照旧拒收"
+              "description": "放行未声明许可证（缺省 false 拒收）；只覆盖缺席，已知被排除的许可证（如 Proprietary）照旧拒收"
             },
             "apply_mcp": {
               "type": "boolean",
               "default": false,
-              "description": "显式写 MCP 配置（默认 false 只报事实位）：true 时把源非 OAuth 服务器条目合并进当前配置根的 mcpServers（同名以源为准、其余条目保留；现值文件不可解析或缺 mcpServers 对象即拒写）；OAuth 条目本机暂无授权能力，跳过并如实上报"
+              "description": "写 MCP 配置（缺省 false 只报事实位）：true 时合并源非 OAuth 服务器到配置根 mcpServers（同名以源为准；现值不可解析即拒写），OAuth 条目跳过并上报"
             }
           },
           "required": [
@@ -392,6 +404,18 @@
                   }
                 }
               }
+            },
+            "success": {
+              "type": "boolean",
+              "description": "仅失败信封出现：false"
+            },
+            "error": {
+              "type": "string",
+              "description": "失败原因"
+            },
+            "error_code": {
+              "type": "string",
+              "description": "机器可读错误码（如 SOURCE_NOT_FOUND / KIND_UNSUPPORTED）"
             }
           }
         }

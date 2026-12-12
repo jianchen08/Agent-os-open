@@ -91,14 +91,14 @@ impl PluginInvokerImpl {
         // state/config/_log_ctx 各自一遍 to_writer 进同一缓冲，帧语义不变。
         // state.reads 切片投喂（组装单点 shared.rs）：声明非空 → 白名单控制键
         // ∪ 声明键切片；未声明 = 全量借用（零拷贝，迁移期默认字节不变）。
-        let state_payload =
-            crate::shared::state_feed_payload_with_base(manifest, ctx.state, ctx.base_state);
-        // M3b：三段序列化直写 client 复用缓冲（闭包借用 state_payload/config/
-        // log_ctx——均活到本调用结束），arguments String 独立分配清零。
+        // WP-C #1：切片值借用直写缓冲，不再组装 Value 深拷后二次序列化。
+        // M3b：三段序列化直写 client 复用缓冲（闭包借用 config/log_ctx——均活到
+        // 本调用结束），arguments String 独立分配清零。
         let result = match client
             .call_tool_raw_fragments(&mcp_tool_name, |buf| {
                 buf.extend_from_slice(b"{\"state\":");
-                serde_json::to_writer(&mut *buf, &state_payload)?;
+                crate::shared::write_state_feed(&mut *buf, manifest, ctx.state, ctx.base_state)
+                    .map_err(serde_json::Error::io)?;
                 buf.extend_from_slice(b",\"config\":");
                 serde_json::to_writer(&mut *buf, &call_config)?;
                 buf.extend_from_slice(b",\"_log_ctx\":");

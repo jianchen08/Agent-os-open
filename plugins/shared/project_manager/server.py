@@ -54,75 +54,39 @@ _PROJECT_STATE_DEF = project_state_tool.ProjectStateTool.get_tool_definition()
 
 # ── project：项目操作面（create / query / list / transition 合一） ────────
 # 原 project_create / project_state 两件按工具面审查 §十 合并计划收敛为一件
-# （工具面退役·任务C刀4）：action 必填枚举，oneOf 按 action 硬隔离参数集
+# （工具面退役·任务C刀4）：action 必填枚举，跨动作混带参数由 project() 分发面拦截并给教学错误
 # （create 与 query/list/transition 参数完全不相交）；create 侧 project_type
 # 仍由 config/tools/project_create.yaml 生成（映射唯一真值不变）；实现体
 # ProjectCreateTool / ProjectStateTool 原地复用不复制。
 _PROJECT_ACTION_DESC = (
-    "项目动作（必填枚举）：create=创建项目（真实文件夹+登记行+类型出生初始化）；"
-    "query=按 project_id 读登记行方案工作流状态；list=列举全部登记项目"
-    "（按更新时间倒序）；transition=申请状态迁移（触发用户审批）"
+    "create=建项目（必填 goal）；query=读工作流状态（必填 project_id）；"
+    "list=列举全部项目（不带其他参数）；transition=申请状态迁移"
+    "（必填 project_id/target_state/reason）。各动作只带自己的参数，混带会报错。"
 )
 
 
 def _build_project_input_schema() -> dict[str, Any]:
-    """合并 input_schema：action 选择器 + create/state 两侧参数 + oneOf 硬隔离。
+    """合并 input_schema：action 选择器 + create/state 两侧参数。
 
     create 侧 project_type 由 config/tools/project_create.yaml 生成（原锁步
     契约保持：配置改动不同步 manifest = 锁步测试红 + G2 拒注册）。
+    两侧各自的 action 属性不并入：state 侧的枚举不含 create，并入会覆盖掉
+    合并选择器（合并面丢 create = 模型按枚举不会走建项目）。
     """
-    create_props = dict(_PROJECT_CREATE_DEF.input_schema["properties"])
-    state_props = dict(_PROJECT_STATE_DEF.input_schema["properties"])
-    properties: dict[str, Any] = {"action": {
-        "type": "string",
-        "enum": ["create", "query", "list", "transition"],
-        "description": _PROJECT_ACTION_DESC,
-    }}
-    properties.update(create_props)
-    properties.update(state_props)
+    properties: dict[str, Any] = {}
+    for side in (_PROJECT_CREATE_DEF.input_schema, _PROJECT_STATE_DEF.input_schema):
+        properties.update({k: v for k, v in side["properties"].items() if k != "action"})
     return {
         "type": "object",
-        "properties": properties,
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["create", "query", "list", "transition"],
+                "description": _PROJECT_ACTION_DESC,
+            },
+            **properties,
+        },
         "required": ["action"],
-        "oneOf": [
-            {
-                "properties": {
-                    "action": {"const": "create"},
-                    "goal": {},
-                    "path": {},
-                    "mode_tags": {},
-                    "default_mode": {},
-                    "project_type": {},
-                },
-                "required": ["action", "goal"],
-                "additionalProperties": False,
-            },
-            {
-                "properties": {
-                    "action": {"const": "query"},
-                    "project_id": {},
-                },
-                "required": ["action", "project_id"],
-                "additionalProperties": False,
-            },
-            {
-                "properties": {
-                    "action": {"const": "list"},
-                },
-                "required": ["action"],
-                "additionalProperties": False,
-            },
-            {
-                "properties": {
-                    "action": {"const": "transition"},
-                    "project_id": {},
-                    "target_state": {},
-                    "reason": {},
-                },
-                "required": ["action", "project_id", "target_state", "reason"],
-                "additionalProperties": False,
-            },
-        ],
     }
 
 
@@ -231,24 +195,14 @@ _PROJECT_OUTPUT_SCHEMA: dict[str, Any] = {
 }
 
 _PROJECT_DESCRIPTION = (
-    "项目操作面（四动作合一）。"
-    "action='create'：创建项目（= 真实文件夹 + 登记行 + 类型出生初始化）。项目是"
-    "任务树分组锚点，不执行、无执行者；创建后把 project_id 传给 task_submit 挂靠，"
-    "任务即在项目文件夹下执行（默认 worktree 分叉）。同目录已登记时复用既有项目"
-    "（created=false）并幂等补装类型初始化。最小示例："
-    "project(action='create', goal='<项目标题>')（path/mode_tags/default_mode/"
-    "project_type 可选，project_type 映射说明见参数说明）。"
-    "action='query'：按 project_id 读登记行方案工作流状态。最小示例："
-    "project(action='query', project_id='<12hex>')。"
-    "action='list'：列举全部登记项目（无需 project_id，按更新时间倒序，含 "
-    "title/path/status）。最小示例：project(action='list')。"
-    "action='transition'：申请状态迁移（plan→running 定稿过门 / running→plan "
-    "修订回门），迁移触发用户审批（安全规则 needs_approval），审批通过前状态不变；"
-    "plan 态内 task_submit 仅允许派发调研/环境准备类任务，执行类任务会被状态闸拒绝；"
-    "done 由用户在界面管理，不在工具可迁集合内。最小示例："
-    "project(action='transition', project_id='<12hex>', target_state='running', "
-    "reason='<定稿说明>')。"
+    "项目管理（四动作）：create 建项目（真实文件夹 + 登记行 + 类型初始化）；"
+    "query 读项目工作流状态；list 列举全部项目；transition 申请状态迁移"
+    "（plan→running 定稿 / running→plan 修订，需用户审批，通过前状态不变）。"
+    "项目只是任务树分组锚点，不执行、无执行者：建好后把 project_id 传给 "
+    "task_submit 挂靠，任务即在项目文件夹下执行。plan 态只能派发调研/环境准备类"
+    "任务；done 只能由用户在界面设置。同目录已登记则复用既有项目（created=false）。"
 )
+
 
 _CREATE_ONLY_PARAMS = ("goal", "path", "mode_tags", "default_mode", "project_type")
 _STATE_ONLY_PARAMS = ("project_id", "target_state", "reason")

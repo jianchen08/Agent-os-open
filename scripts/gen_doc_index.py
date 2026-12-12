@@ -28,7 +28,13 @@ import judgment_gate as jg  # noqa: E402
 
 INDEX_REL = "docs/INDEX.md"
 WORKING_PREFIX = "docs/working/"
-HEADER = """<!-- 自动生成：scripts/gen_doc_index.py · 勿手改（手写会被门禁判 stale） -->
+HEADER = """---
+doc_id: 20261030-doc-index
+type: record
+status: active
+---
+
+<!-- 自动生成：scripts/gen_doc_index.py · 勿手改（手写会被门禁判 stale） -->
 <!-- 重新生成：python scripts/gen_doc_index.py --write -->
 
 # 文档索引

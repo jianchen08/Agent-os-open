@@ -150,7 +150,7 @@ def hub() -> _FakeCapabilityHub:
 def _install(monkeypatch: pytest.MonkeyPatch, hub: _FakeCapabilityHub) -> None:
     import http_api
 
-    monkeypatch.setattr(http_api, "_capability", hub.get)
+    monkeypatch.setattr(http_api._caps, "get_capability", hub.get)
 
 
 def _seed_state(hub: _FakeCapabilityHub, rows: list[dict[str, Any]]) -> None:

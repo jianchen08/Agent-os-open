@@ -33,7 +33,7 @@ _INPUT_SCHEMA: dict[str, Any] = {
         "project_id": {
             "type": "string",
             "minLength": 1,
-            "description": "项目 id（12hex 登记键）。query/transition 必填；list 无需",
+            "description": "项目 id（12hex；query/transition 必填，list 不用）",
         },
         "action": {
             "type": "string",
@@ -49,8 +49,8 @@ _INPUT_SCHEMA: dict[str, Any] = {
             "type": "string",
             "enum": ["plan", "running"],
             "description": (
-                "transition 的目标状态（合法边：plan→running 定稿过门；"
-                "running→plan 修订回门）。done 由用户界面管理，不在工具可迁集合内。"
+                "transition 必填：plan→running 定稿过门；running→plan 修订回门。"
+                "done 只能由用户在界面设置。"
             ),
         },
         "reason": {

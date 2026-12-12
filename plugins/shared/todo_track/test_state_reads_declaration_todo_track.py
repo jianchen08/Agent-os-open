@@ -15,8 +15,9 @@ assistant（_last_assistant_text）+ 一次性自愈重放窗口=近 10 条 assi
    尾条 assistant 解析与一次性自愈重放都必须照常工作——全量依赖回潮
    （改回裸 messages 或消费面越出窗口）时本用例红。
 
-控制键白名单镜像自 STATE_SLICE_CONTROL_KEYS（shared.rs），漂移时以 Rust 侧
-为真源同步本表（与 duplicate_check/test_state_reads_declaration.py 同款）。
+控制键白名单经 _libs/testing/state_slice 单源镜像 STATE_SLICE_CONTROL_KEYS
+（shared.rs），漂移由 tests/gates 镜像一致性用例执法
+（与 duplicate_check/test_state_reads_declaration.py 同款）。
 """
 
 from __future__ import annotations
@@ -40,25 +41,15 @@ for _d in (str(_DIR), str(_SHARED)):
     if _d not in sys.path:
         sys.path.insert(0, _d)
 
-# kernel/crates/invoker/src/shared.rs STATE_SLICE_CONTROL_KEYS（恒带控制键）。
-_CONTROL_KEYS = {
-    "pipeline_id",
-    "session_id",
-    "thread_id",
-    "message_id",
-    "run_id",
-    "task_id",
-    "workspace",
-    "conversation_mode",
-    "core_type",
-    "core_plugin",
-    "suspended",
-    "ended",
-    "next_phase",
-    "agent.id",
-    "model_tier",
-    "agent_level",
-}
+from _libs.testing.state_slice import (  # noqa: E402
+    CONTROL_KEYS,
+    manifest_reads,
+    slice_feed,
+    visible_keys,
+)
+
+# 控制键白名单（单源镜像 shared.rs STATE_SLICE_CONTROL_KEYS，恒带控制键）。
+_CONTROL_KEYS = set(CONTROL_KEYS)
 
 _STATE_GET = re.compile(r'\bstate\.get\(\s*"([^"]+)"')
 _STATE_GET_SQ = re.compile(r"\bstate\.get\(\s*'([^']+)'")
@@ -69,27 +60,14 @@ def _manifest() -> dict[str, Any]:
 
 
 def _manifest_reads() -> set[str]:
-    reads = (_manifest().get("state") or {}).get("reads") or []
+    reads = manifest_reads(_DIR)
     assert reads, "state.reads 已声明（非空声明 = 切片投喂前提），不得回退全量"
     assert "messages" not in reads, (
         "裸 messages = 全轨道投喂（装机 4f842e768aca 实测轨道膨胀至 110 万字符、"
         "post 组 35~50s/轮的投喂面根因），必须用 messages_tail:N 尾部切片"
     )
     # 切片条目形态归一：messages_tail:N 投喂键仍是 messages（尾部 N 条）。
-    return {"messages" if r.startswith("messages_tail:") else r for r in reads}
-
-
-def _slice_feed(full_state: dict[str, Any], reads: set[str]) -> dict[str, Any]:
-    """按内核切片契约组装投喂 state（控制键白名单 ∪ 声明键；缺键省略）。"""
-    out: dict[str, Any] = {k: full_state[k] for k in _CONTROL_KEYS if k in full_state}
-    for entry in (_manifest().get("state") or {}).get("reads") or []:
-        if entry.startswith("messages_tail:"):
-            n = int(entry.split(":", 1)[1])
-            if isinstance(full_state.get("messages"), list):
-                out["messages"] = full_state["messages"][-n:] if n else []
-        elif entry in full_state:
-            out[entry] = full_state[entry]
-    return out
+    return visible_keys(reads)
 
 
 def _load_plugin_module() -> Any:
@@ -159,7 +137,7 @@ class TestExtractUnderSliceFeed:
             "role": "assistant",
             "content": "- [ ] 新需求条目甲\n- [ ] 新需求条目乙",
         }
-        return asyncio.run(plugin.extract(_slice_feed(full_state, _manifest_reads())))
+        return asyncio.run(plugin.extract(slice_feed(full_state, manifest_reads(_DIR))))
 
     def test_tail_feed_extracts_latest_assistant_ops(self) -> None:
         updates = self._extract(rounds=40)
@@ -186,7 +164,7 @@ class TestExtractUnderSliceFeed:
                 "role": "assistant",
                 "content": f"- [ ] 近轮条目{idx}",
             }
-        updates = asyncio.run(plugin.extract(_slice_feed(full_state, _manifest_reads())))
+        updates = asyncio.run(plugin.extract(slice_feed(full_state, manifest_reads(_DIR))))
         assert updates.get("context.todo_state_v") == mod._TODO_STATE_VERSION
         for idx in range(10):
             assert f"近轮条目{idx}" in updates.get("context.todo_text", "")

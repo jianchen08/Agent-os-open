@@ -39,7 +39,7 @@ from plugin import IsolationGuard, set_env_caller  # noqa: E402
 
 def _make_guard(docker_available: bool = True) -> IsolationGuard:
     """构造 IsolationGuard，并让 decider 对 bash 返回 container 策略。"""
-    with patch("isolation.decider.IsolationDecider"):
+    with patch("_libs.isolation_decider.IsolationDecider"):
         guard = IsolationGuard(config={"docker_available": docker_available})
     mock_policy = MagicMock()
     mock_policy.isolation = IsolationLevel.CONTAINER

@@ -1,3 +1,4 @@
+# @feature: FP-0.2.二 权限校验 | @ci: python-coverage
 """P0-3 task_manage 权限覆盖修复测试（TDD）。
 
 回归安全缺口：``TaskTool`` 已有 ``_check_permission``（L1 会话隔离 / L2 父任务归属），
@@ -21,29 +22,45 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-# ── 路径注入：task 工具目录 + system/tasks 权威目录（0.2 平铺模块）──
+# ── 路径注入：共享根 + task 插件目录 + tasks 权威目录（0.2 平铺模块）──
 # 跨插件共享类型走 SDK（agentos_plugin_sdk，pip 安装，无需注入路径）。
-# tool.py 顶部 `from service import …` / `from task_types import …` 直接解析到
-# system/tasks 平铺模块；故注入 task 工具目录与 system/tasks 目录。
+# task/tool.py 顶部 `from state_machine import …` / `from task_types import …`
+# 解析到 tasks 平铺模块（合并权威位）；`from _root_api import …` 与 reconcile
+# 桥的 `tasks` 命名空间包解析到共享根。故注入共享根 + task 插件目录 + tasks 目录。
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_TASK_DIR = _REPO_ROOT / "plugins" / "shared" / "task"
-_TASKS_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"
-for _p in (str(_TASK_DIR), str(_TASKS_DIR)):
+_SHARED_ROOT = _REPO_ROOT / "plugins" / "shared"
+_TASK_DIR = _SHARED_ROOT / "task"
+_TASKS_DIR = _SHARED_ROOT / "tasks"
+for _p in (str(_SHARED_ROOT), str(_TASK_DIR), str(_TASKS_DIR)):
     if _p in sys.path:
         sys.path.remove(_p)
     sys.path.insert(0, _p)
 # 整 suite 收集时弹出先前测试缓存的可能同名平铺模块，避免 tool.py 的
-# `from service import …` / `from task_types import …` 命中错误缓存。
+# `from state_machine import …` 命中错误缓存。
 # task_types/agents_types 是 tasks 插件独占模块（全仓无同名竞争者），
 # 不得弹出——收集期已绑定的 TaskStatus 实例依赖其驻留，重载会复制枚举类。
 for _m in (
-    "tool",
     "service",
     "state_machine",
 ):
     sys.modules.pop(_m, None)
 
-import tool as task_tool  # noqa: E402
+# ── 显式路径绑定 task/tool.py（TaskTool = task_manage 工具实现）──
+# C4/三插件合并后裸名 `tool` 有两份同名件（task/tool.py 与 tasks/tool.py），
+# 裸 import 按 sys.path 序命中 tasks 件（无 TaskTool，集合期 AttributeError
+# 实锤）。与 plugins/shared/task/test_task_tool_gaps.py 同款（fb4dd154c 先例）：
+# importlib 按显式路径载入本插件 tool.py，唯一模块名占位——不占裸名 `tool`
+# 槽位，跑序无关。
+import importlib.util  # noqa: E402
+
+_task_tool_spec = importlib.util.spec_from_file_location(
+    "task_manage_tool_p0_test", _TASK_DIR / "tool.py"
+)
+assert _task_tool_spec is not None, "Cannot load task/tool.py"
+assert _task_tool_spec.loader is not None, "Cannot load task/tool.py"
+task_tool = importlib.util.module_from_spec(_task_tool_spec)
+sys.modules["task_manage_tool_p0_test"] = task_tool
+_task_tool_spec.loader.exec_module(task_tool)
 
 TaskTool = task_tool.TaskTool
 TaskModel = task_tool.TaskModel

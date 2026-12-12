@@ -18,15 +18,15 @@ trace 有 `router.stop_reason=llm_fail_loop` 与 `should_stop`，无任何 task.
 2. 行为面：按 manifest 声明切片投喂真实形态 state，熔断必须落非空
    class/reason/error（切片机制断裂时本用例红）。
 
-控制键白名单镜像自 STATE_SLICE_CONTROL_KEYS（shared.rs），漂移时以 Rust 侧
-为真源同步本表（与 agent_config_load/test_agent_config_load_state_reads.py 同款）。
+控制键白名单经 _libs/testing/state_slice 单源镜像 STATE_SLICE_CONTROL_KEYS
+（shared.rs），漂移由 tests/gates 镜像一致性用例执法
+（与 agent_config_load/test_agent_config_load_state_reads.py 同款）。
 """
 
 from __future__ import annotations
 
 import asyncio
 import importlib.util
-import json
 import re
 import sys
 from pathlib import Path
@@ -44,26 +44,15 @@ for _d in (str(_DIR), str(_SHARED)):
         sys.path.insert(0, _d)
 
 from _libs.pipeline_base.types import StateKeys  # noqa: E402
+from _libs.testing.state_slice import (  # noqa: E402
+    CONTROL_KEYS,
+    manifest_reads,
+    slice_feed,
+    visible_keys,
+)
 
-# kernel/crates/invoker/src/shared.rs STATE_SLICE_CONTROL_KEYS（恒带控制键）。
-_CONTROL_KEYS = {
-    "pipeline_id",
-    "session_id",
-    "thread_id",
-    "message_id",
-    "run_id",
-    "task_id",
-    "workspace",
-    "conversation_mode",
-    "core_type",
-    "core_plugin",
-    "suspended",
-    "ended",
-    "next_phase",
-    "agent.id",
-    "model_tier",
-    "agent_level",
-}
+# 控制键白名单（单源镜像 shared.rs STATE_SLICE_CONTROL_KEYS，恒带控制键）。
+_CONTROL_KEYS = set(CONTROL_KEYS)
 
 _LITERAL_GET = re.compile(r'ctx\.state\.get\(\s*"([^"]+)"')
 _LITERAL_GET_SQ = re.compile(r"ctx\.state\.get\(\s*'([^']+)'")
@@ -72,24 +61,10 @@ _STATE_GET = re.compile(r'(?<!ctx\.)\bstate\.get\(\s*"([^"]+)"')
 
 
 def _manifest_reads() -> set[str]:
-    manifest = json.loads((_DIR / "plugin.json").read_text(encoding="utf-8"))
-    reads = (manifest.get("state") or {}).get("reads") or []
+    reads = manifest_reads(_DIR)
     assert reads, "state.reads 已声明（非空声明 = 切片投喂前提），不得回退全量"
     # 切片条目形态归一：messages_tail:N 投喂键仍是 messages（尾部 N 条）。
-    return {"messages" if r.startswith("messages_tail:") else r for r in reads}
-
-
-def _slice_feed(full_state: dict[str, Any], reads: set[str]) -> dict[str, Any]:
-    """按内核切片契约组装投喂 state（控制键白名单 ∪ 声明键；缺键省略）。"""
-    out: dict[str, Any] = {k: full_state[k] for k in _CONTROL_KEYS if k in full_state}
-    for entry in reads:
-        if entry.startswith("messages_tail:"):
-            n = int(entry.split(":", 1)[1])
-            if isinstance(full_state.get("messages"), list):
-                out["messages"] = full_state["messages"][-n:] if n else []
-        elif entry in full_state:
-            out[entry] = full_state[entry]
-    return out
+    return visible_keys(reads)
 
 
 def _load_plugin_module() -> Any:
@@ -111,7 +86,7 @@ def _breaker_updates(full_state: dict[str, Any]) -> dict[str, Any]:
 
     mod = _load_plugin_module()
     plugin = mod.DuplicateCheckPlugin()
-    ctx = PluginContext(state=_slice_feed(full_state, _manifest_reads()), config={})
+    ctx = PluginContext(state=slice_feed(full_state, manifest_reads(_DIR)), config={})
     return asyncio.run(plugin.execute(ctx)).state_updates
 
 

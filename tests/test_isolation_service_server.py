@@ -60,8 +60,13 @@ class _StubManager:
 
     instances: list[_StubManager] = []
 
-    def __init__(self, providers_config_override: dict | None = None) -> None:
+    def __init__(
+        self,
+        providers_config_override: dict | None = None,
+        sandbox_service_caller: object | None = None,
+    ) -> None:
         self.providers_config_override = providers_config_override
+        self.sandbox_service_caller = sandbox_service_caller
         self.started = False
         self.stopped = False
         self.calls: list[tuple[str, dict]] = []
@@ -73,6 +78,10 @@ class _StubManager:
     def set_state_rows_provider(self, provider: object) -> None:
         """记录 state 行读面注入（销毁面 task.ws_meta 坐标通道接线）。"""
         self.state_rows_provider = provider
+
+    def set_state_point_provider(self, provider: object) -> None:
+        """记录点查读面注入（manager 双通道接线：聚合行 + 点查）。"""
+        self.state_point_provider = provider
 
     async def start(self) -> None:
         self.started = True

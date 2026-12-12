@@ -1,3 +1,4 @@
+// @feature: FP-0.2.〇 存储账本 | @vision: V3 可观测 | @ci: rust-test
 use super::*;
 
 use super::super::schema::DDL;
@@ -213,7 +214,8 @@ fn upsert_state_fields_batch_is_all_or_nothing() {
 ///
 /// 该索引的收益分两层：部分索引条件剪掉大体积非用量轨迹（收益主体），表达式列
 /// 免回表（增量）。故断言三件事——索引是部分索引、生产查询形状走索引、聚合值
-/// 只统计含 llm_usage 的行。消费方 SQL 原文见 plugins/shared/traces_usage.py。
+/// 只统计含 llm_usage 的行。消费方 = monitoring/cost_control 的 llm_usage 聚合
+/// （带租户包装形态的计划回归见 store/tests/llm_usage_tenant_index.rs）。
 #[test]
 fn test_llm_usage_aggregation_uses_partial_covering_index() {
     let store = SqliteStore::open_memory().unwrap();
@@ -221,7 +223,7 @@ fn test_llm_usage_aggregation_uses_partial_covering_index() {
 
     let ddl: String = conn
             .query_row(
-                "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='index' AND name='idx_traces_llm_usage'",
+                "SELECT COALESCE(sql, '') FROM sqlite_master WHERE type='index' AND name='idx_traces_llm_usage_tenant'",
                 [],
                 |r| r.get(0),
             )
@@ -275,8 +277,10 @@ fn test_llm_usage_aggregation_uses_partial_covering_index() {
         .map(|r| r.unwrap())
         .collect();
     assert!(
-        plans.iter().any(|p| p.contains("idx_traces_llm_usage")),
-        "按模型聚合必须命中 llm_usage 索引，实际计划 {plans:?}"
+        plans
+            .iter()
+            .any(|p| p.contains("idx_traces_llm_usage_tenant")),
+        "按模型聚合必须命中 llm_usage 租户覆盖索引，实际计划 {plans:?}"
     );
 
     let mut stmt = conn.prepare(by_model).unwrap();

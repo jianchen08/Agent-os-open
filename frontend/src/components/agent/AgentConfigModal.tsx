@@ -46,4 +46,3 @@ export function AgentConfigModal({ agent, isOpen, onClose, onSaved }: AgentConfi
   )
 }
 
-export default AgentConfigModal

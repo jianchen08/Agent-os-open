@@ -18,31 +18,30 @@ vi.mock('@/components/shared/markdown/MarkdownRenderer', () => ({
 const MD_DESCRIPTION = '方案要点：\n- **第一阶段**：搭建骨架\n- `npm install` 装依赖'
 
 describe('InteractionCard 描述 markdown 渲染', () => {
-  it('标题区描述走 MarkdownRenderer（choice 默认件）', () => {
+  it('标题区描述走 MarkdownRenderer（choice 默认件）', async () => {
     render(
       <InteractionCard
         {...cardProps(makeInteraction({ mode: 'choice', description: MD_DESCRIPTION }))}
       />,
     )
-    expect(screen.getAllByTestId('markdown').length).toBeGreaterThan(0)
-    expect(screen.getAllByTestId('markdown').some((el) => el.textContent === MD_DESCRIPTION)).toBe(
-      true,
-    )
+    const rendered = await screen.findAllByTestId('markdown')
+    expect(rendered.length).toBeGreaterThan(0)
+    expect(rendered.some((el) => el.textContent === MD_DESCRIPTION)).toBe(true)
     // 纯文本 <p> 渲染路径不得回归（描述原样直出 = 挤成一坨的旧形态）
     expect(screen.queryByText(MD_DESCRIPTION)).toBeNull()
   })
 
-  it('message 特性无 initialMessage 时描述兜底同样走 MarkdownRenderer', () => {
+  it('message 特性无 initialMessage 时描述兜底同样走 MarkdownRenderer', async () => {
     // 未知模式 → 通用兜底（message + text_input）
     render(
       <InteractionCard
         {...cardProps(makeInteraction({ mode: 'unknown', description: MD_DESCRIPTION }))}
       />,
     )
-    expect(screen.getAllByTestId('markdown').length).toBeGreaterThan(0)
+    expect((await screen.findAllByTestId('markdown')).length).toBeGreaterThan(0)
   })
 
-  it('initialMessage 优先：消息区渲染 initialMessage，不重复渲染描述', () => {
+  it('initialMessage 优先：消息区渲染 initialMessage，不重复渲染描述', async () => {
     render(
       <InteractionCard
         {...cardProps(
@@ -51,7 +50,7 @@ describe('InteractionCard 描述 markdown 渲染', () => {
       />,
     )
     expect(screen.getByText('开场白')).toBeInTheDocument()
-    const markdowns = screen.getAllByTestId('markdown')
+    const markdowns = await screen.findAllByTestId('markdown')
     expect(markdowns.some((el) => el.textContent === '开场白')).toBe(true)
   })
 })

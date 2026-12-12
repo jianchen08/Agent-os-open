@@ -81,8 +81,12 @@ export const queryKeys = {
   pipelineAllTasks: ['pipeline-all-tasks'] as const,
   /** 管道 runs 快照（GET /api/v1/pipelines/runs） */
   pipelineRuns: ['pipeline-runs'] as const,
-  /** 管道 states 快照（GET /api/v1/pipelines/state） */
+  /** 管道 states 快照（GET /api/v1/pipelines/state；FE-10：缓存只落白名单投影） */
   pipelineStates: ['pipeline-states'] as const,
+  /** 单管道全量 state 行（详情展开按 ids= 点拉；FE-10：错误长文不常驻索引） */
+  pipelineStateDetail: (pipelineId: string) => ['pipeline-states', 'detail', pipelineId] as const,
+  /** 详情点拉分条的前缀（持久化排除名单用） */
+  pipelineStateDetailPrefix: ['pipeline-states', 'detail'] as const,
   /** 项目登记列表（GET /ext/task_service/projects，项目=文件夹+登记行） */
   projectsRegistry: ['projects', 'registry'] as const,
   /** 项目登记 key 前缀（登记写操作后批量失效用） */

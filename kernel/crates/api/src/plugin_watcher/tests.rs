@@ -72,6 +72,9 @@ struct MockInvoker {
     /// B15-R1：force_unload（宿主驱逐）调用记录（plugin_id 按序）——watcher
     /// 检测到代码变更后"驱逐宿主"这一可观察副作用的落点。
     force_unloads: std::sync::Mutex<Vec<String>>,
+    /// K1：可编程内容指纹（plugin_id → 指纹）。缺省 = 不支持（`None`，不进
+    /// 账本）；测试据此模拟"源码面字节未变/已变"。
+    content_fingerprints: std::collections::HashMap<String, u64>,
 }
 
 #[async_trait]
@@ -159,6 +162,9 @@ impl PluginInvoker for MockInvoker {
             .push(plugin_id.to_string());
         Ok(())
     }
+    fn plugin_content_fingerprint(&self, manifest: &PluginManifest) -> Option<u64> {
+        self.content_fingerprints.get(&manifest.id).copied()
+    }
 }
 
 impl MockInvoker {
@@ -187,6 +193,7 @@ impl MockInvoker {
             invoke_tool_fail: false,
             invoke_calls: std::sync::atomic::AtomicUsize::new(0),
             force_unloads: std::sync::Mutex::new(Vec::new()),
+            content_fingerprints: std::collections::HashMap::new(),
         }
     }
 }
@@ -279,6 +286,7 @@ async fn sync_once_propagates_discover_error() {
         invoke_tool_fail: false,
         invoke_calls: std::sync::atomic::AtomicUsize::new(0),
         force_unloads: std::sync::Mutex::new(Vec::new()),
+        content_fingerprints: std::collections::HashMap::new(),
     };
     let registry_arc = std::sync::Arc::new(CapabilityRegistryImpl::new());
     let scopes = PluginScopeRegistry::new();
@@ -381,17 +389,23 @@ fn apply_registers_http_endpoints_for_new_plugin() {
     assert_eq!(report.tools_registered, 1);
 }
 
-/// G2：新插件上报与声明一致 → 全部注册，drifted_plugins 为空。
-#[tokio::test]
-async fn sync_once_consistent_plugin_registers_all_tools() {
-    let invoker = MockInvoker::new(vec![mk_manifest("p1", "tool", &["t1", "t2"], false)]);
-    let scopes = PluginScopeRegistry::new();
+/// G2 sync_once 标准装配（CD-K 测试去重 2026-12-10）：空 registry/known +
+/// 全默认出口（无 store / 无 hysteresis / 无 enablement），用例只保留自己的
+/// invoker 形态与断言。返回 (报告, registry_arc, known)。
+async fn sync_once_default(
+    invoker: &MockInvoker,
+    scopes: &PluginScopeRegistry,
+) -> (
+    SyncReport,
+    std::sync::Arc<CapabilityRegistryImpl>,
+    HashSet<String>,
+) {
     let registry_arc = std::sync::Arc::new(CapabilityRegistryImpl::new());
     let mut known = HashSet::new();
     let report = sync_once_with_store(
-        &invoker,
+        invoker,
         &registry_arc,
-        &scopes,
+        scopes,
         &mut known,
         &mut None,
         None,
@@ -404,6 +418,15 @@ async fn sync_once_consistent_plugin_registers_all_tools() {
     )
     .await
     .unwrap();
+    (report, registry_arc, known)
+}
+
+/// G2：新插件上报与声明一致 → 全部注册，drifted_plugins 为空。
+#[tokio::test]
+async fn sync_once_consistent_plugin_registers_all_tools() {
+    let invoker = MockInvoker::new(vec![mk_manifest("p1", "tool", &["t1", "t2"], false)]);
+    let scopes = PluginScopeRegistry::new();
+    let (report, registry_arc, _known) = sync_once_default(&invoker, &scopes).await;
     assert_eq!(report.tools_registered, 2);
     assert!(report.drifted_plugins.is_empty());
     assert_eq!(registry_arc.list_tools().len(), 2);
@@ -420,24 +443,7 @@ async fn sync_once_drifted_tool_is_rejected_from_registration() {
         "p1".into(),
         json!({ "tools": [{"name": "t1", "description": "t1"}] }),
     );
-    let registry_arc = std::sync::Arc::new(CapabilityRegistryImpl::new());
-    let mut known = HashSet::new();
-    let report = sync_once_with_store(
-        &invoker,
-        &registry_arc,
-        &scopes,
-        &mut known,
-        &mut None,
-        None,
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let (report, registry_arc, _known) = sync_once_default(&invoker, &scopes).await;
     assert_eq!(
         report.drifted_plugins,
         vec!["p1".to_string()],
@@ -464,24 +470,7 @@ async fn sync_once_verify_failure_does_not_block_install() {
     let mut invoker = MockInvoker::new(vec![mk_manifest("p1", "tool", &["t1"], false)]);
     let scopes = PluginScopeRegistry::new();
     invoker.list_tools_fail = true;
-    let registry_arc = std::sync::Arc::new(CapabilityRegistryImpl::new());
-    let mut known = HashSet::new();
-    let report = sync_once_with_store(
-        &invoker,
-        &registry_arc,
-        &scopes,
-        &mut known,
-        &mut None,
-        None,
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let (report, registry_arc, _known) = sync_once_default(&invoker, &scopes).await;
     assert!(
         !report.drifted_plugins.contains(&"p1".to_string()),
         "观测失败不是漂移：不进 drift 报告（账本标记 verify_incomplete）"
@@ -499,24 +488,7 @@ async fn sync_once_verify_failure_lenient_keeps_tools() {
     let mut invoker = MockInvoker::new(vec![mk_manifest("p1", "tool", &["t1"], false)]);
     let scopes = PluginScopeRegistry::new();
     invoker.list_tools_fail = true;
-    let registry_arc = std::sync::Arc::new(CapabilityRegistryImpl::new());
-    let mut known = HashSet::new();
-    let report = sync_once_with_store(
-        &invoker,
-        &registry_arc,
-        &scopes,
-        &mut known,
-        &mut None,
-        None,
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let (report, registry_arc, _known) = sync_once_default(&invoker, &scopes).await;
     assert!(report.drifted_plugins.is_empty());
     assert_eq!(
         report.tools_registered, 1,
@@ -1391,6 +1363,140 @@ async fn g2_boot_verify_cache_verified_ids_skip_spawn_observation() {
     }
 }
 
+/// ── K1：G2 boot 复验内容指纹账本（plugin_verify_ledger）────────────────
+/// G2 目标三件：ok1 声明↔实现一致（可验证）/ drift1 少报 ghost（判定漂移）/
+/// dead1 恒观测失败。
+fn ledger_fixture() -> Vec<PluginManifest> {
+    vec![
+        mk_manifest("ok1", "tool", &["t1"], false),
+        mk_manifest("drift1", "tool", &["t1", "ghost"], false),
+        mk_manifest("dead1", "tool", &["td_"], false),
+    ]
+}
+
+/// 构造 K1 面 mock：ok1 上报一致、drift1 少报 ghost、dead1 恒失败；内容指纹按
+/// `fps` 注入（缺省 = 不支持 `None` → 不进账本、每轮照常复验）。
+fn ledger_invoker(fps: &[(&str, u64)]) -> MockInvoker {
+    let mut inv = MockInvoker::new(ledger_fixture());
+    inv.list_tools.insert(
+        "drift1".into(),
+        json!({ "tools": [{"name": "t1", "description": "t1"}] }),
+    );
+    inv.fail_ids.insert("dead1".into());
+    for (id, fp) in fps {
+        inv.content_fingerprints.insert((*id).to_string(), *fp);
+    }
+    inv
+}
+
+/// 跑一轮 K1 面 boot 校验（无缓存 skip 集），返回（汇总, 契约态, tools/list
+/// 调用数——每次传入全新 mock，故计数即本轮探测数）。
+async fn run_ledger_boot(
+    inv: MockInvoker,
+) -> (
+    super::G2BootSummary,
+    std::collections::HashMap<String, String>,
+    usize,
+) {
+    let inv = Arc::new(inv);
+    let ledger = crate::contract::ContractLedger::new();
+    let registry = Arc::new(CapabilityRegistryImpl::new());
+    let scopes = PluginScopeRegistry::new();
+    let enablement = PluginEnablement::default();
+    let manifests = ledger_fixture();
+    let inv_dyn: Arc<dyn PluginInvoker> = inv.clone();
+    let summary = super::g2_boot_verify_all(
+        inv_dyn,
+        &manifests,
+        &enablement,
+        &ledger,
+        &registry,
+        &scopes,
+        &std::collections::HashSet::new(),
+        4,
+    )
+    .await;
+    let states = ledger
+        .snapshot()
+        .into_iter()
+        .map(|s| (s.plugin_id, s.gates.g2_consistency))
+        .collect();
+    let calls = inv.list_calls.load(std::sync::atomic::Ordering::Relaxed);
+    (summary, states, calls)
+}
+
+/// 钉住账本落点并在用例结束（含 panic 展开）复位——thread-local 覆盖，避免
+/// 残留在同线程后续用例上。
+struct LedgerPathGuard;
+
+impl Drop for LedgerPathGuard {
+    fn drop(&mut self) {
+        crate::plugin_verify_ledger::set_test_path_override(None);
+    }
+}
+
+/// 账本三段语义：首轮全量复验并入账（只有 verified 入账）→ 指纹未变免 spawn
+/// （cache_skipped 计入、契约态 cache_verified）→ 指纹变化重验并刷新账本。
+#[tokio::test]
+async fn g2_boot_verify_ledger_skips_unchanged_and_reprobes_on_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger_path = tmp
+        .path()
+        .join("data")
+        .join(crate::plugin_verify_ledger::LEDGER_FILENAME);
+    // 账本落点经单测专用覆盖钉住（用户空间 env 是进程全局态，并行用例不可靠）。
+    crate::plugin_verify_ledger::set_test_path_override(Some(ledger_path.clone()));
+    let _path_guard = LedgerPathGuard;
+
+    // 第一轮：空账本 → 全量探测；ok1 判定 verified 入账，漂移/失败两件不入账。
+    let (s1, states1, calls1) = run_ledger_boot(ledger_invoker(&[("ok1", 7)])).await;
+    assert_eq!(
+        (s1.verified, s1.drifted, s1.spawn_failed, s1.cache_skipped),
+        (1, 1, 1, 0),
+        "空账本 = 全量复验"
+    );
+    assert_eq!(
+        calls1, 5,
+        "三件全部 spawn 探测（dead1 观测失败含 2 次退避重试）"
+    );
+    assert_eq!(states1.get("ok1").map(String::as_str), Some("ok"));
+    let written = std::fs::read_to_string(&ledger_path).expect("首轮落盘账本");
+    assert!(
+        written.contains("ok1"),
+        "判定 verified 的插件入账: {written}"
+    );
+    assert!(
+        !written.contains("drift1") && !written.contains("dead1"),
+        "漂移/观测失败不入账: {written}"
+    );
+
+    // 第二轮：ok1 指纹未变 → 免 spawn；漂移/失败两件照常复验（复验预算不受影响）。
+    let (s2, states2, calls2) = run_ledger_boot(ledger_invoker(&[("ok1", 7)])).await;
+    assert_eq!(s2.cache_skipped, 1, "指纹未变 → 免 spawn 复验");
+    assert_eq!(
+        (s2.verified, s2.drifted, s2.spawn_failed),
+        (0, 1, 1),
+        "免验件不重复判定，其余照常收口"
+    );
+    assert_eq!(calls2, 4, "只有漂移/失败两件被探测（dead1 含退避重试）");
+    assert_eq!(
+        states2.get("ok1").map(String::as_str),
+        Some("cache_verified"),
+        "免验件如实登记 cache_verified（区别于 not_covered）"
+    );
+
+    // 第三轮：ok1 源码面变化（指纹 7→8）→ 必须重验，账本刷新为新指纹。
+    let (s3, _, calls3) = run_ledger_boot(ledger_invoker(&[("ok1", 8)])).await;
+    assert_eq!(s3.cache_skipped, 0, "指纹变化 → 重验");
+    assert_eq!(s3.verified, 1);
+    assert_eq!(calls3, 5, "三件重新全部探测");
+    let rewritten = std::fs::read_to_string(&ledger_path).expect("第三轮落盘账本");
+    assert!(
+        rewritten.contains(":0000000000000008"),
+        "账本刷新为新一轮指纹: {rewritten}"
+    );
+}
+
 /// 零声明 external MCP（一行接入形态）：entry=mcp:external + 空 capabilities。
 fn mk_manifest_dynamic_mcp(id: &str) -> PluginManifest {
     let v = json!({
@@ -1698,24 +1804,7 @@ async fn sync_rejects_new_plugin_with_missing_required_dep() {
     let scopes = PluginScopeRegistry::new();
     m.requires_services = vec!["ghost.read".to_string()];
     let invoker = MockInvoker::new(vec![m]);
-    let registry_arc = std::sync::Arc::new(CapabilityRegistryImpl::new());
-    let mut known = HashSet::new();
-    let report = sync_once_with_store(
-        &invoker,
-        &registry_arc,
-        &scopes,
-        &mut known,
-        &mut None,
-        None,
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        &mut HashMap::new(),
-        None,
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let (report, registry_arc, known) = sync_once_default(&invoker, &scopes).await;
     assert_eq!(report.dependency_rejected, vec!["dep_app".to_string()]);
     assert!(report.new_plugin_ids.is_empty(), "依赖缺失的插件不注册");
     assert!(registry_arc.list_tools().is_empty());
@@ -3441,6 +3530,79 @@ plugins:
     assert!(
         enablement.is_enabled("off_plugin", Some(true)),
         "manifest 自带 enabled 声明优先级高于 profile"
+    );
+}
+
+/// KE-2 ③-a 热发现 × profile 重读端到端锚：watcher 每趟按文件戳门控取
+/// enablement——profile 禁用时插件不注册；写盘启用后下一拍注册（戳变即
+/// 重读）；之后未写盘的多拍保持注册（未变复用结果不改变语义）。
+#[tokio::test]
+async fn watcher_profile_reload_follows_disk_stamp_changes() {
+    let config_root = tempfile::tempdir().unwrap();
+    let plugins_dir = tempfile::tempdir().unwrap();
+    // 钉用户配置层：profile 解析的落点不得是开发机真实用户目录。
+    let _user = crate::test_env::pin_user_config_dir(&config_root.path().join("user-config"));
+    let kernel_cfg = config_root.path().join("kernel");
+    std::fs::create_dir_all(&kernel_cfg).unwrap();
+    let profile_path = kernel_cfg.join("default_profile.yaml");
+    std::fs::write(
+        &profile_path,
+        "version: 1\nplugins:\n  toggle:\n    enabled: false\n",
+    )
+    .unwrap();
+
+    let invoker = Arc::new(MockInvoker::new(vec![mk_manifest(
+        "toggle",
+        "tool",
+        &["t_toggle"],
+        false,
+    )]));
+    let registry_arc = Arc::new(CapabilityRegistryImpl::new());
+    let handle = PluginWatcher::new(
+        plugins_dir.path().to_path_buf(),
+        invoker,
+        registry_arc.clone(),
+        HashSet::new(),
+    )
+    .with_profile_reload(config_root.path().to_path_buf())
+    .with_debounce(Duration::from_millis(10))
+    .with_poll_interval(Duration::from_millis(50))
+    .spawn();
+
+    let registered = |registry: &CapabilityRegistryImpl, id: &str| {
+        registry.list_tools().iter().any(|t| t.plugin_id == id)
+    };
+
+    // 第一拍：盘上 profile 禁用 → 不注册。
+    wait_until(Duration::from_secs(5), || {
+        handle.sync_count.load(std::sync::atomic::Ordering::Relaxed) >= 1
+    })
+    .await;
+    assert!(
+        !registered(&registry_arc, "toggle"),
+        "disabled 插件不得进注册表"
+    );
+
+    // 写盘启用（内容长度也变，保证文件戳必变）→ 下一拍读新 profile 并注册。
+    std::fs::write(
+        &profile_path,
+        "version: 1\nplugins:\n  toggle:\n    enabled: true\ndefaults:\n  enabled: true\n",
+    )
+    .unwrap();
+    wait_until(Duration::from_secs(5), || {
+        registered(&registry_arc, "toggle")
+    })
+    .await;
+
+    // 后续多拍（profile 不再写盘）：注册面保持，未变复用不得改变语义。
+    let at = handle.sync_count.load(std::sync::atomic::Ordering::Relaxed);
+    wait_until(Duration::from_secs(5), || {
+        handle.sync_count.load(std::sync::atomic::Ordering::Relaxed) >= at + 2
+    })
+    .await;
+    assert!(
+        registered(&registry_arc, "toggle"),
+        "profile 未变期间已注册插件保持"
     );
 }
 

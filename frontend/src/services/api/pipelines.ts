@@ -1,6 +1,7 @@
 /** 管道运行快照 API 服务（统一管道管理数据源，内核 `/api/v1/pipelines/runs`） */
 
 import { API_ENDPOINTS } from '@/constants/api'
+import { PIPELINE_STATE_INDEX_KEYS } from '@/constants/pipelineState'
 import { apiClient } from '@/services/api/client'
 import { normalizeModeTags } from '@/services/schema/modeOptions'
 import type { PipelineRunInfo, PipelineStatus } from '@/types/pipeline'
@@ -287,17 +288,77 @@ export function mapStateInfoToViewModel(info: PipelineStateInfo): PipelineStateE
   }
 }
 
-/** 管道 state 摘要列表响应 */
-interface PipelineStatesResponse {
+/** 管道 state 摘要列表响应（FP-PSLIST：server_time 为增量取的响应级时间锚） */
+export interface PipelineStatesResponse {
   items: PipelineStateInfo[]
+  server_time?: string
 }
 
-/** 拉取管道 state 摘要（内核 PipelineStateRegistry + checkpoint 兜底） */
-export async function fetchPipelineStates(): Promise<PipelineStateInfo[]> {
+// ── FE-10 管道状态索引化：常驻内存只留白名单投影 ──────────────────────────
+//
+// 常驻判据（调度方裁定 2026-12-11）= 始终可见的界面离开它就画不出来：
+// - 折叠行（状态图标/名称/阶段/模式徽标/行名）与行级「⋮」动作菜单（工作区
+//   入口随菜单同步渲染）+ 标题/模式解析 → 下方白名单键；
+// - 错误正文（raw_error / run.plugin_errors / run_stop_reason /
+//   suspended_reason / task.failure_reason）与 LLM 观测四键（llm_model /
+//   context_window / track.llm_usage / context.compression）只有「打开详情 /
+//   当前管道」两类消费面 → 不进索引，由 usePipelineStateDetailQuery 按
+//   ids= 点拉承接（「有无失败」由 run_status + task.failure_class 承载）。
+// 内核侧字段白名单参数（fields=）落地后，本清单即请求参数位（改一行）。
+
+/** 索引白名单（内核扁平键）：本清单之外的状态键一律不落常驻缓存。
+ *  定义在 constants（消费方与测试的模块 mock 面不因静态键表扩大），此处
+ *  re-export 保持既有导入面。 */
+export { PIPELINE_STATE_INDEX_KEYS }
+
+/** 索引行 state（白名单键的窄类型；结构上是 PipelineStateSummary 子集） */
+export type PipelineStateIndexState = Pick<
+  PipelineStateSummary,
+  (typeof PIPELINE_STATE_INDEX_KEYS)[number]
+>
+
+/** 索引行：常驻内存的管道状态投影（pipeline_id → 行；视图模型适配层原样可用） */
+export interface PipelineStateIndexEntry {
+  pipeline_id: string
+  thread_id?: string
+  /** memory=内存常驻（当前活跃）/ checkpoint=DB 冷数据兜底（随行透传） */
+  source: PipelineStateInfo['source']
+  state: PipelineStateIndexState
+}
+
+/** state 条目 → 索引行投影：白名单键直取，未命中键不落地。纯函数不改输入行。 */
+export function projectStatesIndex(items: PipelineStateInfo[]): Record<string, PipelineStateIndexEntry> {
+  const next: Record<string, PipelineStateIndexEntry> = {}
+  for (const info of items) {
+    const source = info.state as Record<string, unknown>
+    const state = {} as Record<string, unknown>
+    for (const key of PIPELINE_STATE_INDEX_KEYS) {
+      const value = source[key]
+      if (value !== undefined) state[key] = value
+    }
+    next[info.pipeline_id] = {
+      pipeline_id: info.pipeline_id,
+      thread_id: info.thread_id,
+      source: info.source,
+      state: state as PipelineStateIndexState,
+    }
+  }
+  return next
+}
+
+/** 拉取管道 state 摘要（内核 PipelineStateRegistry + checkpoint 兜底）。
+ *  请求级关闭自动重试：内核单次聚合耗时长，5xx 自动重试会把一次调用放大成
+ *  三次聚合——失败原样上抛，新鲜度由 query 层的轮询/事件失效承担。
+ *  signal 原样接到传输层：调用方取消在途请求的唯一通道。
+ *  params 透传 FP-PSLIST 加法式参数（view=compact / updated_since / ids）。 */
+export async function fetchPipelineStates(
+  options: { signal?: AbortSignal; params?: Record<string, string> } = {},
+): Promise<PipelineStatesResponse> {
   const response = await apiClient.get<PipelineStatesResponse>(
     API_ENDPOINTS.PIPELINES.STATE,
+    { signal: options.signal, noAutoRetry: true, params: options.params },
   )
-  return response.data.items ?? []
+  return response.data
 }
 
 /** GET /api/v1/pipelines 条目（管道插件清单，pipelines_handler） */

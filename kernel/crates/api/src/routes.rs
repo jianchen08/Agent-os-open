@@ -1401,6 +1401,113 @@ pub(crate) fn state_export_keys(export: &ExportFields) -> Vec<String> {
     keys
 }
 
+/// `/pipelines/state` 查询参数（FP-PSLIST，加法式：全缺省 = 旧形态零变化）。
+#[derive(serde::Deserialize, Default)]
+pub struct PipelinesStateQuery {
+    /// `compact` = 紧凑投影（剔除详情大字段）；缺省/其他值 = 旧全量形态。
+    #[serde(default)]
+    pub view: Option<String>,
+    /// 逗号分隔 pipeline_id 子集（点拉）；registry 内存行与 DB 冷行同受过滤。
+    #[serde(default)]
+    pub ids: Option<String>,
+    /// 增量锚：只返回表行 `updated_at` 晚于该 RFC3339 时刻的管道。无表行的
+    /// 纯内存行更新时刻不可判，恒包含（保守方向多给不漏给）；非法格式 400。
+    #[serde(default)]
+    pub updated_since: Option<String>,
+    /// 字段白名单投影（FP-PSLIST）：逗号分隔扁平键（如
+    /// `fields=run_status,task.status`）。带它时每个管道只返回白名单内的键，
+    /// 存储读面集合式只取白名单键（不经全量组装再裁剪）；可与 `view` / `ids` /
+    /// `updated_since` 叠加（与 `view=compact` 叠加 = 交集）。键必须在出口键集
+    /// （内核基线 ∪ manifest export_fields）内，否则 400；空串/全分隔符视为未带。
+    #[serde(default)]
+    pub fields: Option<String>,
+}
+
+/// 紧凑视图剔除的详情大字段（FP-PSLIST；WP-G P11 实测占响应 62%：列表消费方
+/// 均不具名使用，详情按需取走既有按键点查）。加法式：仅 `view=compact` 生效。
+pub(crate) const COMPACT_VIEW_EXCLUDE_KEYS: &[&str] = &[
+    "task.eval_summary",
+    "task.description",
+    "evaluation",
+    "evaluation_history",
+];
+
+/// 紧凑视图的出口键集：[`state_export_keys`] 剔除详情大字段——blob 形态字段
+/// 连存储层内容读取都不发生（不只投影面裁剪）。
+pub(crate) fn state_export_keys_compact(export: &ExportFields) -> Vec<String> {
+    state_export_keys(export)
+        .into_iter()
+        .filter(|k| !COMPACT_VIEW_EXCLUDE_KEYS.contains(&k.as_str()))
+        .collect()
+}
+
+/// 紧凑视图的摘要投影剔除（与 [`state_export_keys_compact`] 同一黑名单）。
+pub(crate) fn compact_prune(mut summary: serde_json::Value, compact: bool) -> serde_json::Value {
+    if compact {
+        if let Some(obj) = summary.as_object_mut() {
+            for k in COMPACT_VIEW_EXCLUDE_KEYS {
+                obj.remove(*k);
+            }
+        }
+    }
+    summary
+}
+
+/// 解析 `fields` 白名单（FP-PSLIST）：逗号分隔扁平键，trim + 去重保序；
+/// 空串 / 全分隔符视为未带（None，旧形态零变化）。
+fn parse_fields_filter(raw: Option<&str>) -> Option<Vec<String>> {
+    let raw = raw?;
+    if raw.is_empty() {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut keys = Vec::new();
+    for k in raw.split(',') {
+        let k = k.trim();
+        if !k.is_empty() && seen.insert(k.to_string()) {
+            keys.push(k.to_string());
+        }
+    }
+    if keys.is_empty() {
+        None
+    } else {
+        Some(keys)
+    }
+}
+
+/// fields 白名单合法性（AC-3）：键必须在出口键集内 = 内核基线键 ∪ 插件
+/// export_fields 声明（精确命中或 `前缀.*` 通配覆盖），外加端点合成键
+/// `message_count`（非存储键：由内存行 `messages` 数组派生条数，冷行如实
+/// 缺键——`messages` 本体不出库，请求它仍 400）。出口集外的键由调用方
+/// 400 拒绝，不静默丢弃。
+fn is_export_whitelisted_key(key: &str, export: &ExportFields) -> bool {
+    key == "message_count" || STATE_BASELINE_KEYS.contains(&key) || export.contains(key)
+}
+
+/// 内存热行的白名单投影（fields 读面）：只保留白名单键（对象形态键值保真，
+/// 非对象原样透交 summarize_state）。`message_count` 是合成键——点名它时
+/// 保留 `messages` 数组喂给 summarize_state 派生条数（数组本体仍不出口）。
+/// 存储冷读侧已由集合式查询只取白名单键，内存侧同刀收窄——两侧都不得先
+/// 全量组装再裁剪。
+fn project_state_to_keys(state: &serde_json::Value, keys: &[String]) -> serde_json::Value {
+    match state.as_object() {
+        Some(obj) => {
+            let mut out = serde_json::Map::with_capacity(keys.len());
+            for k in keys {
+                if k == "message_count" {
+                    if let Some(v) = obj.get("messages") {
+                        out.insert("messages".to_string(), v.clone());
+                    }
+                } else if let Some(v) = obj.get(k.as_str()) {
+                    out.insert(k.clone(), v.clone());
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        None => state.clone(),
+    }
+}
+
 /// 查询面冷行 = 仅 `pipeline_state` 表行（键值行形态，逐字段点查——2026-12-04
 /// 口径：表行 = 唯一查询真值，checkpoint 仅存档供回退/分支/resume 恢复，查询面
 /// 一律不读）。运行状态 `run_status` 是表行簿记键，随表行如实出口；投影缺失即
@@ -1455,14 +1562,124 @@ pub(crate) async fn table_state_row(
 pub async fn pipelines_state_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<PipelinesStateQuery>,
 ) -> Result<axum::Json<serde_json::Value>, ApiError> {
     let tenant_ctx = endpoint_tenant_ctx(&state, &headers).await?;
     let tenant_id = tenant_ctx.tenant_id;
 
+    // ── 加法式参数解析（FP-PSLIST；全缺省 = 旧形态零变化）──
+    let compact = query.view.as_deref() == Some("compact");
+    let id_filter: Option<std::collections::HashSet<String>> = query.ids.as_deref().map(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
+    });
+    let since = match query.updated_since.as_deref() {
+        None | Some("") => None,
+        Some(raw) => match chrono::DateTime::parse_from_rfc3339(raw) {
+            Ok(t) => Some(t),
+            Err(_) => {
+                return Err(ApiError::BadRequest {
+                    message: "updated_since 须为 RFC3339 时刻（如 2026-12-10T00:00:00Z）"
+                        .to_string(),
+                });
+            }
+        },
+    };
+    let field_filter = parse_fields_filter(query.fields.as_deref());
     // 出口声明按当前 manifest 集合实时收集（热重载刷新后下一请求即生效）
     let export = ExportFields::from_manifests(state.manifests.read().await.iter());
-    // 出口键集下推存储层，冷读与补齐只拉取声明列
-    let export_keys = state_export_keys(&export);
+    // fields 校验（AC-3）：出口键集外的键 400 带原因与键名，不静默丢弃
+    if let Some(keys) = &field_filter {
+        let bad: Vec<String> = keys
+            .iter()
+            .filter(|k| !is_export_whitelisted_key(k.as_str(), &export))
+            .cloned()
+            .collect();
+        if !bad.is_empty() {
+            return Err(ApiError::BadRequest {
+                message: format!(
+                    "fields 含出口键集之外的键（{}）：fields 只接受导出白名单内键\
+                     （内核基线 ∪ manifest export_fields 声明）",
+                    bad.join(",")
+                ),
+            });
+        }
+    }
+    // 出口键集下推存储层，冷读与补齐只拉取声明列（compact 同步剔除详情大字段；
+    // fields 白名单在场则进一步收窄为白名单本身——与 compact 叠加 = 交集）
+    let export_keys: Vec<String> = match (&field_filter, compact) {
+        (Some(keys), true) => keys
+            .iter()
+            .filter(|k| !COMPACT_VIEW_EXCLUDE_KEYS.contains(&k.as_str()))
+            .cloned()
+            .collect(),
+        (Some(keys), false) => keys.clone(),
+        (None, true) => state_export_keys_compact(&export),
+        (None, false) => state_export_keys(&export),
+    };
+    // fields 投影读面（AC-2）：一条集合式租户读拉回全部管道的白名单键行
+    // （替代逐管道点查 N+1，走 idx_state_key_value 现有索引）；内存行补齐与
+    // 冷行组装共用本结果。查询失败降级空表（内存行照常投影、冷行按既有
+    // 「读取失败跳行」口径处理），warn 留痕。缺省路径保持既有逐管道读不变。
+    let mut tenant_projection: std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, serde_json::Value>,
+    > = Default::default();
+    if field_filter.is_some() {
+        if let Some(store) = state.store.as_ref() {
+            match store
+                .load_tenant_pipeline_state_keys(&tenant_id, &export_keys)
+                .await
+            {
+                Ok(m) => tenant_projection = m,
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "load_tenant_pipeline_state_keys 集合读失败，fields 投影降级空表"
+                    );
+                }
+            }
+        }
+    }
+    // 管道 → 最新表行 updated_at（RFC3339 写面，字典序 = 时序）：增量过滤锚 +
+    // 逐项 `updated_at` 出口。查询失败降级空 map（过滤恒包含、updated_at 缺键
+    // ——保守方向），warn 留痕。
+    let updated_at: std::collections::HashMap<String, String> = match state.store.as_ref() {
+        Some(store) => match store.pipeline_state_updated_at(&tenant_id).await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "pipeline_state_updated_at 查询失败，增量锚降级（过滤恒包含）"
+                );
+                Default::default()
+            }
+        },
+        None => Default::default(),
+    };
+    let include = |pid: &str| -> bool {
+        if let Some(set) = &id_filter {
+            if !set.contains(pid) {
+                return false;
+            }
+        }
+        if let Some(anchor) = &since {
+            // 无表行（纯内存新生儿）不在锚集：更新时刻不可判，保守包含。
+            // 时序比较用解析后的时刻（RFC3339 字面形态可差异：Z / +00:00、小数
+            // 秒位数），字符串直比会错判；行时间戳解析失败保守包含。
+            match updated_at
+                .get(pid)
+                .map(|ts| chrono::DateTime::parse_from_rfc3339(ts))
+            {
+                Some(Ok(ts)) if ts <= *anchor => return false,
+                _ => {}
+            }
+        }
+        true
+    };
 
     // 1) 内存热数据：registry 全部条目（锁内取 state 快照提摘要）
     let registry = agentos_session::pipeline_state_registry::global_registry();
@@ -1472,52 +1689,52 @@ pub async fn pipelines_state_handler(
         if listing.tenant_id != tenant_id {
             continue;
         }
+        if !include(&listing.pipeline_id) {
+            continue;
+        }
         let Some(entry) = registry.get(&listing.tenant_id, &listing.pipeline_id) else {
             continue;
         };
         seen.insert(listing.pipeline_id.clone());
         let summary = {
             let e = entry.read();
-            summarize_state(&e.state, &export)
+            match &field_filter {
+                // fields 白名单投影：内存热行同刀收窄（只投影白名单键）
+                Some(keys) => compact_prune(
+                    summarize_state(&project_state_to_keys(&e.state, keys), &export),
+                    compact,
+                ),
+                None => compact_prune(summarize_state(&e.state, &export), compact),
+            }
         };
-        items.push(json!({
+        let mut item = json!({
             "pipeline_id": listing.pipeline_id,
             "thread_id": listing.thread_id,
             "agent_id": listing.agent_id,
             "source": "memory",
             "state": summary,
-        }));
+        });
+        if let Some(ts) = updated_at.get(listing.pipeline_id.as_str()) {
+            item["updated_at"] = json!(ts);
+        }
+        items.push(item);
     }
 
     // 1.5) DB 任务域镜像补齐（与 capability_router pipeline-state.list 同款语义）：
     // run 期间引擎只在本地内存推进 state，registry 快照拍在 stage_finalize（run
     // 收尾）——运行中的内存行停在出生/上次终态，llm_model / track.llm_usage /
     // context_window 等每轮投影键全部缺失，前端用量指示器拿不到任何模型信息。
-    // 按 export 白名单从 pipeline_state 表补齐内存行缺失键（内存已有键不覆盖：
-    // pipeline-state.update 热路径双写内存+表，两处一致的键无需仲裁）。
     if let Some(store) = state.store.as_ref() {
-        for item in items.iter_mut() {
-            if item.get("source").and_then(|v| v.as_str()) != Some("memory") {
-                continue;
-            }
-            let Some(pid) = item.get("pipeline_id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            let Ok(fields) = store
-                .load_pipeline_state_keys(pid, &tenant_id, &export_keys)
-                .await
-            else {
-                continue;
-            };
-            let Some(obj) = item.get_mut("state").and_then(|v| v.as_object_mut()) else {
-                continue;
-            };
-            for (k, v) in fields {
-                if export.contains(&k) && !obj.contains_key(&k) {
-                    obj.insert(k, v);
-                }
-            }
-        }
+        backfill_memory_rows_from_table(
+            &mut items,
+            store,
+            field_filter.as_ref(),
+            &mut tenant_projection,
+            &tenant_id,
+            &export,
+            &export_keys,
+        )
+        .await;
     }
 
     // 2) DB 冷数据兜底：运行簿记清单里 registry 未覆盖的管道读最新 checkpoint
@@ -1534,32 +1751,99 @@ pub async fn pipelines_state_handler(
                 Some(p) if !p.is_empty() => p.to_string(),
                 _ => continue,
             };
-            if seen.contains(&pid) {
+            if seen.contains(&pid) || !include(&pid) {
                 continue;
             }
             // 运行簿记每管道恰一条当前运行投影——首个命中后登记去重（防同管道
             // 重复出口）。
             seen.insert(pid.clone());
-            // 冷兜底行 = 仅 pipeline_state 表行（复用 table_state_row：出生键创建
-            // 即落表 + persistent_fields 随写 + run 簿记随写，列表消费键齐全；
-            // 查询面不读 checkpoint——2026-12-04 口径，checkpoint 仅存档供恢复）。
-            // 运行状态 run_status（表行簿记键）随表行如实出口，投影缺失即如实
-            // 缺键（谁终态谁随写，runs 退役收尾 ADR 2026-10-08）。
-            let summary = match table_state_row(&store, &pid, &tenant_id, &export_keys).await {
-                Some(st) => summarize_state(&st, &export),
+            // 冷兜底行 = 仅 pipeline_state 表行（出生键创建即落表 +
+            // persistent_fields 随写 + run 簿记随写，列表消费键齐全；查询面不读
+            // checkpoint——2026-12-04 口径，checkpoint 仅存档供恢复）。运行状态
+            // run_status（表行簿记键）随表行如实出口，投影缺失即如实缺键
+            // （谁终态谁随写，runs 退役收尾 ADR 2026-10-08）。
+            // fields 读面 = 集合式租户读结果（零逐管道查询）；缺行/空组 =
+            // 真孤儿不出口（与 table_state_row 的 None 同口径）。
+            let table_state = match &field_filter {
+                Some(_) => match tenant_projection.remove(&pid) {
+                    Some(m) if !m.is_empty() => {
+                        Some(serde_json::Value::Object(m.into_iter().collect()))
+                    }
+                    _ => None,
+                },
+                None => table_state_row(&store, &pid, &tenant_id, &export_keys).await,
+            };
+            let summary = match table_state {
+                Some(st) => compact_prune(summarize_state(&st, &export), compact),
                 None => continue, // 表行空 = 真孤儿不出口
             };
-            items.push(json!({
+            let mut item = json!({
                 "pipeline_id": pid,
                 "thread_id": row.thread_id.clone().unwrap_or_default(),
                 "agent_id": serde_json::Value::Null,
                 "source": "table",
                 "state": summary,
-            }));
+            });
+            if let Some(ts) = updated_at.get(pid.as_str()) {
+                item["updated_at"] = json!(ts);
+            }
+            items.push(item);
         }
     }
 
-    Ok(axum::Json(json!({ "items": items })))
+    Ok(axum::Json(json!({
+        "items": items,
+        "server_time": chrono::Utc::now().to_rfc3339(),
+    })))
+}
+
+/// 内存热行按 export 白名单补齐 DB 表行键（run 期间 registry 快照滞后的镜像面）。
+///
+/// 按 export 白名单从 pipeline_state 表补齐内存行缺失键（内存已有键不覆盖：
+/// pipeline-state.update 热路径双写内存+表，两处一致的键无需仲裁）。fields
+/// 读面复用手拉回的集合式租户投影结果（单查询，零逐管道点查）；缺省路径
+/// 逐管道点查。
+async fn backfill_memory_rows_from_table(
+    items: &mut [serde_json::Value],
+    store: &std::sync::Arc<dyn StorageBackend>,
+    field_filter: Option<&Vec<String>>,
+    tenant_projection: &mut std::collections::HashMap<
+        String,
+        std::collections::HashMap<String, serde_json::Value>,
+    >,
+    tenant_id: &str,
+    export: &ExportFields,
+    export_keys: &[String],
+) {
+    for item in items.iter_mut() {
+        if item.get("source").and_then(|v| v.as_str()) != Some("memory") {
+            continue;
+        }
+        let Some(pid) = item.get("pipeline_id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let fields = match field_filter {
+            // fields 读面：集合式租户读结果补齐（单查询已拉回，不再逐管道点查）
+            Some(_) => tenant_projection.remove(pid).unwrap_or_default(),
+            None => {
+                let Ok(fields) = store
+                    .load_pipeline_state_keys(pid, tenant_id, export_keys)
+                    .await
+                else {
+                    continue;
+                };
+                fields
+            }
+        };
+        let Some(obj) = item.get_mut("state").and_then(|v| v.as_object_mut()) else {
+            continue;
+        };
+        for (k, v) in fields {
+            if export.contains(&k) && !obj.contains_key(&k) {
+                obj.insert(k, v);
+            }
+        }
+    }
 }
 
 /// /api/v1/tools 端点处理器。
@@ -1933,6 +2217,9 @@ mod plugin_profile_write_tests;
 
 #[cfg(test)]
 mod pending_inputs_failure_tests;
+
+#[cfg(test)]
+mod pipelines_state_tests;
 
 #[cfg(test)]
 mod inline_field_updates_tests;

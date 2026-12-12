@@ -217,19 +217,20 @@ def test_venv_has_api_package_true_when_both_entry_files_present(srv: Any, tmp_p
 def test_provision_cmds_shape_and_venv_identity(
     srv: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """三步命令：uv venv --clear + uv pip install + claude-agent-sdk 剪除；
-    --python 解释器必须落在被建 venv 内。
+    """四步命令：uv venv --clear + uv pip install + claude-agent-sdk 剪除 + 上游
+    patch 应用（WP-K/FP-EMB）；--python 解释器必须落在被建 venv 内。
 
     --clear 契约：uv venv 对已存在目录默认拒绝——残骸骨架重建（与判活修复
     配套）必需；对缺失目录 clear 为无害 no-op。第三步剪除 =
     requirements.txt 头注既定卫生步（上游解析会装回 240MB claude.exe，
-    重建后必须重跑剪除）。
+    重建后必须重跑剪除）。第四步 = hindsight_api 上游最小入口 patch 幂等应用
+    （卫生步：未打 patch 按需化静默退化现状语义，不影响启动）。
     """
     monkeypatch.setattr(srv, "_uv_executable", lambda: "uv")
     (tmp_path / "requirements.txt").write_text("", encoding="utf-8")
     cmds = srv._aux_provision_cmds(str(tmp_path))
-    assert len(cmds) == 3
-    venv_cmd, install_cmd, prune_cmd = cmds
+    assert len(cmds) == 4
+    venv_cmd, install_cmd, prune_cmd, patch_cmd = cmds
     assert venv_cmd[:3] == ["uv", "venv", str(tmp_path / ".venv-hindsight")]
     assert "--python" in venv_cmd and "3.12" in venv_cmd
     assert "--clear" in venv_cmd, "uv venv 对已存在骨架默认拒绝，重建必须带 --clear"
@@ -241,6 +242,11 @@ def test_provision_cmds_shape_and_venv_identity(
     assert prune_cmd[:4] == ["uv", "pip", "uninstall", "claude-agent-sdk"], "第三步必须是 claude-agent-sdk 剪除"
     assert Path(prune_cmd[prune_cmd.index("--python") + 1]).parent.parent == tmp_path / ".venv-hindsight", (
         "剪除目标解释器必须落在被建 venv 内"
+    )
+    # 第四步：上游 patch 幂等应用器，目标 = 被建 venv；脚本随插件目录分发
+    assert patch_cmd[1].endswith("apply_upstream_patch.py"), "第四步必须是上游 patch 应用器"
+    assert "--aux-venv-root" in patch_cmd and patch_cmd[-1] == str(tmp_path / ".venv-hindsight"), (
+        "patch 目标必须是刚建的 venv 根"
     )
 
 
@@ -308,7 +314,7 @@ def test_aux_provision_fallback_cmds_use_stdlib_venv_and_pip(
     monkeypatch.setattr(srv, "_user_space_path", lambda *parts: str(user_root.joinpath(*parts)))
     (tmp_path / "requirements.txt").write_text("", encoding="utf-8")
     cmds = srv._aux_fallback_provision_cmds(str(tmp_path))
-    assert len(cmds) == 3
+    assert len(cmds) == 4
     assert cmds[0][1:3] == ["-m", "venv"], "降级建环境走标准库 venv"
     assert "--clear" in cmds[0], "残骸骨架重建语义与 uv 路径一致"
     assert cmds[1][1:3] == ["-m", "pip"], "降级装依赖走 pip"
@@ -317,6 +323,8 @@ def test_aux_provision_fallback_cmds_use_stdlib_venv_and_pip(
     assert "-y" in cmds[2], "降级第三步同为 claude-agent-sdk 剪除"
     assert "claude-agent-sdk" in cmds[2]
     assert Path(cmds[2][0]) == Path(cmds[1][0]), "剪除与安装须用同一 venv 解释器"
+    assert Path(cmds[3][0]) == Path(cmds[1][0]), "上游 patch 步与安装须用同一 venv 解释器"
+    assert cmds[3][1].endswith("apply_upstream_patch.py"), "降级第四步同为上游 patch 应用器"
     target = user_root / "plugin-venvs" / "hindsight_memory_service--venv-hindsight"
     assert cmds[0][-1] == str(target), "降级路径落点与 uv 路径一致"
 
@@ -436,25 +444,28 @@ def test_provision_core_steps_still_strict_on_failure(
         _run(srv._provision_aux_venv(str(tmp_path)))
 
 
-def test_provision_plan_third_step_is_prune_both_paths(
+def test_provision_plan_third_step_is_prune_fourth_is_patch_both_paths(
     srv: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """供给计划（_aux_provision_plan 二选一）第三步恒为剪除：uv 路径与标准库
-    降级路径各断言一条——降级路径不得在剪除步上与 uv 路径分叉。"""
+    """供给计划（_aux_provision_plan 二选一）第三步恒为剪除、第四步恒为上游
+    patch 应用（WP-K/FP-EMB）：uv 路径与标准库降级路径各断言一条——降级路径
+    不得在剪除/patch 步上与 uv 路径分叉。"""
     (tmp_path / "requirements.txt").write_text("", encoding="utf-8")
 
     monkeypatch.setattr(srv, "_uv_executable", lambda: "uv")
     uv_plan = srv._aux_provision_plan(str(tmp_path))
-    assert len(uv_plan) == 3
+    assert len(uv_plan) == 4
     assert uv_plan[2][:4] == ["uv", "pip", "uninstall", "claude-agent-sdk"]
     assert Path(uv_plan[2][uv_plan[2].index("--python") + 1]).parent.parent == tmp_path / ".venv-hindsight"
+    assert uv_plan[3][1].endswith("apply_upstream_patch.py")
 
     monkeypatch.setattr(srv, "_uv_executable", lambda: None)
     fallback_plan = srv._aux_provision_plan(str(tmp_path))
-    assert len(fallback_plan) == 3
+    assert len(fallback_plan) == 4
     assert fallback_plan[2][1:4] == ["-m", "pip", "uninstall"]
     assert "-y" in fallback_plan[2]
     assert "claude-agent-sdk" in fallback_plan[2]
+    assert fallback_plan[3][1].endswith("apply_upstream_patch.py")
 
 
 # ---------- on_load 分派 ----------

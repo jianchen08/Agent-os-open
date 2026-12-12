@@ -102,13 +102,13 @@ class TestSimpleServerImport:
 
 
 class TestComplexToolsStructure:
-    """验证 18 个复杂工具的目录结构。"""
+    """验证复杂工具的目录结构（C4/三插件合并后 task_submit/task_evaluate 退役，任务域权威位 = tasks）。"""
 
     TOOLS_DIR = Path(__file__).resolve().parents[4] / "plugins" / "shared"
 
     @pytest.mark.parametrize("tool_dir", [
         "bash", "resource_merge",
-        "task", "task_submit", "task_evaluate",
+        "task", "tasks",
         "search", "triggers_ext",
         "media", "memory",
         "human", "web_ext",
@@ -119,7 +119,7 @@ class TestComplexToolsStructure:
 
     @pytest.mark.parametrize("tool_dir", [
         "bash", "resource_merge",
-        "task", "task_submit", "task_evaluate",
+        "task", "tasks",
         "search", "triggers_ext",
         "media", "memory",
         "human", "web_ext",
@@ -130,7 +130,7 @@ class TestComplexToolsStructure:
 
     @pytest.mark.parametrize("tool_dir", [
         "bash", "resource_merge",
-        "task", "task_submit", "task_evaluate",
+        "task", "tasks",
         "search", "triggers_ext",
         "media", "memory",
         "human", "web_ext",

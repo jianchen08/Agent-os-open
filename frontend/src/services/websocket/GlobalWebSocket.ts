@@ -27,7 +27,7 @@ interface PendingMessage {
 }
 
 /** 内部事件处理器存储类型（消息体运行时为任意 JSON，具体类型由订阅方泛型声明） */
-type EventHandler = (data: any) => void
+type EventHandler = (data: unknown) => void
 
 const RECONNECT_BASE_DELAY = 4_000
 const RECONNECT_MAX_DELAY = 30_000
@@ -207,8 +207,10 @@ class GlobalWebSocketService {
     if (this._disposed || this._status !== 'connecting' || seq !== this._connectSeq) return
 
     // 断线重连时带上 last_sequence，让后端重放断线期间的消息
-    // 远端内核：优先走主进程 WS 中继（app:// 安全源发 ws:// 远端属混合内容，
-    // 渲染层直连被浏览器拦）；本地内核/无宿主能力→直连。
+    // 走不走主进程 WS 中继由 resolveRelayWsUrl 判定：内核基址为空（本地默认
+    // 配置）或无桌面宿主能力→直连；基址非空→走中继（app:// 安全源发 ws:// 属
+    // 混合内容被浏览器拦），判据是基址非空、与内核本地/远端无关（WP-A §15.2）；
+    // 中继不可用再兜底直连。
     let url = buildGlobalWebSocketUrl({ ticket }, this._lastSequence > 0 ? this._lastSequence : undefined)
     const relayUrl = await resolveRelayWsUrl(
       API_BASE_URL,
@@ -660,15 +662,17 @@ class GlobalWebSocketService {
   }
 
   /** 订阅事件（handler 入参类型由调用方按事件契约声明） */
-  subscribe<T = any>(event: string, handler: (data: T) => void): void {
+  subscribe<T = unknown>(event: string, handler: (data: T) => void): void {
     if (!this._handlers.has(event)) {
       this._handlers.set(event, new Set())
     }
-    this._handlers.get(event)!.add(handler as EventHandler)
+    // 上一分支刚 set 过，get 必有值；`!` 断言被 lint 禁（no-non-null-assertion），
+    // 等价改型转（零运行时差异）
+    ;(this._handlers.get(event) as Set<EventHandler>).add(handler as EventHandler)
   }
 
   /** 取消订阅 */
-  unsubscribe<T = any>(event: string, handler: (data: T) => void): void {
+  unsubscribe<T = unknown>(event: string, handler: (data: T) => void): void {
     this._handlers.get(event)?.delete(handler as EventHandler)
   }
 
@@ -703,7 +707,7 @@ class GlobalWebSocketService {
           return
         }
         this.ws.send(payload)
-        _wsLogger.debug('[GlobalWS] 已发送: type=%s thread=%s', msg.type, (msg as any).thread_id?.slice(0, 12))
+        _wsLogger.debug('[GlobalWS] 已发送: type=%s thread=%s', msg.type, (msg.thread_id as string | undefined)?.slice(0, 12))
       } catch (err) {
         _wsLogger.warn('[GlobalWS] ws.send 失败，消息入队: type=%s readyState=%s error=%s',
           msg.type, this.ws?.readyState, err instanceof Error ? err.message : String(err))
@@ -719,7 +723,8 @@ class GlobalWebSocketService {
     const isDuplicate = this._queue.some((queued) =>
       queued.type === msg.type
       && queued.thread_id === msg.thread_id
-      && (queued as any).client_message_id === (msg as any).client_message_id
+      // client_message_id 走 PendingMessage 索引签名（unknown），=== 比较零收窄
+      && queued.client_message_id === msg.client_message_id
     )
     if (isDuplicate) {
       _wsLogger.info(
@@ -735,7 +740,8 @@ class GlobalWebSocketService {
   private _flushQueue(): void {
     if (!this.ws || this._status !== 'connected') return
     while (this._queue.length > 0) {
-      const msg = this._queue.shift()!
+      // while 条件保证 length>0，shift 必有值；`!` 被 lint 禁，等价改型转（零运行时差异）
+      const msg = this._queue.shift() as PendingMessage
       try {
         this.ws.send(JSON.stringify(msg))
         // flush 把消息从队列移入直发：在途计时保持原样——TTL 到点回调按
@@ -748,7 +754,7 @@ class GlobalWebSocketService {
     }
   }
 
-  private _emit(event: string, data: any): void {
+  private _emit(event: string, data: unknown): void {
     const handlers = this._handlers.get(event)
     if (handlers) {
       for (const h of handlers) {

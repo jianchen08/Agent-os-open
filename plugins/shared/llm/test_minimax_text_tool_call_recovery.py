@@ -41,6 +41,10 @@ _s = str(_PLUGIN_DIR)
 while _s in sys.path:
     sys.path.remove(_s)
 sys.path.insert(0, _s)
+# 共享根（_root_api 出口 / _llm_wire_stack 共享件可达）
+_SHARED_ROOT = _PLUGIN_DIR.parent
+if str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
 
 # 只逐出 adapter（本文件唯一裸名导入）：exceptions/key_pool/router_factory
 # 不得逐出——字母序在本文件之前收集的用例（test_key_unresolved_failclosed）
@@ -48,7 +52,7 @@ sys.path.insert(0, _s)
 # 身份分裂（全车道共跑实证 3 红）。
 sys.modules.pop("adapter", None)
 
-import adapter as adapter_mod  # noqa: E402  平铺 import，与生产代码一致
+from _root_api import _llm_wire_stack  # noqa: E402  线材机器共享件（批 4 单源）
 
 
 class _NoHandlersLogger(logging.Logger):
@@ -66,10 +70,10 @@ class _NoHandlersLogger(logging.Logger):
 @pytest.fixture(autouse=True)
 def _isolate_diag_logger(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        adapter_mod, "_diag_logger", _NoHandlersLogger("adapter._diag.mmrecovery")
+        _llm_wire_stack.stream, "_diag_logger", _NoHandlersLogger("adapter._diag.mmrecovery")
     )
     monkeypatch.setattr(
-        adapter_mod, "_stream_logger", _NoHandlersLogger("adapter._stream.mmrecovery")
+        _llm_wire_stack.stream, "_stream_logger", _NoHandlersLogger("adapter._stream.mmrecovery")
     )
 
 
@@ -114,7 +118,7 @@ _BARE_JSON_PRODUCTION_TEXT = (
 
 
 def _parse(text: str) -> tuple[list[dict[str, Any]], str]:
-    return adapter_mod.parse_minimax_native_tool_calls(text)
+    return _llm_wire_stack.minimax.parse_minimax_native_tool_calls(text)
 
 
 # ─────────────────────────── 解析行为 ───────────────────────────
@@ -257,7 +261,7 @@ class TestParseNativeToolCalls:
         ]
         chunks = [_chunk([_choice(_delta(content="ok"), "stop")])]
         ad = _StubAdapter(_FakeStream(chunks))
-        with caplog.at_level(logging.INFO, logger="adapter"):
+        with caplog.at_level(logging.INFO, logger="_llm_wire_stack.stream"):
             _run(
                 ad.completion(
                     "minimax/MiniMax-M3",
@@ -271,7 +275,9 @@ class TestParseNativeToolCalls:
         records = [r for r in caplog.records if "工具面出站" in r.getMessage()]
         assert records, "tools 非空必须落出站观测日志"
         assert "tools=2" in records[0].getMessage()
-        assert "alpha" in records[0].getMessage() and "beta" in records[0].getMessage()
+        msg = records[0].getMessage()
+        assert "alpha" in msg
+        assert "beta" in msg
 
     def test_mixed_invoke_and_bare_json_blocks(self) -> None:
         """多块混合：invoke 块 + 裸 JSON 块 → 全部按序解析。"""
@@ -327,7 +333,7 @@ class _FakeStream:
         return None
 
 
-class _StubAdapter(adapter_mod._BaseLLMAdapter):
+class _StubAdapter(_llm_wire_stack.WireStreamAdapter):
     """_do_completion 返回预设流/响应并记录 kwargs 的桩适配器。"""
 
     def __init__(self, result: Any) -> None:

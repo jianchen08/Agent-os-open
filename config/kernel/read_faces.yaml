@@ -7,13 +7,21 @@
 # 字段：id = 调用方引用名（安全标识符）；table = 暴露的物理表名（authorizer
 # READ 放行白名单）；scope = tenant（结果强制按调用方租户收窄）| global（仅
 # admin 可调，可带 tenant 参数收窄单租户）；tenant_column = 租户列（收窄谓词
-# 列，调用方 SELECT 必须投影真实列，常量改名冒充拒绝）。
+# 列，调用方 SELECT 必须投影真实列，常量改名冒充拒绝）；resolve_blob_columns =
+# blob 引用重建列（FP-PSLIST，可选，缺省不重建）：行 value_kind=blob_ref 时
+# 内核按 blobs 表取回内容原文替换声明列单元格（悬空 id 原样保留；授权面不变，
+# 调用方 SQL 仍只能触声明表）。
 # 不存在"无租户视图"：看全局的必须是管理员权限，看单个租户的按租户收窄。
 faces:
   - id: pipeline_state            # tenant 档：monitoring 搜索 / approval 归属反查
     table: pipeline_state
     scope: tenant
     tenant_column: tenant_id
+  - id: pipeline_state_resolved   # tenant 档 + blob 重建：approval 收件箱（大值票据内容可读）
+    table: pipeline_state
+    scope: tenant
+    tenant_column: tenant_id
+    resolve_blob_columns: [value]
   - id: pipeline_state_admin      # global 档：mode_evolution 运维收割（ADR 2026-09-16）
     table: pipeline_state
     scope: global

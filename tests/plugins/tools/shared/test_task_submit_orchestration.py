@@ -30,10 +30,11 @@ import pytest
 pytestmark = pytest.mark.unit
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
-_TS_DIR = _REPO_ROOT / "plugins" / "shared" / "task_submit"
+# task_submit 随 C4/三插件合并（2026-12-10，74387048c）并入 tasks：权威实现 =
+# plugins/shared/tasks/submit_tool.py（原 task_submit/tool.py 纯改名迁入）。
 _TASKS_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"
 
-for _d in (str(_TASKS_DIR), str(_TS_DIR)):
+for _d in (str(_TASKS_DIR),):
     if str(_d) not in sys.path:
         sys.path.insert(0, str(_d))
 
@@ -46,11 +47,11 @@ from _task_birth_workspace import inject_preparer, reset_preparer  # noqa: E402
 
 
 def _load_module() -> Any:
-    """加载 task_submit/tool.py（唯一模块名，进程内缓存）。"""
+    """加载 tasks/submit_tool.py（唯一模块名，进程内缓存）。"""
     mod_name = "task_submit_tool_orchestration_test"
     if mod_name in sys.modules:
         return sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, _TS_DIR / "tool.py")
+    spec = importlib.util.spec_from_file_location(mod_name, _TASKS_DIR / "submit_tool.py")
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)

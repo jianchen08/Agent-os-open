@@ -109,4 +109,3 @@ export function TerminalWidget(props: TerminalWidgetProps) {
   )
 }
 
-export default TerminalWidget

@@ -16,78 +16,27 @@
 from __future__ import annotations
 
 import asyncio
-import importlib.util
-import sys
-from pathlib import Path
 from typing import Any
 
 import pytest
+from test_human_payload_common import (  # noqa: E402 —— pytest prepend 同目录可达
+    _FakeBus,
+    _FakePlugin,
+    _last_request_payload,
+    _run,
+    load_server,
+)
 
 pytestmark = pytest.mark.unit
 
-_PLUGIN_DIR = Path(__file__).resolve().parent
-_TOOLS_DIR = _PLUGIN_DIR.parent
-
-
-def _load_server() -> Any:
-    """importlib 显式路径 + 唯一模块名加载 server.py（同 test_human_server 约定）。"""
-    if str(_TOOLS_DIR) not in sys.path:
-        sys.path.insert(0, str(_TOOLS_DIR))
-    sys.modules.pop("human", None)
-    name = "human_origin_payload_under_test"
-    sys.modules.pop(name, None)
-    spec = importlib.util.spec_from_file_location(name, _PLUGIN_DIR / "server.py")
-    assert spec is not None, "cannot load human/server.py"
-    assert spec.loader is not None, "cannot load human/server.py"
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-class _FakeBus:
-    """记录 notify 调用的假 event-bus capability。"""
-
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-
-    async def notify(self, method: str, params: dict[str, Any]) -> None:
-        self.calls.append((method, params))
-
-
-class _FakePlugin:
-    """假插件：get_capability 按注入表返回，缺失抛 KeyError（同 SDK 语义）。"""
-
-    def __init__(self, caps: dict[str, Any] | None = None) -> None:
-        self._caps = caps or {}
-
-    def get_capability(self, name: str) -> Any:
-        if name not in self._caps:
-            raise KeyError(name)
-        return self._caps[name]
-
-
-def _last_request_payload(bus: _FakeBus) -> dict[str, Any]:
-    """取最近一条 interaction_request 事件的 payload。"""
-    for _method, params in reversed(bus.calls):
-        if params.get("event") == "interaction_request":
-            return params["payload"]
-    raise AssertionError("no interaction_request emitted")
-
-
-def _run(coro: Any) -> Any:
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
+_ORIGIN_MOD_NAME = "human_origin_payload_under_test"
 
 
 @pytest.fixture
 def seeded(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, _FakeBus]:
     """环境收敛（choice 等待上限 0.2s 防阻塞）+ 真实 service + 假 bus。"""
     monkeypatch.setenv("HUMAN_INTERACTION_CHOICE_MAX_WAIT_SECONDS", "0.2")
-    mod = _load_server()
+    mod = load_server(_ORIGIN_MOD_NAME)
     bus = _FakeBus()
     _run(mod._on_load({}))
     assert mod._service is not None

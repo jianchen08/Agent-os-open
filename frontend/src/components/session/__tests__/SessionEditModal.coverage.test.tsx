@@ -11,12 +11,22 @@
  *
  * mock 纪律：仅 mock 外部边界（agents 查询、thread schema API、本地快照存储）。
  */
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { configure, fireEvent, screen, waitFor, within } from '@testing-library/react'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { SessionEditModal } from '../SessionEditModal'
 import { makeAgent, submitCreate } from './sessionTestUtils'
 import type { Session } from '@/types'
+
+// RjsfForm 表单引擎已改懒加载：首例触发动态 import 时 vitest 要现场转换
+// @rjsf/antd 的 antd 模块图（每 worker 一次，约 6–15s），默认 1s 异步窗与
+// 10s 测试窗都盖不住——两窗同步抬高（断言语义不变）
+configure({ asyncUtilTimeout: 30000 })
+vi.setConfig({ testTimeout: 60000, hookTimeout: 60000 })
+// 首载成本由 beforeAll 预热承担，测试体内 findBy/交互不再等待转换
+beforeAll(async () => {
+  await import('@/services/schema/RjsfForm')
+})
 
 const getThreadSchemaMock = vi.hoisted(() => vi.fn())
 const useAgentsQueryMock = vi.hoisted(() => vi.fn())

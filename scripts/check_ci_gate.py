@@ -65,6 +65,11 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 
+# 同目录兄弟模块导入锚：脚本直跑时 sys.path[0]=scripts；测试以 importlib
+# 按文件装载时无此锚，显式补位。
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ci_changed_areas import direct_lanes  # noqa: E402 —— 需先注入 sys.path
+
 GITHUB_API = "https://api.github.com"
 #: 打包/部署声明的前置 workflow（全绿才算过；新增必经门时在此追加）。
 #: deploy/release 缺省面（部署面含 env-gate 全量：deploy-env 也属部署声明前置）。
@@ -318,7 +323,7 @@ ALWAYS_FILTERS = (
     "render-card-sync,shell-config-sync,frontend-plugin-pages-sync,"
     "shared-root-imports,service-declaration,observability-config,gate-protected,"
     "plugin-tiers,plugin-uv-lock,taskid-dynamic-vars,graph-check,pipeline-step-io,"
-    "fallback-chain"
+    "fallback-chain,ac-completeness,carrier-exists,ac-dependencies,ac-judgment-coverage"
 )
 #: 显式全量档（仅 --full-mode 传入；缺省任何路径都不跑全量）
 FULL_MODE = "--mode ci"
@@ -328,7 +333,9 @@ def compute_package_filters(lanes: dict[str, bool], changed_files: list[str] | N
     """改动面分档 → 本地打包取证的车道串（纯函数，可测）。
 
     full=True 时按 changed_files 前缀二次细分（FULL_PREFIX_FILTERS），命中
-    哪个域跑哪个域的车道 + 恒跑面——「只跑相关的，恒不全量」。full 且无
+    哪个域跑哪个域的车道 + 恒跑面——「只跑相关的，恒不全量」。非 full 前缀
+    域（plugins/frontend/tests/electron…）按路径直接命中并集补齐：混合改动
+    （kernel + plugins + frontend）曾整域丢跑（2026-12-11 实测）。full 且无
     文件清单可细分时保守取 kernel 面（改动含核心面的最常见形态）。
     """
     if lanes.get("full"):
@@ -336,6 +343,10 @@ def compute_package_filters(lanes: dict[str, bool], changed_files: list[str] | N
         if changed_files:
             for prefix, filters in FULL_PREFIX_FILTERS:
                 if any(f.startswith(prefix) for f in changed_files):
+                    parts.add(filters)
+            hits = direct_lanes(changed_files)
+            for lane, filters in LANE_FILTERS.items():
+                if hits.get(lane):
                     parts.add(filters)
         else:
             parts.add(FULL_PREFIX_FILTERS[0][1])

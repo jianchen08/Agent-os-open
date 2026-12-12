@@ -421,6 +421,10 @@ impl CollectTaskSpawner for TokioCollectSpawner {
             // 机制节假设声明）。
             tokio::task::yield_now().await;
             collect_now();
+            // 统计冲刷（本线程 theap 本地计数并入聚合面）：轮转把冲刷摊到
+            // 全部 worker，in_use 读数滞后带收窄到一个轮转周期
+            // （见 flush_thread_stats 机理节）。
+            flush_thread_stats();
         });
     }
 }
@@ -529,13 +533,20 @@ pub struct MemStats {
     /// 活字节（in-use，含块头/对齐开销）：`malloc_normal.current + malloc_huge.current`。
     /// `MI_STAT>0` 构建维护——本仓已开 MI_STAT=1（见上文），故可用。
     ///
-    /// ## 可信性闸（2026-11-12 装机实测）
+    /// ## 可信性闸（2026-11-12 装机实测；机理与修法 2026-12-11）
     ///
     /// `current` 是跨线程堆合并量，长跑进程里合并会使其只增不减地漂移：装机
     /// 内核运行 17h 后读到 6.4GiB，而同一刻 committed 仅 1.5GiB、RSS 0.46GiB
     /// ——活字节在物理上不可能超过已提交量。故本字段只在 `in_use <= committed`
     /// 时给出；越界即 None（不虚构活量），原始漂移量见
     /// [`Self::in_use_drift_bytes`]。
+    ///
+    /// 漂移机理（v3 stats.c 读源核查，2026-12-11）：读路径只合并**调用线程**
+    /// theap 的本地计数，跨线程 free 的负增量滞在其他线程本地不并，正增量
+    /// 已并入且读不清零 → 合计量 = 真活量 + 未合并负增量带。缓解：
+    /// [`flush_thread_stats`] 挂进轮转 collect，全部 worker 的本地计数一个
+    /// 轮转周期内并入，滞后带从无界收窄到周期内跨线程 free 量；越界闸保持
+    /// fail-closed（带内读数仍可能是真活量的高估，作下界用途需自行核）。
     pub in_use_bytes: Option<u64>,
     /// `in_use` 超出 `committed` 的漂移量（原样相减，仅越界时 Some）。
     /// 诊断用：非零 = mimalloc 线程堆合并已失真，同时 `in_use_bytes` 与
@@ -609,6 +620,41 @@ fn with_stats_json<T>(parse: impl FnOnce(&serde_json::Value) -> T) -> Option<T> 
                 .map(|v| parse(&v))
         })
         .flatten()
+}
+
+/// 把**调用线程** theap 的统计本地计数并入聚合面（借 mimalloc v3 读路径的
+/// 合并侧效应；结果即弃）。
+///
+/// ## 为什么需要它（in_use 漂移的机理与修法，2026-12-11）
+///
+/// v3 统计是「线程堆本地计数 → 读时合并」模型：读路径
+/// （`mi_subproc_stats_get`，v3 stats.c:611）对每个堆只合并**调用线程的
+/// theap**（`mi_heap_get_stats`，stats.c:447-449），其余线程的本地计数
+/// （含跨线程 free 的负增量）滞留不并，而正增量已在更早的读里并进
+/// heap->stats 且读操作不清零。净效果：`malloc_*.current` 合计量
+/// = 真活量 + 未合并负增量带，长跑必然读出 in_use > committed
+/// （装机 2026-12-09/10 实测漂移 0–350MB、12-09 单日 WARN 1285 条，
+/// 活字节字段因闸恒空）。v3 无公共全量合并入口（`mi_stats_merge` 仅 v2
+/// 实现，libmimalloc-sys 0.1.49 c_src 查证）。
+///
+/// 本函数复用同一读路径冲刷调用线程：调 `mi_stats_get_json`（内部即
+/// subproc 聚合）后丢弃结果。轮转 collect（[`spawn_thread_collect_rotation`]）
+/// 每拍派任务摊到各 worker，任务体 collect 后追一次冲刷——全部 worker 的
+/// 本地计数在一个轮转周期内并入，读数滞后带从「静默线程永不合并（无界）」
+/// 收窄到「一个轮转周期内的跨线程 free 量」。非 worker 线程（DB 池等）
+/// 靠自身触发读时合并 / 退出结算（theap.c:113,311）。
+///
+/// 零 Rust 分配：JSON 缓冲走 mimalloc 内部分配（不经 Rust 全局分配器，
+/// 不进 alloc_track 账本），读毕 `mi_free` 归还。
+pub fn flush_thread_stats() {
+    // SAFETY: mi_stats_get_json(buf_size=0, buf=NULL) 走内部缓冲路径
+    // （v3 stats.c:731-739 can_realloc 分支），返回堆内 NUL 结尾 JSON 或
+    // NULL；线程安全，mimalloc 不保留指针。
+    let ptr = unsafe { libmimalloc_sys::mi_stats_get_json(0, std::ptr::null_mut()) };
+    if !ptr.is_null() {
+        // SAFETY: 指针来自上一行 mi_stats_get_json 的内部分配，未释放过。
+        unsafe { libmimalloc_sys::mi_free(ptr.cast()) };
+    }
 }
 
 /// mimalloc v3 页尺寸（`MI_SMALL_PAGE_SIZE` / `MI_MEDIUM_PAGE_SIZE` /
@@ -991,6 +1037,19 @@ mod tests {
         let s = mem_stats_from_value(&sample);
         assert_eq!(s.in_use_bytes, Some(1000));
         assert_eq!(s.in_use_drift_bytes, None);
+    }
+
+    /// 统计冲刷冒烟：flush（读路径侧效应 + 结果即弃）后快照仍可用且
+    /// 活字节闸语义不变。测试进程链接本 crate 即装载 mimalloc 全局分配器，
+    /// committed 可测；in_use 给出时必须不越 committed（fail-closed 闸）。
+    #[test]
+    fn flush_thread_stats_keeps_snapshot_coherent() {
+        flush_thread_stats();
+        let s = snapshot_stats();
+        assert!(s.committed_bytes.is_some(), "冲刷后统计快照仍可采集: {s:?}");
+        if let (Some(u), Some(c)) = (s.in_use_bytes, s.committed_bytes) {
+            assert!(u <= c, "活字节闸仍成立（in_use ≤ committed）");
+        }
     }
 
     /// 版本差异防御：任一底层字段缺失 → 对应派生字段 None（不猜 0、不 panic）；

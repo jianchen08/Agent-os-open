@@ -1,5 +1,6 @@
 /** 全局管道导航服务 在所有会话的所有管道中查找并跳转到目标管道。 */
 
+import { ROUTES } from '@/constants/routes'
 import { readSessions, forceReloadSessions } from '@/hooks/queries/useSessionsQuery'
 import { reportError, ErrorType, ErrorSeverity } from '@/services/errorReporting'
 import { useAgentTabStore } from '@/stores/agentTabStore'
@@ -87,6 +88,24 @@ export async function findPipelineLocation(pipelineId: string): Promise<Pipeline
   }
 
   return null
+}
+
+/** 进入对话前的公共准备：收掉当前管道的流式态并回到聊天主页。
+ *
+ * 交互卡「进入对话」与审批浮窗「进入对话」共用——两条入口都只是切换视图，
+ * 不提交任何交互应答；流式态若不收，聊天页发送按钮会一直停在运行中。
+ */
+export function prepareConversationNavigation(
+  navigate: (to: string, options?: { replace?: boolean }) => void,
+): void {
+  const pipelineStore = usePipelineMessageStore.getState()
+  const activePid = pipelineStore.activePipelineId
+  if (activePid && pipelineStore.streamingState[activePid]?.isStreaming) {
+    pipelineStore.stopStreaming(activePid)
+  }
+  if (window.location.pathname !== ROUTES.HOME) {
+    navigate(ROUTES.HOME, { replace: true })
+  }
 }
 
 /** 全局导航到指定管道 统一逻辑：通过 pipeline_id 在所有会话的所有标签中查找， */

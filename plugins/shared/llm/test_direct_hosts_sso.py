@@ -1,4 +1,4 @@
-# @feature: B11-L4 直连域名表单源 | @ci: python-coverage
+# @feature: FP-T07 llm api | @ci: python-coverage
 """LLM 直连域名白名单单源测试：真值 = llm.yaml providers api_base，不再有硬编码表。
 
 锁定行为：
@@ -221,7 +221,8 @@ def test_wire_client_transport_is_direct_under_system_proxy(monkeypatch: pytest.
     monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:9")
 
     sys.path.insert(0, str(_PLUGIN_DIR))
-    import wire_client  # noqa: PLC0415
+    from _root_api import _llm_wire_stack  # noqa: PLC0415  线材机器共享件
+    wire_client = _llm_wire_stack.wire  # noqa: SLF001  私有单例面（_shared_client）经 wire 子模块
 
     wire_client._shared_client = None  # noqa: SLF001 —— 断共享单例，按当前环境重建
 

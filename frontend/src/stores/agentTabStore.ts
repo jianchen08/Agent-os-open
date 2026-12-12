@@ -1,18 +1,20 @@
 /** Agent Tab 状态管理 Store 管理 Agent Tab 的状态，支持： */
 
 import { create } from 'zustand'
+import { readPipelineRuns } from '@/hooks/queries/usePipelineRunsQuery'
+import { readSessions } from '@/hooks/queries/useSessionsQuery'
 import { isNotFoundError } from '@/services/api/client'
 import { autoOpenModePanel } from '@/services/modePanelAutoOpen'
+import { evictUnusedPipelines, registerProtectedPidsProvider } from '@/stores/pipelineMessageCache'
 import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
 import { loggers } from '@/utils/logger'
+import { mainPipelineIdOf } from '@/utils/mappers'
+import { isTabClosable, keepSetAfterBulkClose } from '@/utils/tabCloseSemantics'
+import type { Message } from '@/types/models'
+import type { AgentTab } from '@/types/task'
 
 /** 子Tab消息加载日志器（404 竞态窗口 debug 留痕），走会话域日志通道 */
 const tabLogger = loggers.sessionStore
-import { readPipelineRuns } from '@/hooks/queries/usePipelineRunsQuery'
-import { readSessions } from '@/hooks/queries/useSessionsQuery'
-import { mainPipelineIdOf } from '@/utils/mappers'
-import { isTabClosable, keepSetAfterBulkClose } from '@/utils/tabCloseSemantics'
-import type { AgentTab } from '@/types/task'
 
 /** 获取主管道 ID（映射真值 pipelineIds[0]，与任务管理面板同源） */
 function getMainPipelineId(sessionId: string): string | null {
@@ -254,7 +256,7 @@ interface AgentTabState {
   /** 更新 Tab 未读状态 */
   updateTabUnread: (tabId: string, hasUnread: boolean) => void
   /** 获取当前活跃 Tab 的消息 */
-  getActiveTabMessages: () => any[]
+  getActiveTabMessages: () => Message[]
   /** 获取当前活跃 Tab */
   getActiveTab: () => AgentTab | null
   /** 清除 Tab 未读计数 */
@@ -459,6 +461,9 @@ function settleAfterTabClose(get: () => AgentTabState): void {
   if (!pipelineStore.messagesByPipeline[mainPipelineId]?.length) {
     void pipelineStore.loadPipelineMessages(mainPipelineId, { threadId: currentSessionId })
   }
+
+  // FE-9：关签后保护面（打开标签集）变小 → 重新裁决常驻上限
+  void evictUnusedPipelines()
 }
 
 /** Agent Tab Store */
@@ -542,6 +547,10 @@ export const useAgentTabStore = create<AgentTabState>((set, get) => ({
 
     // 进会话落在对话 tab：按活跃管道 mode 自动弹出模式面板（无 mode/无声明零动作）
     autoOpenModePanel(activeTab?.pipelineRunId)
+
+    // FE-9：会话打开 = 启动收敛时刻——本会话从未被使用的管道（含 rehydrate 进堆
+    // 的历史管道）全部退场，堆内只剩打开标签所在管道与正在流式的管道
+    void evictUnusedPipelines()
   },
 
   /** 保存当前标签状态到 localStorage（仅标签 + pipeline 映射）。 消息由 pipelineMessageStore 独立 persist，不在此缓存。 */
@@ -962,3 +971,13 @@ export const useAgentTabStore = create<AgentTabState>((set, get) => ({
     }
   },
 }))
+
+// FE-9：打开中的标签所在管道不逐出（AC-3 保护提供方）。标签是用户可见工作集，
+// 逐出裁决只对「没有标签显示」的后台驻留生效；单槽注册，测试可覆写。
+registerProtectedPidsProvider(() => {
+  const pids = new Set<string>()
+  for (const tab of useAgentTabStore.getState().tabs) {
+    if (tab.pipelineRunId) pids.add(tab.pipelineRunId)
+  }
+  return pids
+})

@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +75,33 @@ def _init_repo(path: Path, branch: str = "main") -> Path:
     _git(["add", "-A"], path)
     _git(["commit", "-m", "init"], path)
     return path
+
+
+class _FakeClock:
+    """受控时钟（只打桩模块命名空间的 time，不动全局 time）：sleep 只拨表不真睡，
+    每次休眠回调 on_tick，用于脚本化「index.lock 持有者何时释放/续期」。"""
+
+    def __init__(self, on_tick: Callable[[int], None] | None = None) -> None:
+        # 锚定真实墙钟一次（index.lock 的 mtime 由文件系统按真实时钟写入），之后只受控推进
+        self.wall = time.time()
+        self.ticks: list[float] = []
+        self.on_tick = on_tick
+
+    def time(self) -> float:
+        return self.wall
+
+    def monotonic(self) -> float:
+        return self.wall
+
+    def sleep(self, secs: float) -> None:
+        self.ticks.append(secs)
+        self.wall += secs
+        if self.on_tick is not None:
+            self.on_tick(len(self.ticks))
+
+    @property
+    def waited(self) -> float:
+        return sum(self.ticks)
 
 
 @pytest.fixture
@@ -407,6 +435,103 @@ class TestDirtyCommit:
         assert h and len(h) == 40
         assert (ws / "new_untracked.txt").exists()
         assert _git(["status", "--porcelain"], ws).strip() != ""  # untracked 仍未入库
+
+    @pytest.mark.timing
+    def test_dirty_commit_waits_for_live_index_lock_release(
+        self, host: _GitOpsHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """并发 git 持有 index.lock（新鲜活锁）：等到持有者释放后再提交，不误删活锁。"""
+        ws = _init_repo(tmp_path / "ws_lock_released")
+        (ws / "README.md").write_text("changed", encoding="utf-8")
+        lock = ws / ".git" / "index.lock"
+        lock.write_text("holder", encoding="utf-8")
+
+        def _holder_releases(tick: int) -> None:
+            if tick == 3:
+                lock.unlink()
+
+        clock = _FakeClock(_holder_releases)
+        monkeypatch.setattr(_MOD, "time", clock)
+
+        h = host._git_add_commit_if_dirty(ws, "auto-save")
+
+        assert h is not None, "等到锁释放后提交成功"
+        assert len(h) == 40
+        assert not lock.exists()
+        assert _git(["status", "--porcelain", "-uno"], ws) == "", "脏改动已入库"
+        assert 0 < clock.waited < _MOD._DEFAULT_INDEX_LOCK_STALE_SECS, "等过，且远未到放弃上限"
+
+    @pytest.mark.timing
+    def test_dirty_commit_removes_lock_after_it_ages_out(
+        self, host: _GitOpsHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """锁一直无人释放（持有者已死的残留锁）：等到锁龄达陈旧阈值才清除并提交，
+        等待时长以陈旧阈值为上界。"""
+        ws = _init_repo(tmp_path / "ws_lock_abandoned")
+        (ws / "README.md").write_text("changed", encoding="utf-8")
+        lock = ws / ".git" / "index.lock"
+        lock.write_text("crashed", encoding="utf-8")
+        clock = _FakeClock()
+        monkeypatch.setattr(_MOD, "time", clock)
+
+        h = host._git_add_commit_if_dirty(ws, "auto-save")
+
+        stale = _MOD._DEFAULT_INDEX_LOCK_STALE_SECS
+        assert h is not None
+        assert len(h) == 40
+        assert not lock.exists()
+        assert stale <= clock.waited < stale + 1, "等满陈旧阈值即清除，不多等"
+
+    @pytest.mark.timing
+    def test_dirty_commit_keeps_lock_held_past_wait_bound(
+        self, host: _GitOpsHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """锁始终被续期（持有者一直在干活）：等满上界后按失败处理，活锁原样保留。"""
+        ws = _init_repo(tmp_path / "ws_lock_busy")
+        (ws / "README.md").write_text("changed", encoding="utf-8")
+        lock = ws / ".git" / "index.lock"
+        lock.write_text("holder", encoding="utf-8")
+        clock = _FakeClock()
+        stale = _MOD._DEFAULT_INDEX_LOCK_STALE_SECS
+
+        def _holder_renews(_tick: int) -> None:
+            os.utime(lock, (clock.wall, clock.wall))
+
+        clock.on_tick = _holder_renews
+        monkeypatch.setattr(_MOD, "time", clock)
+
+        h = host._git_add_commit_if_dirty(ws, "auto-save")
+
+        assert h is None, "活锁未让位 → 提交失败（上层据此中止，不丢数据）"
+        assert lock.exists(), "活锁不得被删"
+        assert stale <= clock.waited < stale + 1, "等待有界"
+        assert _git(["status", "--porcelain", "-uno"], ws) != "", "脏改动原样保留"
+
+    @pytest.mark.timing
+    def test_dirty_commit_never_removes_lock_of_unknown_age(
+        self, host: _GitOpsHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """锁龄读不到（stat 失败）＝ 无法判定陈旧：等满上界按失败处理，锁原样保留。"""
+        ws = _init_repo(tmp_path / "ws_lock_unknown_age")
+        (ws / "README.md").write_text("changed", encoding="utf-8")
+        lock = ws / ".git" / "index.lock"
+        lock.write_text("holder", encoding="utf-8")
+        clock = _FakeClock()
+        monkeypatch.setattr(_MOD, "time", clock)
+        real_stat = Path.stat
+
+        def _failing_stat(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+            if path.name == "index.lock":
+                raise PermissionError("denied")
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", _failing_stat)
+
+        h = host._git_add_commit_if_dirty(ws, "auto-save")
+
+        assert h is None
+        assert os.path.exists(lock)
+        assert clock.waited >= _MOD._DEFAULT_INDEX_LOCK_STALE_SECS
 
     def test_autosave_aborts_when_tracked_changes_remain(
         self, host: _GitOpsHost, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -15,8 +15,8 @@ import type { Message } from '@/types/models'
  * 20000（2026-10-13 用户裁定，原 2000）：2000 触发即裁顶 + 关闭向上翻页闸，
  * 长会话滚到顶就看不到更早历史（内核侧全量完好）——数据层截断不是内存护栏的
  * 正确位置。20k 下纯消息对象体量可控（工具结果写入面已有 8KB 截断），真正的
- * 渲染负载由 MessageList 的 content-visibility 渲染窗口化承担（视口外跳过
- * 布局/绘制）；仅作极端增长的兜底护栏，不再与翻页闸耦合。
+ * 渲染负载由 MessageList 的 react-virtuoso 真虚拟化承担（窗口外行不挂载，
+ * FP-MSGLIST-VIRT）；仅作极端增长的兜底护栏，不再与翻页闸耦合。
  */
 const MAX_MESSAGES_PER_PIPELINE_IN_MEMORY = 20000
 
@@ -166,6 +166,36 @@ export function calculateBottomCursor(finalMessages: Message[], existingCursor: 
     ? finalMessages.reduce((max, m) => Math.max(max, m.sequence ?? 0), 0)
     : 0
   return Math.max(apiBottomCursor, existingCursor ?? 0)
+}
+
+/**
+ * 盘面恢复与活存合并（FE-9 按需水合）：分区原文是上一次落盘的快照，活存是
+ * 水合窗口内新到的事件消息（WS 占位/通知/新认领），冲突时活存胜——盘面是
+ * 旧状态、活存至少同样新。去重键与全量对账/增量补漏共用 isCoveredByApi
+ * （单一真值源：id / clientMessageId / recordId 任一命中即同一条）。恢复集中
+ * status='streaming' 的残影不复活（与 rehydrate merge 的「复活链已废除」同语义）。
+ */
+export function mergeHydratedWithLive(restored: Message[], live: Message[]): Message[] {
+  const usable = restored.filter((m) => m.status !== 'streaming')
+  if (usable.length === 0) return live
+  if (live.length === 0) return usable
+  const liveIds = new Set(live.map((m) => m.id))
+  const liveByClientId = new Map<string, Message>()
+  const liveByRecordId = new Map<string, Message>()
+  for (const m of live) {
+    if (m.clientMessageId) liveByClientId.set(m.clientMessageId, m)
+    if (m.recordId) liveByRecordId.set(m.recordId, m)
+  }
+  const keptRestored = usable.filter((m) => !isCoveredByApi(m, liveIds, liveByClientId, liveByRecordId))
+  const keptIds = new Set(keptRestored.map((m) => m.id))
+  const keptByClientId = new Map<string, Message>()
+  const keptByRecordId = new Map<string, Message>()
+  for (const m of keptRestored) {
+    if (m.clientMessageId) keptByClientId.set(m.clientMessageId, m)
+    if (m.recordId) keptByRecordId.set(m.recordId, m)
+  }
+  const freshLive = live.filter((m) => !isCoveredByApi(m, keptIds, keptByClientId, keptByRecordId))
+  return mergeSorted([...keptRestored].sort(compareMessages), [...freshLive].sort(compareMessages))
 }
 
 /**

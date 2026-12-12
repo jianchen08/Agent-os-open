@@ -35,6 +35,17 @@
 #   - 根目录调试残留与运行时标记(resp*.json/_procs*.json/.kernel_pid*/.ports_02 等)
 #   - 门禁/调试工作目录(.packtest/.covtmp/.bug28c3/.zctmp)与内部探针脚本
 #   - 根目录个人产物(sales_2025.csv/seg_*.mp4/lingxi-app-icon*/assets 等,不入开源)
+#   - 根级执行/修复过程件(verify_reproduce*.py / ws_seed_*.mjs / 批N交付说明.md)
+#   - 任务/提交 ID 命名的验证复现件(frontend 任务 ID 前缀件、verify_<sha> spec 与夹具)
+#   - 单次验证取证夹具与运行报告(frontend/public/verify-test、approval-harness、
+#     wikilink 探针页、bash_tool_test_report.md、eval_bench/reports、test_workspace)
+#   - video/                    产品演示片工程(Remotion 宣传物料,同 promo/ 口径)
+#   - 大二进制/媒体(2026-12-09 开源仓瘦身):kernel/dist 编译产物(uia2 APK 为
+#     第三方 vendored 运行时、video-shotcraft BGM 为技能媒体)——开源镜像只留
+#     说明文件,二进制经 Releases/上游获取;源仓保留
+#
+# 快照口径:文件内容取自源仓 HEAD(已提交状态),不读工作区——未提交的 WIP
+# 不进公开仓(2026-12-09 修;此前直读工作区会把未提交改动一并发布)。
 #
 # 用法(脚本住 scripts/ 下,src 缺省自动取仓根):
 #   python scripts/sync_open_repo.py --dst D:\path\to\agent-os-open
@@ -55,6 +66,11 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+# 控制台统一 UTF-8:中文 Windows 默认 GBK,印 ✓/✗ 等符号会 UnicodeEncodeError
+for _stream in (sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 REMOTES = {
     "origin (GitHub)": "origin",
@@ -133,6 +149,9 @@ def is_excluded(path):
     # 跳过本脚本自身(工具不入库;兼容仓根与 scripts/ 两个安放位置)
     if path in ("sync_open_repo.py", "scripts/sync_open_repo.py"):
         return True
+    # 本脚本单测:测的是不入开源的内部同步工具,开源仓无对应脚本(import 必炸)
+    if path == "tests/test_sync_open_repo.py":
+        return True
     if path.startswith(".git/"):
         return True
     # 一次性内部 BUG-FIX / 数据修复脚本(含内部 BUG 单号与事故细节,不入开源)
@@ -140,6 +159,55 @@ def is_excluded(path):
         return True
     # 门禁/调试工作目录(2026-09-24 泄入事故后补的目录级排除)
     if path.startswith((".packtest/", ".covtmp/", ".bug28c3/", ".zctmp/")):
+        return True
+    # 根级执行/修复过程件:单次任务的复现脚本、WS 种子脚本、批次交付说明。
+    # 证据正文归档在 docs/working/(整目录已剔除),根级散落件不入开源。
+    if re.match(r"^verify_reproduce[^/]*\.py$", path):
+        return True
+    if re.match(r"^ws_seed_[^/]*\.mjs$", path):
+        return True
+    if re.match(r"^批\d+交付说明\.md$", path):
+        return True
+    # 任务/提交 ID 命名的验证复现件:任务 ID 前缀([0-9a-f]{12}_)、
+    # 按 commit 命名的 e2e 复验 spec(verify_<sha>)与其自建夹具(verify-<sha>/)。
+    # 特征命名、带 @feature 且进 CI 的回归测试(verify_scene_image 等)不在此列。
+    if re.search(r"(^|/)[0-9a-f]{12}_", path):
+        return True
+    if re.search(r"(^|/)verify_[0-9a-f]{7,40}(\.|/|$)", path):
+        return True
+    if re.search(r"(^|/)verify-[0-9a-f]{7,40}(/|$)", path):
+        return True
+    # 单次验证取证夹具(dev-only 手搓页,不挂 CI;真回归测试的载体页不在此列)
+    if path.startswith("frontend/public/verify-test/"):
+        return True
+    if path in (
+        "frontend/approval-harness.html",
+        "frontend/src/__preview__/approvalGroupHarness.tsx",
+        "frontend/wikilink-probe.html",
+        "frontend/wikilink-diff-probe.html",
+        "frontend/src/__preview__/wikilinkProbe.tsx",
+        "frontend/src/__preview__/wikilinkDiffProbe.tsx",
+    ):
+        return True
+    # 执行/修复过程的报告与运行产物:测试报告散件、评测跑批输出、残留测试工作区
+    if path == "plugins/shared/builtin_tools/bash_tool_test_report.md":
+        return True
+    if re.search(r"(^|/)eval_bench/reports/", path):
+        return True
+    if path.startswith("plugins/shared/builtin_tools/test_workspace/"):
+        return True
+    # 产品演示片工程(Remotion 宣传物料源,同 promo/ 口径不入开源)
+    if path.startswith("video/"):
+        return True
+    # 开源仓瘦身(2026-12-09):发布面不带大二进制/媒体,源仓保留
+    #   kernel/dist = 编译产物(Release 工作流已产出 kernel 二进制 zip)
+    #   uia2 APK   = 第三方 vendored 运行时(上游 release 可获取;README 保留)
+    #   BGM mp3    = 技能媒体(ATTRIBUTION 保留)
+    if path.startswith("kernel/dist/"):
+        return True
+    if re.match(r"app-mobile/android/app/src/main/assets/uia2-server/[^/]*\.apk$", path):
+        return True
+    if path.startswith("skills/video-shotcraft/assets/audio/bgm/"):
         return True
     # 根目录个人产物(简历素材/视频/图标工作件等,与项目无关不入开源)
     # knip_cur.txt = 门禁排障期的 knip 扫描残渣(未跟踪),2026-09-26 曾被"未忽略未跟踪"扫入开源仓
@@ -270,22 +338,56 @@ def sanitize_for_open_source(rel, content):
     return text.encode("utf-8")
 
 
-def copy_files(src_repo, dst_repo, filelist):
+def get_dirty_paths(src_repo):
+    """返回与 HEAD 有差异(暂存或未暂存)的路径集合。
+
+    发布面只应反映已提交状态:工作区里的 WIP 不能随同步进公开仓。
+    这些路径的内容改从 HEAD 读取(见 copy_files)。
+    """
+    r = subprocess.run(
+        ["git", "diff-index", "--name-only", "-z", "HEAD", "--"],
+        cwd=src_repo,
+        capture_output=True,
+        check=False,
+    )
+    if r.returncode != 0:
+        return set()
+    return {p for p in r.stdout.decode("utf-8", "surrogateescape").split("\0") if p}
+
+
+def read_head_blob(src_repo, rel):
+    """读取 HEAD 中某文件的字节内容;HEAD 无此路径时返回 None。"""
+    r = subprocess.run(
+        ["git", "show", f"HEAD:{rel}"],
+        cwd=src_repo,
+        capture_output=True,
+        check=False,
+    )
+    if r.returncode != 0:
+        return None
+    return r.stdout
+
+
+def copy_files(src_repo, dst_repo, filelist, dirty_paths=frozenset()):
     """把文件列表从源复制到目标。返回(已复制数, 跳过数)。
 
     对特定配置文件会调用 sanitize_for_open_source 做开源化处理。
+    与 HEAD 有差异的文件按 HEAD 内容复制(未提交改动不入开源);HEAD 无该
+    路径(如已暂存的新文件)时回落到工作区内容。
     """
     copied = 0
     skipped = 0
     for rel in filelist:
         s = os.path.join(src_repo, rel)
         d = os.path.join(dst_repo, rel)
-        if not os.path.isfile(s):
-            skipped += 1
-            continue
+        content = read_head_blob(src_repo, rel) if rel in dirty_paths else None
+        if content is None:
+            if not os.path.isfile(s):
+                skipped += 1
+                continue
+            with open(s, "rb") as f:
+                content = f.read()
         os.makedirs(os.path.dirname(d), exist_ok=True)
-        with open(s, "rb") as f:
-            content = f.read()
         content = sanitize_for_open_source(rel, content)
         with open(d, "wb") as f:
             f.write(content)
@@ -402,8 +504,14 @@ def main():
         sys.exit(1)
 
     # 1. 源仓库 HEAD
-    head = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=src_repo, text=True).strip()
-    head_msg = subprocess.check_output(["git", "log", "-1", "--format=%s"], cwd=src_repo, text=True).strip()
+    # git 输出固定按 UTF-8 解码:中文 Windows 的默认 GBK 解不了 UTF-8 提交信息,
+    # text=True 裸用会 UnicodeDecodeError(2026-12-09 实测,同步因此停摆)。
+    head = subprocess.check_output(
+        ["git", "rev-parse", "--short", "HEAD"], cwd=src_repo, text=True, encoding="utf-8", errors="replace"
+    ).strip()
+    head_msg = subprocess.check_output(
+        ["git", "log", "-1", "--format=%s"], cwd=src_repo, text=True, encoding="utf-8", errors="replace"
+    ).strip()
     print(f"\n[1/5] 源仓库 HEAD: {head} {head_msg}")
 
     # 2. 生成文件清单
@@ -427,8 +535,11 @@ def main():
 
     # 3. 清空目标 + 复制
     print("\n[3/5] 同步文件到开源仓库...")
+    dirty = get_dirty_paths(src_repo)
+    if dirty:
+        print(f"  源仓有 {len(dirty)} 个未提交改动,按 HEAD 已提交内容同步(不发布 WIP)")
     clear_dst(dst_repo)
-    copied, skipped = copy_files(src_repo, dst_repo, final)
+    copied, skipped = copy_files(src_repo, dst_repo, final, dirty)
     print(f"  已复制: {copied} 文件, 跳过: {skipped}")
 
     # 4. 增量提交(保留历史,支持外部 PR)

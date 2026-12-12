@@ -251,7 +251,7 @@ async def _on_unload(_params: dict[str, Any]) -> None:
             "resource_type": {
                 "type": "string",
                 "enum": ["agent", "tool", "skill", "all"],
-                "description": "资源类型：agent/tool/skill/all",
+                "description": "要搜的资源类型",
             },
             "query": {
                 "type": "string",
@@ -262,11 +262,7 @@ async def _on_unload(_params: dict[str, Any]) -> None:
                 "enum": ["simple", "detailed"],
                 "default": "simple",
                 "description": (
-                    "simple=列出匹配资源；"
-                    "detailed=返回完整描述（skill 返回 SKILL.md 内容，agent 返回 "
-                    "recommended_metrics；tool 返回含真实 input_schema 的 tool_defs "
-                    "可执行定义）。注意：搜到的工具不会自动加载进工具面，须用 "
-                    "detailed 拿到 tool_defs 后经 call_tool 调用。"
+                    "simple=只列匹配资源；detailed=返回完整描述（skill=SKILL.md 内容，agent=recommended_metrics，tool=可执行的 tool_defs，经 call_tool 调用）"
                 ),
             },
             "filters": {
@@ -274,7 +270,7 @@ async def _on_unload(_params: dict[str, Any]) -> None:
                 "properties": {
                     "category": {
                         "type": "string",
-                        "description": "按分类过滤（仅 tool 类型生效，匹配 plugin.json 的 plugin_type）",
+                        "description": "按分类过滤（仅 tool 生效，匹配 plugin_type）",
                     },
                     "level": {
                         "type": "string",
@@ -292,7 +288,7 @@ async def _on_unload(_params: dict[str, Any]) -> None:
                 "type": "integer",
                 "default": 20,
                 "maximum": 20,
-                "description": "返回数量，默认20",
+                "description": "返回数量（上限 20）",
             },
         },
         "required": ["resource_type"],
@@ -315,13 +311,12 @@ async def resource_search(**kwargs: dict[str, Any]) -> dict[str, Any]:
             "tool": {
                 "type": "string",
                 "description": (
-                    "目标工具名，须是已由 resource_search(mode='detailed') "
-                    "引入过的动态工具之一（引入一次长期有效，跨轮与跨 run 持久，不必重搜）"
+                    "目标工具名：须是 resource_search 已引入的动态工具（引入一次长期有效）"
                 ),
             },
             "arguments": {
                 "type": "object",
-                "description": "目标工具参数对象，结构遵循该工具 tool_defs 里的 input_schema",
+                "description": "目标工具参数，结构遵循其 tool_defs 里的 input_schema",
             },
         },
         "required": ["tool", "arguments"],

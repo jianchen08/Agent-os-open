@@ -30,7 +30,7 @@ for _d in (str(_SHARED_DIR / "system"), str(_SHARED_DIR), str(_THIS_DIR)):
     if _d in sys.path:
         sys.path.remove(_d)
     sys.path.insert(0, _d)
-for _bare in ("plugin", "decider"):
+for _bare in ("plugin", "_libs.isolation_decider"):
     sys.modules.pop(_bare, None)
 
 _spec = importlib.util.spec_from_file_location(
@@ -76,6 +76,21 @@ class TestDynamicForwardInjection:
         assert calls is not None
         assert calls[0]["args"]["_container_id"] == _CID
         assert calls[0]["args"]["working_dir"] == "/workspace"
+
+    def test_forwarded_shell_gets_container_id_and_workdir(self) -> None:
+        """shell_tool 的 shell 与 bash 同属命令执行类：容器键 + workdir 缺省同口径。"""
+        calls = self._inject(_forward("shell", {"cmd": "pwd"}), {"shell"})
+        assert calls is not None
+        inner = calls[0]["args"]["arguments"]
+        assert inner["_container_id"] == _CID
+        assert inner["cmd"] == "pwd"
+        assert inner["workdir"] == "/workspace", "shell 缺省挂载点"
+
+    def test_direct_shell_gets_container_id_and_workdir(self) -> None:
+        calls = self._inject({"id": "c3", "name": "shell", "args": {"cmd": "pwd"}}, {"shell"})
+        assert calls is not None
+        assert calls[0]["args"]["_container_id"] == _CID
+        assert calls[0]["args"]["workdir"] == "/workspace"
 
     def test_forwarded_exec_backend_injected_when_capable(self) -> None:
         """`_exec_backend` 与容器键同层注入（声明 capable 的目标才注入）。"""

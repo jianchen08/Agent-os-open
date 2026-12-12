@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -134,6 +135,10 @@ def test_key_rotation_picked_up_after_rewrite(
     assert ccm.get_config()["llm"]["providers"]["p"]["api_key"] == "old"
 
     user_env.write_text("B3_ROTATE_KEY=new\n", encoding="utf-8")
+    # 缓存键含 mtime：文件系统时间戳有刻度，同一刻度内的重写 mtime 可能不变——
+    # 显式把 mtime 拨后一秒，断言的是「mtime 变 → 缓存失效」这条契约本身
+    stamp = user_env.stat().st_mtime_ns + 1_000_000_000
+    os.utime(user_env, ns=(stamp, stamp))
     ccm.set_config({"llm": {"providers": {"p": {"api_key": "${B3_ROTATE_KEY}"}}}})
     assert ccm.get_config()["llm"]["providers"]["p"]["api_key"] == "new"
 

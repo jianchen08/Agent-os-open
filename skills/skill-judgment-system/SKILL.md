@@ -1,6 +1,6 @@
 ---
 name: judgment-system
-description: 统一判断体系可移植技能包：两类文档（功能点/记录）+ 六个零依赖检查器 + init.py 三模式（播种/收编/升级）。适用于任何 git 项目与任何 agent（含 Codex/Claude Code/Cursor）。
+description: 统一判断体系可移植技能包。要写或改功能点文档（说明 + AC 判定条件表）、写或收口记录、跑文档检查器、或要把这套体系搬到别的项目时加载；只管产物长什么样、怎么判定、怎么检查，流程先后顺序不在本技能（流程见 req-to-impl-flow）。两类文档（功能点/记录）+ 六个零依赖检查器 + init.py 三模式（播种/收编/升级），适用于任何 git 项目与任何 agent（含 Codex/Claude Code/Cursor）。
 ---
 
 # skill-judgment-system · 统一判断体系技能包
@@ -82,7 +82,12 @@ python3 scripts/check_<name>.py --staged        # 暂存面档（pre-commit hook
 | 默认（全树） | 磁盘枚举工作区文件 | CI、手动巡检、`--init-baseline` 摸底 |
 | `--staged`（暂存面） | git index = 提交后将被存在的文件集，内容读暂存 blob | pre-commit hook：未跟踪散件不进面，不阻断与 docs 无关的提交 |
 
-hook（`templates/hooks/pre-commit`）以 `--staged` 运行六检查器。final 不可改检查两档各守一段：全树档锚点=历史中第一次变 final 的 blob；暂存面档锚点=HEAD 内容、比对源=暂存 blob（HEAD 已 final 而暂存内容漂移 → 提交前拦截；首次转正提交合法）。唯一注意点：暂存新文档后索引会 stale，跑 `gen_doc_index.py --write` 后须**重新 `git add`**。
+hook（`templates/hooks/pre-commit`）以 `--staged` 运行六检查器；解释器优先 `python3`，起不来（如 Windows 商店占位别名）回落 `python`。暂存面档的判定源与比对对象必须同为暂存面——文件集换成了 index、内容却读工作区，别人未暂存的半成品照样进判定：
+
+- 文件索引 `gen_doc_index.py --staged`：源=暂存文档，比对对象=**暂存的 INDEX**；工作区 INDEX 的未暂存改动不进判定，只在工作区重生成、没暂存 = 提交里的 INDEX 仍过期，照红。
+- final 不可改：全树档锚点=历史中第一次变 final 的 blob；暂存面档锚点=HEAD 内容、比对源=暂存 blob（HEAD 已 final 而暂存内容漂移 → 提交前拦截；首次转正提交合法）。
+
+唯一注意点：暂存新文档后索引会 stale，跑 `gen_doc_index.py --write` 后须**重新 `git add`**。
 
 ## 三档使用方（AC-10）
 

@@ -509,6 +509,37 @@ class TestDocFrontmatterStructure:
         monkeypatch.setattr(sys, "argv", ["check_doc_frontmatter.py"])
         assert cdf.main() == 0
 
+    def test_body_is_judged_by_staged_blob_not_worktree(self, tmp_path, monkeypatch, check_set):
+        """暂存内容写坏、工作区已改回（未重新暂存）：判定源 = 暂存 blob，照红；
+        全量档读磁盘则绿——两档判定源确实不同。"""
+        broken = _CLEAN_FRONTMATTER.replace("---\n\n", "truth_for: broke-it\n---\n\n")
+        repo = self._repo_with_staged(
+            tmp_path, monkeypatch, {"docs/working/t.md": broken}, {"docs/working/keep.md": _CLEAN_FRONTMATTER}
+        )
+        (repo / "docs" / "working" / "t.md").write_text(_CLEAN_FRONTMATTER, encoding="utf-8", newline="\n")
+        check_set(["docs/working/t.md"])
+        monkeypatch.setattr(sys, "argv", ["check_doc_frontmatter.py"])
+        assert cdf.main() == 1
+        monkeypatch.delenv(gn.CHECK_SET_ENV)
+        assert cdf.main() == 0
+
+    def test_staged_good_worktree_breakage_is_not_judged(self, tmp_path, monkeypatch, check_set):
+        """暂存内容合规、工作区又被改坏（未暂存）：别人的半成品改动不进判定；全量档读磁盘则红。"""
+        repo = self._repo_with_staged(
+            tmp_path,
+            monkeypatch,
+            {"docs/working/t.md": _CLEAN_FRONTMATTER.replace("# probe", "# probe v2")},
+            {"docs/working/keep.md": _CLEAN_FRONTMATTER},
+        )
+        (repo / "docs" / "working" / "t.md").write_text(
+            _CLEAN_FRONTMATTER.replace("---\n\n", "truth_for: wip\n---\n\n"), encoding="utf-8", newline="\n"
+        )
+        check_set(["docs/working/t.md"])
+        monkeypatch.setattr(sys, "argv", ["check_doc_frontmatter.py"])
+        assert cdf.main() == 0
+        monkeypatch.delenv(gn.CHECK_SET_ENV)
+        assert cdf.main() == 1
+
 
 class TestHookWiring:
     """钩子：提交通道剔除必须全量件、检查集落盘下传、--full 不裁检查集。"""
@@ -532,7 +563,15 @@ class TestHookWiring:
 
         monkeypatch.setattr(pc, "run_lane_gates", fake_run)
         assert pc.main(["--repo", str(repo)]) == 0
-        assert seen["gates"] == ("doc-paths", "traceability-gate", "doc-frontmatter")
+        assert seen["gates"] == (
+            "doc-paths",
+            "traceability-gate",
+            "doc-frontmatter",
+            "ac-completeness",
+            "carrier-exists",
+            "ac-dependencies",
+            "ac-judgment-coverage",
+        )
         assert "docs/working/new.md" in str(seen["text"])  # 检查集落盘并下传
         assert "docs/working/foreign_wip.md" not in str(seen["text"])  # 别人的在途文件不在集内
 

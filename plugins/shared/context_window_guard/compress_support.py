@@ -627,8 +627,9 @@ def parse_json_block(text: str) -> tuple[Any, str]:
     """解析单个标签块的内文。
 
     只做无损修复（一个字符都不丢）：剥外层代码围栏与 JSON 首尾的说明文字、
-    容忍字符串内的裸换行、补转义字符串内未转义的英文双引号、去结构位上的
-    尾逗号。被截断的块不修补——半截内容不可作压缩摘要。
+    截掉完整 JSON 值之后的尾随文字、容忍字符串内的裸换行、补转义字符串内
+    未转义的英文双引号、去结构位上的尾逗号、补成员之间漏掉的结构逗号。
+    被截断的块不修补——半截内容不可作压缩摘要。
 
     Args:
         text: 标签块内文
@@ -639,9 +640,16 @@ def parse_json_block(text: str) -> tuple[Any, str]:
     source = _strip_wrappers(text)
     candidates = (
         source,
+        _trim_extra_data(source),
         _repair_json_text(source, escape_inner_quotes=False),
         _escape_inner_quotes_by_line(source),
         _repair_json_text(source, escape_inner_quotes=True),
+        _repair_json_text(
+            source, escape_inner_quotes=False, insert_missing_commas=True
+        ),
+        _repair_json_text(
+            source, escape_inner_quotes=True, insert_missing_commas=True
+        ),
     )
     error = ""
     for candidate in candidates:
@@ -733,15 +741,44 @@ def _strip_wrappers(text: str) -> str:
     return body[: end + 1] if end >= 0 else body
 
 
-def _repair_json_text(source: str, *, escape_inner_quotes: bool) -> str:
+def _trim_extra_data(source: str) -> str:
+    """完整 JSON 值之后的尾随文字不是数据：截到首个完整值为止。
+
+    只在 json.loads 报 "Extra data" 时截尾——该错误保证 source[:pos] 是一个
+    完整合法的 JSON 值（解析器已成功读完它，只是后面跟了多余文字）。其他
+    失败形态原样返回，交给后续候选。
+    """
+    try:
+        json.loads(source, strict=False)
+    except json.JSONDecodeError as exc:
+        if exc.msg == "Extra data":
+            return source[: exc.pos]
+    return source
+
+
+def _repair_json_text(
+    source: str,
+    *,
+    escape_inner_quotes: bool,
+    insert_missing_commas: bool = False,
+) -> str:
     """扫描一遍做无损修复：删结构位上的尾逗号；escape_inner_quotes 时把
-    字符串内未转义的英文双引号补成 \\"。
+    字符串内未转义的英文双引号补成 \\"；insert_missing_commas 时在成员
+    之间补漏掉的结构逗号。
 
     字符串收尾判定：引号后面（跳过空格与制表）紧跟结构符 , } ] : 、换行或
-    文本结束才算收尾引号，否则是字符串内部的引号。
+    文本结束才算收尾引号，否则是字符串内部的引号。insert_missing_commas
+    额外把紧跟另一个引号的引号也判为收尾（「值串收尾后直接跟下一个键串」
+    是漏逗号的形态，装机 2026-12-08 实锤）——此形态与值内引号有歧义，故
+    只在补逗号变体启用，作为转义候选都失败后的兜底。
     """
+    close_set = ',}]:\r\n'
+    if insert_missing_commas:
+        close_set += '"'
     out: list[str] = []
     in_string = False
+    # 上一个非空白输出字符（补逗号判据：串收尾引号后直接跟新串开引号）
+    last_sig = ""
     i = 0
     size = len(source)
     while i < size:
@@ -755,9 +792,10 @@ def _repair_json_text(source: str, *, escape_inner_quotes: bool) -> str:
                 j = i + 1
                 while j < size and source[j] in " \t":
                     j += 1
-                if j >= size or source[j] in ',}]:\r\n':
+                if j >= size or source[j] in close_set:
                     in_string = False
                     out.append(ch)
+                    last_sig = ch
                 elif escape_inner_quotes:
                     out.append('\\"')
                 else:
@@ -768,6 +806,8 @@ def _repair_json_text(source: str, *, escape_inner_quotes: bool) -> str:
             i += 1
             continue
         if ch == '"':
+            if insert_missing_commas and last_sig == '"':
+                out.append(",")  # 串后紧跟新串：成员间漏逗号，补上
             in_string = True
             out.append(ch)
             i += 1
@@ -779,6 +819,8 @@ def _repair_json_text(source: str, *, escape_inner_quotes: bool) -> str:
             if j < size and source[j] in "}]":
                 i += 1  # 尾逗号：丢弃
                 continue
+        if not ch.isspace():
+            last_sig = ch
         out.append(ch)
         i += 1
     return "".join(out)

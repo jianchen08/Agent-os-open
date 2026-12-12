@@ -16,7 +16,16 @@
  * execution_context 生效（sessionExecutionOptions 持久层承载）。
  */
 
-import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type ComponentProps,
+} from 'react'
 import { Loader2, Plus } from '@/assets/icons'
 import { Button } from '@/components/ui/button'
 import {
@@ -29,10 +38,23 @@ import {
 } from '@/components/ui/dialog'
 import { useAgentsQuery } from '@/hooks/queries/useAgentsQuery'
 import { getThreadSchema, type ThreadField } from '@/services/api/session'
-import { RjsfForm } from '@/services/schema/RjsfForm'
 import { loadSessionExecutionOptions as loadSessionSnapshot } from '@/services/sessionExecutionOptions'
 import type { Session } from '@/types'
 import type { UIInputFormField } from '@/types/schema'
+
+const RjsfFormLazy = lazy(() =>
+  import('@/services/schema/RjsfForm').then((m) => ({ default: m.RjsfForm })),
+)
+
+/** RJSF 表单引擎（@rjsf + ajv）按需加载：本弹窗随侧栏常驻首屏静态图，
+ *  表单引擎经动态 import 进入——首屏不解析用不到的 RJSF 链 */
+function RjsfForm(props: ComponentProps<typeof RjsfFormLazy>) {
+  return (
+    <Suspense fallback={null}>
+      <RjsfFormLazy {...props} />
+    </Suspense>
+  )
+}
 
 /** 保存回调携带的插件表单产物 */
 export interface SessionFormOptions {
@@ -77,6 +99,7 @@ function metadataKeyOf(field: ThreadField): string {
 }
 
 /** 应用插件的值守卫声明：依赖源为空时回退到声明值（如拓扑空源回退 plain） */
+// eslint-disable-next-line react-refresh/only-export-components -- 纯守卫函数（保存链单测直接消费），随弹窗同文件导出为有意归置
 export function applyGuards(
   fields: ThreadField[],
   values: Record<string, string>,
@@ -98,6 +121,7 @@ export function applyGuards(
  * - executionContext：有 x_execution_path 的字段按 '.' 路径写入嵌套结构
  *   （不同插件的路径互不感知，各自落到自己的语义分支下）。
  */
+// eslint-disable-next-line react-refresh/only-export-components -- 纯翻译函数（保存产物单测直接消费），随弹窗同文件导出为有意归置
 export function toFormOptions(
   fields: ThreadField[],
   values: Record<string, string>,

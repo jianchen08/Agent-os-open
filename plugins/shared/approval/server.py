@@ -34,8 +34,10 @@ HTTP 面（interaction 域 7 端点）：
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -103,7 +105,10 @@ _ORIGIN_STATE_KEYS = ("session_id", "agent.id", "agent_level", "context.agent_na
 
 
 async def _query_state_rows(
-    sql: str, params: dict[str, Any], tenant_id: str, log_ctx: str,
+    sql: str,
+    params: dict[str, Any],
+    tenant_id: str,
+    log_ctx: str,
     authorization: str = "",
 ) -> list[tuple[Any, ...]] | None:
     """内核库契约只读查询单点：pipeline_state 租户档数据面（db-read 契约服务，
@@ -112,18 +117,14 @@ async def _query_state_rows(
     真实租户列即可）；契约失败（含无凭证 401/档位拒绝 403/库缺失 503）返回
     None（调用方按缺省降级，不阻塞审批主链路）。"""
     try:
-        rows = await _db_read_query(
-            plugin, "pipeline_state", sql, params, authorization
-        )
+        rows = await _db_read_query(plugin, "pipeline_state", sql, params, authorization)
     except _DbReadQueryError as exc:
         logger.warning("[approval] state 查询失败 | %s | err=%s", log_ctx, exc)
         return None
     return [tuple(r) for r in rows]
 
 
-async def _query_run_anchor(
-    run_id: str, tenant_id: str, authorization: str = ""
-) -> tuple[Any, ...] | None:
+async def _query_run_anchor(run_id: str, tenant_id: str, authorization: str = "") -> tuple[Any, ...] | None:
     """按 (run_id, tenant_id) 反查归属管道行（pipeline_id, tenant_id）。
 
     租户收窄由 db-read 契约在 pipeline_state 数据面内建（身份经 authorization
@@ -136,8 +137,7 @@ async def _query_run_anchor(
         return None
     # runs 表退役（ADR 2026-09-18）：run_id 是 state 标量键，反查归属管道
     rows = await _query_state_rows(
-        "SELECT pipeline_id, tenant_id FROM pipeline_state"
-        " WHERE field_key = 'run_id' AND value = :run_id",
+        "SELECT pipeline_id, tenant_id FROM pipeline_state WHERE field_key = 'run_id' AND value = :run_id",
         {"run_id": run_id},
         tenant_id,
         f"run_id={run_id} tenant={tenant_id}",
@@ -148,9 +148,7 @@ async def _query_run_anchor(
     return rows[0]
 
 
-async def _lookup_run_origin(
-    run_id: str, tenant_id: str, authorization: str = ""
-) -> dict[str, str]:
+async def _lookup_run_origin(run_id: str, tenant_id: str, authorization: str = "") -> dict[str, str]:
     """按 (run_id, tenant_id) 反查管道来源上下文（审批卡来源展示数据面）。
 
     锚查询与来源键查询同走 pipeline_state 数据面（租户收窄契约内建、租户值
@@ -158,9 +156,7 @@ async def _lookup_run_origin(
     agent_name}，缺项为空串（前端按缺省不显示该段）。库不可用/反查失败全空
     ——不阻塞审批主链路。
     """
-    origin: dict[str, str] = dict.fromkeys(
-        ("pipeline_id", "thread_id", "agent_id", "agent_level", "agent_name"), ""
-    )
+    origin: dict[str, str] = dict.fromkeys(("pipeline_id", "thread_id", "agent_id", "agent_level", "agent_name"), "")
     row = await _query_run_anchor(run_id, tenant_id, authorization)
     if row is None:
         return origin
@@ -194,9 +190,7 @@ async def _lookup_run_origin(
     return origin
 
 
-async def _record_ownership(
-    request_id: str, run_id: str, user_id: str | None, authorization: str = ""
-) -> None:
+async def _record_ownership(request_id: str, run_id: str, user_id: str | None, authorization: str = "") -> None:
     """创建审批时记录归属：tenant = 创建者 user_id（一用户一租户），经租户内
     run_id 锚验证；user 取注入的创建者。"""
     _ownership[request_id] = {
@@ -274,9 +268,7 @@ def _decision_denied(
     """
     requester_tenant = _header_value(headers, _TENANT_HEADER)
     if not requester_tenant:
-        logger.warning(
-            "[approval] 决策请求缺租户身份头，拒绝 | request_id=%s", request_id
-        )
+        logger.warning("[approval] 决策请求缺租户身份头，拒绝 | request_id=%s", request_id)
         return _ok(_json_response({"detail": "缺少租户身份，拒绝决策"}, 403))
     owner = _ownership.get(request_id)
     if not (owner and owner.get("tenant")) and fallback_owner:
@@ -291,9 +283,7 @@ def _decision_denied(
     if requester_role == "admin" and (not attributed or requester_tenant == owner_tenant):
         return None
     if not attributed:
-        return _ok(
-            _json_response({"detail": "审批归属不可归因，仅 admin 可决策"}, 403)
-        )
+        return _ok(_json_response({"detail": "审批归属不可归因，仅 admin 可决策"}, 403))
     # 同租户且（创建者本人或 admin）：创建者未知（创建链路无 user_id）时
     # 同租户放行——一用户一租户模型下同租户即归属人。
     if requester_tenant == owner_tenant and (
@@ -307,6 +297,7 @@ def _decision_denied(
         owner_tenant,
     )
     return _ok(_json_response({"detail": "无权决策该审批"}, 403))
+
 
 # 审批终态决断：request_id → {approved: bool, reason: str, ts: float}
 # create_choice 的 wait 路径（超时/异常/正常）收敛后在此记录终态，
@@ -411,11 +402,14 @@ async def _emit_approval_created(
         if val:
             payload[key] = val
     try:
-        await bus.notify("emit", {
-            "event": "approval.created",
-            "payload": payload,
-            "thread_id": payload.get("thread_id") or run_id or "",
-        })
+        await bus.notify(
+            "emit",
+            {
+                "event": "approval.created",
+                "payload": payload,
+                "thread_id": payload.get("thread_id") or run_id or "",
+            },
+        )
     except Exception:
         logger.exception("[approval] emit approval.created failed")
 
@@ -441,11 +435,14 @@ async def _emit_settlement_event(
         if val is not None:
             payload[key] = val
     try:
-        await bus.notify("emit", {
-            "event": event,
-            "payload": payload,
-            "thread_id": (summary or {}).get("thread_id") or run_id or "",
-        })
+        await bus.notify(
+            "emit",
+            {
+                "event": event,
+                "payload": payload,
+                "thread_id": (summary or {}).get("thread_id") or run_id or "",
+            },
+        )
     except Exception:
         logger.exception("[approval] emit %s failed", event)
 
@@ -639,22 +636,25 @@ async def create_choice(
     # 由 human 侧记录承载（_resolve_owner 的记录归因回退按 msg_data.user_id
     # 归因——param_inject 服务端注入，LLM 不可伪造），run 锚反查降级不丢归属。
     session_id = run_id or "approval"
-    create_res = await hi.call("create", {
-        "session_id": session_id,
-        "thread_id": session_id,
-        "tab_id": session_id,
-        "title": title,
-        "description": "",
-        "options": built_options,
-        "timeout_seconds": int(timeout),
-        # 审批非阻塞 M1：category 由发起方显式传（设计 §四），决策审批恒 decision
-        "category": "decision",
-        "agent_id": origin.get("agent_id", ""),
-        "agent_level": origin.get("agent_level", ""),
-        "pipeline_id": origin.get("pipeline_id", ""),
-        "agent_name": origin.get("agent_name", ""),
-        "user_id": user_id or "",
-    })
+    create_res = await hi.call(
+        "create",
+        {
+            "session_id": session_id,
+            "thread_id": session_id,
+            "tab_id": session_id,
+            "title": title,
+            "description": "",
+            "options": built_options,
+            "timeout_seconds": int(timeout),
+            # 审批非阻塞 M1：category 由发起方显式传（设计 §四），决策审批恒 decision
+            "category": "decision",
+            "agent_id": origin.get("agent_id", ""),
+            "agent_level": origin.get("agent_level", ""),
+            "pipeline_id": origin.get("pipeline_id", ""),
+            "agent_name": origin.get("agent_name", ""),
+            "user_id": user_id or "",
+        },
+    )
     if not isinstance(create_res, dict) or create_res.get("error"):
         return {"error": f"interaction.create failed: {create_res}"}
     request_id = create_res.get("request_id", "")
@@ -682,14 +682,12 @@ async def create_choice(
         suspend_res = await _suspend_pipeline(run_id, request_id)
         if not suspend_res["ok"]:
             reason = f"suspend_failed: {suspend_res['error']}"
-            _record_decision(
-                request_id, {"approved": False, "reason": "suspend_failed", "resumed": False}
-            )
+            _record_decision(request_id, {"approved": False, "reason": "suspend_failed", "resumed": False})
             _ownership.pop(request_id, None)
-            await _emit_approval_failed(
-                request_id, run_id, {"status": "suspend_failed", "reason": reason}
+            await _emit_approval_failed(request_id, run_id, {"status": "suspend_failed", "reason": reason})
+            logger.warning(
+                "[approval] suspend failed; approval failed | id=%s | err=%s", request_id, suspend_res["error"]
             )
-            logger.warning("[approval] suspend failed; approval failed | id=%s | err=%s", request_id, suspend_res["error"])
             return {
                 "error": reason,
                 "request_id": request_id,
@@ -714,6 +712,17 @@ async def create_choice(
             rejected_reason = _classify_reject(wait_res)
         elif isinstance(wait_res, dict):
             selected = wait_res.get("selected_option", "") or ""
+            # 自由文本回复（answered 且无选项）是「回复」不是「批准」：阻塞审批
+            # 绝不据此放行，按拒绝裁决并把回复原文作为原因回传（AC-14，
+            # fail-closed）。文本在 answers 列表或 feedback 里，取先到者。
+            if not selected and wait_res.get("response_type") == "answered":
+                reply = str(wait_res.get("feedback") or "").strip()
+                answers = wait_res.get("answers")
+                if not reply and isinstance(answers, list):
+                    reply = "\n".join(str(a).strip() for a in answers if str(a).strip())
+                rejected_reason = reply or "replied_without_option"
+            else:
+                selected = str(selected)
         else:
             rejected_reason = "rejected"
     except Exception as exc:  # noqa: BLE001 —— wait 路径任何异常都收敛为拒绝，不让管道挂死
@@ -741,8 +750,7 @@ async def create_choice(
             )
             if not resumed:
                 logger.warning(
-                    "[approval] rejected recycle failed; kernel bookkeeping may stay suspended"
-                    " | id=%s | reason=%s",
+                    "[approval] rejected recycle failed; kernel bookkeeping may stay suspended | id=%s | reason=%s",
                     request_id,
                     rejected_reason,
                 )
@@ -841,9 +849,7 @@ async def submit(request_id: str, result: str) -> dict[str, Any]:
         # 无句柄：无管道可恢复，直接落已决断终态
         _suspended.pop(request_id, None)
         _record_decision(request_id, {"approved": True, "reason": "submitted", "resumed": False})
-        await _emit_approval_taken(
-            request_id, run_id, {"status": "resolved", "resumed": False, "result": result}
-        )
+        await _emit_approval_taken(request_id, run_id, {"status": "resolved", "resumed": False, "result": result})
         logger.info("[approval] submitted (no handle) | id=%s", request_id)
         return {"request_id": request_id, "status": "resolved", "result": result, "resumed": False}
 
@@ -860,9 +866,7 @@ async def submit(request_id: str, result: str) -> dict[str, Any]:
 
     _suspended.pop(request_id, None)
     _record_decision(request_id, {"approved": True, "reason": "submitted", "resumed": True})
-    await _emit_approval_taken(
-        request_id, run_id, {"status": "resolved", "resumed": True, "result": result}
-    )
+    await _emit_approval_taken(request_id, run_id, {"status": "resolved", "resumed": True, "result": result})
     logger.info("[approval] submitted | id=%s | resumed=True", request_id)
     return {"request_id": request_id, "status": "resolved", "result": result, "resumed": True}
 
@@ -918,9 +922,7 @@ class _HumanInteractionCapabilityProxy:
     async def get_request(self, request_id: str) -> dict[str, Any] | None:
         items = await self.get_pending_requests(limit=500)
         for it in items:
-            if isinstance(it, dict) and (
-                it.get("id") == request_id or it.get("request_id") == request_id
-            ):
+            if isinstance(it, dict) and (it.get("id") == request_id or it.get("request_id") == request_id):
                 return it
         return None
 
@@ -949,15 +951,18 @@ class _HumanInteractionCapabilityProxy:
         try:
             # response 载荷对齐 human 侧 interaction.respond 的 (request_id,
             # response) 透传形态：应答键由本侧组装，契约由 human 服务自持。
-            res = await self._call("respond", {
-                "request_id": request_id,
-                "response": {
-                    "response_type": response_type,
-                    "selected_option": selected_option,
-                    "answers": answers,
-                    "feedback": feedback,
+            res = await self._call(
+                "respond",
+                {
+                    "request_id": request_id,
+                    "response": {
+                        "response_type": response_type,
+                        "selected_option": selected_option,
+                        "answers": answers,
+                        "feedback": feedback,
+                    },
                 },
-            })
+            )
         except RuntimeError as exc:
             logger.warning("[approval] 交互响应转发失败 | request_id=%s | err=%s", request_id, exc)
             return False
@@ -995,15 +1000,21 @@ def _get_human_interaction_service() -> Any | None:
         return _HumanInteractionCapabilityProxy(plugin.get_capability("human-interaction"))
     except (KeyError, AttributeError):
         logger.warning(
-            "[approval] human-interaction capability 不可用，interaction HTTP 面降级"
-            "（pending 恒空，审批响应不可用）"
+            "[approval] human-interaction capability 不可用，interaction HTTP 面降级（pending 恒空，审批响应不可用）"
         )
         return None
 
 
 _INTERACTION_PREFIX = "/ext/approval_service/interaction"
 _APPROVAL_INBOX_PATH = "/ext/approval_service/approval/inbox"
+# 审批票面键前缀：human 插件经 pipeline-state.update 落库的 approval.tickets.<ticket_id>。
 _TICKET_KEY_PREFIX = "approval.tickets."
+# 已消费兄弟标记键后缀：与票面键并列落库的 <票面键>.consumed_at。
+_TICKET_CONSUMED_SUFFIX = ".consumed_at"
+# 内核 state 大值的 blob 引用形态：value 列存 blob 编号，本体在 blobs 表。
+_VALUE_KIND_BLOB_REF = "blob_ref"
+# 内核 i64 解析口径（Rust i64::from_str）：可选符号 + ASCII 数字，无空白/下划线。
+_INT_TEXT = re.compile(r"[+-]?[0-9]+\Z")
 
 
 def _interaction_not_found(path: str) -> dict[str, Any]:
@@ -1011,51 +1022,144 @@ def _interaction_not_found(path: str) -> dict[str, Any]:
     return _ok(_json_response({"error": "not found", "path": path}, 404))
 
 
-async def _approval_inbox_payload(query: dict[str, str]) -> dict[str, Any]:
-    """审批 inbox 聚合读面（审批非阻塞 M1，设计 §5.7 数据来源）。
+def _prefix_upper_bound(prefix: str) -> str:
+    """按键前缀闭开区间的上界：大于「以 prefix 开头的全部字符串」的最小合法前缀。
 
-    pipeline-state.list 全租户行 → 按 ``approval.tickets.*`` 键收集 ticket →
-    按 pipeline_id 分组。``?pipeline_id=`` 过滤单管道；缺省返回全部管道。
-    已消费（consumed_at 非空）不进 inbox；已决未消费仍在（fold 注入窗口，
-    前端按 status 呈现）。组内待决（pending）优先排序。pipeline-state 能力
-    缺席/读取失败降级空 inbox（读面不崩）。
+    按码点序把最后一个可递增的码点加一，其后不可递增的尾部舍去（UTF-8 字节序
+    与码点序一致，故也是内核 BINARY 排序规则下的上界）；代理区不是合法字符，
+    越过。prefix 全为最大码点时不存在上界，显式拒绝。
     """
-    empty: dict[str, Any] = {"pipelines": []}
+    for i in range(len(prefix) - 1, -1, -1):
+        code = ord(prefix[i])
+        if code < 0x10FFFF:
+            return prefix[:i] + chr(code + 1 if code + 1 < 0xD800 else 0xE000)
+    raise ValueError(f"前缀 {prefix!r} 全为最大码点，没有下一个前缀，无法构造闭开区间")
+
+
+# inbox 取数 SQL（db-read 契约 pipeline_state_resolved 数据面，tenant 档；
+# FP-PSLIST：该面声明 blob 重建列，blob_ref 行 value 由内核按 blobs 表重建为
+# 内容原文——超 4096 字节票据因此可读）：按票面键前缀的闭开区间取行，落在
+# idx_state_key_value (tenant_id, field_key, value) 的 (tenant_id, field_key)
+# 双列索引范围。尾列投影真实租户列供契约收窄谓词引用——收窄值只来自请求方
+# 身份，这里不写租户谓词。
+_INBOX_TICKET_ROWS_SQL = (
+    "SELECT pipeline_id, field_key, value, value_kind, tenant_id FROM pipeline_state"
+    " WHERE field_key >= :prefix AND field_key < :prefix_upper"
+)
+_TICKET_KEY_PREFIX_UPPER = _prefix_upper_bound(_TICKET_KEY_PREFIX)
+
+
+def _decode_state_value(kind: str, raw: Any) -> Any:
+    """state 行 (value_kind, value) → Python 值，镜像内核 decode_state_value
+    （engine/store.rs）：按类型标记还原，损坏值降级为原始字符串——不让单行
+    损坏炸整个读面。
+    """
+    text = "" if raw is None else str(raw)
+    if kind == "null":
+        return None
+    if kind == "bool":
+        return text == "true"
+    if kind == "str":
+        return text
+    if kind == "int":
+        if _INT_TEXT.match(text):
+            value = int(text)
+            if -(2**63) <= value < 2**63:
+                return value
+        return text
+    if kind == "real":
+        try:
+            return float(text)
+        except ValueError:
+            return text
     try:
-        cap = _get_cap("pipeline-state")
-        if cap is None:
-            return empty
-        rows = await cap.call("list", {})
-    except Exception as exc:  # noqa: BLE001 — 读面降级不崩（M1 端点降级契约）
-        logger.warning("[approval_inbox] pipeline-state 读取失败，降级空 inbox | err=%s", exc)
-        return empty
-    if not isinstance(rows, list):
-        return empty
-    want = str(query.get("pipeline_id") or "")
-    groups: dict[str, list[dict[str, Any]]] = {}
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+def _group_inbox_tickets(rows: list[Any], want: str) -> dict[str, Any]:
+    """票面行（pipeline_id, field_key, value, value_kind, …）→ inbox 载荷。
+
+    按管道分组；``want`` 非空时只留该管道。已消费（ticket.consumed_at 或兄弟
+    标记键 <票面键>.consumed_at 任一取值为真）不进 inbox。组内先按票面键升序
+    （即内核 state 摘要行的键序），再稳定排「待决优先」；组按 pipeline_id 升序。
+    blob 引用形态的票经 pipeline_state_resolved 面重建后内容可读（value 列 =
+    内核按 blobs 表取回的原文）；悬空（blob 已清理）或面未声明重建时仍拿 blob
+    编号、解析不出对象：逐行告警留证（带 pipeline_id 与 ticket_id），不当作票、
+    也不影响同批其余票。
+    """
+    fields_by_pipeline: dict[str, dict[str, Any]] = {}
     for row in rows:
-        if not isinstance(row, dict):
+        if not isinstance(row, list) or len(row) < 4:
             continue
-        pid = str(row.get("pipeline_id") or "")
-        if not pid or (want and pid != want):
+        pipeline_id = str(row[0] or "")
+        if not pipeline_id or (want and pipeline_id != want):
             continue
-        for key, ticket in row.items():
-            if not key.startswith(_TICKET_KEY_PREFIX) or not isinstance(ticket, dict):
+        field_key, value_kind = str(row[1]), row[3]
+        if value_kind == _VALUE_KIND_BLOB_REF:
+            # pipeline_state_resolved 面（FP-PSLIST）：blob_ref 行 value 已由内核
+            # 按 blobs 表重建为内容原文（写盘编码文本，票 = 序列化 JSON）；悬空
+            # （blob 已被清理）或面未声明重建时仍是 blob 编号，解析不出对象 →
+            # 逐行告警留证、不当作票、不影响同批其余票。
+            try:
+                decoded = json.loads(str(row[2] or ""))
+            except ValueError:
+                decoded = None
+            if not isinstance(decoded, dict):
+                logger.warning(
+                    "[approval_inbox] 票据 blob 内容不可重建（悬空或面未声明重建），跳过 | pipeline_id=%s ticket_id=%s",
+                    pipeline_id,
+                    field_key[len(_TICKET_KEY_PREFIX) :],
+                )
                 continue
-            # 已消费双形态：ticket 字典内置位 / fold 兄弟标记键置位——均不进 inbox
-            if ticket.get("consumed_at") or row.get(f"{key}.consumed_at"):
+            fields_by_pipeline.setdefault(pipeline_id, {})[field_key] = decoded
+            continue
+        decoded = _decode_state_value(value_kind, row[2])
+        fields_by_pipeline.setdefault(pipeline_id, {})[field_key] = decoded
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for pipeline_id, fields in fields_by_pipeline.items():
+        for field_key in sorted(fields):
+            ticket = fields[field_key]
+            if not isinstance(ticket, dict):
                 continue
-            groups.setdefault(pid, []).append(ticket)
+            if ticket.get("consumed_at") or fields.get(field_key + _TICKET_CONSUMED_SUFFIX):
+                continue
+            groups.setdefault(pipeline_id, []).append(ticket)
     pipelines = [
         {
             "pipeline_id": pid,
-            "tickets": sorted(
-                tickets, key=lambda t: 0 if t.get("status") == "pending" else 1
-            ),
+            "tickets": sorted(tickets, key=lambda t: 0 if t.get("status") == "pending" else 1),
         }
         for pid, tickets in sorted(groups.items())
     ]
     return {"pipelines": pipelines}
+
+
+async def _approval_inbox_payload(query: dict[str, str], authorization: str = "") -> dict[str, Any]:
+    """审批 inbox 聚合读面（审批非阻塞 M1，设计 §5.7 数据来源）。
+
+    取数只按票面键前缀查 pipeline_state 表行（db-read 契约
+    pipeline_state_resolved 数据面，tenant 档；该面声明 blob 重建列，大值票据
+    内容可读）：租户收窄由契约按请求方身份内建，身份经 Authorization 原头
+    由内核复权。``?pipeline_id=`` 过滤单管道；缺省返回全部管道。已消费
+    （consumed_at 非空）不进 inbox；已决未消费仍在（fold 注入窗口，前端按
+    status 呈现）。组内待决（pending）优先排序。db-read 能力缺席 / 查询失败
+    降级空 inbox（读面不崩）。
+    """
+    empty: dict[str, Any] = {"pipelines": []}
+    try:
+        rows = await _db_read_query(
+            plugin,
+            "pipeline_state_resolved",
+            _INBOX_TICKET_ROWS_SQL,
+            {"prefix": _TICKET_KEY_PREFIX, "prefix_upper": _TICKET_KEY_PREFIX_UPPER},
+            authorization,
+        )
+    except _DbReadQueryError as exc:
+        logger.warning("[approval_inbox] 票面行查询失败，降级空 inbox | err=%s", exc)
+        return empty
+    return _group_inbox_tickets(rows, str(query.get("pipeline_id") or ""))
 
 
 async def _route_submit_response(
@@ -1102,10 +1206,7 @@ async def _route_list_pending(
     else:
         if not requester_tenant:
             return _ok(_json_response({"items": [], "total": 0}))
-        visible = [
-            r for r in requests
-            if _header_tenant_matches(_record_owner(r), requester_tenant)
-        ]
+        visible = [r for r in requests if _header_tenant_matches(_record_owner(r), requester_tenant)]
     return _ok(_json_response({"items": visible, "total": len(visible)}))
 
 
@@ -1175,52 +1276,67 @@ async def _dispatch_request_action(
         if denied is not None:
             return denied
         if service is None:
-            return _ok(_json_response({
-                "success": False,
-                "request_id": rid,
-                "status": "approved" if action == "approve" else "denied",
-            }))
+            return _ok(
+                _json_response(
+                    {
+                        "success": False,
+                        "request_id": rid,
+                        "status": "approved" if action == "approve" else "denied",
+                    }
+                )
+            )
         body = _decode_body(raw_body)
         feedback = body.get("feedback") if body else None
         if action == "deny":
             # 拒绝不需要卡面词汇：response_type=denied 本身即显式拒绝语义
-            #（human 侧按直接拒绝结算并武装拒绝记忆），路由零词形生产。
+            # （human 侧按直接拒绝结算并武装拒绝记忆），路由零词形生产。
             result = await service.submit_response(
                 request_id=rid,
                 response_type="denied",
                 selected_option=None,
                 feedback=feedback,
             )
-            return _ok(_json_response({
-                "success": result,
-                "request_id": rid,
-                "status": "denied",
-            }))
+            return _ok(
+                _json_response(
+                    {
+                        "success": result,
+                        "request_id": rid,
+                        "status": "denied",
+                    }
+                )
+            )
         # 批准 = 查创建方 options 中 approve_once 语义的 id 提交（最小授权）；
         # 卡面未声明该语义 → 422 显式失败，绝不自造 approved/approve 词形。
         record = await service.get_request(rid)
         if not record:
             return _ok(_json_response({"detail": "审批不存在或已结算"}, 404))
-        option_id = _find_option_id_by_semantics(
-            record, OptionSemantics.APPROVE_ONCE.value
-        )
+        option_id = _find_option_id_by_semantics(record, OptionSemantics.APPROVE_ONCE.value)
         if option_id is None:
-            return _ok(_json_response({
-                "success": False,
-                "request_id": rid,
-                "detail": "该审批卡未声明 approve_once 语义选项，API 无法代批",
-            }, 422))
+            return _ok(
+                _json_response(
+                    {
+                        "success": False,
+                        "request_id": rid,
+                        "detail": "该审批卡未声明 approve_once 语义选项，API 无法代批",
+                    },
+                    422,
+                )
+            )
         result = await service.submit_response(
             request_id=rid,
             response_type="answered",
             selected_option=option_id,
             feedback=feedback,
         )
-        return _ok(_json_response({
-            "success": result,
-            "request_id": rid,
-            "status": "approved",
-        }))
+        return _ok(
+            _json_response(
+                {
+                    "success": result,
+                    "request_id": rid,
+                    "status": "approved",
+                }
+            )
+        )
 
     if action == "cancel" and method == "POST":
         # 归属校验：取消同样作用于他人可见的交互状态，与决策面同守卫
@@ -1229,21 +1345,29 @@ async def _dispatch_request_action(
             if denied is not None:
                 return denied
         if service is None:
-            return _ok(_json_response({
-                "success": False,
-                "request_id": rid,
-                "status": "cancelled",
-            }))
+            return _ok(
+                _json_response(
+                    {
+                        "success": False,
+                        "request_id": rid,
+                        "status": "cancelled",
+                    }
+                )
+            )
         body = _decode_body(raw_body)
         result = await service.cancel_request(
             request_id=rid,
             reason=body.get("reason") if body else None,
         )
-        return _ok(_json_response({
-            "success": result,
-            "request_id": rid,
-            "status": "cancelled",
-        }))
+        return _ok(
+            _json_response(
+                {
+                    "success": result,
+                    "request_id": rid,
+                    "status": "cancelled",
+                }
+            )
+        )
 
     if action == "viewed" and method == "POST":
         # viewed 不消费 body（标记已读无参数）；归属校验同决策面
@@ -1252,17 +1376,25 @@ async def _dispatch_request_action(
             if denied is not None:
                 return denied
         if service is None:
-            return _ok(_json_response({
-                "success": False,
-                "request_id": rid,
-                "viewed": True,
-            }))
+            return _ok(
+                _json_response(
+                    {
+                        "success": False,
+                        "request_id": rid,
+                        "viewed": True,
+                    }
+                )
+            )
         result = await service.mark_as_viewed(rid)
-        return _ok(_json_response({
-            "success": result,
-            "request_id": rid,
-            "viewed": True,
-        }))
+        return _ok(
+            _json_response(
+                {
+                    "success": result,
+                    "request_id": rid,
+                    "viewed": True,
+                }
+            )
+        )
 
     return None
 
@@ -1320,12 +1452,12 @@ async def http_handle(
 
     # 审批非阻塞 M1：inbox 聚合读面（在 interaction 前缀域之外，独立路由）
     if path == _APPROVAL_INBOX_PATH and method == "GET":
-        payload = await _approval_inbox_payload(query or {})
+        payload = await _approval_inbox_payload(query or {}, _header_value(headers, "authorization"))
         return _ok(_json_response(payload, 200))
 
     if not path.startswith(_INTERACTION_PREFIX):
         return _interaction_not_found(path)
-    sub = path[len(_INTERACTION_PREFIX):]
+    sub = path[len(_INTERACTION_PREFIX) :]
     service = _get_human_interaction_service()
 
     try:

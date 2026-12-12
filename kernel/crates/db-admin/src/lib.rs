@@ -22,6 +22,15 @@ pub mod capability;
 pub mod db_routes;
 pub mod read_faces;
 
+/// 全局 pipeline_state_registry 的测试串行锁（crate 内共用）。
+///
+/// `clear_execution_data_inner` 成功路径会 `registry.clear()`；同测试二进制的
+/// 其他用例并发触发清理，会与「DB running + registry 命中 → 409」场景竞态
+/// （2026-12-12 插桩车道实证：慢执行下拉大窗口，活跃管道被并发 clear 后按
+/// 僵尸放行 → 200）。两个触达清理的用例共持本锁；中毒按已获取处理。
+#[cfg(test)]
+pub(crate) static CLEAR_EXEC_REGISTRY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use capability::{DbAdminCapabilityHandler, DbAdminState, NAMESPACE};
 pub use read_faces::{
     db_read_http_handler, install_http_service, DbReadCapabilityHandler, ReadFacesRegistry,

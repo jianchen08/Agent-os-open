@@ -46,15 +46,16 @@ while _s in sys.path:
 sys.path.insert(0, _s)
 
 import adapter as _adapter_mod  # noqa: E402
-import provider_adapters as _provider_adapters  # noqa: E402
-from provider_adapters import (  # noqa: E402
-    DEFAULT_REPLAY_REASONING,
-    DeepSeekAdapter,
-    MiniMaxAdapter,
-    ProviderAdapter,
-    get_provider_adapter,
-    resolve_replay_reasoning,
-)
+from _root_api import _llm_wire_stack  # noqa: E402  线材机器共享件（批 4 单源）
+
+# 共享件 provider 适配族（复制件 provider_adapters 退役；模块绑定 + 名字平移）
+_provider_adapters = _llm_wire_stack.provider_adapters
+DEFAULT_REPLAY_REASONING = _provider_adapters.DEFAULT_REPLAY_REASONING
+DeepSeekAdapter = _provider_adapters.DeepSeekAdapter
+MiniMaxAdapter = _provider_adapters.MiniMaxAdapter
+ProviderAdapter = _provider_adapters.ProviderAdapter
+get_provider_adapter = _provider_adapters.get_provider_adapter
+resolve_replay_reasoning = _provider_adapters.resolve_replay_reasoning
 
 
 def _assistant_with_rc(rc: str = "思考过程") -> dict[str, Any]:
@@ -225,24 +226,18 @@ def test_fold_mode_merges_rc_into_content_and_drops_field() -> None:
     assert original[1]["reasoning_content"] == "第一轮想到的数字是 4283"
 
 
-class _SimpleWireCapture:
-    """wire 层捕获桩：记录 build 后的 body 与调用参数。"""
-
-    def __init__(self, captured: dict[str, Any]) -> None:
-        self._captured = captured
-
-    def build_body(self, *a: Any, **k: Any) -> dict[str, Any]:
-        import wire_client as _real  # noqa: PLC0415
-
-        return _real.build_body(*a, **k)
-
-    async def post_chat(self, base_url: str, api_key: str, body: dict[str, Any], *, timeout: float) -> Any:
-        self._captured.update(body)
-        self._captured["_wire_api_key"] = api_key
-        raise RuntimeError("probe-stop")
-
-    async def stream_chat(self, *a: Any, **k: Any) -> Any:
-        raise RuntimeError("probe-stop")
+async def _capturing_post_chat(
+    captured: dict[str, Any],
+    base_url: str,
+    api_key: str,
+    body: dict[str, Any],
+    *,
+    timeout: float,
+) -> Any:
+    """wire 层捕获桩（共享件 post_chat patch 点）：记录 build 后的 body 与调用参数。"""
+    captured.update(body)
+    captured["_wire_api_key"] = api_key
+    raise RuntimeError("probe-stop")
 
 
 def test_replay_policy_not_leaked_into_upstream_kwargs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -255,7 +250,12 @@ def test_replay_policy_not_leaked_into_upstream_kwargs(monkeypatch: pytest.Monke
         raise RuntimeError("probe-stop")
 
     adapter = _adapter_mod.KeyPoolAdapter(router=None)
-    monkeypatch.setattr(_adapter_mod, "wire_client", _SimpleWireCapture(captured))
+    # 共享件平铺出口 patch 点（批 4）：_direct_call_no_pool 经 _llm_wire_stack.post_chat 消费
+    monkeypatch.setattr(_llm_wire_stack, "post_chat", (
+        lambda base_url, api_key, body, *, timeout: _capturing_post_chat(
+            captured, base_url, api_key, body, timeout=timeout
+        )
+    ))
 
     with pytest.raises(Exception, match="probe-stop"):  # noqa: B017, PT011
         asyncio.run(

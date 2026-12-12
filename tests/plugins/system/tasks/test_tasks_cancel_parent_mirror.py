@@ -134,7 +134,7 @@ def _state_row(pid: str, status: str, **extra: Any) -> dict[str, Any]:
 def _install(monkeypatch: pytest.MonkeyPatch, hub: _FakeCapabilityHub) -> None:
     import http_api
 
-    monkeypatch.setattr(http_api, "_capability", hub.get)
+    monkeypatch.setattr(http_api._caps, "get_capability", hub.get)
 
 
 def _seed_state(hub: _FakeCapabilityHub, rows: list[dict[str, Any]]) -> None:
@@ -304,7 +304,7 @@ class TestCancelEventPath:
 
         # server.py 的域事件入口走插件实例的能力面；此处把 http_api 层的
         # 能力句柄替换为伪句柄（同一 pipeline-state 通道）。
-        monkeypatch.setattr(http_api, "_capability", hub.get)
+        monkeypatch.setattr(http_api._caps, "get_capability", hub.get)
         monkeypatch.setattr(
             mod.plugin, "get_capability", lambda name: hub.get("pipeline-state")
         )

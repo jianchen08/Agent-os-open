@@ -1,11 +1,10 @@
 # @feature: FP-0.2.可观测性 可观测性基座 | @ci: python-coverage
-"""内核库读面跨插件一致性（原 test_traces_usage 跨面锁，traces_usage 单点迁
-kernel_db 契约后改道 env 驱动）。
+"""内核库读面跨插件一致性（traces 用量跨面锁）。
 
 monitoring._collect_token_usage（pipeline_state 累计投影口径，ADR 2026-09-15
-决策2）与 cost_control._trace_stats_dict（traces 明细聚合口径，kernel_db 契约
-视图）对同一真值库产出同量 token 总量——两侧 SQL 单点不同源（state 投影 vs
-traces 明细），本锁防两读面再漂移。
+决策2）与 cost_control._trace_usage_stats（traces 聚合 SQL 单点，db-read 契约
+traces 面）对同一真值库产出同量 token 总量——两侧单点不同源（state 投影 vs
+traces 聚合），本锁防两读面再漂移。
 
 防拟合：≥2 组有区分度输入（两模型/两日期/无 model 字段行/无 llm_usage 行），
 字面值断言配总量恒等式性质断言。
@@ -70,8 +69,8 @@ def seeded_db(monkeypatch: pytest.MonkeyPatch) -> Generator[Path, None, None]:
       契约 traces 面按租户收窄读它）；
     - ``pipeline_state`` = 每管道累计标量投影：累计 token 口径（monitoring 按
       模型读它，ADR 2026-09-15 监控页加载治理 §决策2）。
-    本 fixture 让两表同量，跨面一致性断言才有可断的基础；经 AGENTOS_DB_PATH
-    env 同源注入（两插件读面同一解析单点，不 mock 连接层）。
+    本 fixture 让两表同量，跨面一致性断言才有可断的基础；真值库落临时
+    sqlite 文件，两插件读面各经 db-read 契约替身（FakeDbRead）对同一文件取数。
     """
     with tempfile.TemporaryDirectory() as tmp:
         db_path = Path(tmp) / "kernel.db"
@@ -130,9 +129,9 @@ def seeded_db(monkeypatch: pytest.MonkeyPatch) -> Generator[Path, None, None]:
 def test_cross_face_monitoring_vs_cost_control(seeded_db: Path) -> None:
     """两插件调用面对同一真值库产出同量 token 总量（防两读面漂移的跨面锁）。
 
-    cost_control 读面已迁 db-read 契约（C2 刀2）：替身按身份租户收窄仿真
-    （收窄执法本体归 Rust 契约测试）；monitoring 累计面暂走直连（C3 同刀
-    随后迁移），经 AGENTOS_DB_PATH env 同源取数。
+    两读面均在 db-read 契约缝上：monitoring 经 kernel_reads provider 缝、
+    cost_control 经 plugin capability 注入，替身按身份租户收窄仿真（收窄
+    执法本体归 Rust 契约测试），真 SQL 落同一临时 sqlite 文件。
     """
     monitoring_server = _load_plugin_server(
         "kernel_read_faces_monitoring_under_test",
@@ -158,21 +157,22 @@ def test_cross_face_monitoring_vs_cost_control(seeded_db: Path) -> None:
     cost_control_server.plugin._capabilities.setdefault("metrics", _NullHandle())
 
     usage = _run(coro=monitoring_server._collect_token_usage("tenant-x", tok_x))
-    stats = _run(coro=cost_control_server._trace_stats_dict("tenant-x", tok_x))
+    stats = _run(coro=cost_control_server._trace_usage_stats("tenant-x", tok_x))
 
-    # 总量恒等（monitoring 按模型行求和 = cost_control 逐行累计；均为 tenant-x
-    # 租户口径——traces 行 tenant_id 已按租户播种，他租户 t6 行不可见）
+    # 总量恒等（monitoring 按模型行求和 = cost_control 聚合 SQL 单点；均为
+    # tenant-x 租户口径——traces 行 tenant_id 已按租户播种，他租户 t6 行不可见）
     assert usage["total_tokens"] == stats["total"] == 2727.0
     # 按模型一致（命名行；monitoring 空模型行 vs cost_control unknown 差异为装配层契约）
     by_model_rows = {r["model"]: r["total_tokens"] for r in usage["rows"]}
     assert by_model_rows["gpt-x"] == stats["by_model"]["gpt-x"] == 2500.0
     assert by_model_rows["deepseek-r1"] == stats["by_model"]["deepseek-r1"] == 150.0
 
-    # 性质恒等：cost_control 逐行累计 = 按模型分组之和（同一明细行的两种装配）
+    # 性质恒等：cost_control 聚合面 total = 按模型分组之和（同一聚合行集的两种汇总，
+    # 无 model 行归 unknown 桶不破坏恒等）
     assert sum(stats["by_model"].values()) == stats["total"]
 
     # 租户隔离：他租户视角只见自己（t6 = 99），本租户行不可达
-    other = _run(coro=cost_control_server._trace_stats_dict("tenant-y", tok_y))
+    other = _run(coro=cost_control_server._trace_usage_stats("tenant-y", tok_y))
     assert other["total"] == 99.0
     assert set(other["by_model"]) == {"gpt-x"}
 

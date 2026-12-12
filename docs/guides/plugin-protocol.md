@@ -6,6 +6,8 @@ status: active
 
 # 插件协议规则（Plugin Protocol）
 
+> 产物文档（体系外）：面向使用方的操作说明，不参与文档体系门禁。
+
 > 返回 [开发指南索引](README.md)。协议权威：`plugin.json` 契约、包结构、注册发现、生命周期的一切**横切规则**（供注入遵守）。
 > 模式私有知识（面板/编排/身份/规则物料怎么写）权威载体在模式包内物料，本篇只写协议与结构约束。
 > 已落地不标；（规划中 P2/P3）= 已定稿未建成，不得按其编写集成。排障对照见 [troubleshooting.md](troubleshooting.md)。
@@ -60,7 +62,7 @@ mode_X/                     # 出厂种子 plugins/shared/mode_X/（拍平布局
 
 ### 3.1 热发现全链路
 
-新建插件目录、修改 `plugin.json`、改插件 Python 代码均由 watcher 自动处理（300ms 防抖 + 60s 轮询兜底）：发现 → G2 校验 → 注册/重注册/respawn，秒级生效，无需 re-enable 或重启；声明与实现不一致的工具被 G2 判拒后**保留声明 schema 在工具面（失败桩）**、调用时显式失败（`TOOL_DECLARATION_MISMATCH` / `TOOL_TEMPORARILY_UNAVAILABLE`，带原因与修复指引），复验通过自动恢复——工具数组不随校验态增减（ADR 2026-11-12）。仅 native cdylib 集合变更走 G8 自动重启（排空 + 自拉活；同 id 换产物保守重启）。禁用中的插件改完不注册——先启用，这是"禁用"语义本身。
+新建插件目录、修改 `plugin.json`、改插件 Python 代码均由 watcher 自动处理（300ms 防抖 + 60s 轮询兜底）：发现 → G2 校验 → 注册/重注册/respawn，秒级生效，无需 re-enable 或重启；声明与实现不一致的工具被 G2 判拒后**保留声明 schema 在工具面（失败桩）**、调用时显式失败（`TOOL_DECLARATION_MISMATCH` / `TOOL_TEMPORARILY_UNAVAILABLE`，带原因与修复指引），复验通过自动恢复——工具数组不随校验态增减（ADR `docs/decisions/2026-11-12-tool-surface-stability-fail-at-call.md`）。仅 native cdylib 集合变更走 G8 自动重启（排空 + 自拉活；同 id 换产物保守重启）。禁用中的插件改完不注册——先启用，这是"禁用"语义本身。
 
 ### 3.2 三层工具过滤链
 
@@ -75,7 +77,7 @@ mode_X/                     # 出厂种子 plugins/shared/mode_X/（拍平布局
 - **定义真值只认声明/活注册表**：插件要把工具做成动态类可调，唯一要求是 manifest 声明**带 `input_schema`（type 必须 `object`）**——缺失或非 object 会在**引入侧**被 fail-closed 拒收（不补 `{}`：补空对象 = 零参数盲调）。`output_schema`/`render` 缺失只降级（前端 generic 回退）。
 - **不绕过权限**：动态工具不在 `tool_ids` 里，但 4 档判定按**目标工具名 + 目标参数**展开（`security_check`/`level_guard`/`duplicate_check`）——危险目标照旧进审批链。
 - **不进 `tool_schemas`**：动态类不写 LLM 原生 `tools` 数组（前缀缓存稳定）；也不写注册表（注册表是纯数据面）。
-- **零声明 external MCP**：`entry: "mcp:external"` 的受管目录（`plugin.json` 无 `capabilities.tools`）由握手 `tools/list` 观测导入，其 `ToolDescriptor` 自带 `input_schema`，动态定义从活注册表取；回收沿用既有 idle GC 的空闲阈值（无「用完即卸」机制）。ADR 2026-11-15-dynamic-tool-surface。
+- **零声明 external MCP**：`entry: "mcp:external"` 的受管目录（`plugin.json` 无 `capabilities.tools`）由握手 `tools/list` 观测导入，其 `ToolDescriptor` 自带 `input_schema`，动态定义从活注册表取；回收沿用既有 idle GC 的空闲阈值（无「用完即卸」机制）。ADR `docs/decisions/2026-11-15-dynamic-tool-surface.md`。
 
 ## 四、manifest 契约规则
 
@@ -171,8 +173,8 @@ if __name__ == "__main__": plugin.run()   # stdin JSON-RPC / stdout 响应；Ker
 | services + http_endpoints + config_files | `plugins/shared/llm/` |
 | requires_services + 审批闭环 | `plugins/shared/approval/` |
 | 管道 input 插件 / agent 配置自持加载 | `plugins/shared/agent_config_load/` |
-| 管道 output 插件 / 评估闸门 | `plugins/shared/task_reminder/` |
+| 管道 output 插件 / 评估闸门 | `plugins/shared/tasks/`（task_service，原 pipeline_task_reminder 三插件合并改名） |
 | native 插件（cdylib） | `plugins/shared/sensitive_checker/`、`plugins/shared/tool_core/` |
 | external MCP（HTTP / stdio / 零声明观测导入） | `plugins/shared/mcp_windows_mcp/`（接入规则见 [plugin-external-mcp.md](plugin-external-mcp.md)） |
 | 插件主题/皮肤声明 | `plugins/shared/dsh_adapter/`（主题规则见 [theme.md](theme.md)） |
-| 模式包结构 | `plugins/shared/mode_personal/` 等七个包（拍平平铺，mode_ 前缀识别） |
+| 模式包结构 | `plugins/shared/mode_*/` 八个包（personal / research / coding / evolution / godot / roleplay / writing / material_inject，拍平平铺，mode_ 前缀识别） |

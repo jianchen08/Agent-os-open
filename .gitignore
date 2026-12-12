@@ -350,6 +350,14 @@ plugins/shared/.verify_scratch/
 # 打包链出包前调用；cli-proxy-api.exe（MIT）+ 日志/运行产物不进 git。
 plugins/shared/llm_provider_gateway/bin/
 
+# ─── shell_tool 命令插件二进制（FP-EXEC B1；构建产物不入库）───
+# bin/ 由 scripts/ensure_shell_tool_binary.py 从 rust/ 源码构建填充；
+# 受管工作区还原后需重跑构建脚本（设计 §八 已知影响）。
+plugins/shared/shell_tool/bin/
+
+# ─── sandbox_service 沙箱插件二进制（FP-EXEC B2；构建产物不入库）───
+plugins/shared/sandbox_service/bin/
+
 # ─── 开发产物治理（任务 5b0b39bfdce8）：字面名兜底与 .backup 防再生 ───
 # .bak/.bak_* 既有（上方备份文件节）不动；.backup 与 {{...}} 模板未替换
 # 兜底产物一律不入库（tracked 面违例由 dev-artifacts 门禁执法）。

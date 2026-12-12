@@ -9,6 +9,9 @@
 //! 5. DSL loop_config.max_iterations=0 → 报错终止 run（旧语义 0 = 无限）
 //! 6. DSL loop_config.max_iterations>0 → 上限语义保持（回归控制）
 
+#[macro_use]
+mod common;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -89,8 +92,7 @@ impl PluginInvoker for CountingInvoker {
 /// 空 StorageBackend（持久化全部成功空操作，与 multi_body_test 同款）。
 struct NullStorage;
 
-#[async_trait]
-impl StorageBackend for NullStorage {
+storage_noop_boilerplate!(NullStorage, {
     async fn get_run(&self, _run_id: &str) -> Result<RunRecord, agentos_core::types::StorageError> {
         Err(agentos_core::types::StorageError::NotFound("null".into()))
     }
@@ -110,94 +112,7 @@ impl StorageBackend for NullStorage {
     ) -> Result<(), agentos_core::types::StorageError> {
         Ok(())
     }
-    async fn store_blob(
-        &self,
-        _data: &[u8],
-        _mime_type: &str,
-    ) -> Result<String, agentos_core::types::StorageError> {
-        Ok("null".to_string())
-    }
-    async fn create_session(
-        &self,
-        _session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn get_session(
-        &self,
-        _thread_id: &str,
-    ) -> Result<Option<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn list_sessions(
-        &self,
-        _filter: agentos_core::traits::SessionListFilter,
-    ) -> Result<Vec<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn update_session(
-        &self,
-        _session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn delete_session(
-        &self,
-        _thread_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        Ok(Vec::new())
-    }
-    async fn link_pipeline_session(
-        &self,
-        _pipeline_id: &str,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn list_pipeline_ids_by_thread(
-        &self,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn get_step_traces_by_thread(
-        &self,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Vec<agentos_core::types::TraceEntry>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn create_user(
-        &self,
-        _user: &agentos_core::types::UserRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn get_user_by_id(
-        &self,
-        _user_id: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn get_user_by_username(
-        &self,
-        _username: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn list_users(
-        &self,
-    ) -> Result<Vec<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(Vec::new())
-    }
-    async fn update_last_login(
-        &self,
-        _user_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
+
     async fn update_user_password(
         &self,
         _user_id: &str,
@@ -206,11 +121,7 @@ impl StorageBackend for NullStorage {
     ) -> Result<bool, agentos_core::types::StorageError> {
         unreachable!("NullStorage 不提供口令更新")
     }
-
-    async fn delete_user(&self, _user_id: &str) -> Result<bool, agentos_core::types::StorageError> {
-        Ok(false)
-    }
-}
+});
 
 /// 单循环体管道：main 体 while 驱动（或单次执行），step 引用 `p_main`。
 fn make_config(while_cond: Option<String>, loop_config: Option<LoopConfig>) -> PipelineConfig {

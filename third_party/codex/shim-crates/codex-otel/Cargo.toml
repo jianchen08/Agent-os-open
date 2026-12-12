@@ -1,0 +1,21 @@
+# 由 scripts/vendor_codex_stack.py 生成：垫片 crate 的清单。
+[package]
+name = "codex-otel"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+codex-protocol = { path = "../../protocol" }
+codex-utils-absolute-path = { path = "../../utils/absolute-path" }
+codex-utils-string = { path = "../../utils/string" }
+http = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { workspace = true }

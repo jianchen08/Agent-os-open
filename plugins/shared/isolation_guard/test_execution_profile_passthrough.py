@@ -28,7 +28,7 @@ for _d in (str(_SYSTEM_DIR), str(_SHARED_DIR), str(_THIS_DIR)):
     if _d in sys.path:
         sys.path.remove(_d)
     sys.path.insert(0, _d)
-for _bare in ("plugin", "decider"):
+for _bare in ("plugin", "_libs.isolation_decider"):
     sys.modules.pop(_bare, None)
 
 from _libs.pipeline_base.plugin import PluginContext  # noqa: E402

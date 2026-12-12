@@ -1,7 +1,8 @@
 # @feature: FP-0.2.二 内部模块统一 manifest 化 | @ci: python-coverage
 """KeyPoolAdapter 全链补测：多 key 重试 / fail-closed / 异常分诊 / Router 兜底。
 
-外部依赖全桩：KeyPool/KeySlot、router_factory 查表、wire_client.post_chat/stream_chat、
+外部依赖全桩：KeyPool/KeySlot、router_factory 查表、共享件 wire 层
+（_wire_stack.post_chat/stream_chat，批 4 后 adapter 的直连调用点）、
 classify_error。断行为（选哪个 key、是否换 key 重试、异常类型与 cause 链、
 release 时机），不碰真实网络。
 """
@@ -20,11 +21,21 @@ pytestmark = pytest.mark.unit
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _LLM_SERVICE_DIR = _REPO_ROOT / "plugins" / "shared" / "llm"
-if str(_LLM_SERVICE_DIR) in sys.path:
-    sys.path.remove(str(_LLM_SERVICE_DIR))
-sys.path.insert(0, str(_LLM_SERVICE_DIR))
+_SHARED_ROOT = _REPO_ROOT / "plugins" / "shared"
+# remove-then-insert：llm 目录（平铺 adapter）+ 共享根（_root_api——批 4 后
+# adapter.py 经 _root_api 显式出口消费共享件 _llm_wire_stack）。
+# 裸名 pop 必须在导入前执行：同会话其他测试的失败绑定会把 llm/llm_core 等
+# 插件的同名 adapter.py 缓存进 sys.modules（`from adapter import X` 是模块
+# import 成功、名字绑定失败即缓存），conftest 的 collect_file 逐出钩子全部
+# 先于模块导入发生救不了，只能各文件自带。
+for _d in (_SHARED_ROOT, _LLM_SERVICE_DIR):
+    if str(_d) in sys.path:
+        sys.path.remove(str(_d))
+    sys.path.insert(0, str(_d))
+for _bare in ("adapter", "exceptions", "key_pool", "router_factory"):
+    sys.modules.pop(_bare, None)
 
-import adapter as _adapter  # noqa: E402
+import adapter as _adapter  # noqa: E402  平铺 import，与生产一致
 import exceptions as _llm_exceptions  # noqa: E402
 import key_pool as _key_pool_mod  # noqa: E402
 import router_factory as _router_factory_mod  # noqa: E402
@@ -436,10 +447,12 @@ async def test_key_pool_exhausted_becomes_rate_limit_error(
 
 @pytest.fixture
 def fake_wire(monkeypatch):
-    """替换 adapter 直连用的 wire_client.post_chat/stream_chat（薄客户端调用点）。
+    """替换 adapter 直连用的 _wire_stack.post_chat/stream_chat（共享件 wire 层
+    薄客户端调用点，批 4 单源；patch 对象 = _llm_wire_stack 包模块，与共享件
+    既有测试同缝）。
 
     timeout 语义按真实 httpx 客户端等价模拟：delay 超过传入 timeout 即到点抛
-    asyncio.TimeoutError（读超时到点必抛，见 wire_client.stream_chat docstring）。
+    asyncio.TimeoutError（读超时到点必抛，见共享件 wire.stream_chat docstring）。
     """
     calls: list[dict[str, Any]] = []
     box: dict[str, Any] = {"result": None, "stream_result": None, "error": None, "delay": 0.0}
@@ -456,8 +469,8 @@ def fake_wire(monkeypatch):
         calls.append({"model": body.get("model"), "api_key": api_key, "timeout": timeout, "stream": True})
         return box["stream_result"]
 
-    monkeypatch.setattr(_adapter.wire_client, "post_chat", fake_post_chat)
-    monkeypatch.setattr(_adapter.wire_client, "stream_chat", fake_stream_chat)
+    monkeypatch.setattr(_adapter._wire_stack, "post_chat", fake_post_chat)
+    monkeypatch.setattr(_adapter._wire_stack, "stream_chat", fake_stream_chat)
     return calls, box
 
 

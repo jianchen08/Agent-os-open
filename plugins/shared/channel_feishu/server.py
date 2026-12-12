@@ -103,8 +103,8 @@ async def _on_domain_event(params: dict[str, Any]) -> None:
     schema={
         "type": "object",
         "properties": {
-            "user_id": {"type": "string", "description": "Feishu user open_id"},
-            "content": {"type": "string", "description": "Message content text"},
+            "user_id": {"type": "string", "description": "飞书 open_id"},
+            "content": {"type": "string", "description": "消息文本（msg_type=interactive 时传卡片 JSON 字符串）"},
             "msg_type": {
                 "type": "string",
                 "enum": ["text", "interactive"],
@@ -113,7 +113,7 @@ async def _on_domain_event(params: dict[str, Any]) -> None:
         },
         "required": ["user_id", "content"],
     },
-    description="Send a text message to a Feishu user via API",
+    description="给飞书用户发消息（open_id）",
 )
 async def feishu_send_message(
     user_id: str, content: str, msg_type: str = "text"
@@ -141,15 +141,15 @@ async def feishu_send_message(
     schema={
         "type": "object",
         "properties": {
-            "user_id": {"type": "string", "description": "Feishu user open_id"},
+            "user_id": {"type": "string", "description": "飞书 open_id"},
             "card_config": {
                 "type": "object",
-                "description": "Feishu interactive card configuration dict",
+                "description": "飞书卡片配置对象（interactive card）",
             },
         },
         "required": ["user_id", "card_config"],
     },
-    description="Send an interactive card message to a Feishu user",
+    description="给飞书用户发交互卡片",
 )
 async def feishu_send_card(user_id: str, card_config: dict[str, Any]) -> dict[str, Any]:
     """Send an interactive card to a Feishu user.

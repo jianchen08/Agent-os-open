@@ -1,0 +1,44 @@
+[package]
+name = "shell_tool"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+description = "灵汐 AgentOS 命令执行面二进制边车（shell / write_stdin 两工具）"
+publish = false
+
+[[bin]]
+name = "shell_tool"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+codex-exec-server = { path = "../../../../third_party/codex/exec-server" }
+codex-exec-server-protocol = { path = "../../../../third_party/codex/exec-server-protocol" }
+codex-file-system = { path = "../../../../third_party/codex/file-system" }
+codex-http-client = { path = "../../../../third_party/codex/http-client" }
+codex-protocol = { path = "../../../../third_party/codex/protocol" }
+codex-utils-absolute-path = { path = "../../../../third_party/codex/utils/absolute-path" }
+codex-utils-path-uri = { path = "../../../../third_party/codex/utils/path-uri" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "process",
+    "io-util",
+    "io-std",
+    "sync",
+    "time",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# 与 third_party/codex 根同源补丁（执行器客户端依赖 tokio-tungstenite fork）。
+[patch.crates-io]
+tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "7a920470d62138955446b64220c7609e46ad770e" }
+tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "e19950ef7828cb311e6d51a6bedcebf0192e055c" }
+
+[profile.release]
+lto = "thin"
+strip = true

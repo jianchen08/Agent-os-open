@@ -14,11 +14,14 @@
 //!    body_route/run_finalize）把 step 窗口外的基线、相位切换、体间转移、
 //!    should_stop 折算、终态折算全部落轨迹
 
+#[macro_use]
+mod common;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use agentos_core::traits::{PluginInvoker, StorageBackend};
+use agentos_core::traits::PluginInvoker;
 use agentos_core::types::{
     LoopBody, MessageRecord, PipelineConfig, PipelineStep, PluginContext, PluginError,
     PluginResult, Route, RouteAction, RouteNext, RunRecord, StepLibrary, TenantContext,
@@ -128,8 +131,7 @@ impl NullStorage {
     }
 }
 
-#[async_trait]
-impl StorageBackend for NullStorage {
+storage_noop_boilerplate!(NullStorage, {
     async fn get_run(&self, _run_id: &str) -> Result<RunRecord, agentos_core::types::StorageError> {
         Err(agentos_core::types::StorageError::NotFound("null".into()))
     }
@@ -150,94 +152,7 @@ impl StorageBackend for NullStorage {
         self.traces.lock().unwrap().push(entry);
         Ok(())
     }
-    async fn store_blob(
-        &self,
-        _data: &[u8],
-        _mime_type: &str,
-    ) -> Result<String, agentos_core::types::StorageError> {
-        Ok("null".to_string())
-    }
-    async fn create_session(
-        &self,
-        _session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn get_session(
-        &self,
-        _thread_id: &str,
-    ) -> Result<Option<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn list_sessions(
-        &self,
-        _filter: agentos_core::traits::SessionListFilter,
-    ) -> Result<Vec<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn update_session(
-        &self,
-        _session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn delete_session(
-        &self,
-        _thread_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        Ok(Vec::new())
-    }
-    async fn link_pipeline_session(
-        &self,
-        _pipeline_id: &str,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn list_pipeline_ids_by_thread(
-        &self,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn get_step_traces_by_thread(
-        &self,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Vec<agentos_core::types::TraceEntry>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn create_user(
-        &self,
-        _user: &agentos_core::types::UserRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn get_user_by_id(
-        &self,
-        _user_id: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn get_user_by_username(
-        &self,
-        _username: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn list_users(
-        &self,
-    ) -> Result<Vec<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(Vec::new())
-    }
-    async fn update_last_login(
-        &self,
-        _user_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
+
     async fn update_user_password(
         &self,
         _user_id: &str,
@@ -246,11 +161,7 @@ impl StorageBackend for NullStorage {
     ) -> Result<bool, agentos_core::types::StorageError> {
         unreachable!("NullStorage 不提供口令更新")
     }
-
-    async fn delete_user(&self, _user_id: &str) -> Result<bool, agentos_core::types::StorageError> {
-        Ok(false)
-    }
-}
+});
 
 /// 三体管道构造：init（单次）/ main（循环）/ exit（run_on_error 收尾）。
 fn make_three_body_config(exit_routes: Vec<Route>) -> PipelineConfig {

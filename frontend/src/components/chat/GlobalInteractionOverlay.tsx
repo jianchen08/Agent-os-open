@@ -21,6 +21,7 @@ import { useInteractionStore } from '@/stores/interactionStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useUIStore } from '@/stores/uiStore'
 import { approvalDeadlineMs, formatRemaining } from '@/utils/approvalCountdown'
+import { openArtifact } from '@/utils/artifactOpener'
 import { resolveInteractionOriginLabel } from '@/utils/interactionOrigin'
 import { logger } from '@/utils/logger'
 import { InteractionCard } from './InteractionCard'
@@ -53,7 +54,9 @@ export function GlobalInteractionOverlay() {
   const pendingInteractions = useInteractionStore((s) => s.pendingInteractions)
   const isMinimized = useInteractionStore((s) => s.isMinimized)
   const toggleMinimized = useInteractionStore((s) => s.toggleMinimized)
-  const dismissInteraction = useInteractionStore((s) => s.dismissInteraction)
+  // FP-INTERACT AC-5：用户关闭未决卡 = 折叠（留列表可重看），非物理移除
+  const hideInteraction = useInteractionStore((s) => s.hideInteraction)
+  const reopenInteraction = useInteractionStore((s) => s.reopenInteraction)
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
   // 审批分组列表入口（可见性修复）：控制栏按钮打开全屏分组列表；打开期间卡片
   // 正常态让位为收起徽标——全屏列表 z-[100] 低于卡片 z-[10000]，不让位则列表
@@ -70,10 +73,13 @@ export function GlobalInteractionOverlay() {
 
   // 过滤出 pending 状态的交互
   const pendingItems = pendingInteractions.filter((i) => i.status === 'pending')
+  // AC-5 未决策可重看：被折叠（dismissed）的未决条目仍在列表，徽标提供重看入口
+  const hiddenItems = pendingInteractions.filter((i) => i.status === 'dismissed')
+  const undecidedItems = [...pendingItems, ...hiddenItems]
 
   const currentInteraction = pendingItems[currentIndex] || null
 
-  const badgeText = useMinimizedBadgeText(pendingItems)
+  const badgeText = useMinimizedBadgeText(undecidedItems)
 
   // 自动重置索引（当交互数量变化时）
   useEffect(() => {
@@ -139,8 +145,10 @@ export function GlobalInteractionOverlay() {
 
   const handleDismiss = useCallback(() => {
     if (!currentInteraction) return
-    dismissInteraction(currentInteraction.requestId)
-  }, [currentInteraction, dismissInteraction])
+    // AC-5 未决策可重看：关闭未决卡仅折叠（dismissed 留列表），回复后由
+    // 清理链物理移除——未回复条目不因关闭丢失
+    hideInteraction(currentInteraction.requestId)
+  }, [currentInteraction, hideInteraction])
 
   const handlePrev = useCallback(() => {
     setCurrentIndex((prev) => (prev > 0 ? prev - 1 : prev))
@@ -156,25 +164,33 @@ export function GlobalInteractionOverlay() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        dismissInteraction(currentInteraction.requestId)
+        hideInteraction(currentInteraction.requestId)
       }
     }
     document.addEventListener('keydown', handleKeyDown)
     return () => document.removeEventListener('keydown', handleKeyDown)
-  }, [currentInteraction, dismissInteraction])
+  }, [currentInteraction, hideInteraction])
 
-  // 收起徽标：最小化态，或审批分组列表打开期间（卡片让位，z 序互斥）
-  if (isMinimized || approvalListOpen) {
-    if (pendingItems.length === 0) return null
+  // 收起徽标：最小化态，或审批分组列表打开期间（卡片让位，z 序互斥）；
+  // AC-5：全部未决卡都被折叠时以徽标承载重看入口（点击恢复折叠条目）
+  const showBadge = isMinimized
+    ? undecidedItems.length > 0
+    : approvalListOpen
+      ? pendingItems.length > 0
+      : hiddenItems.length > 0 && pendingItems.length === 0
+  if (showBadge) {
+    if (undecidedItems.length === 0) return null
 
     return createPortal(
       <button
         type="button"
         className="bg-primary text-primary-foreground hover:bg-primary/90 fixed right-4 bottom-4 z-[10000] flex cursor-pointer items-center gap-2 rounded-full px-4 py-2 shadow-lg transition-colors"
         onClick={() => {
-          // 徽标点击退出当前让位形态：列表入口态复位 / 最小化恢复卡片
+          // 徽标点击退出当前让位形态：列表入口态复位 / 最小化恢复卡片；
+          // AC-5：重开全部折叠的未决条目（材料原样，重看不丢）
           if (approvalListOpen) setApprovalListOpen(false)
           if (isMinimized) toggleMinimized()
+          for (const item of hiddenItems) reopenInteraction(item.requestId)
         }}
       >
         <span className="text-sm font-medium">{badgeText}</span>
@@ -225,6 +241,19 @@ export function GlobalInteractionOverlay() {
 
           {/* 操作按钮 */}
           <div className="flex items-center gap-2">
+            {/* AC-5 未决策可重看：仍有待处理卡时折叠条目的重看入口——
+                徽标只在全部折叠后出现，多卡场景靠此按钮一键重开 */}
+            {hiddenItems.length > 0 && (
+              <button
+                onClick={() => {
+                  for (const item of hiddenItems) reopenInteraction(item.requestId)
+                }}
+                className="bg-background/80 border-border/50 hover:bg-background flex h-8 items-center justify-center rounded-full border px-3 text-xs shadow-sm backdrop-blur-sm transition-colors"
+                title="重看折叠的交互"
+              >
+                折叠 {hiddenItems.length}
+              </button>
+            )}
             <button
               onClick={() => setApprovalListOpen(true)}
               className="bg-background/80 border-border/50 hover:bg-background flex h-8 w-8 items-center justify-center rounded-full border shadow-sm backdrop-blur-sm transition-colors"
@@ -256,6 +285,9 @@ export function GlobalInteractionOverlay() {
         >
           <InteractionCard
             interaction={currentInteraction}
+            onOpenArtifact={(artifact) => {
+              void openArtifact(artifact)
+            }}
             originLabel={resolveInteractionOriginLabel(currentInteraction)}
             onRespondChoice={handleRespondChoice}
             onRespondText={handleRespondText}

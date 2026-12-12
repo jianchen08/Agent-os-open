@@ -6,11 +6,13 @@ status: active
 
 # 外部 MCP 接入（零代码接第三方工具）
 
+> 产物文档（体系外）：面向使用方的操作说明，不参与文档体系门禁。
+
 > 返回 [开发指南索引](README.md)。前置阅读：[插件协议规则](plugin-protocol.md)。
 
 不写任何 Python/Rust，用 manifest 直连现成 MCP 服务。约定：`language: "external"`、`entry: "mcp:external"`、`host_type: "sidecar"`（不 spawn 自带进程）。
 
-## 1. HTTP 远程形态（参考 external_mcp 五子插件（目录形态见 plugins/shared/mcp_servers/））
+## 1. HTTP 远程形态（仓内现存 external MCP 样例：`plugins/shared/mcp_windows_mcp/`，stdio 本地形态；早期 HTTP 形态样例插件已于 2026-09-13 退役，见 ADR `docs/decisions/2026-09-13-orphan-mcp-search-plugins-removed.md`，下例 manifest 仍为 HTTP 形态的权威写法）
 
 ```jsonc
 {

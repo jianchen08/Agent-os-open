@@ -384,3 +384,50 @@ def find_mode_skill_dir(mode: str, name: str) -> Path | None:
         return None
     skill_dir = pkg_dir / "skills" / name
     return skill_dir if (skill_dir / "SKILL.md").is_file() else None
+
+
+def skill_frontmatter_description(skill_md: Path) -> str | None:
+    """SKILL.md frontmatter 的 description 读面（技能清单的触发说明取数）。
+
+    返回折成单行的描述文本；未声明 / 非文本 / 无声明块 = None。声明块畸形
+    （YAML 不可解析、未闭合）同样返回 None 并留 warn——SKILL.md 在位即技能
+    标记，说明缺失不该让整个清单失败。
+    """
+    lines = skill_md.read_text(encoding="utf-8-sig").split("\n")
+    if not lines or lines[0].strip() != "---":
+        return None
+    try:
+        end = lines[1:].index("---") + 1
+    except ValueError:
+        logger.warning("[mode_keys] SKILL.md frontmatter 未闭合 | path=%s", skill_md)
+        return None
+    try:
+        data = yaml.safe_load("\n".join(lines[1:end]))
+    except yaml.YAMLError as exc:
+        logger.warning(
+            "[mode_keys] SKILL.md frontmatter 不可解析 | path=%s err=%s", skill_md, exc
+        )
+        return None
+    if not isinstance(data, dict):
+        return None
+    description = data.get("description")
+    if not isinstance(description, str):
+        return None
+    return " ".join(description.split()) or None
+
+
+def list_package_skills(pkg_dir: Path) -> list[dict[str, str | None]]:
+    """包内技能清单聚合：`skills/<name>/SKILL.md` 在位即注册，按目录名排序。
+
+    与 find_mode_skill_dir 同一注册判据（约定目录即注册，免声明）。返回
+    [{name, description}]：name = 目录名，description 取 SKILL.md frontmatter
+    （见 skill_frontmatter_description）。无 skills/ 目录 = 空列表。
+    """
+    skills_dir = pkg_dir / "skills"
+    if not skills_dir.is_dir():
+        return []
+    return [
+        {"name": entry.name, "description": skill_frontmatter_description(skill_md)}
+        for entry in sorted(skills_dir.iterdir(), key=lambda item: item.name)
+        if entry.is_dir() and (skill_md := entry / "SKILL.md").is_file()
+    ]

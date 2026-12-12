@@ -674,6 +674,14 @@ async fn storage_default_key_pruning_contract() {
         .await
         .unwrap()
         .is_empty());
+
+    // 4) load_tenant_pipeline_state_keys 默认实现：空 map（mock/null store
+    //    零改动即可装载新 trait 方法；SQLite 实现覆盖为集合式 SQL）
+    let got_tenant = store
+        .load_tenant_pipeline_state_keys("t", &["run_status".to_string()])
+        .await
+        .unwrap();
+    assert!(got_tenant.is_empty());
 }
 
 // ── serde 往返 / 声明面 / 默认值契约 ─────────────────────────────

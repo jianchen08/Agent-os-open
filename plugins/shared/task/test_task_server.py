@@ -287,12 +287,17 @@ async def test_handler_success_with_task_error_field_keeps_envelope() -> None:
         return rows
 
     _task_mod.set_state_reader(_reader)
+    # 点查面显式置空：get 详情路径点查优先——本用例的回归目标是聚合读面，
+    # 前序 on_load 用例遗留的 point reader 接线（假 capability）会拦截读数，
+    # 置空即回落聚合（与单独运行本用例时的未接线初态一致）。
+    _task_mod.set_state_point_reader(None)
     try:
         out = await _srv.task_manage(
             action="get", task_id="task-err-1", parent_agent_level=1
         )
     finally:
         _task_mod.set_state_reader(None)
+        _task_mod.set_state_point_reader(None)
 
     assert out["success"] is True, "查询成功载荷含 error 字段不得翻转信封成败"
     assert out["output"]["error"] == fatal, "下级任务失败原因原样保留在 output 内"

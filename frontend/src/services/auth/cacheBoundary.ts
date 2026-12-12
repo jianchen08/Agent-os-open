@@ -15,6 +15,7 @@
  */
 
 import { del as idbDel, createStore } from 'idb-keyval'
+import { resetPipelineStatesSync } from '@/hooks/queries/usePipelineRunsQuery'
 import {
   useChatInputStore,
   CHAT_INPUT_ACCOUNT_RESET,
@@ -137,6 +138,8 @@ function purgeAll(): void {
   queryPersisterStorage.removeItem(userScopedKey('tanstack-query-cache'))
   queryPersisterStorage.removeItem('tanstack-query-cache')
   queryClient.removeQueries()
+  // pipelineStates 增量锚跨账户无意义（FP-PSLIST），随清账重置回全量
+  resetPipelineStatesSync()
   // ③ 用户维 localStorage 键（scoped 形态 + legacy 裸键形态）
   for (const key of USER_DIM_KEYS) {
     removeLocal(userScopedKey(key))

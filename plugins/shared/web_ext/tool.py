@@ -84,39 +84,42 @@ class WebTool(BuiltinTool):
         """获取工具定义"""
         return Tool(
             name="web_operate",
-            description="Web 操作工具：执行 HTTP 请求和网页抓取。支持 GET/POST 请求和网页内容抓取。使用场景：调用外部 API；抓取网页内容；发送 HTTP 请求获取远程数据。限制：请求默认 30 秒超时；响应大小限制为 10MB；某些域名可能被安全策略阻止。",
+            description=(
+                "HTTP 请求与网页抓取：get/post 发请求（JSON 自动解析、HTML 自动抽正文），"
+                "fetch 抓网页。响应上限 10MB；内网/回环地址与黑名单域名会被拒。"
+            ),
             input_schema={
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["get", "post", "fetch"],
-                        "description": "操作类型：get（HTTP GET 请求）、post（HTTP POST 请求）、fetch（抓取网页并提取内容）",
+                        "description": "get=HTTP GET；post=HTTP POST（带 data）；fetch=抓网页提取正文",
                     },
                     "url": {
                         "type": "string",
-                        "description": "目标 URL，支持 http 和 https 协议",
+                        "description": "目标 URL（http/https）",
                     },
                     "headers": {
                         "type": "object",
-                        "description": "请求头（可选），自定义 HTTP 请求头，如 {'Authorization': 'Bearer token'}",
+                        "description": "请求头（可选）",
                     },
                     "data": {
                         "type": "object",
-                        "description": "POST 请求体数据（可选），仅在 action 为 post 时使用，将作为 JSON 发送",
+                        "description": "请求体（仅 post），对象或数组，按 JSON 发送",
                     },
                     "params": {
                         "type": "object",
-                        "description": "URL 查询参数（可选），将自动附加到 URL 后",
+                        "description": "URL 查询参数（可选），自动附加到 URL",
                     },
                     "timeout": {
                         "type": "integer",
-                        "description": "超时时间（秒，可选），默认 30 秒",
+                        "description": "超时秒数（默认 30）",
                         "default": 30,
                     },
                     "extract_text": {
                         "type": "boolean",
-                        "description": "是否提取纯文本（可选，仅在 fetch 时有效），默认 true，将去除 HTML 标签返回纯文本",
+                        "description": "fetch 时去 HTML 标签只回纯文本（默认 true）；false 回原始 HTML，可能很长",
                         "default": True,
                     },
                 },

@@ -35,7 +35,7 @@ KEYS_BY_KIND = {
     "missing_cli_flag": "missing_cli_flags",
     "missing_main": "missing_mains",
 }
-#: 审计族：10 个 CLI 检查器 + 共享底座（库成员只审 import）。
+#: 审计族：P0 十检查器 + P5 切片A 五检查器 + 共享底座（库成员只审 import）。
 FAMILY: tuple[str, ...] = (
     "judgment_gate",
     "check_doc_types",
@@ -48,6 +48,12 @@ FAMILY: tuple[str, ...] = (
     "check_carrier_exists",
     "check_ac_dependencies",
     "check_cli_contract",
+    "check_ac_judgment_coverage",
+    "check_ac_traceability",
+    "check_single_completion_authority",
+    "check_review_flow",
+    "check_step_data_volume",
+    "check_redundant_fetch",
 )
 #: 库成员：无 CLI 面，只审 import。
 LIB_MEMBERS = frozenset({"judgment_gate"})

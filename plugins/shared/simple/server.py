@@ -30,7 +30,7 @@ def create_plugin() -> AgentOSPlugin:
         "read_execution_detail",
         READ_EXECUTION_DETAIL_SCHEMA,
         read_execution_detail,
-        "执行详情读取",
+        "查看管道执行详细记录（渐进式披露）",
     )
 
     # 注入 capability_caller：read_execution_detail 经 service-registry 读内核轨迹,

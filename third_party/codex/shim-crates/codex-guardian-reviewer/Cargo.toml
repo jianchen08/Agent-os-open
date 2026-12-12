@@ -1,0 +1,14 @@
+# 由 scripts/vendor_codex_stack.py 生成：垫片 crate 的清单。
+[package]
+name = "codex-guardian-reviewer"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+codex-protocol = { path = "../../protocol" }
+codex-utils-path-uri = { path = "../../utils/path-uri" }
+serde_json = { workspace = true }

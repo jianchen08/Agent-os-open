@@ -3,7 +3,3 @@
  */
 
 export { TextDiffView } from '@/components/shared/TextDiffView'
-
-export { ImageAnnotationView } from './ImageAnnotationView'
-
-export { MediaTimelineView } from './MediaTimelineView'

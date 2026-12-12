@@ -4,7 +4,9 @@
 行为契约（断输入→输出/副作用，不钉实现）：
 - initialize 握手配置即对比基线：首个同配置调用不触发钩子
 - 配置视图真变（命名空间内容差异）→ 钩子按注册顺序触发，收到剔除瞬态键
-  后的视图，且 get_config() 已刷新为最新完整 config
+  后的视图，且 get_config() 已刷新为同一视图
+- get_config() 只暴露剔除调用瞬态键后的视图，且调用结束后实例不持有该次
+  调用的入参对象
 - 仅瞬态键差异（inputs/_step_method/_pipe_hook，内核步骤 config 合并产物）
   不触发——瞬态键逐调用不同，不属于配置面
 - 非 dict config（旧内核不携带）静默忽略；async handler 支持；
@@ -14,6 +16,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import gc
+import weakref
 from typing import Any
 
 import pytest
@@ -21,6 +26,11 @@ import pytest
 from agentos_plugin_sdk import AgentOSPlugin
 from agentos_plugin_sdk.server import CALL_CONFIG_TRANSIENT_KEYS, McpServer
 from agentos_plugin_sdk.types import ToolDef
+
+
+class _CallPayload:
+    """一次调用的入参载荷：自定义类实例可被弱引用，用来观察它是否仍被插件实例持有。"""
+
 
 pytestmark = pytest.mark.unit
 
@@ -43,7 +53,8 @@ class TestConfigChangeHook:
         asyncio.run(plugin._apply_call_config(same))
 
         assert fired == []
-        assert plugin.get_config() == same
+        # get_config() 不含调用瞬态键：期望是剔除瞬态键后的视图
+        assert plugin.get_config() == {"llm": {"defaults": {"chat": "m1"}}}
 
     def test_changed_namespace_fires_with_stripped_view(self) -> None:
         plugin = _make_plugin()
@@ -122,6 +133,67 @@ class TestConfigChangeHook:
     def test_transient_keys_frozenset_covers_invoker_merge_contract(self) -> None:
         """瞬态键集合钉住 invoker merge_injected_with_step_config 合并契约。"""
         assert CALL_CONFIG_TRANSIENT_KEYS == frozenset({"inputs", "_step_method", "_pipe_hook"})
+
+
+class TestGetConfigTransientKeyContract:
+    """get_config() 的可观察面：调用中与调用后都不暴露调用瞬态键，调用结束后不持有该次调用的入参。"""
+
+    def test_transient_keys_not_exposed_while_hook_runs_nor_after_call(self) -> None:
+        """配置真变的调用：钩子执行时（调用中）与调用后，get_config() 都只有剔除瞬态键后的视图。"""
+        plugin = _make_plugin()
+        seen: list[dict[str, Any]] = []
+        plugin.on_config_changed(lambda view: seen.append(dict(plugin.get_config())))
+        transient = {"inputs": {"state": {"big": "payload"}}, "_step_method": "execute", "_pipe_hook": {"event": "e"}}
+        expected = {"llm": {"defaults": {"chat": "m2"}}}
+
+        asyncio.run(plugin._apply_call_config({**expected, **transient}))
+
+        assert len(seen) == 1, "钩子必须在调用中触发一次（否则调用中的观察是空绿）"
+        for observed in [*seen, plugin.get_config()]:
+            assert observed == expected
+            assert CALL_CONFIG_TRANSIENT_KEYS.isdisjoint(observed)
+
+    @pytest.mark.parametrize(
+        "transient_only",
+        [
+            pytest.param({"inputs": {"n": 3}}, id="inputs-only"),
+            pytest.param({"_step_method": "execute"}, id="step-method-only"),
+            pytest.param({"_pipe_hook": {"event": "on_x", "payload": {"k": 1}}}, id="pipe-hook-only"),
+        ],
+    )
+    def test_transient_only_change_does_not_fire_and_stays_unexposed(self, transient_only: dict[str, Any]) -> None:
+        """仅瞬态键变化：不触发变更钩子（与修复前一致），且这些键不出现在 get_config() 里。"""
+        plugin = _make_plugin()
+        fired: list[dict[str, Any]] = []
+        plugin.on_config_changed(fired.append)
+
+        asyncio.run(plugin._apply_call_config({"llm": {"defaults": {"chat": "m1"}}, **transient_only}))
+
+        assert fired == []
+        assert plugin.get_config() == {"llm": {"defaults": {"chat": "m1"}}}
+
+    def test_changed_view_handed_to_hook_is_what_get_config_returns(self) -> None:
+        """非瞬态键变化时钩子拿到的视图与 get_config() 返回的是同一份口径。"""
+        plugin = _make_plugin()
+        fired: list[dict[str, Any]] = []
+        plugin.on_config_changed(fired.append)
+
+        asyncio.run(plugin._apply_call_config({"llm": {"defaults": {"chat": "m2"}}, "inputs": {"k": 1}}))
+
+        assert len(fired) == 1
+        assert plugin.get_config() == fired[0]
+
+    def test_call_inputs_are_not_retained_after_call(self) -> None:
+        """一次调用结束后，实例不再持有该次调用的入参对象（弱引用失效即无滞留）。"""
+        plugin = _make_plugin()
+        inputs = {"state": _CallPayload()}
+        witness = weakref.ref(inputs["state"])
+
+        asyncio.run(plugin._apply_call_config({"llm": {"defaults": {"chat": "m1"}}, "inputs": inputs}))
+        del inputs
+        gc.collect()
+
+        assert witness() is None, "调用结束后入参对象仍可达 = 仍被插件实例持有"
 
 
 class TestMcpServerWiring:

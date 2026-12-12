@@ -288,7 +288,7 @@ def _check_stance(plugin: str, tool_name: str, schema: dict, violations: list[st
 _R4_ACTION_RE = re.compile(r"^(action|op|operation)$")
 # R4 豁免（逐条留因，新增须同批补因）：
 #   task_submit.mode —— oneOf 组合语义（字符串 | 字符串数组，可组合），enum 不表达
-_R4_EXEMPT = {("task_submit", "task_submit", "mode")}
+_R4_EXEMPT = {("tasks", "task_submit", "mode")}
 
 # R5 注入键不进声明面：`_NATIVE_INJECT_KEYS`（单一真值源
 # plugins/shared/tool_args_inject/plugin.py，此处镜像须同批维护——检查器须独立
@@ -317,8 +317,8 @@ _R5_EXEMPT = {
     ("task", "task_manage", "task_id"),
     ("review", "review_ops", "task_id"),
     # 显式派发选择项（注入面对 task_submit 刻意豁免，见 tool_args_inject）
-    ("task_submit", "task_submit", "workspace"),
-    ("task_submit", "task_submit", "isolation_level"),
+    ("tasks", "task_submit", "workspace"),
+    ("tasks", "task_submit", "isolation_level"),
     # 目标引用：收件人/目标工作空间/来源管道，语义≠调用者自身上下文
     ("channel_dingtalk", "dingtalk.send_message", "user_id"),
     ("channel_feishu", "feishu.send_message", "user_id"),
@@ -326,6 +326,10 @@ _R5_EXEMPT = {
     ("channel_qq", "qq.send_message", "user_id"),
     ("channel_wecom", "wecom.send_message", "user_id"),
     ("resource_merge", "resource_merge", "workspace"),
+    # 目标引用：shell 进程会话句柄（整数，shell 工具返回）——与调用者会话 id
+    # 仅同名、语义无关；必填是实的：漏填时注入的会话 id 非整数，工具显式报
+    # INVALID_SESSION_ID。参数名由 FP-EXEC AC「write_stdin 入参字段」冻结。
+    ("shell_tool", "write_stdin", "session_id"),
 }
 
 

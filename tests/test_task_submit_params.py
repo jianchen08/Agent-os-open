@@ -34,7 +34,7 @@ pytestmark = pytest.mark.unit
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SDK_DIR = _REPO_ROOT / "plugins" / "sdk" / "src"
 _TASKS_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"
-_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "task_submit"
+_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"  # 三插件合并后提交面实现 = submit_tool.py
 # isolation 是包（import isolation.workspace），需其父目录入 sys.path
 _SYSTEM_DIR = _REPO_ROOT / "plugins" / "shared"
 
@@ -61,9 +61,9 @@ def _module_sys_path():
 
 @pytest.fixture(scope="module")
 def tool_module():
-    """用 importlib 以唯一模块名加载 tool.py（避免与其它插件的平铺 tool 冲突）。"""
+    """用 importlib 以唯一模块名加载 submit_tool.py（避免与其它插件的平铺 tool 冲突）。"""
     spec = importlib.util.spec_from_file_location(
-        "task_submit_tool_params_test_mod", _TOOL_DIR / "tool.py"
+        "task_submit_tool_params_test_mod", _TOOL_DIR / "submit_tool.py"
     )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -263,7 +263,7 @@ def project_registry_env(tool_module, monkeypatch, tmp_path):
     # 规范 monkeypatch（自动还原）：替换读取源而非整个 getter 函数，
     # 防止泄漏到同文件后续用例（顺序耦合）。
     monkeypatch.setattr(sys.modules["acceptance"], "_state_reader", fake_reader)
-    monkeypatch.setattr(tool_module, "_project_service", fake_project_service)
+    monkeypatch.setattr(tool_module, "_project_call", fake_project_service)
     return paths, rows
 
 

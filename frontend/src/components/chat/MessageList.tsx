@@ -1,22 +1,29 @@
 /**
- * 消息列表组件
+ * 消息列表组件（窗口挂载版）
  *
- * 显示消息列表，支持自动滚动、分页加载和加载状态。
+ * 显示消息列表，支持自动滚动、分页加载和加载状态。滚动容器由 react-virtuoso
+ * 承载：任何消息规模下实际进 DOM 的消息行 = 可视窗口 ± overscan 缓冲，滚动/
+ * 翻页/跳转时行按需挂载与卸载；数据层（store、翻页协议、缓存卸载）零改动。
+ * 设计真值：docs/req/M-FRONTEND/FP-MSGLIST-VIRT/（FP + design.md §七 实施映射）。
  *
- * 滚动职责设计（最小职责原则）：
- *   1. MessageItem 已用 React.memo 包裹（见 MessageItem.tsx）：历史消息不随流式
- *      重渲染，避免算好的 scrollTop 被新渲染冲掉导致滚动条乱跳。
- *   2. 本组件只保留最小滚动职责：
- *      - 首次进入钉底、切 Tab 缓存/恢复滚动位置（锚点行 + 距底距离双坐标）
- *      - 用户发消息/流式期间跟随底部
- *      - 到顶触发加载更多
- *      - 段视图换装（‹i/n› 分支切换）窗口挂起程序性钉底，保持视口原位
- *   3. 向上加载更多（prepend）的不跳由浏览器原生 CSS `overflow-anchor: auto`
- *      保证（微博/Twitter 同款机制，2019 年起全浏览器支持，Electron/Tauri 100% 兼容），
- *      无需手写任何锚点逻辑。
+ * 滚动职责设计（最小职责原则，语义自原生滚动版等价迁移）：
+ *   1. MessageItem 已用 React.memo 包裹（见 MessageItem.tsx）；本组件行元素缓存
+ *      （useMessageRowCache）让流式帧内未变行引用复用、整树跳过 reconcile。
+ *   2. 本组件保留的滚动职责与承载机制：
+ *      - 首次进入钉底 / 切 Tab 快照+锚点恢复 → useLayoutEffect 显式
+ *        scrollToIndex（jsdom 与真浏览器同路径；不用 initialTopMostItemIndex——
+ *        实测其与 data 组合在 Mock 上下文整列表卡死在 initial 定位）+
+ *        restoreStateFrom（库 StateSnapshot）；
+ *      - 用户发消息/流式期间跟随底部 → followOutput（库内 isAtBottom 门控）+
+ *        totalListHeightChanged 兜底（内容增高跟随）；
+ *      - 到顶触发加载更多 + 链式续载 → rangeChanged 预载区判定 + 自写守卫；
+ *      - 段视图换装（‹i/n› 分支切换）→ 换装窗口挂起跟随，视口保持原位；
+ *      - 向上加载更多（prepend）不跳 → 库内 firstItemIndex 补偿（单一补偿源，
+ *        CSS overflow-anchor 已禁用）。
  */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Virtuoso, type ListRange, type StateSnapshot, type VirtuosoHandle } from 'react-virtuoso'
 import { AlertCircle, ChevronDown, Loader2, RefreshCw } from '@/assets/icons'
 import { cn } from '@/lib/utils'
 import { useAgentTabStore } from '@/stores/agentTabStore'
@@ -25,6 +32,7 @@ import { toRenderableMessages } from '@/utils/messageDisplay'
 import { collectSegmentSwitcherAnchors } from '@/utils/segmentAnchor'
 import { AwaitingReplyShell } from './AwaitingReplyShell'
 import { readCompressionRef } from './CompressionOriginalsButton'
+import { sameBlockMembers, useMessageRowCache } from './hooks/useMessageRowCache'
 import { MessageItem } from './MessageItem'
 import {
   MESSAGE_STYLE_METADATA_KEY,
@@ -43,22 +51,18 @@ import type { Message } from '@/types/models'
  * <MessageList key={activeTabId || sessionId}>），卸载前把离开时的定位点写入
  * 这里，重新挂载时读出恢复。内存级缓存，不跨页面刷新。
  *
- * 定位点 = 锚点行（视口顶压住的消息行 id + 行顶视口内偏移）+ 距底距离回退。
- * 锚点是 content-visibility 渲染窗口化（styles/render-windowing.css）下唯一
- * 可靠的恢复坐标：重进挂载时全部消息行都是新元素，contain-intrinsic-size 的
- * 「记住上次真实尺寸」随元素销毁丢失，未渲染行按 150px 占位计高，scrollHeight
- * 严重低估——按「scrollHeight - 距底距离」绝对坐标一次定位会被 max(0,…) 钳到
- * 顶部（长会话「切会话丢位置回顶」根因），锚点行定位 + 逐帧收敛校正不受
- * 占位估计影响（见 restoreByAnchor）。距底距离保留作锚点行缺失（重建/未
- * 加载）时的回退；初值 0 天然等于「钉在底部」——消息尚未加载就切走的 Tab
- * 落缓存 0，重进恢复即钉底+跟随。
+ * 定位点三级（虚拟化迁移，AC-5）：库状态快照（ranges+scrollTop，真浏览器像素级
+ * 精度）→ 锚点行 key（rangeChanged 首行同步采样，行级精度，覆盖快照 rAF 取样
+ * 未及卸载的窗口）→ 距底距离（0=底部）。快照在 jsdom Mock 上下文下退化为标称值
+ * （scrollTop 恒 0），恢复判定按 scrollTop>0 过滤后回落锚点行——两条路径同一套
+ * 用户可见语义（恢复到离开时的阅读位置）。
  */
 interface ScrollRestorePoint {
-  /** 视口顶压住的消息行 id；null = 跟随底部/未采样到（按距底距离回退） */
+  /** 库状态快照（getState 取样）；null = 未取样/不可用 */
+  snapshot: StateSnapshot | null
+  /** 离开时视口首行的行 key；null = 跟随底部/未采样 */
   anchorId: string | null
-  /** 锚点行顶相对滚动容器视口顶的偏移（px，可为负=行顶已滚出视口上方） */
-  anchorOffset: number
-  /** 离开时的距底距离（锚点缺失时的回退定位坐标，0=底部） */
+  /** 离开时的距底距离（0=底部；在底部语义的合法缺省） */
   distanceFromBottom: number
 }
 const scrollRestoreCache = new Map<string, ScrollRestorePoint>()
@@ -67,17 +71,27 @@ const scrollRestoreCache = new Map<string, ScrollRestorePoint>()
 const EMPTY_SEGMENT_ANCHORS: ReadonlyMap<string, number> = new Map()
 
 /**
+ * firstItemIndex 基准：官方文档要求正数（prepend 时递减）。取大基数为整场
+ * 会话生命周期的前插预留空间；整组替换（切管道/initFromAPI 重建）时复位。
+ */
+const FIRST_ITEM_INDEX_BASE = 1_000_000
+
+/** overscan 缓冲（px，双向）：窗口 = 可视行 + 缓冲行；jsdom 测试窗口数随此定值 */
+const OVERSCAN_PX = 300
+
+/** 顶部预载区行数：渲染范围首行距列表首行 ≤ 该值即触发加载更早消息 */
+const PRELOAD_ROWS = 4
+
+/**
  * 跟随恢复阈值：距底 ≤40px 视为"在底部"（成熟配方 20~50px 取中）。滚回阈值内
- * 恢复跟随；超出即出现「回到底部」浮钮。不可放宽——旧 150px 阈值会在上滑首帧
- * （触摸动量下单帧可达 50~100px，但首帧常仍在 150px 内）把刚暂停的跟随在同一次
- * 滚动事件里恢复回去，随后的 ResizeObserver 钉底把视图拽回（真机"上滑被压回"）。
+ * 恢复跟随；超出即出现「回到底部」浮钮。直接作为 virtuoso atBottomThreshold——
+ * 底部态判定与旧方向仲裁的恢复阈值同值，语义不变。不可放宽——旧 150px 阈值会在
+ * 上滑首帧把刚暂停的跟随在同一次滚动事件里恢复回去（真机"上滑被压回"根因）。
  */
 const FOLLOW_RESTORE_DISTANCE_PX = 40
-/**
- * 程序性钳制自愈豁免：内容收缩引发的 scrollTop 钳制落点必在距底≈0，用户上滑
- * 首帧即 >0。方向判定据此区分"钳制自愈"（不暂停跟随）与"用户上滑"（暂停）。
- */
-const CLAMP_LANDING_EPSILON_PX = 2
+
+/** 距底距离的"离开底部"记录值（精确值由快照承载，本值仅作恢复分支判定） */
+const AWAY_FROM_BOTTOM_DISTANCE = FOLLOW_RESTORE_DISTANCE_PX + 1
 
 /**
  * 消息列表组件属性扩展
@@ -108,8 +122,14 @@ export interface ExtendedMessageListProps extends MessageListProps {
   awaitingReplySince?: number
 }
 
+/** 渲染行描述：key 是虚拟化行身份（prepend 稳定），node 为缓存的行元素 */
+interface MessageRow {
+  key: string
+  node: ReactNode
+}
+
 /**
- * 消息列表组件（原生滚动版本，无虚拟化）
+ * 消息列表组件（窗口挂载，react-virtuoso 承载）
  */
 export const MessageList = ({
   messages,
@@ -138,7 +158,8 @@ export const MessageList = ({
    * 渲染顺序 = sequence→timestamp→id 时序，与事件到达顺序解耦——流式事件乱序/
    * 延迟到达（通知、注入消息、跨管道交错）不会让新到达的气泡挤到错误位置。
    * store 保持原始 sequence 保证 before_sequence 翻页正常（数据层不重排、
-   * 渲染层排序，彻底解耦）。
+   * 渲染层排序，彻底解耦）。挂载面窗口化不改变本数据集：它是全量数据面
+   * （排序/合并/过滤语义不变），虚拟化只收窄「进 DOM 的行」。
    */
   const displayMessages = useMemo(
     () => toRenderableMessages(messages),
@@ -165,7 +186,7 @@ export const MessageList = ({
   /** 段成员原文行：冻结副本只读——UI id 无服务端落点，操作钮不给入口 */
   const renderMemberRow = useCallback(
     (message: Message) => (
-      <div className="message-render-window" data-msg-id={message.id}>
+      <div data-msg-id={message.id}>
         <MessageItem
           message={message}
           isLast={false}
@@ -246,68 +267,72 @@ export const MessageList = ({
     void usePipelineMessageStore.getState().fetchSegments(activePipelineId)
   }, [activePipelineId])
 
-  const scrollRef = useRef<HTMLDivElement>(null)
-  /** 是否进入顶部预载区（距顶一个视口内，提前触发加载更早消息） */
-  const isNearTop = useRef(false)
+  const virtuosoRef = useRef<VirtuosoHandle | null>(null)
+  /** scroller DOM 引用持有人（回底动画窗的距底判定读真实几何） */
+  const scrollerRefHolder = useRef<HTMLElement | null>(null)
   /**
    * 是否"跟随底部"——决定流式/新内容时是否把视图钉在底部。
-   * 初始 true（看最新消息）；视口上移 → false（停止跟随，翻历史，滚动条拖拽/
-   * 键盘滚动同样生效）；用户滚回底部附近 → true（恢复跟随）。
-   * 这是控制流式钉底的关键：用户上移必须立即停止跟随，否则滚不动。
+   * 初始 true（看最新消息）；用户滚离底部（超出 atBottomThreshold）→ false；
+   * 滚回阈值内 → true。真值翻转源 = atBottomStateChange（50ms 防抖）；实时防拽
+   * 回由 virtuoso followOutput 的内部 isAtBottom 门控承担（未防抖）。
    */
   const isFollowingBottom = useRef(true)
-  /** 首次滚动是否完成 */
+  /** 首次定位是否完成（首载钉底/恢复只做一次；完成前不跑内容增高跟随） */
   const initialScrollDone = useRef(false)
   const prevGenerating = useRef(false)
   /** 上一帧消息数量，用于判断是新消息追加还是 prepend 历史 */
   const lastMessageCount = useRef(messages.length)
+  /** 消息数量镜像（回调内读取当帧值，避免闭包过期） */
+  const messagesLenRef = useRef(messages.length)
+  messagesLenRef.current = messages.length
   /**
-   * 内容容器 ref：包裹所有消息，尺寸随内容增高。
-   * ResizeObserver 监听它（而非滚动容器——滚动容器 flex-1 尺寸固定，监听不到
-   * 内容 scrollHeight 变化），在内容变化时重新钉底。详见 contentResize effect。
-   */
-  const contentRef = useRef<HTMLDivElement>(null)
-  /**
-   * 最近一次真实 scrollTop（onScroll 实时记录），供 onScroll 方向判定做上一帧参照。
-   * 切 Tab 卸载时 React 会先清空消息 DOM（scrollHeight/scrollTop 归 0），
-   * 此时读 DOM 拿到的是垃圾值 0；程序化设置 scrollTop 不触发 onScroll 的环境
-   * （jsdom）下也需手动同步此 ref。
-   */
-  const lastScrollTopRef = useRef(0)
-  /**
-   * 最近一次滚动的距底距离（onScroll 实时记录），卸载时写入 scrollRestoreCache。
-   * 与 lastScrollTopRef 同步更新：0=钉在底部，未定位时的初值即合法的"底部"语义
-   * （见 scrollRestoreCache 注释）。
-   */
-  const lastDistanceFromBottomRef = useRef(0)
-  /**
-   * 最近一次采样的滚动锚点行（翻历史时 onScroll 经 rAF 节流采样，跟随底部时
-   * 置 null），卸载时并入 scrollRestoreCache，重进时锚点恢复的定位坐标。
-   */
-  const lastScrollAnchorRef = useRef<{ id: string; offset: number } | null>(null)
-  /** 锚点采样 rAF 排队标记（一帧至多一次 DOM 扫描） */
-  const anchorCaptureQueuedRef = useRef(false)
-  /**
-   * 段视图换装（‹i/n› 分支切换）窗口内挂起程序性钉底：换装把 base_seq 之后的
-   * 消息整段换 id 重挂载，content-visibility 新行按 150px 占位计高、旧代真实
-   * 高度被替换，视口四周内容高度剧变；此时钉底会把视口拽离原位（切分支滚动
-   * 跳动根因）。基座 = base_seq 之前的前缀行 React 元素不动（同 key 同节点），
-   * 绝对 scrollTop 不变 = 视口内容零位移。用户滚动事件即解除（交还控制权）。
+   * 段视图换装（‹i/n› 分支切换）窗口内挂起全部程序性跟随：换装把 base_seq 之后的
+   * 消息整段换 id 重挂载，视口四周内容高度剧变；此时跟随会把视口拽离原位（切
+   * 分支滚动跳动根因）。基座 = 前缀行 key 不变（同 key 同节点），scrollTop 不动
+   * = 视口内容零位移。用户回底动作（浮钮/滚回阈值内）即恢复跟随。
    */
   const segmentSwapHoldRef = useRef(false)
   /**
-   * 锚点恢复收敛循环进行中：挂起全部程序性钉底（循环自身的程序性滚动会触发
-   * scroll 事件与内容高度变化，恢复期钉底会与校正互相拉扯）。
+   * 首挂载时读取一次的 Tab 缓存（initialTopMostItemIndex 是 initial-only prop，
+   * 必须在首帧就拿到恢复意图；后续恢复定位走 useLayoutEffect 显式 scrollToIndex）。
    */
-  const anchorRestoreActiveRef = useRef(false)
+  const initialRestoreRef = useRef<ScrollRestorePoint | null>(
+    tabId ? (scrollRestoreCache.get(tabId) ?? null) : null,
+  )
+  /** 快照恢复仅在其 scrollTop 有真实值时启用（jsdom Mock 下退化为 0 → 走锚点） */
+  const [restoreStateFrom] = useState<StateSnapshot | undefined>(() => {
+    const snap = initialRestoreRef.current?.snapshot
+    return snap && snap.scrollTop > 0 ? snap : undefined
+  })
+  /**
+   * 最近一次采样的视口首行 key（rangeChanged 实时记录，跟随底部时置空），
+   * 卸载时并入 scrollRestoreCache 作锚点行恢复坐标。
+   */
+  const lastScrollAnchorRef = useRef<{ id: string } | null>(null)
+  /** 库状态快照取样（getState 异步回调落地处，卸载时写入缓存） */
+  const snapshotRef = useRef<StateSnapshot | null>(null)
+  /** 快照取样 rAF 排队标记 */
+  const snapshotCaptureQueuedRef = useRef(false)
+  /** 最近一次距底距离（atBottomStateChange 维护；0=底部，卸载缓存末端回退坐标） */
+  const lastDistanceFromBottomRef = useRef(0)
+  /** 预载区在位标记（rangeChanged 边沿判定：新进区立即触发，区内续载看条数增长） */
+  const inPreloadZoneRef = useRef(false)
+  /** 上一次触发续载时的消息总数（链式续载防空批死循环守卫） */
+  const lastChainLoadCount = useRef(0)
+  /** 上一次触发续载时的渲染范围首行（同一 range 分步收敛去重） */
+  const lastTriggerStartRef = useRef<number | null>(null)
   /** 定位跳转高亮中的消息 id（CSS 过渡淡出，无定时清除） */
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null)
-  /** 「回到底部」浮钮可见性：距底超出恢复阈值即出现（跟随暂停的可见反馈与一键回底） */
+  /** 「回到底部」浮钮可见性：不在底部即出现（跟随暂停的可见反馈与一键回底） */
   const [showScrollToBottom, setShowScrollToBottom] = useState(false)
-  /** 「回到底部」平滑滚动进行中：抑制浮钮中途复现（到底/用户上滑打断即清除） */
+  /** 「回到底部」平滑滚动进行中：抑制浮钮中途复现 + 用户反向滚动打断判定 */
   const scrollToBottomAnimRef = useRef(false)
+  /** 回底动画窗内最近一次距底距离（用户反向滚动的方向判定参照） */
+  const animDistanceRef = useRef(0)
+  /** 消息 id → 所在行 key（压缩段成员行归属段卡行；普通行 = 自身 id） */
+  const memberIndexRef = useRef<Map<string, string>>(new Map())
 
-  /** 渲染单个消息项（index 基于 displayMessages） */
+  /** 渲染单个消息项（index 基于 displayMessages，仅用于 isLast 判定） */
   const renderItem = useCallback(
     (message: Message, index: number, total: number) => {
       const isLast = index === total - 1
@@ -324,19 +349,16 @@ export const MessageList = ({
         <div
           className={cn(
             'group',
-            // 渲染窗口化：视口外消息跳过 Blink 布局/绘制（styles/render-windowing.css），
-            // DOM 保留——滚动跟随/锚点/定位跳转模型零改动
             isHighlighted && 'message-jump-highlight',
-            'message-render-window',
+            // 对话列居中上限（--chat-content-max-w）：宽视口下行长收敛；窄于上限
+            // （移动端/分屏）时 w-full 铺满零变化。与输入区同一变量保持同轴。
+            'mx-auto w-full max-w-[var(--chat-content-max-w)]',
+            // 相邻间距：非末行收紧（--layout-chatpanel-message-gap）、末行归零。
+            // 用 padding 而非 margin——虚拟化 item 测量几何不含 margin
+            // （官方约束），padding 计入测量，prepend 补偿与跳转定位零漂移。
+            isLast ? 'pb-0' : 'pb-[var(--layout-chatpanel-message-gap,6px)]',
           )}
           data-msg-id={message.id}
-          style={{
-            marginBottom: index < total - 1 ? 'var(--layout-chatpanel-message-gap, 6px)' : 0,
-          }}
-          // key 只用消息 id（store 按 id 键控唯一）：不拼 sequence/index——流式
-          // 占位的 seq 挂空、权威值后到，拼进 key 会在 seq 落地时整泡卸载重挂
-          // （内容闪一下）；index 拼接同理在前插时重挂既有气泡。
-          key={message.id}
         >
           <MessageItem
             message={message}
@@ -373,28 +395,76 @@ export const MessageList = ({
    * =被压区间消息之后、未压缩消息之前（压缩/未压缩的分界线），同段其余
    * 块跳过（由一支卡统一代表）；普通消息原样渲染。声明缺失（registry 无
    * 此样式）整组回退普通渲染——与消息卡「声明禁用同源消失」语义同型。
-   * 依赖 renderItem，故置于其声明之后。
+   *
+   * 行元素复用（useMessageRowCache）：流式帧内未变行直接复用上一帧的 React
+   * 元素——引用相等的元素让 React 跳过整棵子树 reconcile（比 MessageItem 的
+   * memo 浅比较更早退出，行包装 div 也不再重建），每帧行级工作量
+   * O(行数) → O(变化行数)。流式尾行不入缓存：它的 streamAnchorMs 依赖
+   * 全清单扫描与 run 起点活值，必须逐帧重算。
+   *
+   * 窗口化承载：行身份（key）= 消息 id / 压缩段 id，经 computeItemKey 下发为
+   * React key；node 经 itemContent 下发。行集合同帧推导 firstItemIndex 前插
+   * 补偿（见下方 firstItemIndex 块）。
    */
-  const renderedRows = useMemo(() => {
+  const rowCache = useMessageRowCache({
+    isGenerating,
+    searchQuery,
+    taskId,
+    onEdit,
+    onRegenerate,
+    onRollbackTo,
+    highlightedMessageId,
+    activePipelineId,
+  })
+  const rowsRef = useRef<MessageRow[]>([])
+  const rows = useMemo(() => {
+    const { ctx, plain, compression } = rowCache
     const emitted = new Set<string>()
-    const rows: ReactNode[] = []
+    const out: MessageRow[] = []
+    const memberIndex = new Map<string, string>()
+    const total = displayMessages.length
     displayMessages.forEach((message, index) => {
       const ref = readCompressionRef(message)
       const styleId = message.metadata?.[MESSAGE_STYLE_METADATA_KEY]
       const style =
         ref && typeof styleId === 'string' ? resolveMessageStyle(styleId) : null
       if (!ref || !style) {
-        rows.push(renderItem(message, index, displayMessages.length))
+        const isLast = index === total - 1
+        const isHighlighted = message.id === highlightedMessageId
+        const anchorBaseSeq = segmentSwitcherAnchors.get(message.id) ?? null
+        memberIndex.set(message.id, message.id)
+        const cached = plain.get(message)
+        if (
+          cached &&
+          cached.ctx === ctx &&
+          cached.isLast === isLast &&
+          cached.isHighlighted === isHighlighted &&
+          cached.anchorBaseSeq === anchorBaseSeq
+        ) {
+          out.push({ key: message.id, node: cached.row })
+          return
+        }
+        const row = renderItem(message, index, total)
+        // 流式尾行的耗时锚点含活值（run 起点），永不入缓存
+        if (!(ctx.isGenerating && isLast && message.role === 'assistant')) {
+          plain.set(message, { ctx, isLast, isHighlighted, anchorBaseSeq, row })
+        }
+        out.push({ key: message.id, node: row })
         return
       }
       if (emitted.has(ref.segmentId)) return
       emitted.add(ref.segmentId)
+      const key = `compression-segment:${ref.segmentId}`
       const blocks = compressionGroups.get(ref.segmentId) ?? [message]
-      rows.push(
+      for (const block of blocks) memberIndex.set(block.id, key)
+      const cachedSeg = compression.get(ref.segmentId)
+      if (cachedSeg && cachedSeg.ctx === ctx && sameBlockMembers(cachedSeg.blocks, blocks)) {
+        out.push({ key, node: cachedSeg.row })
+        return
+      }
+      const row = (
         <div
-          key={`compression-segment:${ref.segmentId}`}
-          className="group"
-          style={{ marginBottom: 'var(--layout-chatpanel-message-gap, 6px)' }}
+          className="group mx-auto w-full max-w-[var(--chat-content-max-w)] pb-[var(--layout-chatpanel-message-gap,6px)]"
         >
           {/* 被压原文还原（宿主装配面）：段取数 + 只读行挂载，在分界卡上方 */}
           <SegmentOriginals
@@ -406,7 +476,7 @@ export const MessageList = ({
               卡内解析 <compressed>/<current_state> 两标签；fit=auto 折叠成
               一行分界条、展开随内容长高（webview.resize 通用上行桥） */}
           <PluginMessageCard
-            instanceKey={`compression-segment:${ref.segmentId}`}
+            instanceKey={key}
             styleId={styleId as string}
             fit="auto"
             message={{
@@ -414,353 +484,448 @@ export const MessageList = ({
               metadata: blocks[0].metadata,
             }}
           />
-        </div>,
+        </div>
       )
+      compression.set(ref.segmentId, { ctx, blocks, row })
+      out.push({ key, node: row })
     })
-    return rows
-  }, [displayMessages, compressionGroups, renderMemberRow, renderItem])
+    memberIndexRef.current = memberIndex
+    return out
+  }, [rowCache, displayMessages, compressionGroups, renderMemberRow, renderItem, segmentSwitcherAnchors, highlightedMessageId])
+  rowsRef.current = rows
 
-  /** 把滚动位置钉到最底部 */
-  const pinToBottom = useCallback(() => {
-    const el = scrollRef.current
-    if (el) {
-      el.scrollTop = el.scrollHeight
-      // 赋值 scrollHeight 依赖浏览器钳制到实际最大值（内容含 content-visibility
-      // 占位高时目标值超出范围），ref 必须记录钳制后的实际落点：若记录幻影
-      // scrollHeight，随之而来的 scroll 事件（携带钳制落点）会被下方方向判定
-      // 误读为"视口上移"而停止跟随——移动端 WebView 占位收敛晚，事件派发时
-      // 距底常已超出底部自愈阈值，跟随整轮失效（真机"发送后不下滚"根因）。
-      lastScrollTopRef.current = el.scrollTop
-      lastDistanceFromBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight
-      // 钉底即无翻历史锚点（卸载缓存按距底 0=底部语义恢复）
-      lastScrollAnchorRef.current = null
+  /**
+   * firstItemIndex 前插补偿（同帧原子下发）：渲染期比对行首 key——前插 N 行
+   * （旧首 key 出现在新 rows 位置 N）→ base -= N，既有行绝对 index 不变，库内
+   * 补偿保持视口不跳；旧首 key 消失（initFromAPI 重建/切管道整组替换）或空集
+   * 过渡 → 复位基准。ref 渲染期更新按输入幂等（同帧重跑无二次变更）。
+   */
+  const firstItemIndexRef = useRef(FIRST_ITEM_INDEX_BASE)
+  const prevFirstKeyRef = useRef<string | null>(null)
+  const firstKey = rows[0]?.key ?? null
+  if (firstKey !== prevFirstKeyRef.current) {
+    const oldKey = prevFirstKeyRef.current
+    prevFirstKeyRef.current = firstKey
+    if (oldKey !== null && firstKey !== null) {
+      const pos = rows.findIndex((r) => r.key === oldKey)
+      if (pos > 0) firstItemIndexRef.current -= pos
+      else firstItemIndexRef.current = FIRST_ITEM_INDEX_BASE
+    } else {
+      firstItemIndexRef.current = FIRST_ITEM_INDEX_BASE
     }
+  }
+  const firstItemIndex = firstItemIndexRef.current
+
+  /** 行 key → 行位（数组位，非绝对 index）：跳转/锚点恢复定位用 */
+  const rowPositionByKey = useCallback((key: string): number => {
+    return rowsRef.current.findIndex((r) => r.key === key)
   }, [])
 
   /**
-   * 锚点采样：视口顶压住的消息行（第一行 bottom 越过容器顶的行）id + 行顶
-   * 视口内偏移。跟随底部时无翻历史锚点（置 null，卸载缓存按距底语义恢复）。
-   * 行 rect 读的是 content-visibility 占位几何也无妨——锚点只需行身份与相对
-   * 偏移，恢复端逐帧校正会收敛到真实几何。
+   * 行位定位（align 语义见调用点）。index 传数组相对位：库内 scrollToIndex 以
+   * totalCount-1 钳制 index（实测），firstItemIndex 偏移由 range 机器承载——
+   * 绝对 index 会被钳到末行。
    */
-  const captureScrollAnchor = useCallback(() => {
-    anchorCaptureQueuedRef.current = false
-    const el = scrollRef.current
-    const content = contentRef.current
-    if (!el || !content || isFollowingBottom.current) {
-      lastScrollAnchorRef.current = null
+  const scrollToRow = useCallback((position: number, align: 'start' | 'center' | 'end' = 'center') => {
+    const handle = virtuosoRef.current
+    if (!handle || position < 0) return
+    handle.scrollToIndex({ index: position, align })
+  }, [])
+
+  /** 底部定位（'LAST' 由库解析为末行，免追 absolute index） */
+  const scrollToLast = useCallback((behavior: 'auto' | 'smooth' = 'auto') => {
+    virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end', behavior })
+  }, [])
+
+  /**
+   * 回底定位意图：followOutput 之外的所有程序性回底（浮钮/用户发送/流式收尾/
+   * 内容增高跟随）统一走「意图 + 确认重试」——一次性 scrollToIndex 在渲染
+   * 冲刷期被库静默吞掉（Mock 实测），确认源 = 渲染范围覆盖末行。
+   */
+  const lastIntentRef = useRef<{ behavior: 'auto' | 'smooth' } | null>(null)
+  const lastDoneRef = useRef(true)
+  const lastAttemptsRef = useRef(0)
+  const lastTimerRef = useRef<number | null>(null)
+  const ensureLastLocationRef = useRef<() => void>(() => {})
+
+  const ensureLastLocation = useCallback(() => {
+    const intent = lastIntentRef.current
+    if (!intent || lastDoneRef.current) return
+    const range = lastRangeRef.current
+    const lastIndex = firstItemIndexRef.current + rowsRef.current.length - 1
+    if (range && range.endIndex >= lastIndex) {
+      lastDoneRef.current = true
+      lastIntentRef.current = null
       return
     }
-    const containerTop = el.getBoundingClientRect().top
-    for (const row of content.children) {
-      if (!(row instanceof HTMLElement) || !row.dataset.msgId) continue
-      const rect = row.getBoundingClientRect()
-      if (rect.bottom > containerTop) {
-        lastScrollAnchorRef.current = { id: row.dataset.msgId, offset: rect.top - containerTop }
-        return
-      }
+    if (lastAttemptsRef.current >= 30) {
+      lastDoneRef.current = true
+      lastIntentRef.current = null
+      return
     }
-    lastScrollAnchorRef.current = null
+    virtuosoRef.current?.scrollToIndex({
+      index: 'LAST',
+      align: 'end',
+      behavior: lastAttemptsRef.current === 0 ? intent.behavior : 'auto',
+    })
+    lastAttemptsRef.current++
+    lastTimerRef.current = window.setTimeout(() => ensureLastLocationRef.current(), 0)
   }, [])
+  ensureLastLocationRef.current = ensureLastLocation
 
-  /** 锚点采样的 rAF 节流入口（onScroll 高频，扫描一帧至多一次） */
-  const scheduleAnchorCapture = useCallback(() => {
-    if (anchorCaptureQueuedRef.current) return
-    anchorCaptureQueuedRef.current = true
-    requestAnimationFrame(captureScrollAnchor)
-  }, [captureScrollAnchor])
+  /** 装载回底意图并启动确认重试 */
+  const armLastLocation = useCallback((behavior: 'auto' | 'smooth' = 'auto') => {
+    lastIntentRef.current = { behavior }
+    lastDoneRef.current = false
+    lastAttemptsRef.current = 0
+    ensureLastLocation()
+  }, [ensureLastLocation])
+
 
   /**
-   * 锚点恢复：定位到缓存的锚点行并逐帧收敛校正。
-   *
-   * 重进挂载时消息行全是新元素，scrollHeight 是 contain-intrinsic-size 的 150px
-   * 占位估计（严重低估），任何按 scrollHeight 的绝对坐标一次定位都会失准甚至被
-   * 钳到顶部。这里只做粗定位后每帧量测锚点行的真实视口偏移并校正 scrollTop：
-   * 随 content-visibility 渲染窗口在定位点附近铺开真实高度，偏移收敛（连续 2 帧
-   * |Δ|≤1px）即按最终几何裁定跟随态；30 帧上限兜底异常环境。锚点行已不存在
-   * （重建/压缩/删除）则放弃校正保留现状，由调用方回退距底恢复。
+   * 底部态翻转（atBottomStateChange，50ms 防抖）：进入底部 → 恢复跟随 + 浮钮
+   * 隐藏（旧「距底≤40px 恢复」语义）；离开底部 → 暂停跟随 + 浮钮出现（旧方向
+   * 仲裁的停跟随 + 浮钮显隐等价迁移）。回底动画窗内不改跟随态（arrival 事件即
+   * 确认），用户打断由 scroller onScroll 方向判定处理（见 handleScrollerScroll）。
    */
-  const restoreByAnchor = useCallback((anchor: { id: string; offset: number }) => {
-    anchorRestoreActiveRef.current = true
-    let frames = 0
-    let stableFrames = 0
-    const step = () => {
-      const el = scrollRef.current
-      if (!el || !anchorRestoreActiveRef.current) return
-      const row = el.querySelector<HTMLElement>(`[data-msg-id="${anchor.id}"]`)
-      if (!row) {
-        anchorRestoreActiveRef.current = false
-        return
-      }
-      const delta = row.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset
-      if (Math.abs(delta) <= 1) {
-        stableFrames++
-        if (stableFrames >= 2) {
-          lastScrollTopRef.current = el.scrollTop
-          lastDistanceFromBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight
-          isFollowingBottom.current =
-            lastDistanceFromBottomRef.current <= FOLLOW_RESTORE_DISTANCE_PX
-          // 收敛即固化锚点：恢复循环自身的程序性滚动会触发 rAF 采样（恢复期
-          // isFollowingBottom 仍为初始 true，采样会置空锚点），随后未滚动就切走
-          // 时缓存仍锚定恢复行
-          lastScrollAnchorRef.current = { id: anchor.id, offset: anchor.offset }
-          anchorRestoreActiveRef.current = false
-          return
-        }
-      } else {
-        stableFrames = 0
-        el.scrollTop = el.scrollTop + delta
-        lastScrollTopRef.current = el.scrollTop
-      }
-      frames++
-      if (frames < 30) requestAnimationFrame(step)
-      else anchorRestoreActiveRef.current = false
+  const handleAtBottomChange = useCallback((atBottom: boolean) => {
+    lastDistanceFromBottomRef.current = atBottom
+      ? 0
+      : Math.max(lastDistanceFromBottomRef.current, AWAY_FROM_BOTTOM_DISTANCE)
+    if (atBottom) {
+      if (!scrollToBottomAnimRef.current) isFollowingBottom.current = true
+      scrollToBottomAnimRef.current = false
+      setShowScrollToBottom(false)
+      return
     }
-    requestAnimationFrame(step)
+    if (scrollToBottomAnimRef.current) return // 回底动画进行中，保持按钮隐藏
+    isFollowingBottom.current = false
+    setShowScrollToBottom(true)
+  }, [])
+
+  /**
+   * scroller 原生 scroll 快路径：距底距离同步入账 + 超阈值即时暂停跟随。
+   *
+   * atBottomStateChange 有 50ms 防抖（库实测），防抖窗内流式/前插引发的
+   * 内容增高会把过期跟随态兑现成 scrollToLast 拽底（前插后跳底根因）——
+   * 旧实现的 onScroll 方向仲裁是同步的，此快路径恢复同等时序。暂停只有
+   * 单向（离开底部）；回底恢复走 atBottomStateChange 慢路径（程序性滚动
+   * 不会误恢复跟随）。
+   *
+   * 回底动画窗内：距底距离不增反增 → 用户反向滚动打断平滑回底，交还控制权。
+   * 平滑回底本体只让距底单调变小，方向判定零误伤。
+   */
+  const handleScrollerScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget
+    if (el.scrollHeight === 0 || el.clientHeight === 0) return
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+    lastDistanceFromBottomRef.current = distance
+    if (distance > FOLLOW_RESTORE_DISTANCE_PX && isFollowingBottom.current) {
+      isFollowingBottom.current = false
+      if (!scrollToBottomAnimRef.current) setShowScrollToBottom(true)
+    }
+    if (!scrollToBottomAnimRef.current) return
+    if (distance > animDistanceRef.current + 1) {
+      scrollToBottomAnimRef.current = false
+      isFollowingBottom.current = false
+      setShowScrollToBottom(true)
+    }
+    animDistanceRef.current = distance
   }, [])
 
   /** 「回到底部」浮钮动作：恢复跟随 + 平滑滚到最底（成熟配方B标准三件套） */
   const handleScrollToBottom = useCallback(() => {
-    const el = scrollRef.current
-    if (!el) return
     isFollowingBottom.current = true
     scrollToBottomAnimRef.current = true
     setShowScrollToBottom(false)
-    if (typeof el.scrollTo === 'function') {
-      el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
-    } else {
-      // 环境无 element.scrollTo（老 WebView/jsdom）：直接钉底
-      el.scrollTop = el.scrollHeight
-    }
+    const scroller = scrollerRefHolder.current
+    animDistanceRef.current = scroller
+      ? scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
+      : Number.POSITIVE_INFINITY
+    armLastLocation('smooth')
     // 平滑滚动受阻兜底（渲染帧挂起/平滑滚动失效的环境动画不推进）：
-    // 800ms 后仍未到底则直接钉底；用户中途上滑（跟随已暂停）则放行其位置
+    // 800ms 后仍未到底则直接钉底；用户中途上滑（打断已置 anim=false）则放行其位置
     window.setTimeout(() => {
-      const cur = scrollRef.current
-      if (!cur) return
+      if (!scrollToBottomAnimRef.current) return
       scrollToBottomAnimRef.current = false
-      if (
-        isFollowingBottom.current &&
-        cur.scrollHeight - cur.scrollTop - cur.clientHeight > FOLLOW_RESTORE_DISTANCE_PX
-      ) {
-        cur.scrollTop = cur.scrollHeight
-      }
+      if (isFollowingBottom.current) armLastLocation('auto')
     }, 800)
+  }, [armLastLocation])
+
+  /**
+   * scroller 原生挂载：快路径以原生 listener 注册（早于库自身 listener——
+   * rangeChanged 锚点采样读取跟随态时，快路径已同步翻转完毕）。
+   */
+  const nativeScrollHandlerRef = useRef<((e: Event) => void) | null>(null)
+  const attachScrollerRef = useCallback((el: HTMLElement | Window | null) => {
+    if (nativeScrollHandlerRef.current && scrollerRefHolder.current) {
+      scrollerRefHolder.current.removeEventListener('scroll', nativeScrollHandlerRef.current)
+    }
+    scrollerRefHolder.current = el instanceof HTMLElement ? el : null
+    if (el instanceof HTMLElement && nativeScrollHandlerRef.current) {
+      el.addEventListener('scroll', nativeScrollHandlerRef.current)
+    }
+  }, [])
+  nativeScrollHandlerRef.current = handleScrollerScroll as unknown as (e: Event) => void
+
+  /** 快照取样（rAF 节流）：rangeChanged 高频路径上每帧至多一次 getState */
+  const scheduleSnapshotCapture = useCallback(() => {
+    if (snapshotCaptureQueuedRef.current) return
+    snapshotCaptureQueuedRef.current = true
+    requestAnimationFrame(() => {
+      snapshotCaptureQueuedRef.current = false
+      virtuosoRef.current?.getState((state) => {
+        snapshotRef.current = state
+      })
+    })
   }, [])
 
   /**
-   * 定位跳转消息：滚动到目标消息并短暂高亮。
-   *
-   * 触发条件（缺一不可）：
-   * - 有 jumpTarget（Sidebar 消息命中点击写入 uiStore）；
-   * - 目标 sequence 已在当前已加载消息中（未加载 → 由上层 hasMore 翻页拉取后再次进入本 effect）；
-   * - 当前管道非跟随底部（定位时停止钉底，避免流式/内容变化把视图拉回）。
-   *
-   * 滚动经 requestAnimationFrame 排队：首次定位的 RAF 钉底先执行，本定位后执行，
-   * 避免被钉底覆盖。定位后置 isFollowingBottom=false，首次钉底轮询随即终止。
+   * 首定位意图与确认重试：scrollToIndex 在 initial 渲染冲刷期内被库内 initial
+   * 定位机制静默吞掉（Mock 实测：冲刷期内三连发全部无效，冲刷期后单发即达）——
+   * 单发不可靠。这里存「定位意图」：rangeChanged/总高变化作确认源（目标行进入
+   * 渲染窗口即裁定完成），未确认时按宏任务节拍有界重发（上限 30 次，防库侧
+   * 持续吞调用时死循环）。
    */
-  useEffect(() => {
-    if (!jumpTarget || !jumpMessageId) return
-    // 停止跟随底部：定位是用户意图，后续内容变化不得把视图拉回底部
-    isFollowingBottom.current = false
-    const el = scrollRef.current
-    if (!el) return
-    const anchor = el.querySelector<HTMLElement>(`[data-msg-id="${jumpMessageId}"]`)
-    if (!anchor) return
-    const targetTop = Math.max(0, anchor.offsetTop - el.clientHeight / 2)
-    requestAnimationFrame(() => {
-      const cur = scrollRef.current
-      if (cur) {
-        cur.scrollTop = targetTop
-        lastScrollTopRef.current = targetTop
-        lastDistanceFromBottomRef.current = cur.scrollHeight - targetTop - cur.clientHeight
-        // 定位即翻历史锚点：随后未滚动就切走，缓存也锚定目标行
-        lastScrollAnchorRef.current = { id: jumpMessageId, offset: anchor.offsetTop - targetTop }
+  const initialLocationIntentRef = useRef<
+    { kind: 'restore' } | { kind: 'row'; key: string } | { kind: 'last' } | null
+  >(null)
+  const initialLocationDoneRef = useRef(false)
+  const initialLocationAttemptsRef = useRef(0)
+  /** 快照恢复的降级坐标（锚点行 key；快照迟迟不落位时降级用） */
+  const restoreFallbackRef = useRef<string | null>(null)
+  const initialLocationTimerRef = useRef<number | null>(null)
+  const lastRangeRef = useRef<ListRange | null>(null)
+  const ensureInitialLocationRef = useRef<() => void>(() => {})
+
+  const ensureInitialLocation = useCallback(() => {
+    const intent = initialLocationIntentRef.current
+    if (!intent || initialLocationDoneRef.current) return
+    const scheduleRetry = () => {
+      if (initialLocationAttemptsRef.current >= 30) {
+        initialLocationDoneRef.current = true
+        return
       }
-    })
-    // 高亮标记：CSS 过渡淡出，不需要 JS 定时移除
-    setHighlightedMessageId(jumpMessageId)
-    // 消费完成：一次性跳转目标已定位，清除避免 Tab 来回切换重复定位
-    onJumpConsumed?.()
-  }, [jumpTarget, jumpMessageId, onJumpConsumed])
+      initialLocationAttemptsRef.current++
+      initialLocationTimerRef.current = window.setTimeout(() => ensureInitialLocationRef.current(), 0)
+    }
+    if (intent.kind === 'restore') {
+      // 快照恢复确认制：scroller scrollTop 落为正值才算库接管完成
+      const scroller = scrollerRefHolder.current
+      if (scroller && scroller.scrollTop > 0) {
+        initialLocationDoneRef.current = true
+        return
+      }
+      if (initialLocationAttemptsRef.current >= 10) {
+        // 快照迟迟不落位（restoreStateFrom 不回写 DOM 的环境/真机极端受阻）：
+        // 降级锚点行恢复；无锚点行则钉底（距底 0 的出口语义）
+        initialLocationAttemptsRef.current = 0
+        const fallback = restoreFallbackRef.current
+        if (fallback && rowPositionByKey(fallback) >= 0) {
+          initialLocationIntentRef.current = { kind: 'row', key: fallback }
+        } else {
+          isFollowingBottom.current = true
+          initialLocationIntentRef.current = { kind: 'last' }
+        }
+        return
+      }
+      initialLocationAttemptsRef.current++
+      initialLocationTimerRef.current = window.setTimeout(() => ensureInitialLocationRef.current(), 0)
+      return
+    }
+    if (intent.kind === 'row') {
+      const pos = rowPositionByKey(intent.key)
+      if (pos < 0) {
+        // 锚点行已不存在（重建/压缩/删除）：放弃恢复，交由跟随态自洽
+        initialLocationDoneRef.current = true
+        return
+      }
+      const abs = firstItemIndexRef.current + pos
+      const range = lastRangeRef.current
+      if (range && range.startIndex <= abs && abs <= range.endIndex) {
+        initialLocationDoneRef.current = true
+        return
+      }
+      scrollToRow(pos, 'start')
+      scheduleRetry()
+      return
+    }
+    // kind === 'last'
+    const lastIndex = firstItemIndexRef.current + rowsRef.current.length - 1
+    const range = lastRangeRef.current
+    if (range && range.endIndex >= lastIndex) {
+      initialLocationDoneRef.current = true
+      return
+    }
+    scrollToLast('auto')
+    scheduleRetry()
+  }, [rowPositionByKey, scrollToRow, scrollToLast])
+  ensureInitialLocationRef.current = ensureInitialLocation
 
   /**
-   * 滚动事件处理——方向优先仲裁（成熟配方B）
-   *
-   * 上移（scrollTop 变小）且已离开底部钳制落点（距底 > 2px）= 用户翻历史，
-   * 立即暂停跟随，且同一事件内不得被距底阈值恢复——触摸动量下上滑首帧常仍在
-   * 底部阈值区内，同事件恢复会让随后的 ResizeObserver 钉底（渲染窗口化随滚动
-   * 改高/流式增长）把视图拽回，形成"上滑被压回"的拉锯。
-   * 非上移（下移/原位）落回恢复阈值内 → 恢复跟随。程序性上移（内容收缩引发的
-   * 浏览器钳制）落点必在距底≈0，以 CLAMP_LANDING_EPSILON_PX 豁免，跟随自愈。
-   * 滚动条拖拽/键盘滚动没有 wheel/touch 事件，方向判定同样成立（同为用户意图）。
+   * 跳转定位意图：jump 的 scrollToIndex 同样受「冲刷期内调用被吞」时序约束，
+   * 与首定位共用「意图 + 确认重试」机制（目标行进入渲染窗口即裁定完成）。
    */
-  const onScroll = useCallback(
-    (e: React.UIEvent<HTMLDivElement>) => {
-      const target = e.currentTarget
-      const { scrollTop, scrollHeight, clientHeight } = target
-      // 卸载拆除期幽灵事件防御：React 清空消息 DOM 的瞬间浏览器钳制 scrollTop
-      // 会派发 scroll 事件（scrollHeight/clientHeight=0），读到的几何全是垃圾，
-      // 写入 ref 即污染卸载缓存（重进恢复到垃圾坐标）。正常挂载下 scrollHeight
-      // 恒 >0（消息列表渲染前提 + 容器 flex-1 有高），0 只能是拆除中。
-      if (scrollHeight === 0 || clientHeight === 0) return
-      const distanceFromBottom = scrollHeight - scrollTop - clientHeight
-      const prevScrollTop = lastScrollTopRef.current
-      // 顶部预载区 = 距顶一个视口内：提前加载更早消息而非等撞到顶，连续上翻不撞墙
-      isNearTop.current = scrollTop <= clientHeight
-      // 实时记录：卸载时 DOM 内容已被 React 清空（scrollHeight=0），读 DOM 拿到的是 0
-      lastScrollTopRef.current = scrollTop
-      lastDistanceFromBottomRef.current = distanceFromBottom
-      // 用户滚动 = 交还控制权：换装挂起窗口立即解除
-      segmentSwapHoldRef.current = false
-      // 翻历史位置采样（rAF 节流；跟随态采样函数自行置空锚点）
-      scheduleAnchorCapture()
+  const jumpIntentRef = useRef<{ abs: number } | null>(null)
+  const jumpDoneRef = useRef(false)
+  const jumpAttemptsRef = useRef(0)
+  const jumpTimerRef = useRef<number | null>(null)
+  const ensureJumpLocationRef = useRef<() => void>(() => {})
 
-      if (scrollTop < prevScrollTop - 1) {
-        if (distanceFromBottom > CLAMP_LANDING_EPSILON_PX) {
-          isFollowingBottom.current = false
-          scrollToBottomAnimRef.current = false // 用户上滑打断回底动画，交还控制权
+  const ensureJumpLocation = useCallback(() => {
+    const intent = jumpIntentRef.current
+    if (!intent || jumpDoneRef.current) return
+    // 确认口径用绝对 index（base + 相对位）；下发用相对位（见 scrollToRow 注）
+    const abs = firstItemIndexRef.current + intent.abs
+    const range = lastRangeRef.current
+    if (range && range.startIndex <= abs && abs <= range.endIndex) {
+      jumpDoneRef.current = true
+      return
+    }
+    if (jumpAttemptsRef.current >= 30) {
+      jumpDoneRef.current = true
+      return
+    }
+    virtuosoRef.current?.scrollToIndex({ index: intent.abs, align: 'center' })
+    jumpAttemptsRef.current++
+    jumpTimerRef.current = window.setTimeout(() => ensureJumpLocationRef.current(), 0)
+  }, [])
+  ensureJumpLocationRef.current = ensureJumpLocation
+
+
+  /**
+   * 预载区判定与翻页触发（rangeChanged，替代旧 onScroll 的 isNearTop）：
+   * 渲染范围首行距列表首行 ≤ PRELOAD_ROWS 即在预载区。新进区（边沿）立即触发
+   * 一批；区内持续在位时仅在条数增长（上一批落位）后续载下一批——覆盖"甩到顶
+   * 后停住自动续载"链式语义；空批（has_more=true 但 0 条）不增长即不续载，
+   * 防死循环。翻页协议零改动（onLoadMore → store before_sequence limit=50）。
+   * 不用 startReached：其回调有 50ms 防抖且前插落位后不重发，链式续载不可依赖。
+   */
+  const handleRangeChanged = useCallback(
+    (range: ListRange) => {
+      lastRangeRef.current = range
+      ensureInitialLocation()
+      ensureJumpLocation()
+      ensureLastLocation()
+      const inZone = range.startIndex <= firstItemIndexRef.current + PRELOAD_ROWS
+      const wasInZone = inPreloadZoneRef.current
+      inPreloadZoneRef.current = inZone
+      if (!inZone) {
+        lastTriggerStartRef.current = null
+      } else if (initialLocationDoneRef.current && hasMore && !isLoadingMore && onLoadMore) {
+        // 首定位完成前不触发（挂载瞬间渲染范围从顶部起步，先于钉底——旧实现
+        // onScroll 驱动天然无此窗口，虚拟化下须显式门控防打开即误翻页）
+        // 一次滚动到达的渲染范围会在库内分步收敛（同一滚动多次 rangeChanged）：
+        // 同一 range.start 只触发一次；新 start（更靠前的窗口）须是新进区边沿
+        // 或条数增长（上一批落位）才续载——空批零增长即止（防死循环守卫）
+        const unchanged = range.startIndex === lastTriggerStartRef.current
+        if (!unchanged && (!wasInZone || messagesLenRef.current > lastChainLoadCount.current)) {
+          lastChainLoadCount.current = messagesLenRef.current
+          lastTriggerStartRef.current = range.startIndex
+          onLoadMore()
         }
-      } else if (distanceFromBottom <= FOLLOW_RESTORE_DISTANCE_PX) {
-        isFollowingBottom.current = true
-        scrollToBottomAnimRef.current = false // 已到底，回底动画结束
       }
-      // 「回到底部」浮钮跟随距底距离显隐（回底动画期间不复现；React 同值 setState
-      // 自动去重，零多余渲染）
-      setShowScrollToBottom(
-        distanceFromBottom > FOLLOW_RESTORE_DISTANCE_PX && !scrollToBottomAnimRef.current,
-      )
-
-      if (isNearTop.current && hasMore && !isLoadingMore && onLoadMore) {
-        onLoadMore()
-      }
+      // 锚点行采样（视口首行）：跟随底部时置空（卸载缓存按距底 0=底部语义恢复）
+      const row = rowsRef.current[range.startIndex - firstItemIndexRef.current]
+      lastScrollAnchorRef.current =
+        !isFollowingBottom.current && row ? { id: row.key } : null
+      scheduleSnapshotCapture()
     },
-    [hasMore, isLoadingMore, onLoadMore, scheduleAnchorCapture],
+    [
+      hasMore,
+      isLoadingMore,
+      onLoadMore,
+      scheduleSnapshotCapture,
+      ensureInitialLocation,
+      ensureJumpLocation,
+      ensureLastLocation,
+    ],
   )
 
   /**
-   * 预载链式续载：一批更早消息落位（isLoadingMore true→false 边沿）后，若用户仍在
-   * 预载区内且还有更多，自动续载下一批。覆盖"甩到顶后停住"场景——停在顶上没有后续
-   * scroll 事件，仅靠 onScroll 触发只能拉到一批。守卫条数增长：空批（has_more=true
-   * 但 0 条）不续载，防死循环；被 scroll-anchoring 推出预载区则不续载，回到区内由
-   * onScroll 自然再触发。
+   * 内容高度变化跟随（旧 contentRef ResizeObserver 钉底等价）：流式增长/
+   * markdown 异步渲染/折叠展开使总高变化时，跟随态下钉回底部。首定位完成前
+   * 不动作（避免与 initialTopMostItemIndex/恢复定位抢滚动）；换装窗口挂起。
    */
-  const prevIsLoadingMore = useRef(false)
-  const lastChainLoadCount = useRef(0)
-  useEffect(() => {
-    const loadCompleted = prevIsLoadingMore.current && !isLoadingMore
-    prevIsLoadingMore.current = isLoadingMore
-    if (
-      loadCompleted &&
-      hasMore &&
-      isNearTop.current &&
-      messages.length > lastChainLoadCount.current
-    ) {
-      lastChainLoadCount.current = messages.length
-      onLoadMore?.()
-    }
-  }, [isLoadingMore, hasMore, messages.length, onLoadMore])
+  const handleTotalListHeightChanged = useCallback(() => {
+    if (!initialScrollDone.current) return
+    // 首定位/跳转/回底未确认前，总高变化回调兼作重试驱动（scrollToIndex 早发被吞的兜底）
+    ensureInitialLocation()
+    ensureJumpLocation()
+    ensureLastLocation()
+    if (segmentSwapHoldRef.current) return
+    if (!isFollowingBottom.current) return
+    // 存量意图（跳转/首定位）在途时不回底：意图间互斥，避免多链拉扯
+    if (jumpIntentRef.current || !initialLocationDoneRef.current) return
+    if (!lastIntentRef.current) armLastLocation('auto')
+  }, [ensureInitialLocation, ensureJumpLocation, ensureLastLocation, armLastLocation])
+
+  /** followOutput 三重门：库内 isAtBottom（未防抖）∧ 本组件用户意图 ∧ 非换装窗 */
+  const followOutput = useCallback((atBottom: boolean) => {
+    if (segmentSwapHoldRef.current) return false
+    // 首定位/恢复意图在途：让位（恢复落位前不钉底，避免盖掉快照/锚点行定位）
+    if (!initialLocationDoneRef.current) return false
+    if (!isFollowingBottom.current || !atBottom) return false
+    return 'auto'
+  }, [])
+
+  const computeItemKey = useCallback((_index: number, row: MessageRow) => row.key, [])
+  const itemContent = useCallback((_index: number, row: MessageRow) => row.node, [])
+
+  /** 加载更多头部（原 contentRef 内首个块，等价迁移） */
+  const HeaderComponent = useCallback(() => {
+    if (!hasMore) return null
+    return (
+      <div className="mx-auto w-full max-w-[var(--chat-content-max-w)]">
+        <div className="flex items-center justify-center py-4">
+          {isLoadingMore ? (
+            <div className="text-muted-foreground flex items-center gap-2">
+              <Loader2 className="h-icon-md w-icon-md animate-spin" />
+              <span className="text-sm">加载历史消息...</span>
+            </div>
+          ) : (
+            <div className="text-muted-foreground text-sm">向上滚动加载更多</div>
+          )}
+        </div>
+      </div>
+    )
+  }, [hasMore, isLoadingMore])
 
   /**
-   * 首次加载：恢复缓存位置或钉到底部
-   *
-   * 有缓存（之前在此 Tab 翻过历史）→ 恢复并停止跟随；
-   * 无缓存 → 钉到底部（看最新消息）。
-   *
-   * 持续校正（initFromAPI 重建等内容高度变化时重新钉底）由下方 contentResize
-   * effect 负责，本 effect 只做一次性首次定位。
+   * 尾部（原 contentRef 内尾块等价迁移）：等待 AI 响应壳（ADR
+   * 2026-11-17-awaiting-reply-render-shell）：直跑 user 气泡已上屏、AI 真气泡
+   * （stream_start）未出现的三阶段缝隙窗口，消息尾渲染思考中壳补齐 AI 侧即时
+   * 反馈；stream_start 同 commit 替换。只认尾消息确为本次发送的 user 消息
+   * （历史浏览/触发器注入不亮壳）。底垫 h-icon-md 同在。
    */
-  // 用 useLayoutEffect 而非 useEffect 做首次定位：useLayoutEffect 在 paint 前同步钉底，
-  // 从根本上消除"中间态"闪烁（useEffect 在 paint 后才跑，浏览器已先把 DOM 渲染在
-  // 维持上次相对位置的"中间"位置，用户会看到一帧中间态）。
-  useLayoutEffect(() => {
-    if (messages.length === 0 || initialScrollDone.current) return
-    initialScrollDone.current = true
+  const FooterComponent = useCallback(() => {
+    return (
+      <div className="mx-auto w-full max-w-[var(--chat-content-max-w)]">
+        {(() => {
+          if (awaitingReplySince <= 0) return null
+          const last = messages[messages.length - 1]
+          if (!last || last.role !== 'user') return null
+          if (last.status === 'failed' || last.status === 'error') return null
+          return <AwaitingReplyShell since={awaitingReplySince} />
+        })()}
+        <div className="h-icon-md" />
+      </div>
+    )
+  }, [awaitingReplySince, messages])
 
-    const el = scrollRef.current
-    if (!el) return
-
-    const cached = tabId ? scrollRestoreCache.get(tabId) : undefined
-    // 缓存恢复：优先锚点行定位（content-visibility 占位下唯一可靠坐标，逐帧
-    // 收敛校正，见 restoreByAnchor）；锚点缺失回退距底距离（cached 是离开时的
-    // 距底距离，0=钉在底部）。距底定位需要实时 scrollHeight，放 rAF 内按已布局
-    // DOM 计算——注意该路径在占位估计下会失准（长会话被钳到顶），仅作回退。
-    if (cached !== undefined) {
-      requestAnimationFrame(() => {
-        const el = scrollRef.current
-        if (!el) return
-        if (cached.anchorId && el.querySelector(`[data-msg-id="${cached.anchorId}"]`)) {
-          restoreByAnchor({ id: cached.anchorId, offset: cached.anchorOffset })
-          return
-        }
-        const targetTop = Math.max(0, el.scrollHeight - el.clientHeight - cached.distanceFromBottom)
-        el.scrollTop = targetTop
-        lastScrollTopRef.current = targetTop
-        const distance = el.scrollHeight - targetTop - el.clientHeight
-        lastDistanceFromBottomRef.current = distance
-        isFollowingBottom.current = distance <= FOLLOW_RESTORE_DISTANCE_PX
-      })
-      return
-    }
-
-    // 无缓存钉底：首次定位到底部。同步钉底 + RAF 钉底双管齐下避免中间态，
-    // 并启动 1.2s 轮询钉底覆盖各浏览器渲染时序差异与异步高度变化（用户上移
-    // 经 onScroll 置 isFollowingBottom=false，轮询随之终止，不抢滚动）。
-    pinToBottom()
-    requestAnimationFrame(() => pinToBottom())
-    // 持续钉底兜底（覆盖 Edge 等浏览器的渲染时序差异）
-    let ticks = 0
-    const intervalId = window.setInterval(() => {
-      ticks++
-      if (!isFollowingBottom.current) {
-        window.clearInterval(intervalId)
-        return
-      }
-      pinToBottom()
-      if (ticks >= 24) window.clearInterval(intervalId) // 1.2s 后停止
-    }, 50)
-    // 卸载即清：deps 含 messages.length，流式期间每次长度变化都会新建一个
-    // interval，无清理会在卸载/重建风暴下叠加并发操作已卸载组件。
-    return () => {
-      window.clearInterval(intervalId)
-    }
-  }, [messages.length, tabId, pinToBottom, restoreByAnchor])
-
-  /**
-   * 持续跟随底部：内容高度变化时重新钉底。
-   *
-   * 用独立 effect 监听【内容容器】（随消息内容增高），只要仍在跟随底部
-   * （isFollowingBottom）内容一变就钉底。覆盖 initFromAPI 重建、流式增长、
-   * markdown/代码块异步渲染等所有内容高度变化场景——冷加载重建后内容高度变化
-   * （经 mergeConsecutiveAssistantMessages 合并、filterBlankMessages 删空白后常使
-   * 条数减少或不变），仅靠「消息条数增加才钉底」的逻辑无法触发，会导致视图停在
-   * 快照渲染高度的「中间」而非最新消息底部。用户上滑后 isFollowingBottom=false，
-   * observer 触发也不钉底，把控制权交给用户。
-   *
-   * 依赖含 messages.length：messages 从空→非空时 contentRef 才挂载，需要重跑本 effect
-   * 挂上 observer。之后 contentRef 持续存在，length 变化时 disconnect+observe 同一节点，
-   * 开销可忽略。
-   */
-  useEffect(() => {
-    const content = contentRef.current
-    if (!content) return
-    const ro = new ResizeObserver(() => {
-      // 换装窗口/锚点恢复期内不钉底：内容高度剧烈变化是换装/收敛的固有现象，
-      // 此时钉底会把视口拽离原位（切分支跳动/恢复拉扯根因），控制权在用户或
-      // 恢复循环手里。
-      if (segmentSwapHoldRef.current || anchorRestoreActiveRef.current) return
-      if (isFollowingBottom.current) {
-        pinToBottom()
-      }
-    })
-    ro.observe(content)
-    return () => ro.disconnect()
-  }, [pinToBottom, messages.length])
+  const components = useMemo(
+    () => ({
+      Header: HeaderComponent,
+      Footer: FooterComponent,
+    }),
+    [HeaderComponent, FooterComponent],
+  )
 
   /**
    * 段视图换装窗口：乐观换装标记在场 = 后缀消息整段换 id 重挂载进行中，挂起
-   * 全部程序性钉底（视口保持绝对 scrollTop 不动 = 前缀行不动的零位移语义）。
+   * 全部程序性跟随（视口保持绝对 scrollTop 不动 = 前缀行不动的零位移语义）。
    * 标记清除（segment_activated 对账完成，键稳定无重挂载）后双 rAF 解除，躲过
-   * 清除同帧的 observer 回调；用户滚动事件在 onScroll 内即时解除。
+   * 清除同帧的 observer 回调；用户回底动作经浮钮/滚回阈值内恢复跟随。
    */
   useLayoutEffect(() => {
     if (segmentView) {
@@ -779,76 +944,139 @@ export const MessageList = ({
   }, [segmentView])
 
   /**
-   * 底部追加新消息 → 跟随底部
+   * 首次加载：登记恢复意图或钉底意图（ensureInitialLocation 承载实际定位）
    *
-   * 仅在已首次定位后且消息数量增加时排队钉底。跟随判定放 rAF 内：scroll 事件
-   * （停止跟随）先于 rAF 执行，排队时仍在跟随、执行前用户已上滑的钉底不落盘。
+   * 有缓存 → 快照（restoreStateFrom prop 异步恢复）或锚点行定位（行级，
+   * align start）；无缓存（或缓存=底部语义/锚点行缺失）→ 钉到底部（看最新
+   * 消息）+ 跟随态置真。
    *
-   * 例外：用户主动发送（乐观 user 气泡以 status='sending' 落列；触发器/HTTP
-   * 注入的 user 气泡是权威消息 status='completed'，得以区分）= 回底意图，
-   * 强制钉底并恢复跟随——此前翻历史的位置不保留，与主流聊天应用一致。
+   * 不用 initialTopMostItemIndex：实测其与 data 组合在 Mock 上下文整列表卡死
+   * 在 initial 定位（items 恒空 + visibility:hidden）。显式 scrollToIndex 在
+   * 行尺寸未测时被库静默吞掉——由「意图 + 确认重试」机制兜底（见
+   * ensureInitialLocation）；真浏览器首帧形态由刀 3 bench 复核。
+   */
+  useLayoutEffect(() => {
+    if (messages.length === 0 || initialScrollDone.current) return
+    initialScrollDone.current = true
+
+    const cached = initialRestoreRef.current
+    if (restoreStateFrom) {
+      // 快照恢复期间跟随态让位（恢复落位前不钉底）；落点在底部时由
+      // atBottomStateChange 慢路径重新置真
+      restoreFallbackRef.current = cached?.anchorId ?? null
+      isFollowingBottom.current = false
+      initialLocationIntentRef.current = { kind: 'restore' }
+      ensureInitialLocation()
+      return
+    }
+
+    if (cached?.anchorId && rowPositionByKey(cached.anchorId) >= 0) {
+      // 锚点恢复即翻历史意图：跟随态置否
+      isFollowingBottom.current = false
+      initialLocationIntentRef.current = { kind: 'row', key: cached.anchorId }
+      ensureInitialLocation()
+      return
+    }
+    // 无缓存（或缓存=底部语义/锚点行缺失）→ 钉底 + 恢复跟随
+    isFollowingBottom.current = true
+    initialLocationIntentRef.current = { kind: 'last' }
+    ensureInitialLocation()
+  }, [messages.length, restoreStateFrom, rowPositionByKey, ensureInitialLocation])
+
+  /**
+   * 底部追加新消息 → 用户发送意图强制回底
+   *
+   * 仅在已首次定位后检测：尾条为本次发送的乐观 user 气泡（status='sending'；
+   * 触发器/HTTP 注入的 user 气泡是权威消息 status='completed'，得以区分）=
+   * 回底意图，强制钉底并恢复跟随——此前翻历史的位置不保留，与主流聊天应用
+   * 一致。普通追加（流式/权威消息）由 followOutput 承载，此处不动作。
    */
   useEffect(() => {
     if (initialScrollDone.current && messages.length > lastMessageCount.current) {
       const lastMessage = messages[messages.length - 1]
       const isUserSend =
         lastMessage?.role === 'user' && lastMessage?.status === 'sending'
-      requestAnimationFrame(() => {
-        // 换装窗口/锚点恢复期不追新钉底（同 ResizeObserver 守卫口径）
-        if (segmentSwapHoldRef.current || anchorRestoreActiveRef.current) return
-        if (isUserSend) isFollowingBottom.current = true
-        if (isFollowingBottom.current) pinToBottom()
-      })
+      if (isUserSend) {
+        isFollowingBottom.current = true
+        scrollToBottomAnimRef.current = false
+        setShowScrollToBottom(false)
+        armLastLocation('auto')
+      }
     }
     lastMessageCount.current = messages.length
-  }, [messages, pinToBottom])
-
-  /** 流式输出期间持续跟随底部（用户上移后 isFollowingBottom=false，不再钉底） */
-  useEffect(() => {
-    if (isGenerating) {
-      requestAnimationFrame(() => {
-        // 换装窗口/锚点恢复期不钉底（同 ResizeObserver 守卫口径）
-        if (segmentSwapHoldRef.current || anchorRestoreActiveRef.current) return
-        if (isFollowingBottom.current) pinToBottom()
-      })
-    }
-  }, [isGenerating, messages, pinToBottom])
+  }, [messages, armLastLocation])
 
   /** 流式结束后钉底一次（跟随判定放定时器内：收尾窗口内用户上移则放行其位置） */
   useEffect(() => {
     if (prevGenerating.current && !isGenerating && isFollowingBottom.current) {
       const timer = setTimeout(() => {
-        if (
-          !segmentSwapHoldRef.current &&
-          !anchorRestoreActiveRef.current &&
-          isFollowingBottom.current
-        ) {
-          pinToBottom()
+        if (!segmentSwapHoldRef.current && isFollowingBottom.current) {
+          armLastLocation('auto')
         }
       }, 300)
+      prevGenerating.current = isGenerating
       return () => clearTimeout(timer)
     }
     prevGenerating.current = isGenerating
-  }, [isGenerating, pinToBottom])
+  }, [isGenerating, armLastLocation])
+
+  /**
+   * 定位跳转消息：滚动到目标消息并短暂高亮。
+   *
+   * 触发条件（缺一不可）：
+   * - 有 jumpTarget（Sidebar 消息命中点击写入 uiStore）；
+   * - 目标 sequence 已在当前已加载消息中且落在渲染行内（未加载 → 由上层
+   *   hasMore 翻页拉取后再次进入本 effect，不消费）；
+   * - 定位即翻历史意图：跟随态置否，避免流式/内容变化把视图拉回。
+   *
+   * 目标在挂载窗口外由库 scrollToIndex 原生承载（窗口化下行按需挂载后定位，
+   * 与旧全量挂载的 DOM 查询定位等价）；压缩段成员行经 memberIndex 归属段卡行。
+   */
+  useEffect(() => {
+    if (!jumpTarget || !jumpMessageId) return
+    const rowKey = memberIndexRef.current.get(jumpMessageId)
+    const pos = rowKey ? rowPositionByKey(rowKey) : -1
+    if (pos < 0) return
+    // 停止跟随底部：定位是用户意图，后续内容变化不得把视图拉回底部
+    isFollowingBottom.current = false
+    jumpIntentRef.current = { abs: pos }
+    jumpDoneRef.current = false
+    jumpAttemptsRef.current = 0
+    ensureJumpLocation()
+    // 高亮标记：CSS 过渡淡出，不需要 JS 定时移除
+    setHighlightedMessageId(jumpMessageId)
+    // 消费完成：一次性跳转目标已定位，清除避免 Tab 来回切换重复定位
+    onJumpConsumed?.()
+  }, [jumpTarget, jumpMessageId, onJumpConsumed, rowPositionByKey, ensureJumpLocation])
 
   /**
    * 组件卸载时缓存当前滚动定位点（供下次切换回来恢复）
    *
-   * 读 onScroll/采样实时记录的 ref（距底距离 + 翻历史锚点行），而不读 DOM：
-   * 切 Tab 卸载时 React 先清空消息 DOM（scrollHeight/scrollTop 归 0），再跑 cleanup，
-   * 此时读 DOM 全是垃圾值 0（拆除期幽灵 scroll 事件已由 onScroll 的 0 尺寸防御
-   * 拦截，不会污染 ref）。距底距离的初值 0 恰是合法语义"钉在底部"，因此消息
-   * 未加载就切走（从未定位/滚动）落缓存 0，重进恢复即钉底——不会像绝对 scrollTop
-   * 那样把 0 当成"顶部"恢复。
-   * effect 运行时（commit 后）闭包捕获 DOM 引用；不在 cleanup 里直接读 ref，
-   * 因为卸载时 React 先 detach ref（置 null）再跑 passive effect cleanup。
+   * 读 rangeChanged/getState 实时记录的 ref（快照 + 视口首行锚点 + 距底距离），
+   * 而不读 DOM：切 Tab 卸载时 React 先清空消息 DOM（scrollHeight/scrollTop 归 0），
+   * 再跑 cleanup，此时读 DOM 全是垃圾值。距底距离经 atBottomStateChange 维护，
+   * 初值 0 恰是合法语义"钉在底部"——消息未加载就切走（从未定位/滚动）落缓存 0，
+   * 重进恢复即钉底，不会把 0 当成"顶部"。
    */
   useEffect(() => {
     return () => {
+      // 首定位/跳转重试链随卸载终止（组件实例私有，跨实例定时器不串扰）
+      if (initialLocationTimerRef.current !== null) {
+        window.clearTimeout(initialLocationTimerRef.current)
+        initialLocationTimerRef.current = null
+      }
+      if (jumpTimerRef.current !== null) {
+        window.clearTimeout(jumpTimerRef.current)
+        jumpTimerRef.current = null
+      }
+      if (lastTimerRef.current !== null) {
+        window.clearTimeout(lastTimerRef.current)
+        lastTimerRef.current = null
+      }
       if (tabId) {
         scrollRestoreCache.set(tabId, {
+          snapshot: snapshotRef.current,
           anchorId: lastScrollAnchorRef.current?.id ?? null,
-          anchorOffset: lastScrollAnchorRef.current?.offset ?? 0,
           distanceFromBottom: lastDistanceFromBottomRef.current,
         })
       }
@@ -857,12 +1085,12 @@ export const MessageList = ({
 
   /** 切换会话时重置初始滚动标记 */
   useEffect(() => {
-    if (messages.length === 0) {
+    if (lastMessageCount.current === 0) {
       initialScrollDone.current = false
     }
   }, [tabId])
 
-  /** 空状态 / 加载中 / 加载失败态渲染 */
+  /** 空状态 / 加载中 / 加载失败态渲染（hooks 全部在上方声明完毕） */
   // data-chat-flow-region：消息流区边界标记（ContextUsageIndicator 等输入区
   // 浮窗据此夹紧定位——浮窗只落在消息流区内）。四个渲染态根节点同标记。
   if (messages.length === 0) {
@@ -933,49 +1161,27 @@ export const MessageList = ({
 
   return (
     <div className={cn('relative flex min-h-0 flex-col', className)} data-chat-flow-region="">
-      <div
-        ref={scrollRef}
-        onScroll={onScroll}
-        className="min-h-0 w-full flex-1 overflow-y-auto"
-        style={{ overflowAnchor: 'auto' }}
+      <Virtuoso
+        ref={virtuosoRef}
+        // scroller 根元素：自定义 props 覆盖库硬编码 testid（实测 4.18.25 展开
+        // 序在后）；overflow-anchor:none = 禁 CSS 滚动锚定，prepend 补偿单一
+        // 源在库内 firstItemIndex（二选一裁定，见 design.md §四/§七）
+        className="min-h-0 w-full flex-1 [overflow-anchor:none]"
         data-testid="message-list"
-      >
-      {/* 对话列居中上限（--chat-content-max-w）：宽视口下行长收敛；窄于上限
-          （移动端/分屏）时 w-full 铺满零变化。与输入区同一变量保持同轴。 */}
-      <div ref={contentRef} className="mx-auto w-full max-w-[var(--chat-content-max-w)]">
-        {/* 加载更多头部 */}
-        {hasMore && (
-          <div className="flex items-center justify-center py-4">
-            {isLoadingMore ? (
-              <div className="text-muted-foreground flex items-center gap-2">
-                <Loader2 className="h-icon-md w-icon-md animate-spin" />
-                <span className="text-sm">加载历史消息...</span>
-              </div>
-            ) : (
-              <div className="text-muted-foreground text-sm">向上滚动加载更多</div>
-            )}
-          </div>
-        )}
-
-        {/* 消息列表（压缩块按段归组为小条+原文还原；其余渲染合并后的气泡，
-            连续 assistant 合为一条） */}
-        {renderedRows}
-
-        {/* 等待 AI 响应壳（ADR 2026-11-17-awaiting-reply-render-shell）：直跑
-            user 气泡已上屏、AI 真气泡（stream_start）未出现的三阶段缝隙窗口，
-            消息尾渲染思考中壳补齐 AI 侧即时反馈；stream_start 同 commit 替换。
-            只认尾消息确为本次发送的 user 消息（历史浏览/触发器注入不亮壳）。 */}
-        {(() => {
-          if (awaitingReplySince <= 0) return null
-          const last = messages[messages.length - 1]
-          if (!last || last.role !== 'user') return null
-          if (last.status === 'failed' || last.status === 'error') return null
-          return <AwaitingReplyShell since={awaitingReplySince} />
-        })()}
-
-        <div className="h-icon-md" />
-      </div>
-      </div>
+        data={rows}
+        firstItemIndex={firstItemIndex}
+        restoreStateFrom={restoreStateFrom}
+        computeItemKey={computeItemKey}
+        itemContent={itemContent}
+        components={components}
+        followOutput={followOutput}
+        atBottomThreshold={FOLLOW_RESTORE_DISTANCE_PX}
+        atBottomStateChange={handleAtBottomChange}
+        rangeChanged={handleRangeChanged}
+        totalListHeightChanged={handleTotalListHeightChanged}
+        increaseViewportBy={{ top: OVERSCAN_PX, bottom: OVERSCAN_PX }}
+        scrollerRef={attachScrollerRef}
+      />
 
       {/* 「回到底部」浮钮（成熟配方B，全端通用）：跟随暂停且已离开底部阈值区
           时出现，点按平滑回底并恢复跟随。纯图标圆形小浮钮（标准聊天位），悬浮

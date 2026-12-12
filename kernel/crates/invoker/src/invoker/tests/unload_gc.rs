@@ -409,6 +409,95 @@ async fn idle_gc_pass_completes_bounded_while_read_lock_held() {
         .expect("残留进程显式回收");
     wait_until_killed(&live_arc, "显式回收后进程必须终止").await;
 }
+/// A5：成员被仍在飞的 run 使用过 → 空闲超期也不卸载（延到 run 结束）；
+/// run 结束后下一拍照常回收（无活跃 run 时卸载时机不变）。
+///
+/// 修复前：GC 只看成员空闲计时，run 执行期跨过阈值即卸载 → 下次调用冷换入
+/// （WP-I A5：0.5–3.6 s 工具调用尖峰源）。
+#[tokio::test]
+async fn idle_gc_defers_member_used_by_inflight_run_until_run_ends() {
+    let loader = Arc::new(MockLoader::new());
+    loader.add_manifest(make_light_manifest("gc_run", "python server.py"));
+    let invoker = PluginInvokerImpl::new(loader);
+
+    let host_key = invoker.resolve_host_key(&make_light_manifest("gc_run", "python server.py"));
+    let live = spawn_long_lived_stdio_client().await;
+    let live_arc = Arc::new(tokio::sync::RwLock::new(live));
+    invoker
+        .mcp_clients
+        .write()
+        .insert(host_key.clone(), Arc::clone(&live_arc));
+    // 空闲 400s > 默认阈值 300s（若不被 run 门拦住就是一次卸载）。
+    invoker.member_last_used.write().insert(
+        "gc_run".to_string(),
+        Instant::now() - Duration::from_secs(400),
+    );
+
+    // 在飞 run 使用过本成员：本拍必须跳过卸载。
+    let run = agentos_core::run_activity::global().begin("pipe-gc-run");
+    invoker.note_member_used_by_pipeline("gc_run", "pipe-gc-run");
+    invoker.run_idle_gc_pass().await;
+    assert!(
+        invoker.mcp_clients.read().get(&host_key).is_some(),
+        "活跃 run 期间宿主不得被空闲回收"
+    );
+    assert!(
+        invoker.member_last_used.read().get("gc_run").is_some(),
+        "活跃 run 期间成员记账保持（延到空闲拍）"
+    );
+    assert!(
+        live_arc.read().await.is_alive().await,
+        "活跃 run 期间宿主进程不被打断"
+    );
+
+    // run 结束（guard drop）→ 下一拍照常回收。
+    drop(run);
+    invoker.run_idle_gc_pass().await;
+    assert!(
+        invoker.mcp_clients.read().get(&host_key).is_none(),
+        "run 结束后空闲超期照常回收（卸载时机不提前也不推迟到无界的未来）"
+    );
+    assert!(
+        invoker.member_last_used.read().get("gc_run").is_none(),
+        "回收即清空成员记账"
+    );
+    wait_until_killed(&live_arc, "空闲回收必须真实 kill 宿主进程").await;
+}
+
+/// A5 区分度对照：关联记录存在但其管道没有在飞 run（run 已结束/从未登记）
+/// → 关联在 GC 拍首被裁掉，卸载按既有空闲语义照常发生。
+#[tokio::test]
+async fn idle_gc_unloads_when_associated_pipeline_has_no_inflight_run() {
+    let loader = Arc::new(MockLoader::new());
+    loader.add_manifest(make_light_manifest("gc_idle", "python server.py"));
+    let invoker = PluginInvokerImpl::new(loader);
+
+    let host_key = invoker.resolve_host_key(&make_light_manifest("gc_idle", "python server.py"));
+    let live = spawn_long_lived_stdio_client().await;
+    let live_arc = Arc::new(tokio::sync::RwLock::new(live));
+    invoker
+        .mcp_clients
+        .write()
+        .insert(host_key.clone(), Arc::clone(&live_arc));
+    invoker.member_last_used.write().insert(
+        "gc_idle".to_string(),
+        Instant::now() - Duration::from_secs(400),
+    );
+    // 历史关联（曾用过）但没有对应在飞 run：不得延后回收。
+    invoker.note_member_used_by_pipeline("gc_idle", "pipe-already-finished");
+
+    invoker.run_idle_gc_pass().await;
+    assert!(
+        invoker.mcp_clients.read().get(&host_key).is_none(),
+        "无活跃 run 时卸载时机与既有语义一致"
+    );
+    assert!(
+        invoker.member_run_pipelines.read().is_empty(),
+        "无活跃 run 的关联必须在 GC 拍首裁掉（映射有界）"
+    );
+    wait_until_killed(&live_arc, "空闲回收必须真实 kill 宿主进程").await;
+}
+
 #[tokio::test]
 async fn list_plugin_tools_returns_bounded_error_while_read_lock_held() {
     // G2 回收写锁超时回归：本次新 spawn 的宿主在校验后回收（kill）时，写锁
@@ -865,7 +954,7 @@ async fn test_invoke_pipeline_plugin_missing_invoke_entry_returns_error() {
 ///
 /// 注入未连接的 HTTP 客户端进缓存（HTTP transport 不判死，fast path 直复用，
 /// 无需真实服务端），invoke_pipeline_plugin 走到 arguments_json 构造（含
-/// state_feed_payload 切片组装，声明/未声明两分支）后 call_tool_raw 对
+/// write_state_feed 切片直写，声明/未声明两分支）后 call_tool_raw 对
 /// 不可达端口失败——MCP_CALL_FAILED 证明构造段已执行且不 panic。
 #[tokio::test]
 async fn test_sidecar_pipeline_state_reads_slice_reaches_arguments_construction() {
@@ -918,4 +1007,36 @@ async fn test_sidecar_pipeline_state_reads_slice_reaches_arguments_construction(
             "{plugin_id}: 应到达 arguments 构造后在 call_tool_raw 失败，got: {err:?}"
         );
     }
+}
+
+/// 排水活跃度门控读面（KE-5 b4）：`last_call_age_secs_impl` 只读成员记账——
+/// 无记账 = None（「从未调用」语义，不构成缓期理由）；touch 后秒级读数；
+/// 多成员取最小 elapsed（最近使用者），被 backdate 的陈旧成员不抬高读数。
+#[test]
+fn last_call_age_secs_impl_reads_member_accounting_minimum_elapsed() {
+    let invoker = PluginInvokerImpl::new(Arc::new(MockLoader::new()));
+    assert_eq!(
+        invoker.last_call_age_secs_impl(),
+        None,
+        "无任何成员记账 = None（门控语义：从未调用不缓期）"
+    );
+
+    invoker.touch_member_last_used("fresh_service");
+    let age = invoker
+        .last_call_age_secs_impl()
+        .expect("touch 后必须有读数");
+    assert!(age < 5, "刚 touch 的成员读数必须秒级，实际 {age}s");
+
+    // 区分度输入：另一个成员记账被回拨 40_000s（远超任何静默窗），最小
+    // elapsed 语义下读数仍由 fresh 成员决定，不被陈旧成员抬高。
+    backdate_idle(&invoker, "stale_service", 40_000);
+    let age_with_stale = invoker.last_call_age_secs_impl().expect("回拨后仍应有读数");
+    assert!(
+        age_with_stale < 5,
+        "最小 elapsed 取最近使用者，陈旧成员不得抬高读数，实际 {age_with_stale}s"
+    );
+    assert!(
+        age_with_stale <= age,
+        "只增不减的时钟下多成员读数不得小于单成员读数"
+    );
 }

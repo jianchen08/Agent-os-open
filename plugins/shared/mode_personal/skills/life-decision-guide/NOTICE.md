@@ -23,13 +23,13 @@
 - `book/` 34 章正文：**原样 vendor，零改动**（未修改、未删减、未蒸馏）。
 - 本包新增的 `SKILL.md`（agent 使用规则）基于上游
   `skills/life-decision-guide/SKILL.md` **改编**：保留其第 0-5 步流程，
-  改写取文路径（hindsight recall 知识库主路 + 包内 vendor 兜底），
+  改写取文路径（memory 检索主路 + 包内 vendor 兜底），
   并追加 AgentOS 个人助理模式本地化规则三条（pim 固化 / 主动时刻 /
   一锚一次）。SKILL.md 是改编件，不代表上游原文。
 - `NOTICE.md` 本身为本包新增，上游无此文件。
 
 ## 上游更新
 
-同步入口 = 仓内 `scripts/sync_life_guide.py`（知识库主路）；
+同步入口 = 仓内 `scripts/sync_life_guide.py`（经 memory 插件导入端点入库）；
 vendor 兜底副本的手工更新 = 重新浅克隆上游后按上游 `book/` 整目录覆盖
 （覆盖仍须保持正文零改动，本文件同步更新 vendor 日期）。

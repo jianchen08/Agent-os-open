@@ -64,6 +64,7 @@ impl PluginInvokerImpl {
         // spawn 成员集快照与缓存条目同生命周期：全量驱逐一并清空（respawn 重记）
         self.spawned_members.write().clear();
         self.pending_rejoin_members.write().clear();
+        self.member_retry_cooldown.write().clear();
         // Job 守卫随记录全量释放（kill-on-close 兜底整树；下方 fire-and-forget
         // kill 对已被 Job 关闭终结的树成为 no-op）
         self.clear_host_jobs();
@@ -108,6 +109,7 @@ impl PluginInvokerImpl {
         // spawn 成员集快照与缓存条目同生命周期：停机 drain 一并清空
         self.spawned_members.write().clear();
         self.pending_rejoin_members.write().clear();
+        self.member_retry_cooldown.write().clear();
         // Job 守卫随记录全量释放（kill-on-close 兜底整树——显式 kill 超时/
         // 失败的残留进程由此收尾，内核退出前的最后防线）
         self.clear_host_jobs();
@@ -149,6 +151,7 @@ impl PluginInvokerImpl {
         // spawn 成员集快照与缓存条目同生命周期：kill 即清（respawn 重记）
         self.spawned_members.write().remove(&host_key);
         self.pending_rejoin_members.write().remove(&host_key);
+        self.member_retry_cooldown.write().remove(&host_key);
         // Job 守卫随记录释放（kill-on-close 兜底整树：显式 kill 失败/超时的
         // 残留进程由此收尾，见 host_jobs 字段注释）
         self.release_host_job(&host_key);

@@ -2,7 +2,7 @@
 /**
  * 任务现场布局重叠几何门禁（真实 Chromium；jsdom 无布局引擎，几何层测不了）
  *
- * 判定逻辑 = src/__preview__/sceneLayoutChecker.ts（纯函数，规则面由 vitest
+ * 判定逻辑 = devtools/preview/sceneLayoutChecker.ts（纯函数，规则面由 vitest
  * 单测 sceneLayoutChecker.test.ts 锁定）；本 spec 负责「真实浏览器里取
  * getBoundingClientRect + 调判定」，载体页 = /preview-harness.html
  * （真实组件 + 生产纯函数 + fixture 数据 + 高度受限容器，复现 workspace

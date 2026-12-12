@@ -180,14 +180,15 @@ class TestResolveTaskTier:
 
 
 def _load_submit_module() -> Any:
-    tool_dir = _REPO_ROOT / "plugins" / "shared" / "task_submit"
+    # 三插件合并后提交面 = tasks/submit_tool.py（工具名 task_submit 与接线不变）
+    tool_dir = _REPO_ROOT / "plugins" / "shared" / "tasks"
     for _p in (str(tool_dir), str(_SHARED), str(_SDK)):
         if _p not in sys.path:
             sys.path.insert(0, _p)
     mod_name = "task_submit_tier_gate_under_test"
     if mod_name in sys.modules:
         return sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, tool_dir / "tool.py")
+    spec = importlib.util.spec_from_file_location(mod_name, tool_dir / "submit_tool.py")
     assert spec is not None
     assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
@@ -260,9 +261,9 @@ class TestSubmitTierGateWiring:
 
 
 def _load_evaluate_module() -> Any:
-    te_dir = _REPO_ROOT / "plugins" / "shared" / "task_evaluate"
-    tasks_dir = _SHARED / "tasks"
-    for _p in (str(te_dir), str(tasks_dir), str(_SHARED), str(_SDK)):
+    # 三插件合并后评估面 = tasks/tool.py（工具名 task_evaluate 与接线不变）
+    te_dir = _SHARED / "tasks"
+    for _p in (str(te_dir), str(_SHARED), str(_SDK)):
         if _p not in sys.path:
             sys.path.insert(0, _p)
     mod_name = "task_eval_tier_filter_under_test"

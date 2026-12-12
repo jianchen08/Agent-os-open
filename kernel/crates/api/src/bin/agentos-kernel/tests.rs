@@ -6,12 +6,12 @@ use agentos_core::types::UserRecord;
 use agentos_core::traits::PluginLoader as _;
 
 use super::boot_env::{
-    budget_exceeded, collect_fast_triggered, effective_sample_threshold_mb,
+    budget_exceeded, collect_fast_triggered, drain_activity_busy, effective_sample_threshold_mb,
     hard_limit_drain_threshold_mb, resolve_admin_password, resolve_collect_fast_secs,
-    resolve_commit_retention_ratio, resolve_commit_rss_warn_ratio, resolve_host_est_commit_mb,
-    resolve_mem_budget_mb, resolve_mem_hard_limit_mb, resolve_retention_floor_mb, retention_breach,
-    worker_threads_for_tier, worker_threads_from, PressureAlertEdge, RetentionAction,
-    RetentionGuardState,
+    resolve_commit_retention_ratio, resolve_commit_rss_warn_ratio, resolve_drain_quiet_secs,
+    resolve_host_est_commit_mb, resolve_mem_budget_mb, resolve_mem_hard_limit_mb,
+    resolve_retention_floor_mb, retention_breach, worker_threads_for_tier, worker_threads_from,
+    PressureAlertEdge, RetentionAction, RetentionGuardState,
 };
 use super::plugin_boot::discover_plugin_roots;
 
@@ -1039,6 +1039,76 @@ fn commit_rss_warn_ratio_env_defaults_and_overrides() {
     std::env::remove_var("AGENTOS_MEM_COMMIT_RATIO_WARN");
 }
 
+/// 排水活跃度门控判定（KE-5 修法 b4 纯函数）六组：空闲放行（两信号皆空）、
+/// 在飞 run 独立触发（与调用读数无关）、静默窗内调用触发、窗边界（恰等于
+/// 窗长不算活跃，严格小于才算——与 retention_breach「严格大于」同边界哲学）、
+/// 从未调用 = None、静默窗 0 = 门控整体关闭（b4 前行为：到达判据即排水）。
+#[test]
+fn drain_activity_busy_or_conditions_and_zero_window_off() {
+    let pipe_a = "pipe-a".to_string();
+
+    // 空闲：无在飞 run、无调用记账 → 放行排水
+    assert_eq!(drain_activity_busy(&[], None, 300), None);
+
+    // 在飞 run 非空 → 活跃（原因携带管道 id），与调用读数无关
+    let busy = drain_activity_busy(&[pipe_a.clone()], None, 300).expect("在飞 run 必须判活跃");
+    assert!(
+        busy.contains("pipe-a"),
+        "缓期原因须携带在飞管道标识，got: {busy}"
+    );
+
+    // 无在飞 run、最近调用 120s < 静默窗 300s → 活跃（run 间空隙面）
+    let busy = drain_activity_busy(&[], Some(120), 300).expect("窗内调用必须判活跃");
+    assert!(
+        busy.contains("120"),
+        "缓期原因须携带调用距今秒数，got: {busy}"
+    );
+
+    // 窗边界：恰等于窗长（300 = 300）不算活跃——静默窗语义是「窗内有过调用」，
+    // 达到窗长即已静默整窗（严格小于才算，与保留闸「严格大于」同哲学）
+    assert_eq!(drain_activity_busy(&[], Some(300), 300), None);
+    // 窗外（>300s）→ 放行
+    assert_eq!(drain_activity_busy(&[], Some(301), 300), None);
+
+    // 从未调用（None 读数）+ 无在飞 → 放行（MockInvoker 默认读数语义）
+    assert_eq!(drain_activity_busy(&[], None, 300), None);
+
+    // 静默窗 0 = 门控整体关闭：即使两信号都活跃也放行（b4 前行为回退口）
+    assert_eq!(
+        drain_activity_busy(&[pipe_a], Some(0), 0),
+        None,
+        "quiet_secs=0 必须整体关闭门控"
+    );
+}
+
+/// 排水活跃度门控静默窗解析：未设置=默认 300；显式正值生效；显式 0=关闭
+/// 门控（b4 前行为，运行时可回退口）；非法值回落默认（fail-soft）。环境
+/// 变量进程全局态，分支串单测试执行（同文件约定）。
+#[test]
+fn drain_quiet_secs_env_defaults_and_overrides() {
+    std::env::remove_var("AGENTOS_MEM_DRAIN_QUIET_SECS");
+    assert_eq!(
+        resolve_drain_quiet_secs(),
+        300,
+        "未设置 = 默认 300（宿主空闲卸载同量级）"
+    );
+
+    std::env::set_var("AGENTOS_MEM_DRAIN_QUIET_SECS", "600");
+    assert_eq!(resolve_drain_quiet_secs(), 600, "显式正值覆盖默认");
+
+    std::env::set_var("AGENTOS_MEM_DRAIN_QUIET_SECS", "0");
+    assert_eq!(
+        resolve_drain_quiet_secs(),
+        0,
+        "显式 0 = 门控关闭（回 b4 前行为）"
+    );
+
+    std::env::set_var("AGENTOS_MEM_DRAIN_QUIET_SECS", "bogus");
+    assert_eq!(resolve_drain_quiet_secs(), 300, "非法值回落默认");
+
+    std::env::remove_var("AGENTOS_MEM_DRAIN_QUIET_SECS");
+}
+
 /// 保留闸绝对下限解析：未设置=默认 500；显式正值生效；0/非法回落默认
 /// （配置项非开关，与 AGENTOS_HOST_EST_COMMIT_MB 同构——闸的开关语义由
 /// ratio 承载，floor 只调防线高度）。
@@ -1279,4 +1349,44 @@ fn boot_stage_async_logs_wrap_await() {
         "start/done 两条阶段日志必须都在场: {text}"
     );
     assert!(text.contains("elapsed_ms="), "done 必须带耗时字段: {text}");
+}
+
+/// 后台阶段包装：`op` 在阻塞池执行、调用方不被阻塞（并发性来自
+/// spawn_blocking），结果经 join 句柄原样交回——收口点由调用方决定
+/// （state 真值面对账与 G2 探测并行的落地契约）。
+/// 时序用通道握手而非 sleep：op 阻塞等待放行，期间调用方必须能继续执行。
+#[tokio::test]
+async fn spawn_boot_stage_runs_op_off_caller_and_returns_result() {
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let runs = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = runs.clone();
+    let handle = super::boot_env::spawn_boot_stage("state_truth_reconcile", move || {
+        started_tx.send(()).expect("started 通道");
+        release_rx.recv().expect("release 通道");
+        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        7usize
+    });
+    started_rx.recv().expect("op 已启动");
+    // 调用方仍持执行权（未被 op 阻塞）：放行 op 后收口拿结果。
+    release_tx.send(()).expect("放行 op");
+    assert_eq!(handle.await.expect("op 正常完成"), 7, "结果原样交回");
+    assert_eq!(
+        runs.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "op 只执行一次"
+    );
+}
+
+/// panic 不被吞：以 JoinError 如实交回（调用方据此告警，内核不静默）。
+#[tokio::test]
+async fn spawn_boot_stage_surfaces_panic_as_join_error() {
+    let handle = super::boot_env::spawn_boot_stage("state_truth_reconcile", || -> u8 {
+        panic!("boom");
+    });
+    let joined = handle.await;
+    assert!(
+        joined.is_err(),
+        "op panic 必须以 JoinError 交回: {joined:?}"
+    );
 }

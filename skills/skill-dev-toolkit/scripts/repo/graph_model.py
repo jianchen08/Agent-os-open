@@ -24,18 +24,18 @@ from dataclasses import dataclass, field
 
 # ── 枚举与词表（真值：文档类型规范 §二 / §一；viewer.html TYPES + KIND_TOKEN）──
 
-#: 七种文档类型：追溯链六种（``rule`` 已于 v2.1 移出枚举——规则配置数据非文档类型）
+#: 八种文档类型：追溯链六种（``rule`` 已于 v2.1 移出枚举——规则配置数据非文档类型）
 #: + ``standard``（文档治理方案 D1，2026-11-14：Standards 层落 ``docs/guides/`` /
 #: ``docs/schemas/``，承载「现在是什么」的稳定事实；单独成类型才能让防膨胀判据按
-#: type 机械分流，见 docs/schemas/文档治理标准.md）。
-DOC_TYPES: frozenset[str] = frozenset(
-    {"requirement", "plan", "adr", "design", "report", "ledger", "standard"}
-)
+#: type 机械分流，见 docs/schemas/文档治理标准.md）
+#: + ``draft``（过程层草案/提案：待定型评审依据；采纳后拆解为 req/adr，废弃则归档。
+#: 2026-12-02 立型，ADR docs/decisions/2026-12-02-draft-doc-type.md）。
+DOC_TYPES: frozenset[str] = frozenset({"feature", "record"})
 
 #: 文档状态五值（文档类型规范 §六矩阵）。``deprecated`` 为废弃态（文档治理方案 D5：
 #: 废弃三处置落此状态），与 ``superseded`` 的分界 = 有无替代件：被新件取代用
 #: superseded（必有取代双链），无替代而停用用 deprecated。
-DOC_STATUSES: frozenset[str] = frozenset({"draft", "active", "superseded", "archived", "deprecated"})
+DOC_STATUSES: frozenset[str] = frozenset({"draft", "active", "final", "superseded", "archived", "deprecated"})
 
 #: frontmatter 允许的字段集合——仅三字段（domain/supersedes/truth_for 已裁撤）。
 FRONTMATTER_FIELDS: frozenset[str] = frozenset({"doc_id", "type", "status"})

@@ -14,6 +14,8 @@ import base64
 import json
 import re
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -1197,6 +1199,66 @@ class TestSkinPluginThemes:
         valid_ids = {t["id"] for t in skins_to_plugin_themes()}
         assert {t["id"] for t in declared} <= valid_ids
 
+
+
+class TestOnLoadKeepsEventLoopResponsive:
+    """on_load 的 contributes 聚合不得阻塞宿主事件循环。
+
+    契约：聚合要遍历已装包的文件树（逐文件 stat + 读源码），这段同步工作在
+    worker 线程执行、事件循环全程可推进，且 on_load 仍等它完成后才返回（宿主
+    就绪语义不变、接线顺序不变）。反例见装机取证
+    ``host_stall_20261209T025922Z_67144.log``：同步遍历把宿主事件循环停了
+    30.4 s，超阈值被判停摆自杀重建，其间同宿主端点全部 5–10 s 超时。
+    """
+
+    def _server(self):
+        import importlib.util as _ilu
+
+        mod_name = "dsh_adapter_server_onload_test"
+        if mod_name not in sys.modules:
+            spec = _ilu.spec_from_file_location(mod_name, PLUGIN_DIR / "server.py")
+            assert spec is not None, "cannot load dsh_adapter server.py"
+            assert spec.loader is not None, "cannot load dsh_adapter server.py"
+            module = _ilu.module_from_spec(spec)
+            sys.modules[mod_name] = module
+            spec.loader.exec_module(module)
+        return sys.modules[mod_name]
+
+    def test_blocking_contribution_work_runs_off_event_loop(self, monkeypatch):
+        server = self._server()
+        loop_thread = threading.get_ident()
+        sync_threads: list[int] = []
+        calls: list[str] = []
+
+        def _blocking_sync() -> None:
+            sync_threads.append(threading.get_ident())
+            time.sleep(0.25)  # 模拟逐文件 stat 的同步遍历
+            calls.append("sync")
+
+        async def _scenario() -> int:
+            ticks = 0
+
+            async def _ticker() -> None:
+                nonlocal ticks
+                while True:
+                    ticks += 1
+                    await asyncio.sleep(0.01)
+
+            task = asyncio.create_task(_ticker())
+            try:
+                await server._on_dsh_adapter_load({})
+            finally:
+                task.cancel()
+            return ticks
+
+        monkeypatch.setattr(server, "_sync_manifest_contributions", _blocking_sync)
+        monkeypatch.setattr(server, "_wire_bridge_kernel_caller", lambda: calls.append("wire"))
+        ticks = asyncio.run(_scenario())
+
+        assert sync_threads, "on_load 必须执行 contributes 聚合"
+        assert sync_threads[0] != loop_thread, "同步遍历不得在事件循环线程上跑"
+        assert ticks >= 3, f"聚合期间事件循环停摆（ticker 只推进 {ticks} 次）"
+        assert calls == ["sync", "wire"], "接线必须排在聚合完成之后"
 
 
 class TestSkinAssetRoute:

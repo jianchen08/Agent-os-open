@@ -18,7 +18,7 @@
    ``FinishReason{kind: error|aborted, failure}`` 同口径归一。
 
 线材复用声明（不手写新实现）
-- HTTP 客户端/连接池/超时语义/SSE 单行迭代与关闭释放全部复用 ``llm_wire``
+- HTTP 客户端/连接池/超时语义/SSE 单行迭代与关闭释放全部复用共享件 wire（``_llm_wire_stack.wire``）
   （``_get_client`` 共享池 trust_env=False、``_WireStream`` 的行迭代与 aclose
   状态机）；本文件只实现 DSH 的 **chunk 词汇翻译** 与 consult/failure 形状，
   二者在仓库内无既有实现可复制。
@@ -52,8 +52,8 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
+import _root_api
 import httpx
-import llm_wire
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +93,7 @@ _FAILURE_CODES: dict[str, str] = {
     "DUPLICATE_ADAPTER": "bad_request",
 }
 
-#: HTTP 状态 → 失败 code（无结构化载荷时的兜底分类，与 llm_wire 同口径）。
+#: HTTP 状态 → 失败 code（无结构化载荷时的兜底分类，与共享件 wire 同口径）。
 _STATUS_CODES: dict[int, str] = {
     400: "BAD_REQUEST",
     401: "AUTH",
@@ -358,10 +358,10 @@ def catalog_entries(provider_name: str, models: tuple[DshModelInfo, ...] | list[
     }
 
 
-# ─────────────────────────── 传输面（复用 llm_wire） ───────────────────────────
+# ─────────────────────────── 传输面（复用共享件 wire） ───────────────────────────
 
 
-def _auth_headers(api_key: str) -> dict[str, str]:
+def _dsh_auth_headers(api_key: str) -> dict[str, str]:
     """Bearer 鉴权头（空凭据不伪造 Authorization——consult 面允许匿名目录）。"""
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -370,7 +370,7 @@ def _auth_headers(api_key: str) -> dict[str, str]:
 
 
 def _timeout_budget(timeout: float) -> httpx.Timeout:
-    """分阶段超时（与 llm_wire.stream_chat 同口径）。"""
+    """分阶段超时（与共享件 wire.stream_chat 同口径）。"""
     return httpx.Timeout(connect=min(timeout, 30.0), read=timeout, write=timeout, pool=timeout)
 
 
@@ -398,8 +398,8 @@ def _failure_from_http(response: httpx.Response) -> dict[str, Any]:
 
 async def _get_json(url: str, *, api_key: str, timeout: float) -> Any:
     """GET consult 端点（httpx 共享池；非 200 归一失败）。"""
-    client = llm_wire._get_client()
-    response = await client.get(url, headers=_auth_headers(api_key), timeout=_timeout_budget(timeout))
+    client = _root_api._llm_wire_stack.wire._get_client()
+    response = await client.get(url, headers=_dsh_auth_headers(api_key), timeout=_timeout_budget(timeout))
     if response.status_code != 200:
         raise DshServiceError(_failure_from_http(response))
     try:
@@ -498,7 +498,7 @@ def _empty_delta() -> SimpleNamespace:
 
 
 def _chunk(delta: SimpleNamespace | None, finish_reason: str | None = None) -> Any:
-    """归一 chunk（与 llm_wire._parse_sse_chunk 同形状）。"""
+    """归一 chunk（与共享件 wire._parse_sse_chunk 同形状）。"""
     return SimpleNamespace(
         choices=[SimpleNamespace(delta=delta or _empty_delta(), finish_reason=finish_reason)],
         usage=None,
@@ -579,11 +579,11 @@ def _translate_chunk(data: Any) -> Any | None:
     return None
 
 
-class _DshStream(llm_wire._WireStream):
-    """DSH SSE 流（行迭代与关闭释放复用 ``llm_wire._WireStream``）。
+class _DshStream(_root_api._llm_wire_stack.wire._WireStream):
+    """DSH SSE 流（行迭代与关闭释放复用共享件 ``wire._WireStream``）。
 
     差异仅在 chunk 词汇：``data:`` 帧解析为 DSH StreamChunk 后经
-    ``_translate_chunk`` 归一；中途断流与 llm_wire 同口径转半截语义。
+    ``_translate_chunk`` 归一；中途断流与共享件 wire 同口径转半截语义。
     """
 
     async def __anext__(self) -> Any:
@@ -597,7 +597,7 @@ class _DshStream(llm_wire._WireStream):
                 if not line.startswith("data:"):
                     continue
                 payload = line[len("data:") :].strip()
-                if payload == llm_wire._SSE_DONE:
+                if payload == _root_api._llm_wire_stack.wire._SSE_DONE:
                     raise StopAsyncIteration
                 try:
                     data = json.loads(payload)
@@ -727,10 +727,10 @@ class DshDialect:
         route = _provider_route(provider_key, conf)
         credential = self._per_stream_credential(conf, api_key)
         envelope = {**body, "provider": route}
-        client = llm_wire._get_client()
+        client = _root_api._llm_wire_stack.wire._get_client()
         url = base_url.rstrip("/") + _STREAM_PATH
         request = client.build_request(
-            "POST", url, json=envelope, headers=_auth_headers(credential), timeout=_timeout_budget(timeout)
+            "POST", url, json=envelope, headers=_dsh_auth_headers(credential), timeout=_timeout_budget(timeout)
         )
         response = await client.send(request, stream=True)
         if response.status_code != 200:

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""元门禁 gate-wiring：门禁体系的门禁（V1–V8，执行方案批次 M）。
+"""元门禁 gate-wiring：门禁体系的门禁（V1–V9，执行方案批次 M）。
 
-「门禁本身也应该是门禁」的机械化。八项校验（红的条件）：
+「门禁本身也应该是门禁」的机械化。九项校验（红的条件）：
 
   V1 正向全集   wiring=="ci" 的门禁无任何 workflow --filter 引用；
                 wiring!="ci" 而 wiring_reason 为空
@@ -14,6 +14,16 @@
                 workflow 文本 三方均不提及）
   V8 基线覆盖   ci-baseline-checklist 逐行核对：covered 行 satisfied_by 必须
                 存在且接线；exempt 必须给理由；missing 计数超基线
+  V9 提交面合规 提交通道门禁（LANE_GATES − FULL_ONLY_GATES）必须登记提交面形态
+                （gate_neighborhood.COMMIT_FACE），形态只有 staged / subset——整面扫
+                工作区的门禁不进提交通道（判不了暂存面就移 FULL_ONLY_GATES）；
+                登记形态对应的执法脚本须接对应 API（名实相符）
+
+V9 的由来：同类缺陷已是第三次（2026-11-07 裁定只改了 traceability / ruff；
+2026-11-25 graph-check；2026-12-09 D 族四闸）——新门禁接进提交通道却扫工作区，
+别人的在途文件就能卡住所有人的提交（ADR 2026-11-25-precommit-incremental-
+neighborhood、ADR 2026-12-10-commit-channel-staged-scope）。靠「记得做」不成立，
+改为机械核对。
 
 自举：本检查器注册为 GATES 门禁 `gate-wiring`（fast），V1 同样要求它被
 ci.yml 引用——未接线时红在自己身上。
@@ -23,7 +33,7 @@ ci.yml 引用——未接线时红在自己身上。
 依赖，任何环境可跑；行扫描无解析失败态，方向恒 fail-closed。
 
 用法：
-    python scripts/check_gate_wiring.py            # 八项校验
+    python scripts/check_gate_wiring.py            # 九项校验
     python scripts/check_gate_wiring.py --init     # 打印当前基线值（供收紧）
 """
 
@@ -34,7 +44,11 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gate_neighborhood as gn  # noqa: E402 —— 提交通道门禁集与提交面登记真源（V9）
 
 ROOT = Path(__file__).resolve().parent.parent
 WORKFLOWS_DIR = ROOT / ".github" / "workflows"
@@ -155,7 +169,7 @@ def parse_checklist() -> list[dict]:
     return rows
 
 
-# ── 八项校验（纯函数，便于删值实验单测）─────────────────────────────
+# ── V1–V8 校验（纯函数，便于删值实验单测）─────────────────────────────
 def v1_wiring(gates: list[dict], referenced: set[str]) -> list[str]:
     out: list[str] = []
     for g in gates:
@@ -288,6 +302,78 @@ def v8_checklist(
     return out
 
 
+# ── V9：提交通道门禁提交面合规（纯函数，便于删值实验单测）────────────────
+# 名实相符的证据词：staged = 脚本接了暂存面 API（judgment_gate 档位 / 读 blob /
+# index 枚举 / 挂 --staged 旗标，或直接读 `:path` / `HEAD:path`）；subset = 脚本读了检查集。
+_STAGED_API = (
+    "staged_scope(", "read_index_doc(", "index_files(", "path_exists(",
+    "apply_staged_flag(", 'f":{', "HEAD:{",
+)
+_SUBSET_API = ("load_check_set(", "CHECK_SET_ENV", "commit_face", "AGENTOS_GATE_CHECK_SET_FILE")
+_SCRIPT_RE = re.compile(r"(?:\.\./|\b)(scripts/[A-Za-z0-9_\-/]+\.py)")
+
+
+def _script_of(command: str) -> str | None:
+    """门禁命令里的首个 scripts/*.py（执法脚本本体）；无脚本（cargo / 裸 ruff）返回 None。"""
+    m = _SCRIPT_RE.search(command or "")
+    return m.group(1) if m else None
+
+
+def _script_source(script: str) -> str | None:
+    try:
+        return (ROOT / script).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def v9_commit_face(
+    gates: list[dict],
+    commit_ids: frozenset[str],
+    commit_face: dict[str, str],
+    source_of: Callable[[str], str | None],
+) -> list[str]:
+    """提交通道门禁提交面合规（FP-JUDGMENT AC-13）。
+
+    - 完备：提交通道每个门禁都登记了形态；登记项不得游离于提交通道之外（防僵尸）；
+    - 不扫整目录：形态只有 staged / subset 两种——整面扫工作区的门禁不得进提交通道
+      （用户裁定 2026-12-10：提交时只跑与本次提交相关的检查）；
+    - 名实相符：登记形态对应的执法脚本须接对应 API。
+    """
+    known = {g["id"] for g in gates}
+    out: list[str] = []
+    unregistered = sorted(commit_ids - commit_face.keys())
+    if unregistered:
+        out.append(
+            "V9 提交通道门禁未登记提交面（LANE_GATES 新增须同步 gate_neighborhood.COMMIT_FACE）: "
+            f"{unregistered}"
+        )
+    stale = sorted(set(commit_face) - commit_ids)
+    if stale:
+        out.append(f"V9 提交面登记游离于提交通道之外（已摘车道或拼错 id）: {stale}")
+    unknown = sorted(set(commit_face) - known)
+    if unknown:
+        out.append(f"V9 提交面登记指向不存在的门禁: {unknown}")
+    bad_kind = sorted(f"{k}={v}" for k, v in commit_face.items() if v not in gn.COMMIT_FACE_KINDS)
+    if bad_kind:
+        out.append(
+            f"V9 提交面形态非法（须 staged / subset；整面扫工作区的门禁不进提交通道，判不了就移 FULL_ONLY_GATES）: {bad_kind}"
+        )
+    by_id = {g["id"]: g for g in gates}
+    for gid in sorted(commit_ids & commit_face.keys() & known):
+        kind = commit_face[gid]
+        script = _script_of(str(by_id[gid].get("command") or ""))
+        if script is None:
+            continue
+        source = source_of(script)
+        if source is None:
+            out.append(f"V9 {gid}: 执法脚本不可读: {script}")
+            continue
+        need, label = (_STAGED_API, "暂存面") if kind == "staged" else (_SUBSET_API, "检查集")
+        if not any(token in source for token in need):
+            out.append(f"V9 {gid}: 登记为 {kind} 但 {script} 未接{label} API（声明与实现不符）")
+    return out
+
+
 # ── 汇总 ─────────────────────────────────────────────────────────────
 def run_all() -> tuple[list[str], list[str]]:
     gates = load_gates()
@@ -305,6 +391,7 @@ def run_all() -> tuple[list[str], list[str]]:
     violations += v6_files(tracked)
     violations += v7_orphan_baseline(gates, tracked, wf_texts)
     violations += v8_checklist(gates, referenced, job_names, rows, baseline)
+    violations += v9_commit_face(gates, gn.commit_channel_gate_ids(), gn.COMMIT_FACE, _script_source)
 
     table = [f"{'门禁 id':<28} {'wiring':<12} 接线判定"]
     for g in gates:
@@ -318,7 +405,7 @@ def run_all() -> tuple[list[str], list[str]]:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="元门禁 gate-wiring（V1–V8）")
+    parser = argparse.ArgumentParser(description="元门禁 gate-wiring（V1–V9）")
     parser.add_argument("--init", action="store_true", help="打印当前基线值（收紧用，禁止上调）")
     ns = parser.parse_args()
 
@@ -338,7 +425,7 @@ def main() -> int:
         for v in violations:
             print(f"  - {v}", file=sys.stderr)
         return 1
-    print("\ngate-wiring: 八项校验全部通过。")
+    print("\ngate-wiring: 九项校验全部通过。")
     return 0
 
 

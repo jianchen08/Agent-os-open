@@ -51,7 +51,7 @@ debug = "line-tables-only"
 [profile.release]
 strip = "debuginfo"
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.85"

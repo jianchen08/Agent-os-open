@@ -16,41 +16,21 @@ env 隔离与包内 pack staging 同 test_agent_config_load_rp_packs（find_mode
 from __future__ import annotations
 
 import asyncio
-import importlib.util
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from test_agent_config_load_rp_common import (  # noqa: E402 —— pytest prepend 同目录可达
+    _AGENT_ID,
+    _ctx,
+    _write_agent,
+    _write_builtin_pack,
+    load_plugin_module,
+)
 
 pytestmark = pytest.mark.unit
 
-_DIR = Path(__file__).resolve().parent
-_SHARED = _DIR.parents[0]  # plugins/shared/
-
-for _d in [_DIR, _SHARED]:
-    if str(_d) not in sys.path:
-        sys.path.insert(0, str(_d))
-
-from _libs.pipeline_base.plugin import PluginContext  # noqa: E402
-
-
-def _load_plugin_module() -> Any:
-    mod_name = "agent_config_load_plugin_rp_wizard_test"
-    module_path = _DIR / "plugin.py"
-    if mod_name in sys.modules:
-        del sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, str(module_path))
-    assert spec is not None
-    assert spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _ctx(state: dict[str, Any]) -> PluginContext:
-    return PluginContext(state=dict(state), config={})
+_WIZARD_MOD_NAME = "agent_config_load_plugin_rp_wizard_test"
 
 
 @pytest.fixture
@@ -65,31 +45,13 @@ def factory_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-_AGENT_ID = "mode_roleplay/card_rp"
-
-
-def _write_agent(base: Path, agent_yaml: str) -> None:
-    """卡落 factory 配置根（模式命名空间路径形态，与出厂卡同构）。"""
-    agents = base / "factory" / "agents" / "mode_roleplay"
-    agents.mkdir(parents=True, exist_ok=True)
-    (agents / "card_rp.yaml").write_text(agent_yaml, encoding="utf-8")
-
-
-def _write_builtin_pack(base: Path, pack_id: str, text: str) -> None:
-    """包内 pack：经用户插件副本根 staged（find_mode_package_dir 命中位的包内 packs/）。"""
-    pkg = base / "user-root" / "plugins" / "modes" / "mode_roleplay"
-    (pkg / "packs").mkdir(parents=True, exist_ok=True)
-    (pkg / "plugin.json").write_text("{}", encoding="utf-8")
-    (pkg / "packs" / f"{pack_id}.yaml").write_text(text, encoding="utf-8")
-
-
 def _run(base: Path, agent_yaml: str, wizard_packs: Any = "__absent__") -> dict[str, Any]:
     """装载执行（wizard_packs 非 __absent__ 时注入 execution_context 向导键）。"""
     _write_agent(base, agent_yaml)
     state: dict[str, Any] = {"agent.id": _AGENT_ID}
     if wizard_packs != "__absent__":
         state["execution_context"] = {"wizard_pack_ids": wizard_packs}
-    mod = _load_plugin_module()
+    mod = load_plugin_module(_WIZARD_MOD_NAME)
     plugin = mod.AgentConfigLoadPlugin(config={})
     result = asyncio.run(plugin.execute(_ctx(state)))
     return result.state_updates
@@ -172,7 +134,7 @@ def test_wizard_invalid_values_zero_change(
     state: dict[str, Any] = {"agent.id": _AGENT_ID}
     if state_extra:
         state["execution_context"] = state_extra
-    mod = _load_plugin_module()
+    mod = load_plugin_module(_WIZARD_MOD_NAME)
     plugin = mod.AgentConfigLoadPlugin(config={})
     result = asyncio.run(plugin.execute(_ctx(state)))
 
@@ -207,7 +169,7 @@ def test_wizard_illegal_id_treated_missing(factory_root: Path) -> None:
 
 def test_wizard_extra_ids_parser_unit() -> None:
     """_wizard_extra_ids 纯函数面：去空段/去重保序/非映射 execution_context 容错。"""
-    mod = _load_plugin_module()
+    mod = load_plugin_module(_WIZARD_MOD_NAME)
     parse = mod._wizard_extra_ids
 
     assert parse({}, "wizard_pack_ids") == []

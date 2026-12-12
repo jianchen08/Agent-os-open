@@ -206,12 +206,12 @@ async def evaluation_run(
             all_passed = False
             continue
 
-        # 本端点**不是执行面权威**：评估执行由 task_evaluate 插件的
+        # 本端点**不是执行面权威**：评估执行由任务域 tasks 插件（task_service，
+        # C4/三插件合并后 task_evaluate 工具的现承载方）的
         # PipelineEvaluationExecutor 真实装配（tool 型本地执行 + agent 型派
-        # 评估子管道继承任务工作区，见
-        # plugins/shared/task_evaluate/_executor.py）。本插件保留指标
-        # 注册表 + metrics HTTP 读面；evaluation.run 维持诚实 stub 语义（未实现
-        # 类型一律判失败），调用方应改走 task_evaluate 工具。
+        # 评估子管道继承任务工作区，见 plugins/shared/tasks/_executor.py）。
+        # 本插件保留指标注册表 + metrics HTTP 读面；evaluation.run 维持诚实
+        # stub 语义（未实现类型一律判失败），调用方应改走 task_evaluate 工具。
         if metric_type == "file_check":
             import os
             file_path = params.get("path", "")
@@ -220,8 +220,8 @@ async def evaluation_run(
             error = None
         else:
             # 显式 stub（诚实语义）：bash_check/semantic_check/human_review 在本
-            # 端点未实现，一律判失败并说明原因——执行面走 task_evaluate 的
-            # PipelineEvaluationExecutor。
+            # 端点未实现，一律判失败并说明原因——执行面走任务域 tasks 插件的
+            # PipelineEvaluationExecutor（task_evaluate 工具现承载方）。
             passed = False
             message = None
             error = f"metric type not implemented: {metric_type}"

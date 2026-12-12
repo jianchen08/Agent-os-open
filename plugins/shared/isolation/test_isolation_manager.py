@@ -19,14 +19,11 @@ isolation_types 用真实模块。伪模块仅在测试期间安装，测试后�
 
 from __future__ import annotations
 
-import asyncio
-import importlib.util
 import subprocess
 import sys
 import types
-from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeAlias
 
 import pytest
 
@@ -36,429 +33,39 @@ from agentos_plugin_sdk.isolation_types import (
     IsolationContext,
     IsolationEnvironment,
     IsolationLevel,
-    OperationType,
     TaskType,
 )
 
+# 同目录共享装配与同构替身（裸名 import：pytest prepend 把本目录注入 sys.path）
+import test_manager_support as _ms  # noqa: E402
+
 pytestmark = pytest.mark.unit
 
-_PLUGIN_DIR = Path(__file__).resolve().parent  # plugins/shared/isolation/
-
-_STUB_KEYS = (
-    "decider",
-    "providers",
-    "providers.base",
-    "providers.docker_provider",
-    "providers.external_docker_provider",
-    "providers.host_provider",
-    "providers.wsl_native_provider",
-    "providers.linux_native_provider",
-    "providers.mxc_native_provider",
-    "hardware_profile",
-    "tasks",
-    "tasks.types",
-)
+_run = _ms.run
+_load_manager = _ms.load_manager
+FakeProvider: TypeAlias = _ms.FakeProvider  # 共享装配件 attr 入类型位（基类继承面）需别名标注
+FakeContainer = _ms.FakeContainer
+_FakeContainerCollection = _ms.FakeContainerCollection
+FakeDockerClient = _ms.FakeDockerClient
+FakeTaskRepo = _ms.FakeTaskRepo
+_make_manager = _ms.make_manager
+_ready_env = _ms.ready_env
+_active_repo = _ms.active_repo
+_task_row = _ms.task_row
 
 
-# ═══════════════════════════════════════════════════════════
-# 伪依赖模块
-# ═══════════════════════════════════════════════════════════
-
-
-def _install_stubs() -> None:
-    # decider
-    decider = types.ModuleType("decider")
-
-    class IsolationUnrecoverableError(Exception):
-        pass
-
-    class IsolationDecider:
-        def __init__(self, policy: Any | None = None) -> None:
-            self._policy = policy or types.SimpleNamespace(
-                isolation=IsolationLevel.HOST, approval=True
-            )
-
-        async def decide(self, tool_name=None, tool_category=None, available_providers=None) -> Any:
-            return self._policy
-
-    decider.IsolationDecider = IsolationDecider
-    decider.IsolationUnrecoverableError = IsolationUnrecoverableError
-    sys.modules["decider"] = decider
-
-    # providers 包
-    providers_pkg = types.ModuleType("providers")
-    providers_pkg.__path__ = []
-    sys.modules["providers"] = providers_pkg
-
-    base_mod = types.ModuleType("providers.base")
-
-    class IsolationProvider:
-        pass
-
-    base_mod.IsolationProvider = IsolationProvider
-    sys.modules["providers.base"] = base_mod
-
-    docker_mod = types.ModuleType("providers.docker_provider")
-
-    class DockerProvider:
-        _NAMESPACE_DESYNC_MARKERS = (
-            "error executing setns",
-            "oci runtime exec failed",
-            "unable to start container process",
-        )
-        _IO_ERROR_MARKERS = ("input/output error",)
-
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            # 记录构造参数,供顶层 _create_providers_from_config 测试断言
-            self._config = kwargs.get("config", {})
-
-        @classmethod
-        def _is_namespace_desync_error(cls, err: str | bytes | None) -> bool:
-            if not err:
-                return False
-            if isinstance(err, bytes):
-                err = err.decode("utf-8", errors="replace")
-            low = err.lower()
-            return any(m in low for m in cls._NAMESPACE_DESYNC_MARKERS)
-
-        @classmethod
-        def _is_io_error(cls, err: str | bytes | None) -> bool:
-            if not err:
-                return False
-            if isinstance(err, bytes):
-                err = err.decode("utf-8", errors="replace")
-            low = err.lower()
-            return any(m in low for m in cls._IO_ERROR_MARKERS)
-
-        def _is_wsl_docker(self) -> bool:
-            return False
-
-        def _resolve_mount_path(self, workspace: str | None) -> str | None:
-            return workspace
-
-    docker_mod.DockerProvider = DockerProvider
-    sys.modules["providers.docker_provider"] = docker_mod
-
-    host_mod = types.ModuleType("providers.host_provider")
-
-    class HostProvider:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-    host_mod.HostProvider = HostProvider
-    sys.modules["providers.host_provider"] = host_mod
-
-    # external_docker（TB 外部容器通道）：manager 顶层 import PROVIDER_TYPE 与类
-    external_mod = types.ModuleType("providers.external_docker_provider")
-
-    class ExternalDockerProvider:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            pass
-
-    external_mod.ExternalDockerProvider = ExternalDockerProvider
-    external_mod.PROVIDER_TYPE = "external_docker"
-    sys.modules["providers.external_docker_provider"] = external_mod
-
-    wsl_mod = types.ModuleType("providers.wsl_native_provider")
-
-    class WslNativeProvider:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self._config = kwargs.get("config", {})
-
-    wsl_mod.WslNativeProvider = WslNativeProvider
-    sys.modules["providers.wsl_native_provider"] = wsl_mod
-
-    linux_mod = types.ModuleType("providers.linux_native_provider")
-
-    class LinuxNativeProvider:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self._config = kwargs.get("config", {})
-
-    linux_mod.LinuxNativeProvider = LinuxNativeProvider
-    sys.modules["providers.linux_native_provider"] = linux_mod
-
-    mxc_mod = types.ModuleType("providers.mxc_native_provider")
-
-    class MxcNativeProvider:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self._config = args[0] if args else kwargs.get("config", {})
-
-        def registered_profiles(self) -> dict[str, str]:
-            return {"linux-bash": "wslc", "native-win": "processcontainer"}
-
-        def env_name_suffix(self, metadata: dict[str, Any]) -> str:
-            profile = str((metadata or {}).get("execution_profile") or "linux-bash")
-            return "" if profile == "linux-bash" else f"--{profile}"
-
-    mxc_mod.MxcNativeProvider = MxcNativeProvider
-    sys.modules["providers.mxc_native_provider"] = mxc_mod
-
-    # hardware_profile
-    hp = types.ModuleType("hardware_profile")
-    hp.get_resource_profile = lambda: {
-        "max_environments": 3,
-        "container_memory": "256m",
-        "container_cpus": "0.25",
-        "memory_swap": "256m",
-        "pids_limit": 64,
-        "max_concurrent_tasks": 3,
-        "tier": "test",
-    }
-    sys.modules["hardware_profile"] = hp
-
-    # tasks.types（manager._load_active_workspace_keys 依赖 TaskStatus）
-    tasks_pkg = types.ModuleType("tasks")
-    tasks_pkg.__path__ = []
-    sys.modules["tasks"] = tasks_pkg
-
-    class TaskStatus(str, Enum):
-        PENDING = "pending"
-        RUNNING = "running"
-        COMPLETED = "completed"
-        FAILED = "failed"
-        STOPPED = "stopped"
-        TIMEOUT = "timeout"
-        CANCELLED = "cancelled"
-
-    tasks_types = types.ModuleType("tasks.types")
-    tasks_types.TaskStatus = TaskStatus
-    sys.modules["tasks.types"] = tasks_types
+def _state_rows_provider(*rows: dict[str, Any]) -> Any:
+    """伪 pipeline_state 聚合行读面（async () -> list[dict] 契约形态）。"""
+    return _ms.state_rows(list(rows))
 
 
 @pytest.fixture(autouse=True)
 def _stub_env() -> Any:
     """每个测试安装伪依赖模块，测试后恢复，避免污染其它测试。"""
-    saved = {k: sys.modules.get(k) for k in _STUB_KEYS}
-    _install_stubs()
+    saved = _ms.save_modules(_ms.STUB_KEYS)
+    _ms.install_stubs()
     yield
-    for key, value in saved.items():
-        if value is None:
-            sys.modules.pop(key, None)
-        else:
-            sys.modules[key] = value
-
-
-def _load_manager() -> Any:
-    """动态加载 manager.py（每次新建，隔离模块级单例/锁状态）。"""
-    mod_name = "isolation_manager_test"
-    if mod_name in sys.modules:
-        del sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, _PLUGIN_DIR / "manager.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-def _run(coro: Any) -> Any:
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
-
-
-# ═══════════════════════════════════════════════════════════
-# 伪 Provider / 伪 docker client
-# ═══════════════════════════════════════════════════════════
-
-
-class FakeProvider:
-    """duck-typed 隔离提供者：行为可配置。"""
-
-    def __init__(
-        self,
-        level: IsolationLevel,
-        available: bool = True,
-        status: EnvironmentStatus = EnvironmentStatus.READY,
-    ) -> None:
-        self.level = level
-        self._available = available
-        self._status = status
-        self._environments: dict[str, IsolationEnvironment] = {}
-        self.created: list[IsolationEnvironment] = []
-        self.destroyed: list[tuple[str, bool]] = []
-        self.executed: list[tuple[str, dict]] = []
-        # 依次弹出的执行结果队列；空 → 默认成功
-        self._exec_results: list[ExecutionResult] = []
-        self._destroy_result = True
-        self._create_error: Exception | None = None
-        self._status_override: EnvironmentStatus | None = None
-
-    async def is_available(self) -> tuple[bool, str]:
-        return self._available, ("" if self._available else "unavailable")
-
-    async def create_environment(self, context: IsolationContext, container_name: str | None = None) -> IsolationEnvironment:
-        if self._create_error:
-            raise self._create_error
-        env = IsolationEnvironment(
-            env_id=container_name or f"env-{len(self.created)}",
-            level=self.level,
-            provider_type="fake",
-            status=EnvironmentStatus.READY.value,
-            context=context,
-        )
-        self._environments[env.env_id] = env
-        self.created.append(env)
-        return env
-
-    async def execute_in_environment(self, env_id: str, operation: dict) -> ExecutionResult:
-        self.executed.append((env_id, operation))
-        if self._exec_results:
-            return self._exec_results.pop(0)
-        return ExecutionResult(success=True, output={"stdout": "ok"}, metadata={})
-
-    async def destroy_environment(self, env_id: str, success: bool = True) -> bool:
-        self.destroyed.append((env_id, success))
-        self._environments.pop(env_id, None)
-        return self._destroy_result
-
-    async def get_environment_status(self, env_id: str) -> EnvironmentStatus:
-        return self._status_override or self._status
-
-
-class FakeContainer:
-    def __init__(
-        self,
-        name: str,
-        status: str = "exited",
-        mounts: list[dict] | None = None,
-        start_error: Exception | None = None,
-        stop_error: Exception | None = None,
-    ) -> None:
-        self.name = name
-        self.status = status
-        self.attrs = {"Mounts": mounts or []}
-        self.started = False
-        self.stopped = False
-        self.removed = False
-        self._start_error = start_error
-        self._stop_error = stop_error
-
-    def start(self, **kwargs: Any) -> None:
-        if self._start_error:
-            raise self._start_error
-        self.started = True
-        self.status = "running"
-
-    def stop(self, timeout: int = 5) -> None:
-        if self._stop_error:
-            raise self._stop_error
-        self.stopped = True
-        self.status = "stopped"
-
-    def remove(self, **kwargs: Any) -> None:
-        self.removed = True
-
-    def reload(self) -> None:
-        pass
-
-
-class _FakeContainerCollection:
-    """模拟 docker 的 containers 集合（.list / .get）。"""
-
-    def __init__(self, containers: list[FakeContainer]) -> None:
-        self._containers = containers
-
-    def list(self, all: bool = True) -> list[FakeContainer]:
-        return list(self._containers)
-
-    def get(self, name: str) -> FakeContainer:
-        import docker.errors as de
-
-        for c in self._containers:
-            if c.name == name:
-                return c
-        raise de.NotFound("no such container")
-
-
-class FakeDockerClient:
-    def __init__(self, containers: list[FakeContainer] | None = None) -> None:
-        self._containers = containers or []
-        self.containers = _FakeContainerCollection(self._containers)
-        self.closed = False
-
-    def close(self) -> None:
-        self.closed = True
-
-
-def _make_manager(
-    mod: Any,
-    providers: dict[IsolationLevel, Any] | None = None,
-    policy: Any | None = None,
-) -> Any:
-    """构造带伪 provider/decider 的 IsolationManager。
-
-    默认决策策略与真实 decider 一致：CONTAINER 隔离、无需审批。
-    """
-    if providers is None:
-        providers = {
-            IsolationLevel.HOST: FakeProvider(IsolationLevel.HOST),
-            IsolationLevel.CONTAINER: FakeProvider(IsolationLevel.CONTAINER),
-        }
-    if policy is None:
-        policy = types.SimpleNamespace(isolation=IsolationLevel.CONTAINER, approval=False)
-    decider_cls = sys.modules["decider"].IsolationDecider
-    manager = mod.IsolationManager(providers=providers, decider=decider_cls(policy))
-    return manager
-
-
-def _ready_env(level: IsolationLevel = IsolationLevel.CONTAINER, env_id: str = "cua-ws-a") -> IsolationEnvironment:
-    return IsolationEnvironment(
-        env_id=env_id,
-        level=level,
-        provider_type="fake",
-        status=EnvironmentStatus.READY.value,
-        context=IsolationContext(task_id="t1", task_type=TaskType.ATOMIC, isolation_level=level),
-    )
-
-
-class FakeTaskRepo:
-    """同时支持 _load_active_workspace_keys（list_all 只读快照）与
-    _resolve_workspace_key（.get(task_id)）的伪任务仓储（公共面形态）。"""
-
-    def __init__(self, tasks: dict[str, Any]) -> None:
-        self._tasks = tasks
-
-    def list_all(self) -> list[Any]:
-        return list(self._tasks.values())
-
-    def get(self, task_id: str) -> Any:
-        return self._tasks.get(task_id)
-
-
-def _active_repo(*active_ws: str) -> FakeTaskRepo:
-    """构造含活跃任务的伪 task_repository（TaskStorage 形态）。"""
-    tasks = {}
-    for i, ws in enumerate(active_ws):
-        tasks[f"task-{i}"] = types.SimpleNamespace(
-            status=sys.modules["tasks.types"].TaskStatus.RUNNING,
-            metadata={"ws_meta": {"path": f"/proj/{ws}"}},
-        )
-    # 一个终态任务（不应计入活跃）
-    tasks["task-terminal"] = types.SimpleNamespace(
-        status=sys.modules["tasks.types"].TaskStatus.COMPLETED,
-        metadata={"ws_meta": {"path": "/proj/done-ws"}},
-    )
-    return FakeTaskRepo(tasks)
-
-
-def _task_row(pipeline_id: str, ws_path: str | None = None) -> dict[str, Any]:
-    """构造 pipeline_state 聚合行（``task.ws_meta`` 坐标可选）。"""
-    row: dict[str, Any] = {"pipeline_id": pipeline_id}
-    if ws_path is not None:
-        row["task.ws_meta"] = {"path": ws_path}
-    return row
-
-
-def _state_rows_provider(*rows: dict[str, Any]) -> Any:
-    """伪 pipeline_state 聚合行读面（async () -> list[dict] 契约形态）。"""
-
-    async def _provide() -> list[dict[str, Any]]:
-        return list(rows)
-
-    return _provide
+    _ms.restore_modules(saved)
 
 
 # ═══════════════════════════════════════════════════════════
@@ -601,7 +208,7 @@ class TestGetOrCreate:
         host_provider = FakeProvider(IsolationLevel.HOST)
         mgr = _make_manager(mod, providers={IsolationLevel.HOST: host_provider})
         policy = types.SimpleNamespace(isolation=IsolationLevel.HOST, approval=True)
-        mgr._decider = sys.modules["decider"].IsolationDecider(policy)  # type: ignore[attr-defined]
+        mgr._decider = sys.modules["_libs.isolation_decider"].IsolationDecider(policy)  # type: ignore[attr-defined]
         result = _run(
             mgr.get_or_create_environment(
                 task_id="t1", task_type=TaskType.ATOMIC, workspace="/proj/ws-a"
@@ -923,7 +530,7 @@ class TestExecuteInIsolation:
         assert r1.metadata["fail_count"] == 1
         r2 = _run(mgr.execute_in_isolation(**kwargs))
         assert r2.metadata["fail_count"] == 2
-        with pytest.raises(sys.modules["decider"].IsolationUnrecoverableError):
+        with pytest.raises(sys.modules["_libs.isolation_decider"].IsolationUnrecoverableError):
             _run(mgr.execute_in_isolation(**kwargs))
 
     def test_namespace_desync_self_heal(self) -> None:
@@ -1198,6 +805,169 @@ class TestDestroy:
         assert _run(mgr._resolve_workspace_key("t1")) is None
 
     def test_resolve_workspace_key_no_provider(self) -> None:
+        mod = _load_manager()
+        mgr = _make_manager(mod)
+        assert _run(mgr._resolve_workspace_key("t1")) is None
+
+
+class TestResolveWorkspaceKeyPointRead:
+    """PL-3 等价性：``_resolve_workspace_key`` 聚合读 vs 按 id 点审查读。
+
+    同一份行集合分别用聚合 provider（修前形态）与点查 provider（修后形态）
+    解析 workspace 标识，结果必须逐字段一致；点查权威路径不得触碰聚合读面。
+    覆盖：本行坐标 / 血缘上溯 / 行缺失 / 字段缺失 / 额外行 / JSON 字符串形态 /
+    点查故障回落 / 双面缺席。
+    """
+
+    @staticmethod
+    def _point_provider(
+        rows: list[dict[str, Any]],
+        *,
+        calls: list[tuple[list[str], list[str]]] | None = None,
+        fail: bool = False,
+    ) -> Any:
+        async def _provide(pipeline_ids: list[str], keys: list[str]) -> list[dict[str, Any]]:
+            if calls is not None:
+                calls.append((list(pipeline_ids), list(keys)))
+            if fail:
+                raise RuntimeError("点查故障")
+            out: list[dict[str, Any]] = []
+            for pid in pipeline_ids:
+                row = next(
+                    (r for r in rows if str(r.get("pipeline_id") or "") == pid),
+                    None,
+                )
+                if row is None:
+                    continue
+                picked: dict[str, Any] = {"pipeline_id": pid}
+                for key in keys:
+                    if key in row:
+                        picked[key] = row[key]
+                out.append(picked)
+            return out
+
+        return _provide
+
+    @staticmethod
+    def _aggregate_provider(
+        rows: list[dict[str, Any]],
+        *,
+        calls: list[int] | None = None,
+        fail: bool = False,
+    ) -> Any:
+        async def _provide() -> list[dict[str, Any]]:
+            if calls is not None:
+                calls.append(1)
+            if fail:
+                raise RuntimeError("聚合故障")
+            return list(rows)
+
+        return _provide
+
+    def _resolve_both(
+        self,
+        rows: list[dict[str, Any]],
+        task_id: str,
+    ) -> tuple[Any, Any, list[int], list[tuple[list[str], list[str]]]]:
+        mod = _load_manager()
+        agg_calls: list[int] = []
+        point_calls: list[tuple[list[str], list[str]]] = []
+
+        agg_mgr = _make_manager(mod)
+        agg_mgr.set_state_rows_provider(self._aggregate_provider(rows, calls=agg_calls))
+        aggregate = _run(agg_mgr._resolve_workspace_key(task_id))
+
+        point_agg_calls: list[int] = []
+        point_mgr = _make_manager(mod)
+        point_mgr.set_state_rows_provider(
+            self._aggregate_provider(rows, calls=point_agg_calls)
+        )
+        point_mgr.set_state_point_provider(
+            self._point_provider(rows, calls=point_calls)
+        )
+        point = _run(point_mgr._resolve_workspace_key(task_id))
+        return aggregate, point, point_agg_calls, point_calls
+
+    def test_own_row_coordinate(self) -> None:
+        rows = [_task_row("t1", "/proj/ws-a"), _task_row("t2", "/proj/ws-b")]
+        aggregate, point, agg_calls, point_calls = self._resolve_both(rows, "t1")
+
+        assert point == aggregate == "ws-a"
+        assert agg_calls == []  # 点查权威路径不触碰聚合
+        assert point_calls
+
+    def test_walks_parent_chain(self) -> None:
+        rows = [
+            _task_row("root", "/proj/ws-root"),
+            {"pipeline_id": "mid", "lineage.parent_pipeline_id": "root"},
+            {"pipeline_id": "leaf", "lineage.parent_pipeline_id": "mid"},
+        ]
+        aggregate, point, agg_calls, _ = self._resolve_both(rows, "leaf")
+
+        assert point == aggregate == "ws-root"
+        assert agg_calls == []
+
+    def test_missing_row(self) -> None:
+        rows = [_task_row("other", "/proj/ws-x")]
+        aggregate, point, agg_calls, _ = self._resolve_both(rows, "leaf")
+
+        assert point == aggregate is None
+        assert agg_calls == []
+
+    def test_missing_fields(self) -> None:
+        rows = [
+            {"pipeline_id": "leaf", "task.ws_meta": {}, "lineage.parent_pipeline_id": "root"},
+            {"pipeline_id": "root", "task.ws_meta": {"mode": "plain"}},
+        ]
+        aggregate, point, agg_calls, _ = self._resolve_both(rows, "leaf")
+
+        assert point == aggregate is None
+        assert agg_calls == []
+
+    def test_json_string_ws_meta(self) -> None:
+        import json
+
+        rows = [_task_row("t1")]
+        rows[0]["task.ws_meta"] = json.dumps({"path": "/proj/ws-json"})
+        aggregate, point, agg_calls, _ = self._resolve_both(rows, "t1")
+
+        assert point == aggregate == "ws-json"
+        assert agg_calls == []
+
+    def test_corrupt_ws_meta_walks_parent(self) -> None:
+        rows = [
+            {
+                "pipeline_id": "leaf",
+                "task.ws_meta": "{corrupted",
+                "lineage.parent_pipeline_id": "root",
+            },
+            _task_row("root", "/proj/ws-root"),
+        ]
+        aggregate, point, agg_calls, _ = self._resolve_both(rows, "leaf")
+
+        assert point == aggregate == "ws-root"
+        assert agg_calls == []
+
+    def test_point_failure_falls_back_to_aggregate(self) -> None:
+        mod = _load_manager()
+        rows = [_task_row("t1", "/proj/ws-a")]
+        agg_calls: list[int] = []
+        mgr = _make_manager(mod)
+        mgr.set_state_rows_provider(self._aggregate_provider(rows, calls=agg_calls))
+        mgr.set_state_point_provider(self._point_provider(rows, fail=True))
+
+        assert _run(mgr._resolve_workspace_key("t1")) == "ws-a"
+        assert agg_calls == [1]
+
+    def test_point_only_provider(self) -> None:
+        mod = _load_manager()
+        rows = [_task_row("t1", "/proj/ws-a")]
+        mgr = _make_manager(mod)
+        mgr.set_state_point_provider(self._point_provider(rows))
+
+        assert _run(mgr._resolve_workspace_key("t1")) == "ws-a"
+
+    def test_no_providers(self) -> None:
         mod = _load_manager()
         mgr = _make_manager(mod)
         assert _run(mgr._resolve_workspace_key("t1")) is None

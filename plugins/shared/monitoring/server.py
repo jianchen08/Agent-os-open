@@ -24,6 +24,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -1373,6 +1374,158 @@ async def _pipeline_tenant_conflict(
     return bool(rows) and str(rows[0][0]) != tenant_id
 
 
+# 工具调用记录窗口 SQL（单表）：按租户取最近 N 条 trace 的 tool_results 子树
+# 文本——O(window) 走 idx_traces_tenant_created 倒序扫描，json_extract 只在
+# 投影中每窗口行解析一次。修前形态（窗口子查询 JOIN 回 traces + json_each
+# 表值函数展开 + 外层冗余 tenant 谓词）有两个更根本的问题：①json_each 的
+# 输出列不在 db-read 授权器白名单（只放行面表 traces 的列 READ，见
+# kernel/crates/db-admin/src/read_faces.rs）→ prepare 必败，端点在契约下
+# 从未可用；②冗余租户谓词把 JOIN 带偏成逐窗口行的全租户索引搜索（错计划
+# 336–400 ms，WP-G T1/T2）。修后展开/过滤/聚合移到插件端 Python（语义镜像
+# json_each/json_extract/CAST，见 _tool_results_elem_field 及调用点），响应
+# 形状不变；授权器可执行、无 JOIN、无冗余谓词。
+_TOOL_CALLS_WINDOW_SQL = """
+    SELECT trace_id, pipeline_id, created_at,
+           json_extract(patch_data, '$.tool_results') AS tool_results,
+           tenant_id
+    FROM traces
+    WHERE tenant_id = :t
+    ORDER BY created_at DESC
+    LIMIT :window
+"""
+
+
+def _tool_calls_window_sql(
+    q: dict[str, str], tenant_id: str, limit_key: str, default_limit: int, max_limit: int
+) -> tuple[str, dict[str, Any]]:
+    """工具调用记录窗口查询的 SQL 与绑定参数（两端点共用）。
+
+    Args:
+        q: 查询参数（窗口大小取 ``q[limit_key]``，钳在 [0, max_limit]）。
+        tenant_id: 内核注入的已认证租户（内层租户谓词绑定值）。
+        limit_key: 窗口大小参数名（明细与统计都是 ``limit``，语义 = 最近
+            N 条 trace，含未携工具结果的行）。
+    """
+    window = min(_qint(q, limit_key, default_limit), max_limit)
+    # 收窄查询参数须为命名 dict（契约注入 :__tenant__ 与调用方占位共存）；
+    # 外层投影尾列 tenant_id 供契约收窄引用真实租户列
+    sql = _TOOL_CALLS_WINDOW_SQL
+    return sql, {"t": tenant_id, "window": window}
+
+
+def _tool_results_elem_field(elem: Any, key: str) -> Any:
+    """json_extract(item.value, '$.<key>') 的 Python 镜像。
+
+    JSON true/false 经 json_extract 塌缩为 1/0（整数）；键缺失/null 返回
+    None；元素非对象（标量/数组）时路径提取返回 None。
+    """
+    if not isinstance(elem, dict):
+        return None
+    value = elem.get(key)
+    if isinstance(value, bool):
+        return int(value)
+    return value
+
+
+def _sqlite_cast_real(value: Any) -> float | None:
+    """CAST(<value> AS REAL) 的 Python 镜像（min_duration 过滤 / AVG 用）。
+
+    None → None（SQL 的 NULL 传播，不参与 AVG 与比较）；bool → 1.0/0.0；
+    数字 → float；文本按 SQLite 前导数字前缀解析（无法解析 → 0.0）。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return float(int(value))
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).lstrip()
+    m = re.match(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", text)
+    return float(m.group(0)) if m else 0.0
+
+
+def _sql_scalar_equals(value: Any, other: int) -> bool:
+    """SQL 标量等值比较的 Python 镜像（json_extract 结果 = 1 / = 0 过滤用）。
+
+    NULL 不与任何值相等；text/real/int 按存储类比较——'1'（text）不等于
+    1（integer），1.0（real）等于 1。
+    """
+    if value is None or isinstance(value, str):
+        return False
+    return value == other
+
+
+def _expand_window_tool_results(
+    rows: list[list[Any]],
+) -> list[tuple[str, str, str, Any]]:
+    """窗口 trace 行 → 展开的 tool_result 行（trace_id, pipeline_id, created_at, 元素）。
+
+    镜像 ``json_each(t.patch_data, '$.tool_results')``：
+    - tool_results 为 NULL（键缺失）→ 0 行；
+    - 数组 → 逐元素一行（数组序）；
+    - 对象 → 逐「值」一行（键值对序）；
+    - **标量（文本/数字/布尔）→ 一行**（value = 该标量；文本会再经
+      json_extract 解析——非法 JSON 文本在修前直接 malformed 炸，本实现镜像
+      为契约错误）；
+    - 数组内的标量元素同理为一行（json_extract 对标量输入返回 NULL → 字段
+      全 None）。
+
+    patch_data 由 json_extract 产出的子树文本必为合法 JSON——解析失败按
+    契约错误抛出（与修前 SQL 端 malformed JSON 整查询失败同语义）。
+    """
+    expanded: list[tuple[str, str, str, Any]] = []
+
+    def emit(trace_id: Any, pipeline_id: Any, created_at: Any, value: Any) -> None:
+        expanded.append((str(trace_id or ""), str(pipeline_id or ""), str(created_at or ""), value))
+
+    for trace_id, pipeline_id, created_at, tool_results_raw, _row_tenant in rows:
+        if tool_results_raw is None:
+            continue
+        if isinstance(tool_results_raw, str):
+            try:
+                tool_results = json.loads(tool_results_raw)
+            except (TypeError, ValueError) as exc:
+                raise kernel_reads.DbReadQueryError(f"tool_results 子树解析失败: {exc}") from exc
+        else:
+            tool_results = tool_results_raw
+        if isinstance(tool_results, list):
+            for elem in tool_results:
+                emit(trace_id, pipeline_id, created_at, elem)
+        elif isinstance(tool_results, dict):
+            for value in tool_results.values():
+                emit(trace_id, pipeline_id, created_at, value)
+        elif isinstance(tool_results, str):
+            # JSON 内的字符串标量：json_each 产出的 value 是该文本，外层
+            # json_extract(item.value, …) 需要它是合法 JSON——非法文本在修前
+            # 整查询 malformed（端点 error），镜像为契约错误
+            try:
+                json.loads(tool_results)
+            except (TypeError, ValueError) as exc:
+                raise kernel_reads.DbReadQueryError(f"tool_results 子树解析失败: {exc}") from exc
+            emit(trace_id, pipeline_id, created_at, tool_results)
+        else:
+            emit(trace_id, pipeline_id, created_at, tool_results)
+    return expanded
+
+
+def _filter_expanded_tool_result(
+    elem: Any, tool_name_filter: str, status_filter: str, min_duration_f: float | None
+) -> bool:
+    """展开行的过滤谓词（镜像修前 SQL 的 WHERE 追加分支；参数非法 = 不过滤）。"""
+    if tool_name_filter and _tool_results_elem_field(elem, "tool_name") != tool_name_filter:
+        return False
+    success = _tool_results_elem_field(elem, "success")
+    if status_filter == "success" and not _sql_scalar_equals(success, 1):
+        return False
+    if status_filter == "error" and not _sql_scalar_equals(success, 0):
+        return False
+    if min_duration_f is not None:
+        real = _sqlite_cast_real(_tool_results_elem_field(elem, "duration_ms"))
+        if real is None or real < min_duration_f:
+            return False
+    return True
+
+
 async def _query_tool_calls(
     q: dict[str, str], tenant_id: str = "", authorization: str = ""
 ) -> dict[str, Any]:
@@ -1386,24 +1539,20 @@ async def _query_tool_calls(
 
     明细窗口（诚实口径）：**最近 limit 条 trace**（默认 50 / 上限 200，limit
     同时钳窗口与返回行数）内展开的工具结果，行数 ≤ limit。语义非"全历史最近
-    N 条工具结果"——近期 trace 若无工具结果，更早的工具调用不会回补进窗口
-    （内容谓词 json_extract 无索引可用，全表逐行解析大 blob 随库增长无界，
-    实测 1.5GB/2 万行 8.2s，端点必超时——BUG-47；窗口化后 O(window)）。
-    内核侧 (tenant_id, created_at) 索引（idx_traces_tenant_created）使窗口
-    子查询走索引倒序扫描；窗口子查询只取 trace_id，避免大 blob 进排序器，
-    无索引时也保持在超时预算内。
+    N 条工具结果"——近期 trace 若无工具结果，更早的工具调用不会回补进窗口。
+    取数 = 单表窗口 SQL（见 _TOOL_CALLS_WINDOW_SQL：O(window) 走
+    idx_traces_tenant_created 倒序扫描），tool_results 子树文本在插件端展开
+    （json_each 语义镜像，见 _expand_window_tool_results），过滤作用于窗口内
+    不扩窗。已知粒度局限：patch_data 是 step 末态 diff，同 step 多轮工具迭代
+    只留最后一轮结果（trace 以配置 step 为界）。
 
     租户过滤：``tenant_id`` 必须来自内核注入的 X-AgentOS-Tenant 头（已认证
     租户）；缺失/为空一律返回空集（fail-closed）——绝不全量查询兜底，否则
     匿名化身份缺失会退化为跨租户泄露。数据面 = traces tenant 档（db-read
-    契约，身份经 authorization 内核复权后包装收窄）；窗口子查询与外层行集
-    双重绑定租户（行级过滤不依赖窗口派生正确性；内层谓词值由调用方自持，
-    契约包装仍兜底强制）。
+    契约，身份经 authorization 内核复权后包装收窄；窗口 SQL 自带租户谓词，
+    契约包装兜底强制）。
 
-    用 json_each 解包窗口内 patch_data.tool_results 数组，支持按 tool_name/
-    status/min_duration 筛选（筛选作用于窗口内，不扩窗）。不改 schema，纯
-    查询层。已知粒度局限：patch_data 是 step 末态 diff，同 step 多轮工具迭代
-    只留最后一轮结果（trace 以配置 step 为界）。
+    不改 schema，纯查询层。
 
     Args:
         q: 查询参数（tool_name / status / min_duration / limit）
@@ -1415,68 +1564,38 @@ async def _query_tool_calls(
     if not tenant_id:
         return {"items": [], "total": 0, "error": "missing tenant identity"}
 
-    limit = min(_qint(q, "limit", 50), 200)
+    sql, window_params = _tool_calls_window_sql(q, tenant_id, "limit", 50, 200)
+    params: dict[str, Any] = dict(window_params)
     tool_name_filter = q.get("tool_name", "").strip()
     status_filter = q.get("status", "").strip()  # success / error
     min_duration = q.get("min_duration", "").strip()
-
-    # 收窄查询参数须为命名 dict（契约注入 :__tenant__ 与调用方占位共存）：
-    # 位置占位改命名绑定；外层投影尾列 tenant_id 供契约收窄引用真实租户列
-    sql = """
-        SELECT t.trace_id, t.pipeline_id, t.created_at,
-               json_extract(item.value, '$.tool_name')   AS tool_name,
-               json_extract(item.value, '$.success')     AS success,
-               json_extract(item.value, '$.error')       AS error,
-               json_extract(item.value, '$.duration_ms') AS duration_ms,
-               t.tenant_id
-        FROM (
-            SELECT trace_id FROM traces
-            WHERE tenant_id = :t
-            ORDER BY created_at DESC LIMIT :limit
-        ) w
-        JOIN traces t ON t.trace_id = w.trace_id,
-        json_each(t.patch_data, '$.tool_results') AS item
-        WHERE t.tenant_id = :t
-    """
-    params: dict[str, Any] = {"t": tenant_id, "limit": limit}
-    if tool_name_filter:
-        sql += " AND json_extract(item.value, '$.tool_name') = :tool_name"
-        params["tool_name"] = tool_name_filter
-    if status_filter == "success":
-        sql += " AND json_extract(item.value, '$.success') = 1"
-    elif status_filter == "error":
-        sql += " AND json_extract(item.value, '$.success') = 0"
-    if min_duration:
-        # 先解析再追加 SQL：非法 min_duration 只忽略过滤条件，
-        # 不能让 SQL 已含占位符而 params 缺绑定（报 binding 数不匹配）
-        try:
-            min_duration_f = float(min_duration)
-        except (TypeError, ValueError):
-            min_duration_f = None
-        if min_duration_f is not None:
-            sql += " AND CAST(json_extract(item.value, '$.duration_ms') AS REAL) >= :min_duration"
-            params["min_duration"] = min_duration_f
-    sql += " ORDER BY t.created_at DESC LIMIT :limit"
+    # 先解析再过滤：非法 min_duration 只忽略过滤条件（修前同口径）
+    try:
+        min_duration_f = float(min_duration) if min_duration else None
+    except (TypeError, ValueError):
+        min_duration_f = None
 
     try:
         db_rows = await kernel_reads.db_read_query(
             face="traces", sql=sql, params=params, authorization=authorization
         )
+        expanded = _expand_window_tool_results(db_rows)
     except kernel_reads.DbReadQueryError as exc:
         return {"items": [], "total": 0, "error": str(exc)}
 
     items = [
         {
-            "trace_id": r[0],
-            "pipeline_id": r[1],
-            "created_at": r[2],
-            "tool_name": r[3],
-            "success": r[4],
-            "error": r[5],
-            "duration_ms": r[6],
+            "trace_id": trace_id,
+            "pipeline_id": pipeline_id,
+            "created_at": created_at,
+            "tool_name": _tool_results_elem_field(elem, "tool_name"),
+            "success": _tool_results_elem_field(elem, "success"),
+            "error": _tool_results_elem_field(elem, "error"),
+            "duration_ms": _tool_results_elem_field(elem, "duration_ms"),
         }
-        for r in db_rows
-    ]
+        for trace_id, pipeline_id, created_at, elem in expanded
+        if _filter_expanded_tool_result(elem, tool_name_filter, status_filter, min_duration_f)
+    ][: params["window"]]
     return {"items": items, "total": len(items)}
 
 
@@ -1485,19 +1604,18 @@ async def _query_tool_call_stats(
 ) -> dict[str, Any]:
     """按工具聚合调用统计（工具调用记录页「按工具统计」视图的数据源）。
 
-    数据源与租户过滤同 _query_tool_calls（json_each 解包 patch_data.tool_results，
+    数据源与租户过滤同 _query_tool_calls（tool_results 子树插件端展开，
     缺租户身份 fail-closed 空集；db-read 契约 traces tenant 档收窄内建）。
     聚合窗口 = **最近 window 条 trace**（含未携工具结果的行——占窗口位不产生
     计数；先按 created_at 倒序取窗口再展开聚合）——诚实口径：非全生命周期
-    总量，窗口大小随 limit 参数（默认 500 条 trace，上限 2000）。窗口子查询
-    只取 trace_id（大 blob 不进排序器），配合内核 idx_traces_tenant_created
-    走索引倒序扫描；内容谓词 json_extract 无索引可用，全表逐行解析随库增长
-    无界（实测 1.5GB/2 万行 8.5s，端点必超时——BUG-47）。
+    总量，窗口大小随 limit 参数（默认 500 条 trace，上限 2000）。取数 =
+    单表窗口 SQL（_TOOL_CALLS_WINDOW_SQL），O(window) 走
+    idx_traces_tenant_created 倒序扫描。
 
-    聚合形状纪律：无 GROUP BY 租户列的裸聚合把全租户聚成一行（租户列成任意
-    值），契约包装无法正确收窄——GROUP BY tenant_id + tool_name 后交包装
-    （71dca0fff 实证教训）；投影尾列 tenant_id 供收窄引用真实列，items 装配
-    时剔除（响应形状与迁移前逐键一致）。
+    聚合在插件端按 (tool_name) 分组镜像修前 SQL 口径：calls/success_calls/
+    error_calls 计数、AVG 忽略 NULL duration（CAST REAL 口径见
+    _sqlite_cast_real）、last_call_at = 窗口内该工具最大 created_at；组按
+    调用次数倒序（并列时保持窗口首次出现序——修前 SQL 对并列组序未定义）。
 
     Returns:
         {items: [{tool_name, calls, success_calls, error_calls, avg_duration_ms,
@@ -1506,46 +1624,53 @@ async def _query_tool_call_stats(
     if not tenant_id:
         return {"items": [], "total": 0, "window": 0, "error": "missing tenant identity"}
 
-    window = min(_qint(q, "limit", 500), 2000)
-
-    sql = """
-        SELECT json_extract(item.value, '$.tool_name')  AS tool_name,
-               COUNT(*) AS calls,
-               SUM(CASE WHEN json_extract(item.value, '$.success') = 1 THEN 1 ELSE 0 END) AS success_calls,
-               SUM(CASE WHEN json_extract(item.value, '$.success') = 0 THEN 1 ELSE 0 END) AS error_calls,
-               AVG(CAST(json_extract(item.value, '$.duration_ms') AS REAL)) AS avg_duration_ms,
-               MAX(t.created_at) AS last_call_at,
-               t.tenant_id
-        FROM (
-            SELECT trace_id FROM traces
-            WHERE tenant_id = :t
-            ORDER BY created_at DESC LIMIT :window
-        ) w
-        JOIN traces t ON t.trace_id = w.trace_id,
-        json_each(t.patch_data, '$.tool_results') AS item
-        GROUP BY t.tenant_id, tool_name
-        ORDER BY calls DESC
-    """
-    params: dict[str, Any] = {"t": tenant_id, "window": window}
+    sql, params = _tool_calls_window_sql(q, tenant_id, "limit", 500, 2000)
+    window = params["window"]
 
     try:
         db_rows = await kernel_reads.db_read_query(
             face="traces", sql=sql, params=params, authorization=authorization
         )
+        expanded = _expand_window_tool_results(db_rows)
     except kernel_reads.DbReadQueryError as exc:
         return {"items": [], "total": 0, "window": window, "error": str(exc)}
 
+    grouped: dict[str | None, dict[str, Any]] = {}
+    for _trace_id, _pipeline_id, created_at, elem in expanded:
+        # tool_name NULL 的展开行单列一组（修前 GROUP BY 对 NULL 同样成组）
+        tool_name = _tool_results_elem_field(elem, "tool_name")
+        acc = grouped.setdefault(
+            tool_name,
+            {"tool_name": None, "calls": 0, "success_calls": 0, "error_calls": 0,
+             "durations": [], "last_call_at": ""},
+        )
+        if acc["tool_name"] is None:
+            acc["tool_name"] = tool_name
+        success = _tool_results_elem_field(elem, "success")
+        acc["calls"] += 1
+        if _sql_scalar_equals(success, 1):
+            acc["success_calls"] += 1
+        if _sql_scalar_equals(success, 0):
+            acc["error_calls"] += 1
+        duration_real = _sqlite_cast_real(_tool_results_elem_field(elem, "duration_ms"))
+        if duration_real is not None:
+            acc["durations"].append(duration_real)
+        acc["last_call_at"] = max(acc["last_call_at"], created_at)
+
     items = [
         {
-            "tool_name": r[0],
-            "calls": r[1],
-            "success_calls": r[2],
-            "error_calls": r[3],
-            "avg_duration_ms": r[4],
-            "last_call_at": r[5],
+            "tool_name": acc["tool_name"],
+            "calls": acc["calls"],
+            "success_calls": acc["success_calls"],
+            "error_calls": acc["error_calls"],
+            "avg_duration_ms": (
+                sum(acc["durations"]) / len(acc["durations"]) if acc["durations"] else None
+            ),
+            "last_call_at": acc["last_call_at"],
         }
-        for r in db_rows
+        for acc in grouped.values()
     ]
+    items.sort(key=lambda i: i["calls"], reverse=True)  # 稳定排序：并列保持首次出现序
     return {"items": items, "total": len(items), "window": window}
 
 

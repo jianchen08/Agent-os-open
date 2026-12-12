@@ -11,7 +11,9 @@ use tracing::{error, info, warn};
 /// SQLite schema 版本（PRAGMA user_version）。结构变更新增 MIGRATIONS 条目并递增。
 /// v2 = pending 输入行收敛为「信封 + DispatchRequest」（ADR-2026-11-17）。
 /// v3 = 孤儿 blob 清扫改「候选登记 + 复核」（blob_gc_candidates）。
-pub(super) const SCHEMA_VERSION: i64 = 3;
+/// v4 = blob 活引用集补第五面 trace 账本引用（trace_blob_refs，ADR 2026-11-24
+///      2026-12-11 修订二）。
+pub(super) const SCHEMA_VERSION: i64 = 4;
 
 /// 单条迁移函数类型：把 schema 从版本 i 升到 i+1。
 type MigrationFn = fn(&Connection) -> Result<(), StorageError>;
@@ -36,6 +38,12 @@ fn migrate_blob_gc_candidates(conn: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// v3 → v4：trace 账本 blob 引用表由 DDL 幂等建出；存量 traces 的回填是运行期
+/// 家政（分批让锁、可续），不在迁移里阻塞启动——回填完成前清扫面保守跳过。
+fn migrate_trace_blob_refs(_conn: &Connection) -> Result<(), StorageError> {
+    Ok(())
+}
+
 /// 有序迁移链：MIGRATIONS[i] 把 schema 从版本 i 升到 i+1。
 ///
 /// v1 基线 = init() 的 DDL + 幂等迁移集（建表 IF NOT EXISTS / 补列存在性守护 /
@@ -49,6 +57,7 @@ pub(super) const MIGRATIONS: &[(&str, MigrationFn)] = &[
         migrate_pending_input_dispatch_request,
     ),
     ("blob_gc_candidates", migrate_blob_gc_candidates),
+    ("trace_blob_refs", migrate_trace_blob_refs),
 ];
 
 /// SQLite 存储表 DDL（建表脚本）。
@@ -76,21 +85,29 @@ CREATE INDEX IF NOT EXISTS idx_traces_pipeline_seq ON traces(pipeline_id, tenant
 -- `WHERE tenant_id=? ORDER BY created_at DESC LIMIT ?` 形状对齐，倒序索引扫描
 -- O(window)；无此索引时窗口子查询仍是无界全表扫描。
 CREATE INDEX IF NOT EXISTS idx_traces_tenant_created ON traces(tenant_id, created_at DESC);
--- llm_usage 用量聚合（monitoring token 统计 / cost_control 账本）按 patch_data JSON
--- 路径取值：无此索引时每条消费查询都要全表扫描并逐行解析 patch_data（实测 1.7-2.1s，
--- 且同步阻塞插件 sidecar 事件循环，拖垮同进程其它 /ext 端点）。
--- 收益分两层（2026-09-15 实测 1.695s → 0.0002s）：①部分索引条件把扫描限定在含
--- llm_usage 的行，非用量轨迹里的巨型行整体不进索引——单独这一条即得 142x；
--- ②表达式列与消费方 SQL（traces_usage.py）对齐后查询改走覆盖索引不再回表读
--- patch_data，再得约 60x。SQLite 对表达式做解析树规范化（空白、函数名大小写
--- 不敏感），但 JSON 路径/常量/函数语义必须一致，否则覆盖失效回表。
-CREATE INDEX IF NOT EXISTS idx_traces_llm_usage ON traces(
+-- llm_usage 用量聚合（monitoring token 统计 / cost_control 账本）经 db-read 契约读
+-- traces（tenant 档）：租户收窄包装把 tenant_id 谓词下推进调用方 SELECT，故本索引以
+-- tenant_id 前导；列集 = 三类消费查询实际读取表达式的并集——按模型
+-- （COALESCE(model/provider)，monitoring 次数面）、按日趋势（日期前缀 + input/output/
+-- total/cached 四 token 列）、cost_control 明细（顶层 $.llm_model + 完整 created_at）——
+-- 使包装查询只扫 llm_usage 行子集（部分索引条件剪掉大体积非用量行）且免回表。
+-- 无此索引时计划回落 idx_traces_tenant_created (tenant_id=?) 全租户扫描：每次触达
+-- 整个 traces b-tree（约 819 MiB 级）。表达式列与消费方 SQL 必须逐字符语义一致
+-- （SQLite 对表达式做规范化，JSON 路径/常量/函数语义不一致即覆盖失效回表）。
+-- 旧 idx_traces_llm_usage（无 tenant_id 前导）在租户包装下不可用，列集是本索引的
+-- 严格子集，退役由本 DDL 幂等删除；旧内核在新库上会按其自带 DDL 重建旧索引，无破坏。
+DROP INDEX IF EXISTS idx_traces_llm_usage;
+CREATE INDEX IF NOT EXISTS idx_traces_llm_usage_tenant ON traces(
+    tenant_id,
     substr(created_at, 1, 10),
     COALESCE(json_extract(patch_data, '$.llm_usage.model'), ''),
     COALESCE(json_extract(patch_data, '$.llm_usage.provider'), ''),
     json_extract(patch_data, '$.llm_usage.input_tokens'),
     json_extract(patch_data, '$.llm_usage.output_tokens'),
-    json_extract(patch_data, '$.llm_usage.total_tokens')
+    json_extract(patch_data, '$.llm_usage.total_tokens'),
+    json_extract(patch_data, '$.llm_usage.cached_tokens'),
+    json_extract(patch_data, '$.llm_model'),
+    created_at
 ) WHERE json_extract(patch_data, '$.llm_usage') IS NOT NULL;
 ";
 
@@ -125,6 +142,33 @@ CREATE TABLE IF NOT EXISTS blobs (
 CREATE TABLE IF NOT EXISTS blob_gc_candidates (
     blob_id   TEXT PRIMARY KEY,
     marked_at TEXT NOT NULL
+);
+-- trace 账本 blob 引用（blob 活引用集第五面）：traces.patch_data 的
+-- messages._ops 中 set op 携带的 blob_id——regenerate 槽位 miss/run 锚缺失时
+-- 经账本回溯读该 blob 原文验指纹（dispatch_support::resolve_target_via_ledger），
+-- 清掉即「缺省重试被永久拒绝」回归（2026-11-09 装机实证）。行随 trace 保留期
+-- 清扫/管道级联删除同事务清；活引用集取 DISTINCT blob_id。
+CREATE TABLE IF NOT EXISTS trace_blob_refs (
+    trace_id TEXT NOT NULL,
+    blob_id  TEXT NOT NULL,
+    PRIMARY KEY (trace_id, blob_id)
+);
+CREATE INDEX IF NOT EXISTS idx_trace_blob_refs_blob ON trace_blob_refs(blob_id);
+-- trace_blob_refs 一次性回填状态（单行）：无行 = 未开始；done_at NULL = 进行中
+-- （last_trace_id = 已扫到的位置）；done_at 非空 = 完成。回填完成前 blob 清扫
+-- 与对账保守跳过——第五面不完整时删存量 blob 有误删账本引用风险。
+CREATE TABLE IF NOT EXISTS blob_gc_backfill (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    last_trace_id TEXT NOT NULL DEFAULT '',
+    done_at       TEXT
+);
+-- 启动对账 legacy 漂移审计的轮转游标（单行）：存上次审计到的最后一个
+-- (pipeline_id, tenant_id)，下次启动从其后接着审；无行 = 从头审。全体存量
+-- 轮完即删行回卷，跨启动逐步覆盖全部 legacy 行（幂等复审）。
+CREATE TABLE IF NOT EXISTS boot_audit_cursor (
+    id               INTEGER PRIMARY KEY CHECK (id = 1),
+    last_pipeline_id TEXT NOT NULL,
+    last_tenant_id   TEXT NOT NULL
 );
 -- 域2：session 标签夹层（对齐 0.1 SessionModel）。
 -- 两域解耦：sessions 只持 pipeline_ids JSON 引用列表，不反向 join messages。
@@ -494,7 +538,7 @@ pub(super) fn migrate_pending_input_dispatch_request(
 }
 
 /// 表存在性检查。
-fn table_exists(conn: &Connection, name: &str) -> Result<bool, StorageError> {
+pub(super) fn table_exists(conn: &Connection, name: &str) -> Result<bool, StorageError> {
     let exists: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
         [name],

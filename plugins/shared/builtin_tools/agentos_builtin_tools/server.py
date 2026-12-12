@@ -30,13 +30,10 @@ from agentos_builtin_tools.search_tool import ENHANCED_SEARCH_SCHEMA, enhanced_s
 
 # LLM 可见描述（与 plugin.json 同文镜像；改动须两处同刀）
 FILE_READ_DESCRIPTION = (
-    "读取文件内容；路径为目录时返回该目录条目列表（名称/类型/大小）。"
-    "查看工作空间或目录结构直接用本工具，读文件/列目录/看图不要用 Shell 命令代替；"
-    "图片（png/jpeg/gif/webp/bmp，≤20MB）与 docx/pdf 也可直接读。"
-    "大图直喂会被模型 API 端视觉编码器缩放、丢失文字细节：系统按当前模型视觉"
-    "输入上限自动把超规格图片做原生分辨率网格切分（原图+分块一次性注入，"
-    "无缩放损失，分块带行列拼合标注；图块进上下文后成为前缀的一部分，后续"
-    "轮次前缀缓存命中复用，不产生额外调用）"
+    "读文件；路径是目录时返回条目列表（名称/类型/大小）。"
+    "读文件、列目录、看图都用本工具，不要用 Shell 代替。"
+    "图片（png/jpeg/gif/webp/bmp）与 docx/pdf 可直接读。"
+    "返回原文不带行号；大文件用 offset/limit/tail 只取需要的窗口。"
 )
 
 
@@ -49,18 +46,24 @@ def create_plugin() -> AgentOSPlugin:
         output_schema=FILE_READ_OUTPUT_SCHEMA,
     )
     plugin.register_tool(
-        "file_write", FILE_WRITE_SCHEMA, file_write, "写入/编辑文件",
+        "file_write", FILE_WRITE_SCHEMA, file_write,
+        "写入/编辑文件。覆盖已有文件或做局部替换前先 file_read 取原文；"
+        "成功即落盘，不要再 file_read 回验。",
         output_schema=FILE_WRITE_OUTPUT_SCHEMA,
     )
     plugin.register_tool(
-        "enhanced_search", ENHANCED_SEARCH_SCHEMA, enhanced_search, "代码/文件搜索"
+        "enhanced_search", ENHANCED_SEARCH_SCHEMA, enhanced_search,
+        "搜文件内容或文件名。自动跳过 node_modules/.git/target 等依赖与构建产物目录，"
+        "要搜它们就把 path 指到该目录。超时只回已遍历到的部分：空结果≠文件不存在，"
+        "先缩小 path 或调大 timeout_seconds 重搜。"
+        "省 token：只要位置就设 context_lines=0，命中多时用 file_pattern 收窄或调小 max_results。",
     )
     plugin.register_tool(
-        "create_directory", CREATE_DIRECTORY_SCHEMA, create_directory, "创建目录"
+        "create_directory", CREATE_DIRECTORY_SCHEMA, create_directory, "创建目录（已存在视为成功）"
     )
-    plugin.register_tool("copy_file", COPY_FILE_SCHEMA, copy_file, "复制文件")
-    plugin.register_tool("move_file", MOVE_FILE_SCHEMA, move_file, "移动文件")
-    plugin.register_tool("delete_file", DELETE_FILE_SCHEMA, delete_file, "删除文件")
+    plugin.register_tool("copy_file", COPY_FILE_SCHEMA, copy_file, "复制文件或目录")
+    plugin.register_tool("move_file", MOVE_FILE_SCHEMA, move_file, "移动/重命名文件或目录")
+    plugin.register_tool("delete_file", DELETE_FILE_SCHEMA, delete_file, "删除文件或目录")
 
     @plugin.on_load
     async def _on_load(_params: dict[str, Any]) -> None:

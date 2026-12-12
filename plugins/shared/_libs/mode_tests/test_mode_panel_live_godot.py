@@ -270,7 +270,9 @@ def test_dispatch_action_captures_task_submit_args() -> None:
     )
     assert body == {"task_id": "task-g1"}
     assert captured["tool_name"] == "task_submit"
-    assert captured["plugin_id"] == "task_submit_tool"
+    # task_submit 已并入 tasks 插件：派发载荷按名解析，不再携已退役的
+    # task_submit_tool plugin_id（废弃值零残留锁）
+    assert "plugin_id" not in captured
     args = captured["args"]
     assert args["target_type"] == "agent"
     assert args["target_id"] == "mode_godot/godot_orchestrator_agent"

@@ -5,11 +5,7 @@ import { cn } from '@/lib/utils'
 
 const Dialog = DialogPrimitive.Root
 
-const DialogTrigger = DialogPrimitive.Trigger
-
 const DialogPortal = DialogPrimitive.Portal
-
-const DialogClose = DialogPrimitive.Close
 
 const DialogOverlay = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Overlay>,
@@ -21,6 +17,8 @@ const DialogOverlay = React.forwardRef<
       'data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 fixed inset-0 z-50',
       className,
     )}
+    // 遮罩底色/透明度取自运行时主题 CSS 变量，静态 Tailwind 类无法承载
+    // eslint-disable-next-line no-restricted-syntax -- 同上
     style={{
       backgroundColor: `var(--dialog-overlay-bg)`,
       opacity: `var(--dialog-overlay-opacity, 0.8)`,
@@ -45,11 +43,14 @@ const DialogContent = React.forwardRef<
   }
 >(({ className, children, width, zIndex = 50, ...props }, ref) => (
   <DialogPortal>
+    {/* eslint-disable-next-line no-restricted-syntax -- 层级由调用方运行期传入 */}
     <DialogOverlay style={{ zIndex }} />
     <DialogPrimitive.Content
       ref={ref}
       onPointerDownOutside={(e) => e.preventDefault()}
       onInteractOutside={(e) => e.preventDefault()}
+      // 居中/宽度为运行期计算值，静态类名无法承载
+      // eslint-disable-next-line no-restricted-syntax -- 同上
       style={{
         position: 'fixed',
         left: '50%',
@@ -145,8 +146,6 @@ export {
   Dialog,
   DialogPortal,
   DialogOverlay,
-  DialogTrigger,
-  DialogClose,
   DialogContent,
   DialogHeader,
   DialogFooter,

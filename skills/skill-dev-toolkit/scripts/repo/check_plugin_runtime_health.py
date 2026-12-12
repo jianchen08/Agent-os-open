@@ -18,6 +18,14 @@ CI 全绿，装机照样翻车。根因两类：(1) venv/SDK 部署态损坏；(
                          has no attribute——正常启动不应出现）；已知设计内
                          降级警告（KNOWN_DEGRADATION_MARKERS，如 isolation
                          合宿进程 ConfigCenter 探测必败→文件回退）豁免。
+  --expect-provisioning-window MINUTES
+                         预期供给窗（D5，ADR 2026-11-28-plugin-uv-provision-
+                         decouple-kernel）：自 boot 起点（日志首个行首时间戳）
+                         起 MINUTES 分钟内，G2 供给期签名（venv 解释器缺失 /
+                         autoprovision / 待复验 / awaiting_provision）降为
+                         PWINDOW 单列（不进 FAIL 计数）；窗外或不可归因仍硬
+                         FAIL（「重启后零供给签名」门保持）。不带此参数行为
+                         与现状完全一致（向后兼容）。
 
 editable 越界判据：site-packages 内 ``__editable__*.pth``（路径行）与
 ``__editable__*finder*.py``（MAPPING 值）解析出的目标路径必须落在
@@ -35,6 +43,12 @@ editable 越界判据：site-packages 内 ``__editable__*.pth``（路径行）�
         --plugins-root "$env:APPDATA\\agentos\\plugins" \\
         --boot-log <resources>\\kernel\\logs\\kernel.log.<启动日> \\
         --plugin-import llm=litellm
+
+用法（首启供给窗分语义 · D5 二测前预检）::
+
+    python scripts/check_plugin_runtime_health.py \\
+        --boot-log <resources>\\kernel\\logs\\kernel.log.<启动日> \\
+        --expect-provisioning-window 30
 """
 
 from __future__ import annotations
@@ -44,6 +58,7 @@ import json
 import re
 import subprocess
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 DEFAULT_SIGNATURES = (
@@ -51,6 +66,18 @@ DEFAULT_SIGNATURES = (
     "venv 解释器缺失",
     "has no attribute ",
 )
+# G2 供给期签名（D5 分语义对象，ADR 2026-11-28-plugin-uv-provision-decouple-
+# kernel）：首启 autoprovision 供给窗内的预期症状——窗内=PWINDOW（预期）、窗外=
+# 真故障。注意 "No module named "/"has no attribute "（sidecar 导入面）不在
+# 降级清单，恒 FAIL。
+PROVISION_WINDOW_SIGNATURES = (
+    "venv 解释器缺失",
+    "autoprovision",
+    "待复验",
+    "awaiting_provision",
+)
+# 内核日志行首时间戳形态（2026-11-28T07:26:08.795819Z，全行实测零豁免面）。
+_LOG_TS_PREFIX = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
 # 已知设计内降级（撞失败签名也豁免）：isolation 合宿进程无仓根，ConfigCenter
 # 探测必败 → 警告后文件回退直读 <安装位>/config 真身（isolation/workspace.py
 # _load_isolation_config 两级降级；「（文件回退）」二级失败才是真问题，不豁免）。
@@ -119,8 +146,12 @@ def editable_violations(site_packages: Path, allowed_roots: list[Path]) -> list[
             continue
         for target in parse_pth_targets(text):
             # 相对路径行（relocate 后形态）按 .pth 所在 site-packages 解析——
-            # site.addpackage 同义；按 CWD 解析会对包内合法指向误报越界
-            resolved_target = target if Path(target).is_absolute() else str(site_packages / target)
+            # site.addpackage 同义；按 CWD 解析会对包内合法指向误报越界。
+            # Windows 盘符路径（"D:\..."）在 POSIX 宿主上 PurePosixPath 判
+            # 「非绝对」会被错当相对路径接进 site-packages 内 → 越界漏报；
+            # 盘符/反斜杠形态按 Windows 语义判绝对（宿主无关越界判定）。
+            target_is_absolute = Path(target).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", target) is not None
+            resolved_target = target if target_is_absolute else str(site_packages / target)
             if not _under(resolved_target, allowed_roots):
                 violations.append(f"editable 越界 {pth.name} → {target}")
     for finder in sorted(site_packages.glob("__editable__*finder*.py")):
@@ -144,6 +175,68 @@ def find_venv_python(plugin_dir: Path) -> Path | None:
     return None
 
 
+def _parse_log_timestamp(line: str) -> datetime | None:
+    """行首内核日志时间戳（ISO8601 UTC Z 形）→ aware datetime；非时间戳行 None。"""
+    stripped = line.strip()
+    match = _LOG_TS_PREFIX.match(stripped)
+    if not match:
+        return None
+    try:
+        return datetime.fromisoformat(match.group(0).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _boot_start_timestamp(log_text: str) -> datetime | None:
+    """boot 起点 = 日志内首个可解析行首时间戳（kernel.log 按时序追加）。"""
+    for line in log_text.splitlines():
+        ts = _parse_log_timestamp(line)
+        if ts is not None:
+            return ts
+    return None
+
+
+def classify_boot_log(
+    log_text: str,
+    signatures: tuple[str, ...] = DEFAULT_SIGNATURES,
+    degradation_markers: tuple[str, ...] = KNOWN_DEGRADATION_MARKERS,
+    provision_window_minutes: float | None = None,
+) -> tuple[list[str], list[str]]:
+    """启动日志签名扫描（D5 分语义）：返回（failures, provision_warnings）。
+
+    provision_window_minutes 给定时：撞供给期签名（PROVISION_WINDOW_SIGNATURES）
+    且行时间戳落在 boot 起点 + 窗口内的行 → provision_warnings（预期供给窗，
+    不进 FAIL 计数）；窗外或无时间戳可归因 → failures（「重启后零供给签名」
+    硬 FAIL 门保持）。其余失败签名（缺 SDK / has no attribute）恒 failures。
+    命中已知设计内降级标记（degradation_markers）的行跳过，与 scan_boot_log
+    同款豁免。不带窗参数时供给类独有签名（awaiting_provision/待复验）维持
+    现状不可见——向后兼容。
+    """
+    failures: list[str] = []
+    provision_warnings: list[str] = []
+    window_end: datetime | None = None
+    if provision_window_minutes is not None:
+        boot_start = _boot_start_timestamp(log_text)
+        if boot_start is not None:
+            window_end = boot_start + timedelta(minutes=provision_window_minutes)
+    for lineno, line in enumerate(log_text.splitlines(), 1):
+        if any(marker in line for marker in degradation_markers):
+            continue
+        hits_provision = any(sig in line for sig in PROVISION_WINDOW_SIGNATURES)
+        desc = f"行{lineno}: {line.strip()[:200]}"
+        if provision_window_minutes is not None and hits_provision and window_end is not None:
+            ts = _parse_log_timestamp(line)
+            if ts is not None and ts <= window_end:
+                provision_warnings.append(desc)
+                continue
+        if any(sig in line for sig in signatures):
+            failures.append(desc)
+        elif provision_window_minutes is not None and hits_provision:
+            # 带窗参数而供给期签名落在窗外/不可归因——预期窗已闭仍见供给症状
+            failures.append(desc)
+    return failures, provision_warnings
+
+
 def scan_boot_log(
     log_text: str,
     signatures: tuple[str, ...] = DEFAULT_SIGNATURES,
@@ -154,13 +247,7 @@ def scan_boot_log(
     命中已知设计内降级标记（degradation_markers）的行跳过——这些警告在装机态
     是常态而非故障，撞上失败签名（如 "No module named "）不作失败计。
     """
-    hits: list[str] = []
-    for lineno, line in enumerate(log_text.splitlines(), 1):
-        if any(marker in line for marker in degradation_markers):
-            continue
-        if any(sig in line for sig in signatures):
-            hits.append(f"行{lineno}: {line.strip()[:200]}")
-    return hits
+    return classify_boot_log(log_text, signatures, degradation_markers)[0]
 
 
 def plugin_cohost_group(plugin_dir: Path) -> str | None:
@@ -187,11 +274,17 @@ def run_checks(
     strict_missing_venv: bool,
     runner=None,
     signatures: tuple[str, ...] = DEFAULT_SIGNATURES,
+    provision_window_minutes: float | None = None,
 ) -> dict:
-    """汇总三类检查 → 结构化报告（failures 非空 = 不健康）。"""
+    """汇总三类检查 → 结构化报告（failures 非空 = 不健康）。
+
+    provision_warnings = 预期供给窗签名（D5，窗参数给定时才可能非空），
+    不参与 ok 判定。
+    """
     runner = runner or _default_runner
     failures: list[str] = []
     warnings: list[str] = []
+    provision_warnings: list[str] = []
     cohosted: list[str] = []
     checked = {"venvs": 0, "plugins": 0, "boot_logs": 0, "cohosted": 0}
 
@@ -240,13 +333,19 @@ def run_checks(
         except OSError as exc:
             failures.append(f"boot 日志不可读 {log_path}: {exc}")
             continue
-        for hit in scan_boot_log(text, signatures):
+        log_failures, log_pwindow = classify_boot_log(
+            text, signatures, provision_window_minutes=provision_window_minutes
+        )
+        for hit in log_failures:
             failures.append(f"boot 日志失败签名 {log_path.name} {hit}")
+        for hit in log_pwindow:
+            provision_warnings.append(f"boot 日志供给窗签名 {log_path.name} {hit}")
 
     return {
         "ok": not failures,
         "failures": failures,
         "warnings": warnings,
+        "provision_warnings": provision_warnings,
         "cohosted": cohosted,
         "checked": checked,
     }
@@ -323,6 +422,14 @@ def main() -> int:
         help="指定插件的额外导入金丝雀（可重复，如 llm=litellm）",
     )
     parser.add_argument("--strict-missing-venv", action="store_true", help="缺 venv 解释器升级为失败")
+    parser.add_argument(
+        "--expect-provisioning-window",
+        type=float,
+        default=None,
+        metavar="MINUTES",
+        help="预期供给窗分钟数（自 boot 起点计）：窗内 G2 供给期签名降为 PWINDOW"
+        "单列不进 FAIL，窗外仍硬 FAIL；不带此参数行为与现状一致",
+    )
     parser.add_argument("--json", action="store_true", help="JSON 输出（机器消费）")
     args = parser.parse_args()
 
@@ -342,6 +449,7 @@ def main() -> int:
         allowed_roots=allowed,
         plugin_imports=plugin_imports,
         strict_missing_venv=args.strict_missing_venv,
+        provision_window_minutes=args.expect_provisioning_window,
     )
 
     if args.json:
@@ -354,6 +462,10 @@ def main() -> int:
         )
         for item in report["cohosted"]:
             print(f"  COHOST {item}")
+        if report["provision_warnings"]:
+            print(f"  ── 预期供给窗 PWINDOW（{len(report['provision_warnings'])} 条，不进 FAIL 计数）──")
+        for item in report["provision_warnings"]:
+            print(f"  PWINDOW {item}")
         for warning in report["warnings"]:
             print(f"  WARN {warning}")
         for failure in report["failures"]:

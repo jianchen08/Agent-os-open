@@ -26,12 +26,18 @@ import json
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import aiohttp
-from aiohttp import web
+if TYPE_CHECKING:
+    import aiohttp
+    from aiohttp import web
 
 logger = logging.getLogger(__name__)
+
+# aiohttp 惰性导入契约：模块装载不带 aiohttp（Q17 §3 懒导入候选 2，
+# 通道未配置的部署纯白付），仅在启动反向 WS 服务端（connect/_ws_handler）
+# 时首调导入；缺依赖时在首调建连处抛 ImportError（原模块级导入同一报错，
+# 时点后移）。
 
 # 类型别名
 MessageCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -108,6 +114,9 @@ class OneBotClient:
         同时创建 HTTP session 用于发送消息。
         """
         self._running = True
+        import aiohttp  # noqa: PLC0415 — 惰性：建连首调才导入（模块装载不带 aiohttp）
+        from aiohttp import web  # noqa: PLC0415 — 同上（web 为 aiohttp 子模块）
+
         self._session = aiohttp.ClientSession()
 
         retry_count = 0
@@ -280,6 +289,9 @@ class OneBotClient:
         Returns:
             WebSocket 响应；鉴权失败时返回 401 文本响应
         """
+        import aiohttp  # noqa: PLC0415 — 惰性：反向 WS 已建连后才可达（首调后零开销）
+        from aiohttp import web  # noqa: PLC0415 — 同上
+
         if not self._verify_access_token(request):
             logger.warning(
                 "OneBot WS connection rejected: invalid access_token from %s",

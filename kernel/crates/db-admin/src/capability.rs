@@ -761,7 +761,11 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // 全程持锁=整用例串行化的目的本身，同任务不重入
     async fn clear_execution_data_scenarios_matrix() {
+        let _guard = crate::CLEAR_EXEC_REGISTRY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let registry = agentos_session::pipeline_state_registry::global_registry();
 
         // 场景 1：真运行中（DB running + 内存 registry 命中）→ 409，数据不动。

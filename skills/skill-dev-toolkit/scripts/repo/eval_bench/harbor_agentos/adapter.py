@@ -78,8 +78,7 @@ class AgentOSAgentOptions(AgentOptions):
 
     kernel_url: str = Field(
         default="",
-        description="AgentOS 内核 HTTP 基址（空 = AGENTOS_KERNEL_URL env → "
-        f"{DEFAULT_KERNEL_URL}）",
+        description=f"AgentOS 内核 HTTP 基址（空 = AGENTOS_KERNEL_URL env → {DEFAULT_KERNEL_URL}）",
     )
     kernel_username: str = Field(default="admin", description="内核登录用户名")
     agent_id: str = Field(
@@ -94,9 +93,7 @@ class AgentOSAgentOptions(AgentOptions):
         "本 option 只作 task.toml 缺席时的兜底，勿作缺省写非零值"
         "（R16 实证：Field 缺省 1800 短路整条链）",
     )
-    stream_timeout_s: float = Field(
-        default=1800.0, description="WS 收流上限（秒；仅 dispatch_mode=session 用）"
-    )
+    stream_timeout_s: float = Field(default=1800.0, description="WS 收流上限（秒；仅 dispatch_mode=session 用）")
     workspace_root: str = Field(
         default="",
         description="宿主工作空间根目录（空 = logs_dir/agentos-workspaces）",
@@ -283,18 +280,12 @@ class AgentOSHarborAgent(BaseAgent):
         失败（trial 判错），绝不静默降级为内联（会撞 task_submit 2000 字闸）。
         """
         encoded = base64.b64encode(instruction.encode("utf-8")).decode("ascii")
-        cmd = (
-            "mkdir -p /workspace && "
-            f"printf %s {encoded} | base64 -d > {CONTAINER_INSTRUCTION_PATH}"
-        )
+        cmd = f"mkdir -p /workspace && printf %s {encoded} | base64 -d > {CONTAINER_INSTRUCTION_PATH}"
         result = await environment.exec(cmd, timeout_sec=30)
         rc = getattr(result, "return_code", None)
         if rc != 0:
             stderr = str(getattr(result, "stderr", ""))[:300]
-            raise RuntimeError(
-                f"指令文件写入容器失败（rc={rc}）: {stderr} "
-                f"| path={CONTAINER_INSTRUCTION_PATH}"
-            )
+            raise RuntimeError(f"指令文件写入容器失败（rc={rc}）: {stderr} | path={CONTAINER_INSTRUCTION_PATH}")
         return CONTAINER_INSTRUCTION_PATH
 
     async def run(
@@ -314,14 +305,10 @@ class AgentOSHarborAgent(BaseAgent):
         失败路径都要解绑，失败信息在清理后照常抛出（trial 判失败）。
         """
         if self._bridge is None or self._workspace is None or self._container_ref is None:
-            raise RuntimeError(
-                "run 前必须先 setup（容器解析/工作空间/绑定三件缺一即显式失败）"
-            )
+            raise RuntimeError("run 前必须先 setup（容器解析/工作空间/绑定三件缺一即显式失败）")
         opts: AgentOSAgentOptions = self.options  # type: ignore[assignment]
         if opts.dispatch_mode not in DISPATCH_MODES:
-            raise RuntimeError(
-                f"dispatch_mode 非法: {opts.dispatch_mode!r}（合法值 {DISPATCH_MODES}）"
-            )
+            raise RuntimeError(f"dispatch_mode 非法: {opts.dispatch_mode!r}（合法值 {DISPATCH_MODES}）")
         session_label = self.session_id or f"agentos-{uuid.uuid4().hex[:8]}"
         # R19：轮询预算第一优先源 = 评测基准自己的 task.toml（[agent]
         # timeout_sec，harbor trial 同源执法）；logs_dir = trial_dir/agent，
@@ -338,9 +325,7 @@ class AgentOSHarborAgent(BaseAgent):
             if opts.dispatch_mode == "task":
                 _, needs_file = compose_task_description(instruction, poll_budget)
                 if needs_file:
-                    instruction_file_path = await self._stage_instruction_file(
-                        environment, instruction
-                    )
+                    instruction_file_path = await self._stage_instruction_file(environment, instruction)
             outcome = await self._bridge.run_task(
                 instruction,
                 workspace=str(self._workspace),
@@ -356,8 +341,7 @@ class AgentOSHarborAgent(BaseAgent):
             if not outcome.ok:
                 raise RuntimeError(self._non_converged_detail(outcome))
             logger.info(
-                "[AgentOSHarborAgent] 管道已收敛，控制权交还 Harbor"
-                " | mode=%s | pipeline=%s | status=%s",
+                "[AgentOSHarborAgent] 管道已收敛，控制权交还 Harbor | mode=%s | pipeline=%s | status=%s",
                 outcome.dispatch_mode,
                 outcome.pipeline_id,
                 outcome.task_status if outcome.dispatch_mode == "task" else outcome.run_status,
@@ -372,10 +356,7 @@ class AgentOSHarborAgent(BaseAgent):
     def _non_converged_detail(outcome: Any) -> str:
         """未收敛 raise 消息（按通道分形，坐标全量入消息面）。"""
         if outcome.dispatch_mode == "task":
-            detail = (
-                "AgentOS 任务未正常收敛 | mode=task"
-                f" | task_status={outcome.task_status} | task={outcome.task_id}"
-            )
+            detail = f"AgentOS 任务未正常收敛 | mode=task | task_status={outcome.task_status} | task={outcome.task_id}"
             if outcome.task_error:
                 detail += f" | error={outcome.task_error}"
             return detail

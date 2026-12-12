@@ -32,6 +32,8 @@ export function PromptPreviewModal({ agent, isOpen, onClose }: PromptPreviewModa
   const [copied, setCopied] = useState(false)
   const query = useQuery({
     queryKey: ['agentPromptPreview', agent?.id],
+    // enabled 已保证 agent 非空；queryFn 只在打开且有 agent 时执行
+    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- 同上
     queryFn: () => getAgentPromptPreview(agent!.id),
     enabled: isOpen && !!agent,
   })
@@ -129,4 +131,3 @@ export function PromptPreviewModal({ agent, isOpen, onClose }: PromptPreviewModa
   )
 }
 
-export default PromptPreviewModal

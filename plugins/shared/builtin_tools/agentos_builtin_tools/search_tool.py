@@ -27,20 +27,20 @@ ENHANCED_SEARCH_SCHEMA: dict[str, Any] = {
         "query": {
             "type": "string",
             "description": (
-                "搜索关键词或正则表达式（字面子串匹配，use_regex=true 才是正则；"
-                "不支持 * 通配符，filename 搜索直接用文件名子串，勿带 * 或 ?）"
+                "搜索词：默认按字面子串匹配，use_regex=true 才按正则；"
+                "不支持 * ? 通配符（filename 搜索也用文件名子串）"
             ),
         },
         "path": {"type": "string", "description": "搜索起始路径", "default": "."},
         "search_type": {
             "type": "string",
             "enum": ["text", "filename"],
-            "description": "搜索类型：text=内容搜索，filename=文件名搜索",
+            "description": "text=搜内容；filename=搜文件名",
             "default": "text",
         },
         "file_pattern": {"type": "string", "description": "文件过滤模式（如 *.py）"},
         "case_sensitive": {"type": "boolean", "description": "是否区分大小写", "default": False},
-        "use_regex": {"type": "boolean", "description": "是否使用正则表达式", "default": False},
+        "use_regex": {"type": "boolean", "description": "是否按正则匹配", "default": False},
         "context_lines": {"type": "integer", "description": "上下文行数", "default": 2},
         "max_results": {"type": "integer", "description": "最大结果数", "default": 100},
         "max_depth": {"type": "integer", "description": "最大递归深度", "default": 20},

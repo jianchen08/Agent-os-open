@@ -334,16 +334,20 @@ class TestGateProbeAndEdgeCases:
 
 # ── 3. task_submit / task_evaluate 接线边界 ──────────────────────────
 
+#: 三插件合并后的装载面：两工具并入 tasks 插件，提交面 = submit_tool.py、
+#: 评估面 = tool.py（工具名与接线不变）。
+_MERGED_TOOL_FILES = {"task_submit": "submit_tool.py", "task_evaluate": "tool.py"}
+
 
 def _load_plugin_tool(mod_name: str, plugin_rel: str) -> Any:
     if mod_name in sys.modules:
         return sys.modules[mod_name]
-    plugin_dir = _SHARED_ROOT / plugin_rel
-    for d in (plugin_dir, _SHARED_ROOT, _SHARED_ROOT / "tasks", _SHARED_ROOT.parent, _SDK_ROOT):
+    plugin_dir = _SHARED_ROOT / "tasks"
+    for d in (plugin_dir, _SHARED_ROOT, _SHARED_ROOT.parent, _SDK_ROOT):
         s = str(d)
         if s not in sys.path:
             sys.path.insert(0, s)
-    spec = importlib.util.spec_from_file_location(mod_name, plugin_dir / "tool.py")
+    spec = importlib.util.spec_from_file_location(mod_name, plugin_dir / _MERGED_TOOL_FILES[plugin_rel])
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module

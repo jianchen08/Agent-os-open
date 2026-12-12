@@ -85,4 +85,10 @@ describe('/api/v1 内核端点契约对账（P2-7）', () => {
     expect(kernelRoutes).toContain('/api/v1/pipelines/state')
     expect(kernelRoutes).toContain('/api/v1/pipelines')
   })
+
+  it('管道行管理动作端点按 pipeline_id 替换插件端点模板占位符', () => {
+    expect(API_ENDPOINTS.PIPELINES.DELETE('pipe-1')).toBe('/ext/task_service/pipelines/pipe-1')
+    expect(API_ENDPOINTS.PIPELINES.PAUSE('pipe-1')).toBe('/ext/task_service/pipelines/pipe-1/pause')
+    expect(API_ENDPOINTS.PIPELINES.RESUME('pipe-1')).toBe('/ext/task_service/pipelines/pipe-1/resume')
+  })
 })

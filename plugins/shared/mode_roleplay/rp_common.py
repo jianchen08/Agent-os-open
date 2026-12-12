@@ -104,16 +104,15 @@ webview 面板页（工作区 tab 面板，manifest detachable 声明悬浮窗�
   宿主桥建扮演会话，开场白/用户设定经会话执行选项快照随消息透传），未知
   play_mode 400 显式拒绝。
 
-种子单元的共享边界：profile 服务与面板页 HttpHandleResponse 封装收敛到
-共享根 _libs 基面（mode_server_base；bootstrap 的 SDK 位置锚使播种副本可达
-共享根），读数桥与卡/包物料面仍在本文件内联。
+种子单元的共享边界：profile 服务、面板页 HttpHandleResponse 封装与读数桥骨架
+（provider 注册降级 / on_load 注入体 / json 响应封装）收敛到共享根 _libs 基面
+（mode_server_base；bootstrap 的 SDK 位置锚使播种副本可达共享根），卡/包物料面
+仍在本文件内联。
 """
 # config-write-surface-exempt: 模式物料写用户数据层(user_space双根,出厂件只读)
 from __future__ import annotations
 
-import base64
 import importlib.util  # noqa: F401
-import json
 import logging
 import os
 import re
@@ -125,11 +124,17 @@ from typing import Any, TypeGuard  # noqa: F401
 
 import yaml  # noqa: F401
 from _libs.card_contract import flatten_variables  # noqa: E402 — 卡片变量扁平化（_pack_tick_listing）
+from _libs.mode_server_base import (  # noqa: E402 — 骨架基面（读数桥/响应封装薄壳委托）
+    call_provider,
+    install_kernel_read_providers,
+    json_response,
+    reset_providers as _reset_providers_state,
+    set_provider,
+)
 from card_lint import TICK_WHEN_OPS, lint_tick  # noqa: E402 — when 键域与 lint 单源（_pack_tick_listing）
 
 from agentos_plugin_sdk import AgentOSPlugin
 from agentos_plugin_sdk.bootstrap import bootstrap_plugin  # noqa: F401
-from agentos_plugin_sdk.capability import bind_capability_caller
 
 plugin = AgentOSPlugin("mode_roleplay")
 
@@ -180,34 +185,20 @@ logger = logging.getLogger("mode_roleplay")
 
 
 def _set_provider(name: str, fn: Any) -> None:
-    """注册内核读 provider（幂等，重复注入以后者为准）。"""
-    _PROVIDERS[name] = fn
-    _WARNED.discard(name)
+    """注册内核读 provider（幂等，重复注入以后者为准；实现在 _libs 基面）。"""
+    set_provider(_PROVIDERS, _WARNED, name, fn)
 
 
 
 def reset_providers() -> None:
-    """清空全部 provider（单测隔离用）。"""
-    _PROVIDERS.clear()
-    _WARNED.clear()
+    """清空全部 provider（单测隔离用；实现在 _libs 基面）。"""
+    _reset_providers_state(_PROVIDERS, _WARNED)
 
 
 
 async def _call_provider(name: str, **kwargs: Any) -> Any:
-    """调用已注入 provider；未注入/调用失败时 warn 一次并返回空（读面降级）。"""
-    fn = _PROVIDERS.get(name)
-    if fn is None:
-        if name not in _WARNED:
-            _WARNED.add(name)
-            logger.warning("provider %s 未注入（内核能力不可用），降级空数据", name)
-        return []
-    try:
-        return await fn(**kwargs)
-    except Exception as exc:  # noqa: BLE001 —— 读面降级：能力失败不崩 handler
-        if name not in _WARNED:
-            _WARNED.add(name)
-            logger.warning("provider %s 调用失败（降级空数据）: %s", name, exc)
-        return []
+    """调用已注入 provider；未注入/调用失败时 warn 一次并返回空（实现在 _libs 基面）。"""
+    return await call_provider(_PROVIDERS, _WARNED, logger, name, **kwargs)
 
 
 
@@ -231,27 +222,7 @@ async def _resolve_workspace(session_id: str) -> str | None:
 @plugin.on_load
 async def _on_load(_params: dict[str, Any]) -> None:
     """注入内核读 providers（调用时惰性取能力——on_load 时机能力握手未必完成）。"""
-
-    async def _state_rows() -> Any:
-        handle = plugin.get_capability("pipeline-state")
-        rows = await handle.call("list", {})
-        return rows if isinstance(rows, list) else []
-
-    async def _messages(pipeline_id: str, limit: int | None = None) -> Any:
-        params: dict[str, Any] = {"pipeline_id": pipeline_id}
-        if limit is not None:
-            params["limit"] = int(limit)
-        handle = plugin.get_capability("service-registry")
-        return await handle.call("messages.list", params)
-
-    async def _invoke(payload: dict[str, Any]) -> Any:
-        te = plugin.get_capability("tool-executor")
-        caller = bind_capability_caller(te, "tool-executor")
-        return await caller("tool-executor.invoke", payload)
-
-    _set_provider("pipeline-state", _state_rows)
-    _set_provider("messages", _messages)
-    _set_provider("tool-executor", _invoke)
+    install_kernel_read_providers(plugin, _set_provider)
 
 
 # ── 数据归一（pipeline-state 行 = 扁平点号键摘要，mode/task.* 经出口白名单）────────
@@ -292,14 +263,8 @@ _PANEL_HTML_PATH = os.path.join(
 _GAME_HOST_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 def _json_response(payload: dict[str, Any], status: int = 200) -> dict[str, Any]:
-    """任意 JSON 对象 → HttpHandleResponse（body base64，内核约定）。"""
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    return {
-        "status": status,
-        "headers": {"Content-Type": "application/json; charset=utf-8"},
-        "body": base64.b64encode(body).decode("ascii"),
-        "body_encoding": "base64",
-    }
+    """任意 JSON 对象 → HttpHandleResponse（body base64，内核约定；实现在 _libs 基面）。"""
+    return json_response(payload, status)
 
 
 

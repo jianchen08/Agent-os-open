@@ -21,77 +21,7 @@
     "idle_timeout_secs": 0
   },
   "capabilities": {
-    "tools": [
-      {
-        "name": "hindsight.recall",
-        "description": "Recall relevant memories from a hindsight bank",
-        "render": {
-          "card": "generic"
-        },
-        "input_schema": {
-          "properties": {
-            "bank_id": {
-              "type": "string",
-              "description": "Memory bank id (tenant isolation key)"
-            },
-            "query": {
-              "type": "string",
-              "description": "Recall query"
-            },
-            "top_k": {
-              "type": "integer",
-              "default": 5,
-              "minimum": 1,
-              "maximum": 100
-            },
-            "memory_type": {
-              "type": "string",
-              "description": "Optional client-side filter by memory_type"
-            },
-            "tags": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "description": "Optional server-side tag filter. A thread tag (\"thread-X\" or \"session:thread-X\") triggers cross-bank recall: fan out over session banks (capped) with boolean tag groups, so session-X memories match wherever they landed."
-            },
-            "tags_match": {
-              "type": "string",
-              "default": "any",
-              "description": "Tag match mode: any/all/any_strict/all_strict/exact"
-            }
-          },
-          "required": [
-            "query"
-          ],
-          "type": "object"
-        },
-        "output_schema": {
-          "type": "object",
-          "properties": {
-            "results": {
-              "type": "array",
-              "items": {
-                "type": "object"
-              },
-              "description": "召回条目（{id, content, score, memory_type?, metadata?, bank_id?}）"
-            },
-            "total": {
-              "type": "integer",
-              "description": "返回条数"
-            },
-            "error": {
-              "type": "string",
-              "description": "降级/失败原因（成功或缺席）"
-            }
-          },
-          "required": [
-            "results",
-            "total"
-          ]
-        }
-      }
-    ],
+    "tools": [],
     "route_signals": [],
     "lifecycle_hooks": [
       "on_load",
@@ -586,6 +516,49 @@
           "type": "string",
           "default": "",
           "description": "记忆向量检索用的嵌入模型，填 llm.yaml models 键名（如 bge-m3）则使用对应云端 provider；留空使用本地向量模式（hindsight 内置 BAAI/bge-m3 ONNX，经 HF 镜像自动下载）"
+        }
+      ]
+    },
+    {
+      "id": "embedding_on_demand",
+      "label": "向量模型按需化",
+      "description": "记忆向量模型（本地 bge-m3 ONNX）的驻留与触发语义（FP-EMB，2026-12-10 签发）：平时不驻留，待向量化增量攒批/批量导入/时间兜底时启动一轮补嵌批处理，空闲窗后卸载模型会话；只算增量不全量重算，增量账本落库可续跑。改动后经 watcher respawn 生效。",
+      "fields": [
+        {
+          "name": "write_mode",
+          "label": "写入模式",
+          "type": "string",
+          "enum": ["deferred", "sync"],
+          "default": "deferred",
+          "description": "deferred（默认，签发 FP-EMB 即接受其可见性差异）：写入只落原文、跳过向量化并登记待嵌账本，攒批/导入/兜底触发时一轮补嵌——批处理窗内新记忆不可语义检索（recall 与关键词搜索查不到），documents 原文/tag 定向可读，补嵌完成后恢复语义可检索。sync：与现状逐语义等价——写入即向量化、写后立即可语义检索，不引入批处理账本。"
+        },
+        {
+          "name": "batch_threshold",
+          "label": "攒批触发阈值（条）",
+          "type": "integer",
+          "default": 20,
+          "description": "待嵌增量累计达到该条数即触发一轮补嵌批处理。默认 20 的依据（perf_20261209 §六实测）：单条向量化 p50 1.7s、模型载入 3.5–4.0s，≥20 条才值得一次独立加载；装机日均簇均次 5.4/2.1，阈值 20 意味着多数簇由时间兜底收尾。"
+        },
+        {
+          "name": "bulk_import_chunks",
+          "label": "批量导入触发阈值（chunks）",
+          "type": "integer",
+          "default": 50,
+          "description": "单次写入产生的待嵌增量（retained chunks 计入口径）达到该值立即触发一轮补嵌，不等攒批阈值。默认 50 的依据：装机现状无批量导入样本，取保守值，可按实际导入粒度调整。"
+        },
+        {
+          "name": "backstop_interval_secs",
+          "label": "时间兜底间隔（秒）",
+          "type": "integer",
+          "default": 43200,
+          "description": "攒批阈值未到时，距上次向量化超过该间隔也跑一轮（仅在有待嵌增量时；无增量空转零加载）。默认 43200（12 小时）≈一天 2 次，量级吻合需求裁定「一天 1~2 次」。"
+        },
+        {
+          "name": "model_idle_unload_secs",
+          "label": "模型空闲卸载窗（秒）",
+          "type": "integer",
+          "default": 900,
+          "description": "向量模型会话空闲超过该秒数且无待嵌增量即卸载（0=永不卸载）。默认 900（15 分钟）的依据：实测模型级重载 3.5–4.0s（热缓存），装机调用簇内相邻间隔中位 0–95s、p75 95–302s——15 分钟覆盖簇内空闲、簇间必卸。"
         }
       ]
     }

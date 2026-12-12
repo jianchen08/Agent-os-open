@@ -17,6 +17,7 @@ import asyncio
 import importlib.util
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 from tests._stdlib_guard import ensure_stdlib_module
@@ -30,12 +31,13 @@ pytestmark = pytest.mark.unit
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SDK_DIR = _REPO_ROOT / "plugins" / "sdk" / "src"
 _TASKS_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"
-_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "task_submit"
+_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"  # 三插件合并后提交面实现 = submit_tool.py
 _SYSTEM_DIR = _REPO_ROOT / "plugins" / "shared"
 _SHARED_DIR = _REPO_ROOT / "plugins" / "shared"
 
 _SERVER_MOD = "task_submit_server_wiring_test_mod"
 _TOOL_MOD = "task_submit_tool_wiring_test_mod"
+_EVAL_TOOL_MOD = "task_eval_tool_wiring_test_mod"
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -53,18 +55,26 @@ def _module_sys_path():
 
 @pytest.fixture
 def wiring(monkeypatch):
-    """装载 server.py（含 on_load 注册）+ 独立的 tool.py 实例，返回 (server, tool)。
+    """装载 server.py（含 on_load 注册）+ 独立的 submit_tool.py 实例，返回 (server, tool)。
 
-    server 模块的 `import tool as tool_mod` 会命中 sys.path 上的 tool.py——用
-    monkeypatch 把 sys.modules['tool'] 钉到本测试装载的实例，保证注入点与断言
-    面是同一模块对象。
+    server 模块的 `import submit_tool` 会命中 sys.path 上的 submit_tool.py——用
+    monkeypatch 把 sys.modules['submit_tool'] 钉到本测试装载的实例，保证注入点与
+    断言面是同一模块对象。`import tool`（评估工具实现）同法钉到本插件 tool.py：
+    全量套件里裸名 tool 会被其他插件的同名模块占据，_setup_eval_executor 注入
+    即 AttributeError（2026-12-11 全量车道实证）。
     """
-    tool_spec = importlib.util.spec_from_file_location(_TOOL_MOD, _TOOL_DIR / "tool.py")
+    tool_spec = importlib.util.spec_from_file_location(_TOOL_MOD, _TOOL_DIR / "submit_tool.py")
     tool_mod = importlib.util.module_from_spec(tool_spec)
     sys.modules[_TOOL_MOD] = tool_mod
-    sys.modules["tool"] = tool_mod
+    sys.modules["submit_tool"] = tool_mod
     try:
         tool_spec.loader.exec_module(tool_mod)
+
+        eval_spec = importlib.util.spec_from_file_location(_EVAL_TOOL_MOD, _TOOL_DIR / "tool.py")
+        eval_mod = importlib.util.module_from_spec(eval_spec)
+        sys.modules[_EVAL_TOOL_MOD] = eval_mod
+        sys.modules["tool"] = eval_mod
+        eval_spec.loader.exec_module(eval_mod)
 
         server_spec = importlib.util.spec_from_file_location(
             _SERVER_MOD, _TOOL_DIR / "server.py")
@@ -73,7 +83,7 @@ def wiring(monkeypatch):
         server_spec.loader.exec_module(server_mod)
         yield server_mod, tool_mod
     finally:
-        for name in (_TOOL_MOD, _SERVER_MOD, "tool"):
+        for name in (_TOOL_MOD, _EVAL_TOOL_MOD, _SERVER_MOD, "submit_tool", "tool"):
             sys.modules.pop(name, None)
         tool_mod._chat_sender = None
         tool_mod._agent_registry_lookup = None
@@ -101,6 +111,11 @@ def _install_capabilities(server_mod, monkeypatch, responders):
             if name not in responders:
                 raise KeyError(f"capability 未注册: {name}")
             return handles.setdefault(name, _FakeHandle(responders[name]))
+
+        def get_config(self):
+            # 三插件合并后 server._on_load 以 data_dir 引导 TaskService；
+            # 桩给独立临时目录，避免扫描/落盘到仓库真实数据面。
+            return {"data_dir": tempfile.mkdtemp(prefix="task-wiring-")}
 
     monkeypatch.setattr(server_mod, "plugin", _FakePlugin())
     return handles
@@ -281,10 +296,10 @@ class _StubTool:
         return self._result
 
 
-def _patch_tool_class(server_mod, monkeypatch, result):
-    """把 server 模块的 TaskSubmitTool 换成桩（构造时回放给定结果）。"""
+def _patch_tool_class(tool_mod, monkeypatch, result):
+    """把 submit_tool 模块的 TaskSubmitTool 换成桩（server 包装器经该模块取用）。"""
     stub = _StubTool(result)
-    monkeypatch.setattr(server_mod, "TaskSubmitTool", lambda: stub)
+    monkeypatch.setattr(tool_mod, "TaskSubmitTool", lambda: stub)
     return stub
 
 
@@ -301,9 +316,9 @@ def _failed(error, error_code=None, metadata=None):
 
 def test_task_submit_success_returns_output_payload(wiring, monkeypatch):
     """成功 → 直接返回 result.output（不包额外信封）。"""
-    server_mod, _ = wiring
+    server_mod, tool_mod = wiring
     payload = {"task_id": "t1", "status": "pending"}
-    stub = _patch_tool_class(server_mod, monkeypatch, _completed(payload))
+    stub = _patch_tool_class(tool_mod, monkeypatch, _completed(payload))
 
     out = asyncio.run(server_mod.task_submit(goal_title="g"))
 
@@ -317,8 +332,8 @@ def test_task_submit_failure_passes_error_without_code(wiring, monkeypatch):
     失败载荷必须显式 success=False：内核 invoker 成败只认显式 success 键，
     裸 {"error": …} 会被判成功信封（契约见 ADR 2026-09-28）。
     """
-    server_mod, _ = wiring
-    _patch_tool_class(server_mod, monkeypatch, _failed("目标不存在"))
+    server_mod, tool_mod = wiring
+    _patch_tool_class(tool_mod, monkeypatch, _failed("目标不存在"))
 
     out = asyncio.run(server_mod.task_submit(goal_title="g"))
 
@@ -327,8 +342,8 @@ def test_task_submit_failure_passes_error_without_code(wiring, monkeypatch):
 
 def test_task_submit_failure_hoists_error_code_and_metadata(wiring, monkeypatch):
     """失败带 error_code 与结构化 metadata → 逐键提升到载荷（错误是值）。"""
-    server_mod, _ = wiring
-    _patch_tool_class(server_mod, monkeypatch, _failed(
+    server_mod, tool_mod = wiring
+    _patch_tool_class(tool_mod, monkeypatch, _failed(
         "编排键不存在", error_code="ORCHESTRATION_NOT_FOUND",
         metadata={"missing_fields": ["target_id"], "orchestration_key": "k1",
                   "suggestion": "改用 x"}))
@@ -345,8 +360,8 @@ def test_task_submit_failure_hoists_error_code_and_metadata(wiring, monkeypatch)
 
 def test_task_submit_failure_drops_none_valued_metadata_keys(wiring, monkeypatch):
     """metadata 中值为 None 的键被剔除（不透出空占位）。"""
-    server_mod, _ = wiring
-    _patch_tool_class(server_mod, monkeypatch, _failed(
+    server_mod, tool_mod = wiring
+    _patch_tool_class(tool_mod, monkeypatch, _failed(
         "失败", error_code="E", metadata={"a": 1, "b": None}))
 
     out = asyncio.run(server_mod.task_submit(goal_title="g"))

@@ -285,6 +285,15 @@ prepare_node_modules() { # $1 = 仓内相对目录（''=根）；$2 = "install"|
         mkdir -p "$wt_dir"
         log "prep: 主仓 $rel node_modules 缺失，worktree 侧 npm install 自愈（坑㊿配方）"
     fi
+    # frontend/package-lock.json 是 gitignored 件（.gitignore:297），worktree 检出
+    # 不带锁；npm 11 对 junction node_modules 会先删链接再按「无锁」解析最新版
+    # （2026-12-12 打包轮实证：缓存 packument 缺刚发布的 use-effect-event@0.0.7
+    # → ETARGET 假缺）。主仓锁件是依赖面真值（cloud 段同款 copy）——缺锁先补，
+    # 保证 worktree 与主仓同树、烘包可复现。
+    if [[ ! -f "$WT_ROOT${rel:+/$rel}/package-lock.json" && -f "$REPO_ROOT${rel:+/$rel}/package-lock.json" ]]; then
+        cp -f "$REPO_ROOT${rel:+/$rel}/package-lock.json" "$WT_ROOT${rel:+/$rel}/package-lock.json"
+        log "prep: $rel package-lock.json 主仓种子补位（gitignored 锁件，worktree 检出不带）"
+    fi
     # npm install 始终跑：rebuild 只重挂 .bin，修不了被工作区还原削掉的包体（坑㊿教训：
     # rolldown 缺失症状在包不在 bin）；健康树上 --prefer-offline 为秒级 no-op。
     (cd "$WT_ROOT${rel:+/$rel}" && npm install --prefer-offline --no-audit --no-fund --loglevel=error >/dev/null) \
@@ -434,7 +443,10 @@ build_wsl_cdylib() { # $1 = 插件名：worktree HEAD 源码 WSL 编 x86_64 cdyl
     local plugin="$1" so="$WT_ROOT/plugins/shared/$1/libpipeline_$1_native.so"
     local built="$WT_ROOT/plugins/shared/$1/target/release/libpipeline_$1_native.so"
     local wt_wsl
-    wt_wsl="$(printf '%s' "$WT_ROOT" | sed -e 's|^/\([a-zA-Z]\)/|/mnt/\L\1/|')"
+    # WT_ROOT 允许 MSYS 形（/e/...）或 Windows 形（E:/...）；只认前者时
+    # Windows 形会原样进 WSL 变非法 cd 路径（2026-12-12 打包轮实证：mobile
+    # 段 cd E:/... no such file）。两形都归一成 /mnt/<drive>/。
+    wt_wsl="$(printf '%s' "$WT_ROOT" | sed -e 's|^\([a-zA-Z]\):/|/mnt/\L\1/|' -e 's|^/\([a-zA-Z]\)/|/mnt/\L\1/|')"
     log "mobile: WSL 编 x86_64 cdylib $plugin（HEAD 源码，离线缓存）"
     MSYS_NO_PATHCONV=1 wsl -d Ubuntu -- bash -c '
         set -euo pipefail

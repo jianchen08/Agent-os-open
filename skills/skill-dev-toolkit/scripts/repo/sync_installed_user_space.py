@@ -466,9 +466,7 @@ def _tier1_entries(repo_root: Path) -> set[str]:
     """
     manifest = repo_root / _TIER1_MANIFEST_REL
     if not manifest.is_file():
-        raise SystemExit(
-            f"[REFUSE] Tier1 分级清单缺失: {manifest}——Tier1 不可辨别，拒绝任何插件写入。"
-        )
+        raise SystemExit(f"[REFUSE] Tier1 分级清单缺失: {manifest}——Tier1 不可辨别，拒绝任何插件写入。")
     try:
         doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
@@ -516,9 +514,7 @@ def _hash_plugin_tree(plugin_dir: Path) -> dict[str, str]:
     return dict(sorted(files.items()))
 
 
-def _diff_against_baseline(
-    current_files: dict[str, str], baseline_files: dict[str, str]
-) -> list[str]:
+def _diff_against_baseline(current_files: dict[str, str], baseline_files: dict[str, str]) -> list[str]:
     """用户目录当前哈希 vs 基线：改动文件清单（posix 相对路径，排序稳定）。
 
     空列表 = 与基线一致（用户未改）。与安装器 diffAgainstBaseline 同语义：
@@ -557,9 +553,7 @@ def _load_baseline(user_root: Path) -> dict | None:
     return parsed
 
 
-def _upsert_baseline_entry(
-    user_root: Path, baseline: dict | None, plugin_id: str, entry: dict, now_iso: str
-) -> None:
+def _upsert_baseline_entry(user_root: Path, baseline: dict | None, plugin_id: str, entry: dict, now_iso: str) -> None:
     """把 sync 后的插件条目写入基线。
 
     已存在基线 → 原位更新该条目（其余条目与 package_version 原样保留）；
@@ -627,9 +621,7 @@ def _apply_seed_update(src: Path, dst: Path) -> None:
     print(f"    {_provision_venv(src, dst, dry_run=False)}")
 
 
-def _verify_mirror(
-    src: Path, dst: Path, *, skip_suffixes: tuple[str, ...] = ()
-) -> tuple[int, list[str]]:
+def _verify_mirror(src: Path, dst: Path, *, skip_suffixes: tuple[str, ...] = ()) -> tuple[int, list[str]]:
     """复制后回读（ADR 2026-11-10-deploy-freshness-verification）。
 
     目标树逐文件 sha256 必须与源一致——回答「这次同步的改动是否真的落到了
@@ -644,22 +636,16 @@ def _verify_mirror(
     }
     src_files = kept(_hash_plugin_tree(src))
     dst_files = kept(_hash_plugin_tree(dst)) if dst.exists() else {}
-    problems = [
-        rel for rel in sorted(set(src_files) | set(dst_files)) if src_files.get(rel) != dst_files.get(rel)
-    ]
+    problems = [rel for rel in sorted(set(src_files) | set(dst_files)) if src_files.get(rel) != dst_files.get(rel)]
     return len(src_files), problems
 
 
-def _assert_mirror_verified(
-    src: Path, dst: Path, label: str, *, skip_suffixes: tuple[str, ...] = ()
-) -> None:
+def _assert_mirror_verified(src: Path, dst: Path, label: str, *, skip_suffixes: tuple[str, ...] = ()) -> None:
     """回读不一致即红（fail-closed）：同步动作打印 ≠ 文件真的到位。"""
     checked, problems = _verify_mirror(src, dst, skip_suffixes=skip_suffixes)
     if problems:
         preview = ", ".join(problems[:10]) + (" …" if len(problems) > 10 else "")
-        raise SystemExit(
-            f"[VERIFY-FAIL] {label} 复制后回读不一致（{len(problems)}/{checked} 件）：{preview}"
-        )
+        raise SystemExit(f"[VERIFY-FAIL] {label} 复制后回读不一致（{len(problems)}/{checked} 件）：{preview}")
     print(f"    [verify] 回读一致（{checked} 件）")
 
 

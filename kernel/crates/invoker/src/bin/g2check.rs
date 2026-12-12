@@ -195,28 +195,35 @@ async fn verify_one(plugin_dir: &Path, timeout_secs: u64) -> PluginVerdict {
             lines,
         };
     }
-    let Some((cmd, spawn_args)) = parse_python_entry(&manifest.entry) else {
+    let Some(entry) = parse_entry_command(plugin_dir, &manifest.entry) else {
         return PluginVerdict {
             kind: VerdictKind::Skipped,
             violations: 0,
             notes: 0,
             lines: vec![format!(
-                "NOTE: plugin={id} entry 非裸 python 形态，跳过: {}",
+                "NOTE: plugin={id} entry 无法解析为可拉起命令，跳过: {}",
                 manifest.entry
             )],
         };
     };
-    let cmd = resolve_interpreter(plugin_dir, &cmd);
+    let python_entry = matches!(entry, EntryCommand::Python { .. });
+    let (cmd, spawn_args) = match entry {
+        EntryCommand::Python { command, args } | EntryCommand::Binary { command, args } => {
+            (command, args)
+        }
+    };
 
     let observed = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
         let mut client = McpClient::new_stdio(cmd.clone(), spawn_args.clone())
             .with_working_dir(plugin_dir.to_path_buf())
             .with_plugin_id(manifest.id.clone());
-        if let Some(sdk) = sdk_src_for(plugin_dir) {
-            client = client.with_extra_env(vec![(
-                "PYTHONPATH".to_string(),
-                sdk.to_string_lossy().to_string(),
-            )]);
+        if python_entry {
+            if let Some(sdk) = sdk_src_for(plugin_dir) {
+                client = client.with_extra_env(vec![(
+                    "PYTHONPATH".to_string(),
+                    sdk.to_string_lossy().to_string(),
+                )]);
+            }
         }
         client.connect().await.map_err(|e| e.to_string())?;
         client
@@ -310,6 +317,43 @@ async fn verify_one(plugin_dir: &Path, timeout_secs: u64) -> PluginVerdict {
 /// entry 形态：仅裸 python（`python server.py` / `python3 xxx.py`）可独立
 /// spawn——非 python 形态（native dll / 对象 entry）返回 None 跳过。
 /// 裸 python 判定与 invoker::venv::is_plain_python_command 同律。
+/// 入口解析：Python 解释器形态与二进制形态都归一为可直接拉起的命令。
+/// 二进制只认绝对路径或插件目录内命中（与内核 `resolve_binary_entry` 同侧）；
+/// 插件目录内找不到的相对入口视为不可校验，跳过而非假绿。
+#[derive(Debug)]
+enum EntryCommand {
+    Python { command: String, args: Vec<String> },
+    Binary { command: String, args: Vec<String> },
+}
+
+fn parse_entry_command(plugin_dir: &Path, entry: &str) -> Option<EntryCommand> {
+    if let Some((cmd, args)) = parse_python_entry(entry) {
+        return Some(EntryCommand::Python {
+            command: resolve_interpreter(plugin_dir, &cmd),
+            args,
+        });
+    }
+    let mut tokens = entry.split_whitespace();
+    let cmd = tokens.next()?;
+    if cmd.is_empty() || cmd == "mcp:external" {
+        return None;
+    }
+    let args: Vec<String> = tokens.map(String::from).collect();
+    let path = Path::new(cmd);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        plugin_dir.join(path)
+    };
+    if !candidate.is_file() {
+        return None;
+    }
+    Some(EntryCommand::Binary {
+        command: candidate.to_string_lossy().into_owned(),
+        args,
+    })
+}
+
 fn parse_python_entry(entry: &str) -> Option<(String, Vec<String>)> {
     let mut tokens = entry.split_whitespace();
     let cmd = tokens.next()?;
@@ -399,6 +443,40 @@ mod tests {
         let bare_dir = std::env::temp_dir().join("g2check_no_venv_test");
         std::fs::create_dir_all(&bare_dir).unwrap();
         assert_eq!(resolve_interpreter(&bare_dir, "python"), "python");
+    }
+
+    #[test]
+    fn binary_entry_resolved_from_plugin_dir() {
+        let dir = std::env::temp_dir().join("g2check_binary_entry_test");
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        let entry_file = dir.join("bin").join("probe_tool");
+        std::fs::write(&entry_file, b"").unwrap();
+        let parsed = parse_entry_command(&dir, "bin/probe_tool --flag value");
+        match parsed {
+            Some(EntryCommand::Binary { command, args }) => {
+                assert_eq!(Path::new(&command), entry_file.as_path());
+                assert_eq!(args, vec!["--flag".to_string(), "value".to_string()]);
+            }
+            other => panic!("应解析为二进制入口，实际 {other:?}"),
+        }
+        // 插件目录内找不到的相对入口 → 不可校验（跳过，不假绿）
+        assert!(parse_entry_command(&dir, "bin/missing_tool").is_none());
+        // external MCP 占位与绝对路径不存在 → None
+        assert!(parse_entry_command(&dir, "mcp:external").is_none());
+        assert!(parse_entry_command(&dir, "/definitely/missing/entry").is_none());
+    }
+
+    #[test]
+    fn python_entry_keeps_interpreter_resolution() {
+        let dir = std::env::temp_dir().join("g2check_python_entry_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        match parse_entry_command(&dir, "python server.py") {
+            Some(EntryCommand::Python { command, args }) => {
+                assert_eq!(command, "python");
+                assert_eq!(args, vec!["server.py".to_string()]);
+            }
+            other => panic!("应解析为 Python 入口，实际 {other:?}"),
+        }
     }
 
     #[test]

@@ -9,7 +9,8 @@
     ``_DialectWireAdapter._do_completion``（编排面 KeyPool/冷却/兜底/预算不复制
     ——它们留在网关，见 §6.3）。
   · ``completion()`` 的调用面参数（on_chunk / replay_reasoning / cancel_event）
-    → 经 ``llm_stream.WireStreamAdapter`` 原样承接。
+    → 经共享件 ``_llm_wire_stack.WireStreamAdapter`` 原样承接（经 ``_root_api``
+    显式出口消费）。
 - 源文件 B：``plugins/shared/llm/server.py`` @ 同基线
   · ``_PartialAccumulator``（流式半截快照累积器）与 ``_partial_result``
     （interrupted/error 返回形态）→ 本文件同名件逐行同源。
@@ -28,7 +29,7 @@
      「最小真改」边界）；
   4. 取消传播 = 进程内 ``cancel_event``（跨进程轮询通道留网关，契约冻结）；
   5. 内存定案 §8：输出完即清（累积器 reset）+ 无跨请求累积（实例只持配置
-     句柄，per-request 状态在 execute 局部）+ 连接池无状态（llm_wire 单例）。
+     句柄，per-request 状态在 execute 局部）+ 连接池无状态（共享件 wire 单例）。
 
 职责（§6.2 适配面）：消息组装 / conduit 流转发（on_chunk 钩子）/ 半截快照 /
 取消传播 / tool_call id 修复（消费机内） / 方言路由与线材执行。
@@ -52,10 +53,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+import _root_api
 import llm_dialects
 from _config_models import ModelConfigLoaderShim, get_config
-from llm_provider_adapters import resolve_replay_reasoning
-from llm_stream import StreamCancelledError, WireStreamAdapter
 
 logger = logging.getLogger(__name__)
 
@@ -274,7 +274,7 @@ class _Resolved:
     replay_reasoning: Any
 
 
-class _DialectWireAdapter(WireStreamAdapter):
+class _DialectWireAdapter(_root_api._llm_wire_stack.WireStreamAdapter):
     """适配面 wire 执行器：``_do_completion`` = 方言分派 + 发送（无编排面）。
 
     复制锚点：源 A ``KeyPoolAdapter._direct_call_with_slot`` 的 wire 发送段；
@@ -365,7 +365,7 @@ class LLMAdapterFace:
             dialect=impl,
             api_base=api_base,
             api_key=api_key,
-            replay_reasoning=resolve_replay_reasoning(entry),
+            replay_reasoning=_root_api._llm_wire_stack.resolve_replay_reasoning(entry),
         )
 
     def _gateway_timeout(self, model_id: str) -> float:
@@ -514,7 +514,7 @@ class LLMAdapterFace:
         }
         try:
             response = await self._adapter.completion(**call_kwargs)
-        except StreamCancelledError:
+        except _root_api._llm_wire_stack.StreamCancelledError:
             # 调用方停止（预期终止，不传播异常）：半截内容经 partial 交付
             return _partial_result(stream_id, "interrupted", accumulator.build_snapshot(), resolved.dialect.key)
         except BaseException as exc:

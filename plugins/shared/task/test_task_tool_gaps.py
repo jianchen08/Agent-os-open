@@ -33,7 +33,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 import pytest
 
@@ -52,8 +52,26 @@ for _d in _PLUGIN_PATHS:
         sys.path.insert(0, _d)
 sys.modules.pop("tool", None)
 
-import tool as _task_mod  # noqa: E402
-from tool import TaskTool  # noqa: E402
+# 裸名 `tool` 在 C4/三插件合并后有两份同名件（本目录 tool.py 与 tasks/tool.py，
+# 且 bootstrap extra=("tasks") 置前解析优先）——裸导入会按 sys.path 序命中
+# tasks 件（无 TaskTool，合并当日起单跑本文件必 ImportError）。与
+# test_task_server.py 同款：显式路径绑定本目录 tool.py 并占 `tool` 槽位，
+# 跑序无关。
+import importlib.util as _ilutil  # noqa: E402
+
+_task_tool_spec = _ilutil.spec_from_file_location("tool", str(_HERE / "tool.py"))
+assert _task_tool_spec is not None
+assert _task_tool_spec.loader is not None
+_task_mod = _ilutil.module_from_spec(_task_tool_spec)
+sys.modules["tool"] = _task_mod
+_task_tool_spec.loader.exec_module(_task_mod)
+
+if TYPE_CHECKING:
+    # 静态面：动态 exec 模块的 attr 不可静态解析，别名取 Any（仅类型位消费）；
+    # 运行时绑定真类（下方 else 分支）。
+    TaskTool: TypeAlias = Any
+else:
+    TaskTool = _task_mod.TaskTool  # noqa: E402
 
 pytestmark = pytest.mark.unit
 
@@ -449,7 +467,9 @@ class TestServiceRegistryReaders:
         srv.plugin._capabilities = {"service-registry": handle}
 
         await srv._on_load({})
-        rows = await getattr(_task_mod, reader_attr)("pipe-1")
+        # 接线落在本次 exec 冻结的 tool 模块（srv.tool_mod，Fix 后 server.py
+        # 显式路径自绑并占槽）——文件级 _task_mod 是另一实例，不承载本次接线。
+        rows = await getattr(srv.tool_mod, reader_attr)("pipe-1")
 
         assert rows == expected
         assert handle.calls == [(method, {"pipeline_id": "pipe-1"})]

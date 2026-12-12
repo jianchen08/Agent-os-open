@@ -107,4 +107,3 @@ function enabledTaskId(taskId: string | undefined): string {
   return typeof taskId === 'string' ? taskId.trim() : ''
 }
 
-export default TaskSceneEntryButton

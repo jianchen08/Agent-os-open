@@ -30,7 +30,8 @@ import { useAgentTabStore } from './agentTabStore'
 import { useNotificationStore } from './notificationStore'
 import { usePipelineMessageStore } from './pipelineMessageStore'
 import { useSessionStore } from './sessionStore'
-import type { Session } from '@/types/models'
+import type { MessagePart } from '@/types/messageParts'
+import type { Message, Session } from '@/types/models'
 
 const logger = loggers.sessionStore
 
@@ -204,8 +205,8 @@ export const useSessionListStore = create<SessionListState>()((_, get) => ({
       // 1. 后端删除先行：失败（网络/5xx）在此拒绝，本地消息/标签页/快照一律
       // 未动，提示后用户可直接重试
       await deleteSessionApi(id)
-    } catch (error: any) {
-      const errorMessage = error.message || '删除会话失败'
+    } catch (error: unknown) {
+      const errorMessage = error instanceof Error ? error.message : '删除会话失败'
       useSessionStore.setState((state) => {
         const newDeletingIds = new Set(state.deletingSessionIds)
         newDeletingIds.delete(id)
@@ -254,6 +255,7 @@ export const useSessionListStore = create<SessionListState>()((_, get) => ({
       bottomCursorsByPipeline: curBottomCursors,
       hasMoreOlderByPipeline: curHasMore,
       isLoadingOlderByPipeline: curLoadingMore,
+      diskOnlyPids: curDiskOnly,
     } = pipelineStore
 
     const removeSet = new Set(allPipelineIds)
@@ -276,6 +278,9 @@ export const useSessionListStore = create<SessionListState>()((_, get) => ({
       bottomCursorsByPipeline: filterByKey(curBottomCursors),
       hasMoreOlderByPipeline: filterByKey(curHasMore),
       isLoadingOlderByPipeline: filterByKey(curLoadingMore),
+      // FE-9：diskOnly 管道一并摘除 parked 登记——摘除后该分区不在堆内、不再被
+      // plan() 保护，随既有删除链从盘面清理（否则已删会话的分区残留 IndexedDB）
+      diskOnlyPids: filterByKey(curDiskOnly ?? {}),
     })
 
     // 6. 清理 agentTabStore（标签页、映射、localStorage）
@@ -625,18 +630,16 @@ export const useSessionListStore = create<SessionListState>()((_, get) => ({
     if (!messages || messages.length === 0) return
 
     // 找到第一条 role=user 的消息
-    const firstUserMsg = messages.find(
-      (m: import('@/types/models').Message) => m.role === 'user',
-    )
+    const firstUserMsg = messages.find((m: Message) => m.role === 'user')
     if (!firstUserMsg) return
 
     // 从 parts 中提取文本内容，优先使用 parts；fallback 到 content 字段
     let userText = ''
     if (firstUserMsg.parts && firstUserMsg.parts.length > 0) {
       const textParts = firstUserMsg.parts.filter(
-        (p: import('@/types/messageParts').MessagePart) => p.type === 'text',
+        (p: MessagePart) => p.type === 'text',
       )
-      userText = textParts.map((p: any) => p.content || '').join('').trim()
+      userText = textParts.map((p: MessagePart) => (p as { content?: string }).content || '').join('').trim()
     }
     if (!userText) {
       userText = (firstUserMsg.content || '').trim()

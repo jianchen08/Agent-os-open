@@ -174,7 +174,7 @@ def test_bootstrap_accepts_str_and_pathlike(tmp_path: Path) -> None:
 def test_bootstrap_real_repo_layout() -> None:
     """真实仓库布局冒烟：指纹步行在真实 plugins/shared 上命中共享根。"""
     repo_root = Path(__file__).resolve().parents[3]
-    server = repo_root / "plugins" / "shared" / "task_reminder" / "server.py"
+    server = repo_root / "plugins" / "shared" / "tasks" / "server.py"
     if not server.is_file():
         pytest.skip("仓库布局不在位（独立 SDK 安装环境）")
 

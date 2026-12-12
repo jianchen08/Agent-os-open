@@ -55,12 +55,15 @@ import wave
 from pathlib import Path
 from typing import Any
 
-import aiohttp
 import yaml
 from _root_api import user_space
 from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
+
+# aiohttp 惰性导入契约：仅远端转写（OpenAI 兼容 multipart 上传）首调时导入
+# （Q23 批二，Q17 §3 同口径）；配置装载/本地引擎/模型下载不依赖它，缺依赖时
+# 在远端转写首调处抛 ImportError（原模块级导入同一报错，时点后移）。
 
 # 默认配置值（仅当 asr.yaml 或环境变量均缺失时使用）
 DEFAULT_API_BASE = "https://open.bigmodel.cn/api/paas/v4"
@@ -662,6 +665,8 @@ class ASRService:
         language: str | None,
     ) -> str:
         """OpenAI 兼容远端转写（multipart 上传，解析 ``{"text": ...}``）。"""
+        import aiohttp  # noqa: PLC0415 — 惰性：远端转写首调才导入（模块装载不带 aiohttp）
+
         ext = _MIME_TO_EXT.get(mime_type, "webm")
         filename = f"audio.{ext}"
         lang = language or provider.language

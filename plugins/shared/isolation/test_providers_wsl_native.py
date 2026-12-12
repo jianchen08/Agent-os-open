@@ -25,6 +25,9 @@
 7. argv 构建：build_exec_argv（完整形态/无 user/无 env 无 sandbox）/
    build_kill_argv。
 
+与 linux_native 逐条同构的装配与用例（find/destroy、执行公共六态、超时杀树）
+收敛在 test_providers_native_cases.py（本文件以子类绑定 provider 面）。
+
 隔离策略：isolation_types 用真实模块；wsl.exe 属外部依赖，mock 仅限
 subprocess.Popen / shutil.which / provider._popen_run（记录型替身）；
 metadata 读写与 workspace 目录用真实文件系统（tmp_path）。
@@ -32,23 +35,27 @@ metadata 读写与 workspace 目录用真实文件系统（tmp_path）。
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 import json
-import subprocess
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
+# 同目录共享装配与同构用例（裸名 import：pytest prepend 把本目录注入 sys.path）
+import test_providers_native_cases as _cases  # noqa: E402
+
 from agentos_plugin_sdk.isolation_types import (
     EnvironmentStatus,
-    IsolationContext,
     IsolationLevel,
-    OperationType,
-    TaskType,
 )
+
+_run = _cases.run
+_ctx = _cases.make_ctx
+_Recorder = _cases.Recorder
+_create = _cases.create_env
+_metadata_path = _cases.metadata_path
 
 if TYPE_CHECKING:
     from plugins.shared.system.isolation.providers.wsl_native_provider import WslNativeProvider
@@ -81,43 +88,6 @@ if not TYPE_CHECKING:
     WslNativeProvider = _MOD.WslNativeProvider
 
 
-def _run(coro: Any) -> Any:
-    """共享测试进程中其他测试可能关闭主 loop，须自建独立 loop。"""
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
-
-
-def _ctx(
-    task_id: str = "t-1",
-    workspace: str | None = None,
-) -> IsolationContext:
-    return IsolationContext(
-        task_id=task_id,
-        task_type=TaskType.ATOMIC,
-        operation_type=OperationType.CODE_EXECUTION,
-        workspace=workspace,
-        isolation_level=IsolationLevel.CONTAINER,
-    )
-
-
-class _Recorder:
-    """_popen_run 记录型替身：记住调用参数，按脚本回放 (rc, out, err)。"""
-
-    def __init__(self, script: Any = None, exc: Exception | None = None) -> None:
-        self.calls: list[list[str]] = []
-        self._script = script or (lambda args: (0, b"", b""))
-        self._exc = exc
-
-    async def __call__(self, args: list[str], timeout: float = 30) -> tuple[int, bytes, bytes]:
-        self.calls.append(list(args))
-        if self._exc is not None:
-            raise self._exc
-        return self._script(args)
-
-
 def _make_provider(
     tmp_path: Path,
     workspace: Path | None = None,
@@ -143,14 +113,6 @@ def _make_provider(
     provider._popen_run = _Recorder()  # type: ignore[method-assign]
     provider._workspace = str(ws)
     return provider
-
-
-def _create(provider: Any, tmp_path: Path, name: str = "cua-ws1") -> Any:
-    return _run(provider.create_environment(_ctx(workspace=provider._workspace), name))
-
-
-def _metadata_path(provider: Any, name: str) -> Path:
-    return Path(provider._state_dir) / f"{name}.json"
 
 
 # ── 1. 配置与构造 ────────────────────────────────────────────
@@ -449,100 +411,28 @@ class TestCreateEnvironment:
         assert _metadata_path(provider, "cua-x").exists()
 
 
-class TestFindByName:
-    def test_find_returns_ready_env(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        _create(provider, tmp_path, name="cua-ws1")
-        provider._environments.clear()  # 模拟服务重启后内存登记为空
-        found = _run(provider.find_environment_by_name("cua-ws1"))
-        assert found is not None
-        assert found.env_id == "cua-ws1"
-        assert found.status == EnvironmentStatus.READY.value
-        assert found.provider_info["container_name"] == "cua-ws1"
-        assert "exec_backend" in found.provider_info
+class TestFindByName(_cases.FindByNameCases):
+    """find_environment_by_name 四态（同构用例体见 test_providers_native_cases）。"""
 
-    def test_find_missing_metadata(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        assert _run(provider.find_environment_by_name("cua-none")) is None
-
-    def test_find_workspace_gone_cleans_metadata(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        _create(provider, tmp_path, name="cua-ws1")
-        # workspace 目录被外力删除：坏环境 → 清档返回 None（上层走重建）
-        import shutil as _shutil
-
-        _shutil.rmtree(provider._workspace)
-        assert _run(provider.find_environment_by_name("cua-ws1")) is None
-        assert _metadata_path(provider, "cua-ws1").exists() is False
-
-    def test_find_corrupt_metadata(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        _metadata_path(provider, "cua-bad").parent.mkdir(parents=True, exist_ok=True)
-        _metadata_path(provider, "cua-bad").write_text("{not json", encoding="utf-8")
-        assert _run(provider.find_environment_by_name("cua-bad")) is None
-        assert _metadata_path(provider, "cua-bad").exists() is False
+    make_provider = staticmethod(_make_provider)
+    provider_mod = _MOD
 
 
-class TestDestroyEnvironment:
-    def test_destroy_registered(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        _create(provider, tmp_path, name="cua-ws1")
-        assert _run(provider.destroy_environment("cua-ws1")) is True
-        assert _metadata_path(provider, "cua-ws1").exists() is False
-        assert "cua-ws1" not in provider._environments
+class TestDestroyEnvironment(_cases.DestroyEnvCases):
+    """destroy 三态 + 删档失败如实（同构用例体见 test_providers_native_cases）。"""
 
-    def test_destroy_without_registration_idempotent_d6_3(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        # 无登记 + 无 metadata = 底层真不存在，幂等成功（非谎报：
-        # wsl_native 无常驻资源，档不存在即环境不存在）
-        assert _run(provider.destroy_environment("cua-never")) is True
-
-    def test_destroy_without_registration_removes_metadata_d6_3(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        _create(provider, tmp_path, name="cua-ws1")
-        provider._environments.clear()  # 模拟重启后按名销毁
-        assert _run(provider.destroy_environment("cua-ws1")) is True
-        assert _metadata_path(provider, "cua-ws1").exists() is False
-
-    def test_destroy_failure_reported_honestly_d6_3(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        _create(provider, tmp_path, name="cua-ws1")
-        provider._environments.clear()  # 模拟重启后按名销毁
-
-        # Path.unlink 打补丁模拟删档失败
-        import pathlib
-
-        original_unlink = pathlib.Path.unlink
-
-        def fake_unlink(self: Path, missing_ok: bool = False) -> None:
-            if self.name.endswith(".json"):
-                raise OSError("disk on fire")
-            original_unlink(self, missing_ok=missing_ok)
-
-        monkeypatch = pytest.MonkeyPatch()
-        monkeypatch.setattr(pathlib.Path, "unlink", fake_unlink)
-        try:
-            assert _run(provider.destroy_environment("cua-ws1")) is False
-        finally:
-            monkeypatch.undo()
+    make_provider = staticmethod(_make_provider)
+    provider_mod = _MOD
 
 
 # ── 5. execute_in_environment ────────────────────────────────
 
 
-class TestExecute:
-    def test_unknown_env(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        result = _run(provider.execute_in_environment("cua-none", {"type": "command", "command": "ls"}))
-        assert result.success is False
-        assert "环境不存在" in (result.error or "")
+class TestExecute(_cases.ExecCommonCases):
+    """execute_in_environment（公共六态继承共享用例；本节只留 wsl 形态断言）。"""
 
-    def test_error_env_replays_error(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        env = _run(provider.create_environment(_ctx(workspace=None), "cua-bad"))
-        result = _run(provider.execute_in_environment(env.env_id, {"type": "command", "command": "ls"}))
-        assert result.success is False
-        assert "工作空间为空" in (result.error or "")
+    make_provider = staticmethod(_make_provider)
+    provider_mod = _MOD
 
     def test_command_success_output_shape(self, tmp_path: Path) -> None:
         provider = _make_provider(tmp_path)
@@ -570,29 +460,6 @@ class TestExecute:
         assert args[-3:-1] == ["bash", "-c"]
         assert args[-1] == "echo hello"
 
-    def test_command_nonzero_exit(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        env = _create(provider, tmp_path, name="cua-ws1")
-        provider._popen_run = _Recorder(script=lambda args: (1, b"", b"boom"))
-        result = _run(provider.execute_in_environment(env.env_id, {"type": "command", "command": "false"}))
-        assert result.success is False
-        assert result.error == "boom"
-        assert result.output["return_code"] == 1
-
-    def test_empty_command(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        env = _create(provider, tmp_path, name="cua-ws1")
-        result = _run(provider.execute_in_environment(env.env_id, {"type": "command", "command": ""}))
-        assert result.success is False
-        assert "命令不能为空" in (result.error or "")
-
-    def test_unsupported_op(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        env = _create(provider, tmp_path, name="cua-ws1")
-        result = _run(provider.execute_in_environment(env.env_id, {"type": "teleport"}))
-        assert result.success is False
-        assert "不支持的操作类型" in (result.error or "")
-
     def test_file_op_read(self, tmp_path: Path) -> None:
         provider = _make_provider(tmp_path)
         env = _create(provider, tmp_path, name="cua-ws1")
@@ -603,80 +470,19 @@ class TestExecute:
         assert result.success is True
         assert result.output == "file-content"
 
-    def test_file_op_exists_two_states(self, tmp_path: Path) -> None:
-        provider = _make_provider(tmp_path)
-        env = _create(provider, tmp_path, name="cua-ws1")
-        provider._popen_run = _Recorder(script=lambda args: (0, b"yes\n", b""))
-        result = _run(
-            provider.execute_in_environment(env.env_id, {"type": "file_operation", "operation": "exists", "path": "/workspace/a.txt"})
-        )
-        assert result.success is True
-        assert result.output == {"exists": True}
-        provider._popen_run = _Recorder(script=lambda args: (0, b"no\n", b""))
-        result = _run(
-            provider.execute_in_environment(env.env_id, {"type": "file_operation", "operation": "exists", "path": "/workspace/b.txt"})
-        )
-        assert result.output == {"exists": False}
-
 
 # ── 6. 超时杀树（_popen_run 内部纪律） ───────────────────────
 
 
-class _FakeProc:
-    def __init__(self, pid: int, behavior: str) -> None:
-        self.pid = pid
-        self._behavior = behavior
-        self.returncode = 0
-        self.waited = False
-        self.killed = False
+class TestPopenRunTimeout(_cases.PopenRunTimeoutCases):
+    """超时杀树纪律（同构用例体见 test_providers_native_cases；argv 按 wsl 前缀绑定）。"""
 
-    def communicate(self, timeout: float | None = None) -> tuple[bytes, bytes]:
-        if self._behavior == "timeout":
-            raise subprocess.TimeoutExpired(cmd="wsl", timeout=timeout if timeout is not None else 0.0)
-        return (b"out", b"err")
-
-    def kill(self) -> None:
-        self.killed = True
-
-    def wait(self, timeout: float | None = None) -> int:
-        self.waited = True
-        return 0
-
-
-class TestPopenRunTimeout:
-    def test_timeout_kills_tree_then_raises(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        provider = _make_provider(tmp_path)
-        del provider._popen_run  # 还原真实实现（_make_provider 默认装了记录替身）
-        proc = _FakeProc(pid=4321, behavior="timeout")
-        monkeypatch.setattr(_MOD.subprocess, "Popen", lambda *a, **k: proc)
-        killed: list[int] = []
-
-        def fake_tree_kill(pid: int) -> list[str]:
-            killed.append(pid)
-            return []
-
-        monkeypatch.setattr(_MOD, "kill_process_tree", fake_tree_kill)
-        with pytest.raises(TimeoutError, match="命令执行超时"):
-            _run(provider._popen_run(["wsl", "-d", "Ubuntu", "--", "true"], timeout=0.2))
-        assert killed == [4321]
-        assert proc.waited  # 树已终止后回收子进程资源
-
-    def test_timeout_kill_failure_reported(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        provider = _make_provider(tmp_path)
-        del provider._popen_run  # 还原真实实现
-        proc = _FakeProc(pid=4321, behavior="timeout")
-        monkeypatch.setattr(_MOD.subprocess, "Popen", lambda *a, **k: proc)
-        monkeypatch.setattr(_MOD, "kill_process_tree", lambda pid: ["pid-4321 清理失败"])
-        with pytest.raises(TimeoutError, match="清理失败"):
-            _run(provider._popen_run(["wsl", "-d", "Ubuntu", "--", "true"], timeout=0.2))
-
-    def test_normal_run_returns_triplet(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        provider = _make_provider(tmp_path)
-        del provider._popen_run  # 还原真实实现
-        proc = _FakeProc(pid=1, behavior="normal")
-        monkeypatch.setattr(_MOD.subprocess, "Popen", lambda *a, **k: proc)
-        rc, out, err = _run(provider._popen_run(["wsl", "--", "true"], timeout=5))
-        assert (rc, out, err) == (0, b"out", b"err")
+    proc_cmd = "wsl"
+    argv_timeout = ["wsl", "-d", "Ubuntu", "--", "true"]
+    argv_killfail = ["wsl", "-d", "Ubuntu", "--", "true"]
+    argv_normal = ["wsl", "--", "true"]
+    make_provider = staticmethod(_make_provider)
+    provider_mod = _MOD
 
 
 # ── 7. argv 构建 ─────────────────────────────────────────────

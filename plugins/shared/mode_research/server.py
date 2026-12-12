@@ -27,12 +27,14 @@ webview 面板页（工作区 tab 面板，manifest detachable 声明悬浮窗�
 - 宿主融合：面板页含 theme.sync / ctx.sync 下行桥接收器（主题 token 落 CSS 变量
   --ag-*，会话上下文落 window.__agentosCtx），样式经别名变量跟随宿主主题。
 
-种子单元自包含：HttpHandleResponse 封装与读数桥在此内联——共享根裸模块对
-用户空间播种副本不可达（bootstrap 的 shared_root 指纹只认仓内 plugins/shared 布局）。
+种子单元的共享边界：profile 服务、面板页 HttpHandleResponse 封装与 server.py
+骨架面（provider 读数桥 / task_submit 派发体 / json 响应与 body 解析封装 /
+messages 归一）收敛到共享根 _libs 基面（mode_server_base；bootstrap 的 SDK
+位置锚使播种副本可达共享根），本文件保留契约测试耦合的模块级薄壳与领域面
+（报告解析 / KB 检索 / 深度档 args / 端点路由）。
 """
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import os
@@ -42,16 +44,23 @@ from typing import Any
 
 from agentos_plugin_sdk import AgentOSPlugin
 from agentos_plugin_sdk.bootstrap import bootstrap_plugin
-from agentos_plugin_sdk.capability import bind_capability_caller
 
 plugin = AgentOSPlugin("mode_research")
 
 bootstrap_plugin(__file__)  # 插件目录 + plugins/shared 根入 sys.path
 
 from _libs.mode_server_base import (  # noqa: E402
+    call_provider,
+    dispatch_task,
     html_file_response,
+    install_kernel_read_providers,
+    json_response,
     load_mode_profile,
+    norm_messages,
+    parse_body,
     register_profile_services,
+    reset_providers as _reset_providers_state,
+    set_provider,
 )
 
 _PROFILE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mode.yaml")
@@ -71,7 +80,7 @@ mode_describe, mode_get_profile = register_profile_services(
 )
 
 
-# ── 内核读数桥（monitoring kernel_reads 同构：provider 注册 + 未就绪降级空）────────
+# ── 内核读数桥（monitoring kernel_reads 同构；状态面本包持有，实现在 _libs 基面）──
 
 _PROVIDERS: dict[str, Any] = {}
 _WARNED: set[str] = set()
@@ -80,58 +89,24 @@ logger = logging.getLogger("mode_research")
 
 
 def _set_provider(name: str, fn: Any) -> None:
-    """注册内核读 provider（幂等，重复注入以后者为准）。"""
-    _PROVIDERS[name] = fn
-    _WARNED.discard(name)
+    """注册内核读 provider（幂等，重复注入以后者为准；实现在 _libs 基面）。"""
+    set_provider(_PROVIDERS, _WARNED, name, fn)
 
 
 def reset_providers() -> None:
-    """清空全部 provider（单测隔离用）。"""
-    _PROVIDERS.clear()
-    _WARNED.clear()
+    """清空全部 provider（单测隔离用；实现在 _libs 基面）。"""
+    _reset_providers_state(_PROVIDERS, _WARNED)
 
 
 async def _call_provider(name: str, **kwargs: Any) -> Any:
-    """调用已注入 provider；未注入/调用失败时 warn 一次并返回空（读面降级）。"""
-    fn = _PROVIDERS.get(name)
-    if fn is None:
-        if name not in _WARNED:
-            _WARNED.add(name)
-            logger.warning("provider %s 未注入（内核能力不可用），降级空数据", name)
-        return []
-    try:
-        return await fn(**kwargs)
-    except Exception as exc:  # noqa: BLE001 —— 读面降级：能力失败不崩 handler
-        if name not in _WARNED:
-            _WARNED.add(name)
-            logger.warning("provider %s 调用失败（降级空数据）: %s", name, exc)
-        return []
+    """调用已注入 provider；未注入/调用失败时 warn 一次并返回空（实现在 _libs 基面）。"""
+    return await call_provider(_PROVIDERS, _WARNED, logger, name, **kwargs)
 
 
 @plugin.on_load
 async def _on_load(_params: dict[str, Any]) -> None:
     """注入内核读 providers（调用时惰性取能力——on_load 时机能力握手未必完成）。"""
-
-    async def _state_rows() -> Any:
-        handle = plugin.get_capability("pipeline-state")
-        rows = await handle.call("list", {})
-        return rows if isinstance(rows, list) else []
-
-    async def _messages(pipeline_id: str, limit: int | None = None) -> Any:
-        params: dict[str, Any] = {"pipeline_id": pipeline_id}
-        if limit is not None:
-            params["limit"] = int(limit)
-        handle = plugin.get_capability("service-registry")
-        return await handle.call("messages.list", params)
-
-    async def _invoke(payload: dict[str, Any]) -> Any:
-        te = plugin.get_capability("tool-executor")
-        caller = bind_capability_caller(te, "tool-executor")
-        return await caller("tool-executor.invoke", payload)
-
-    _set_provider("pipeline-state", _state_rows)
-    _set_provider("messages", _messages)
-    _set_provider("tool-executor", _invoke)
+    install_kernel_read_providers(plugin, _set_provider)
 
 
 # ── 数据归一（pipeline-state 行 = 扁平点号键摘要，mode/task.* 经出口白名单）────────
@@ -182,20 +157,8 @@ def _norm_sessions(rows: Any) -> list[dict[str, Any]]:
 
 
 def _norm_messages(rows: Any) -> list[dict[str, Any]]:
-    """messages.list 行 → 面板消息行（content_preview = 读时重建全文）。"""
-    items: list[dict[str, Any]] = []
-    for msg in rows if isinstance(rows, list) else []:
-        if not isinstance(msg, dict):
-            continue
-        items.append(
-            {
-                "role": str(msg.get("role") or ""),
-                "content": str(msg.get("content_preview") or ""),
-                "status": str(msg.get("status") or ""),
-                "created_at": str(msg.get("created_at") or ""),
-            }
-        )
-    return items
+    """messages.list 行 → 面板消息行（content_preview = 读时重建全文；实现在 _libs 基面）。"""
+    return norm_messages(rows)
 
 
 # ── 报告解析（正文引用角标 + URL 信源抽取）────────────────────────────────────────
@@ -352,20 +315,8 @@ _DEPTH_REQUIREMENTS = {
 
 
 async def _dispatch_task(args: dict[str, Any]) -> dict[str, Any]:
-    """经 tool-executor 调 task_submit；通道不可用/调用失败如实返回 error。"""
-    fn = _PROVIDERS.get("tool-executor")
-    if fn is None:
-        return {"error": "任务派发通道不可用（tool-executor 能力未注入）"}
-    try:
-        res = await fn({"tool_name": "task_submit", "plugin_id": "task_submit_tool", "args": args})
-    except Exception as exc:  # noqa: BLE001 —— 写面：失败透传（不静默假成功）
-        return {"error": f"task_submit 调用失败: {exc}"}
-    data = res.get("data") if isinstance(res, dict) else None
-    body = data if isinstance(data, dict) else {}
-    task_id = str(body.get("task_id") or body.get("id") or "")
-    if not task_id:
-        return {"error": f"task_submit 未返回任务 id: {str(res)[:200]}"}
-    return {"task_id": task_id}
+    """经 tool-executor 调 task_submit；通道不可用/调用失败如实返回 error（实现在 _libs 基面）。"""
+    return await dispatch_task(_PROVIDERS.get, args)
 
 
 def _start_args(question: str, depth: str, session_id: str = "") -> dict[str, Any]:
@@ -464,14 +415,8 @@ _ACTION_ROUTES = {
 
 
 def _json_response(payload: dict[str, Any], status: int = 200) -> dict[str, Any]:
-    """任意 JSON 对象 → HttpHandleResponse（body base64，内核约定）。"""
-    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    return {
-        "status": status,
-        "headers": {"Content-Type": "application/json; charset=utf-8"},
-        "body": base64.b64encode(body).decode("ascii"),
-        "body_encoding": "base64",
-    }
+    """任意 JSON 对象 → HttpHandleResponse（body base64，内核约定；实现在 _libs 基面）。"""
+    return json_response(payload, status)
 
 
 def _panel_html_response() -> dict[str, Any]:
@@ -480,29 +425,9 @@ def _panel_html_response() -> dict[str, Any]:
 
 
 def _parse_body(raw_body: str) -> dict[str, Any]:
-    """POST 动作载荷解析（内核 base64 契约 + 裸 JSON 双形态，先 base64 后原文）。
-
-    内核 http_dispatcher 把请求原始字节 base64 编码后作 raw_body 传入
-    （kernel/crates/api/src/http_dispatcher.rs），宿主桥直发 JSON 的 MCP 直调
-    形态则是裸 JSON 字符串——两形态都收。解码顺序与语义对齐
-    plugins/shared/http_json.py::decode_body（先 base64，解出 {/[ 开头才采用，
-    否则回退原文）；两形态都失败或顶层非 dict → {}（交缺参 400 路径）。
-    内联而非 import 共享根模块：种子单元自包含（用户空间播种副本不可达共享根）。
-    """
-    if not raw_body:
-        return {}
-    decoded = raw_body
-    try:
-        attempt = base64.b64decode(raw_body).decode("utf-8")
-        if attempt.lstrip().startswith(("{", "[")):
-            decoded = attempt
-    except (ValueError, UnicodeDecodeError):
-        pass
-    try:
-        data = json.loads(decoded)
-    except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+    """POST 动作载荷解析（内核 base64 契约 + 裸 JSON 双形态；实现在 _libs 基面，
+    非法 JSON 回 {} 的 mode 包现状语义在基面锁存）。"""
+    return parse_body(raw_body)
 
 
 async def _handle_messages(path: str, method: str, query: dict[str, str]) -> dict[str, Any] | None:

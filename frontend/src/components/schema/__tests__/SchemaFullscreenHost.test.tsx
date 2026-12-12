@@ -1,4 +1,5 @@
 /** @feature FP-0.2.四 前端Schema | @ci: frontend-test */
+/* @ac: AC-14 审批操作面选项与默认输入；@ac: AC-15 浮窗默认展开与进入对话 */
 /**
  * SchemaFullscreenHost.test.tsx
  *
@@ -10,8 +11,9 @@
  */
 
 import { QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import React from 'react'
+import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SchemaFullscreenHost } from '@/components/schema/SchemaFullscreenHost'
 import {
@@ -21,7 +23,9 @@ import {
 } from '@/components/schema/useApprovalQueue'
 import { INTERACTION_PENDING_POLL_INTERVAL_MS } from '@/hooks/useInteractionHandler'
 import { queryClient } from '@/services/query/queryClient'
+import { queryKeys } from '@/services/query/queryKeys'
 import { initializeWidgets } from '@/services/schema/registerWidgets'
+import { useNotificationStore } from '@/stores/notificationStore'
 import { useUIStore } from '@/stores/uiStore'
 import type { WidgetDeclaration } from '@/services/schema/ContributionRegistry'
 
@@ -61,6 +65,16 @@ vi.mock('@/services/api/client', () => ({
   apiClient: { get: apiClientGet },
 }))
 
+// 全局管道导航：进入对话按钮的承接面（不发交互应答，只导航）
+const { navigateToPipelineMock, prepareConversationNavigationMock } = vi.hoisted(() => ({
+  navigateToPipelineMock: vi.fn(() => Promise.resolve(true)),
+  prepareConversationNavigationMock: vi.fn(),
+}))
+vi.mock('@/services/pipelineNavigator', () => ({
+  navigateToPipeline: navigateToPipelineMock,
+  prepareConversationNavigation: prepareConversationNavigationMock,
+}))
+
 /** 与 approval/plugin.json ui_schema 对齐的声明 */
 const approvalDecl: WidgetDeclaration = {
   id: 'approval_panel',
@@ -76,11 +90,16 @@ function fireApprovalCreated(payload: Record<string, unknown>) {
   act(() => handler(payload))
 }
 
-/** 包 QueryClientProvider：宿主挂 usePipelineStatesQuery（P4）需 query client 上下文。
- *  用应用单例 client——与 readPipelineStates() 同一张缓存（生产同源，hook 写入的
- *  正是 resolver 读的）；用例间 queryClient.clear() 防缓存串扰。 */
-function renderHost(ui: React.ReactElement) {
-  return render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>)
+/** 包 QueryClientProvider + Router：宿主挂 usePipelineStatesQuery（P4）需
+ *  query client 上下文、进入对话需 useNavigate。用应用单例 client——与
+ *  readPipelineStates() 同一张缓存（生产同源，hook 写入的正是 resolver 读的）；
+ *  用例间 queryClient.clear() 防缓存串扰。 */
+function renderHost(ui: React.ReactElement, initialEntries: string[] = ['/']) {
+  return render(
+    <MemoryRouter initialEntries={initialEntries}>
+      <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>
+    </MemoryRouter>,
+  )
 }
 
 describe('trigger 求值与声明收集', () => {
@@ -154,6 +173,9 @@ describe('SchemaFullscreenHost 组件', () => {
     handlers.clear()
     sendInteractionResponseMock.mockClear()
     sendApprovalMock.mockClear()
+    navigateToPipelineMock.mockClear()
+    prepareConversationNavigationMock.mockClear()
+    useUIStore.getState().setApprovalListOpen(false)
   })
 
   it('事件到达 → 打开全屏浮层并渲染声明 widget（payload 并入 props）', async () => {
@@ -229,7 +251,7 @@ describe('SchemaFullscreenHost 组件', () => {
     )
   })
 
-  it('review 模式：批准/拒绝提交声明 semantics 的标准选项 id（内核不收 type:approval）', async () => {
+  it('review 模式：按声明 label 渲染选项，点击提交声明 id（内核不收 type:approval）', async () => {
     renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fireApprovalCreated({
@@ -243,7 +265,12 @@ describe('SchemaFullscreenHost 组件', () => {
       ],
     })
 
-    const rejectBtn = await screen.findByRole('button', { name: '拒绝' })
+    // 不硬编码批准/拒绝：文案取声明 label；默认「输入」与「进入对话」并存
+    expect(await screen.findByRole('button', { name: '同意发布' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '输入' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '进入对话' })).toBeTruthy()
+
+    const rejectBtn = await screen.findByRole('button', { name: '驳回' })
     act(() => rejectBtn.click())
 
     expect(sendInteractionResponseMock).toHaveBeenCalledWith(
@@ -256,7 +283,7 @@ describe('SchemaFullscreenHost 组件', () => {
     expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
   })
 
-  it('review 模式：卡面未声明语义选项 → 批准/拒绝禁用（fail-closed，不自造词形）', async () => {
+  it('review 模式：声明选项即契约，无 approve/deny 语义也可提交（不自造固定词形）', async () => {
     renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fireApprovalCreated({
@@ -267,12 +294,191 @@ describe('SchemaFullscreenHost 组件', () => {
       choice_options: [{ id: 'x', label: '仅展示' }],
     })
 
-    const rejectBtn = await screen.findByRole('button', { name: '拒绝' })
-    const approveBtn = await screen.findByRole('button', { name: '批准' })
-    expect(rejectBtn).toBeDisabled()
-    expect(approveBtn).toBeDisabled()
+    const onlyOption = await screen.findByRole('button', { name: '仅展示' })
+    expect(onlyOption).toBeEnabled()
+    act(() => onlyOption.click())
+    expect(sendInteractionResponseMock).toHaveBeenCalledWith(
+      'run-9',
+      'req-4',
+      expect.objectContaining({ response_type: 'answered', selected_option: 'x' }),
+    )
+  })
+
+  it('默认输入选项与声明文案：输入恒在场，空文本不可提交', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+
+    fireApprovalCreated({
+      request_id: 'req-input',
+      title: '选择处理方式',
+      mode: 'choice',
+      run_id: 'run-input',
+      choice_options: [
+        { id: 'once', label: '仅本次', semantics: 'approve_once' },
+        { id: 'deny', label: '拒绝', semantics: 'deny' },
+      ],
+    })
+
+    expect(await screen.findByRole('button', { name: '仅本次' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '拒绝' })).toBeTruthy()
+    const inputBtn = screen.getByRole('button', { name: '输入' })
+    expect(inputBtn).toBeTruthy()
+    expect(screen.getByRole('button', { name: '进入对话' })).toBeTruthy()
+
+    act(() => inputBtn.click())
+    const textarea = await screen.findByLabelText('输入内容')
+    expect(textarea).toBeTruthy()
+    expect(screen.getByRole('button', { name: '提交输入' })).toBeDisabled()
+
+    // 取消输入：收起文本框并丢弃草稿，不提交任何应答
+    fireEvent.change(textarea, { target: { value: '草稿' } })
+    act(() => screen.getByRole('button', { name: '取消' }).click())
+    expect(screen.queryByLabelText('输入内容')).toBeNull()
     expect(sendInteractionResponseMock).not.toHaveBeenCalled()
   })
+
+  it('输入选项提交文本回复：answered + feedback，不带 selected_option', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+
+    fireApprovalCreated({
+      request_id: 'req-reply',
+      title: '需要说明',
+      mode: 'choice',
+      run_id: 'run-reply',
+      choice_options: [{ id: 'ok', label: '批准', semantics: 'approve_once' }],
+    })
+
+    act(() => screen.getByRole('button', { name: '输入' }).click())
+    const textarea = await screen.findByLabelText('输入内容')
+    fireEvent.change(textarea, { target: { value: '先不要执行，改为只读检查' } })
+    act(() => screen.getByRole('button', { name: '提交输入' }).click())
+
+    expect(sendInteractionResponseMock).toHaveBeenCalledTimes(1)
+    const [, , payload] = sendInteractionResponseMock.mock.calls[0]
+    expect(payload).toMatchObject({
+      response_type: 'answered',
+      feedback: '先不要执行，改为只读检查',
+    })
+    expect(payload).not.toHaveProperty('selected_option')
+  })
+
+  it('新审批自动展开并选中：缩小态收到新票后浮窗恢复并切到新票', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+
+    fireApprovalCreated({
+      request_id: 'req-old',
+      title: '旧审批',
+      mode: 'choice',
+      run_id: 'run-old',
+      choice_options: [{ id: 'old', label: '旧选项' }],
+    })
+    expect(await screen.findByRole('button', { name: '旧选项' })).toBeTruthy()
+
+    act(() => screen.getByRole('button', { name: '缩小' }).click())
+    expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
+
+    fireApprovalCreated({
+      request_id: 'req-new',
+      title: '新审批',
+      mode: 'choice',
+      run_id: 'run-new',
+      choice_options: [{ id: 'new', label: '新选项' }],
+    })
+
+    expect(await screen.findByRole('button', { name: '新选项' })).toBeTruthy()
+    expect(screen.getByTestId('fullscreen-toolbar')).toBeTruthy()
+  })
+
+  it('进入对话不提交审批应答：只导航到对应管道，浮窗收起且无返回审批', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+
+    fireApprovalCreated({
+      request_id: 'req-chat',
+      title: '进入会话测试',
+      mode: 'choice',
+      run_id: 'run-chat',
+      pipeline_id: 'pipe-chat',
+      agent_level: 'L3',
+      choice_options: [{ id: 'ok', label: '批准', semantics: 'approve_once' }],
+    })
+
+    const enterBtn = await screen.findByRole('button', { name: '进入对话' })
+    act(() => enterBtn.click())
+
+    await waitFor(() =>
+      expect(navigateToPipelineMock).toHaveBeenCalledWith('pipe-chat', {
+        agentName: '进入会话测试',
+        agentLevel: 3,
+      }),
+    )
+    expect(sendInteractionResponseMock).not.toHaveBeenCalled()
+    expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
+    expect(screen.queryByText('返回审批')).toBeNull()
+  })
+
+  it('进入对话无管道坐标：只回聊天主页，不导航不提交', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />, ['/other'])
+
+    fireApprovalCreated({
+      request_id: 'req-chat-none',
+      title: '无管道票据',
+      mode: 'choice',
+      run_id: 'run-chat-none',
+      choice_options: [{ id: 'ok', label: '批准', semantics: 'approve_once' }],
+    })
+
+    act(() => screen.getByRole('button', { name: '进入对话' }).click())
+    await waitFor(() => expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull())
+    expect(navigateToPipelineMock).not.toHaveBeenCalled()
+    expect(sendInteractionResponseMock).not.toHaveBeenCalled()
+  })
+
+  it('新阻塞权限审批恒展开并选中（即使浮窗已展开且在看别的票）', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+
+    fireApprovalCreated({
+      request_id: 'req-normal',
+      title: '普通审批',
+      mode: 'choice',
+      run_id: 'run-normal',
+      choice_options: [{ id: 'normal', label: '普通选项' }],
+    })
+    expect(await screen.findByRole('button', { name: '普通选项' })).toBeTruthy()
+
+    fireApprovalCreated({
+      request_id: 'req-perm',
+      title: '权限审批',
+      mode: 'choice',
+      run_id: 'run-perm',
+      category: 'permission',
+      blocking: true,
+      choice_options: [{ id: 'once', label: '权限选项' }],
+    })
+
+    expect(await screen.findByRole('button', { name: '权限选项' })).toBeTruthy()
+    expect(screen.getByTestId('fullscreen-toolbar')).toBeTruthy()
+  })
+
+
+  it('缩小后条目保留：审批列表入口可再展开同一条票据', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+
+    fireApprovalCreated({
+      request_id: 'req-keep',
+      title: '保留测试',
+      mode: 'choice',
+      run_id: 'run-keep',
+      choice_options: [{ id: 'ok', label: '保留选项' }],
+    })
+    expect(await screen.findByTestId('approval-item-req-keep')).toBeTruthy()
+
+    act(() => screen.getByRole('button', { name: '缩小' }).click())
+    expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
+
+    act(() => useUIStore.getState().setApprovalListOpen(true))
+    expect(await screen.findByTestId('fullscreen-toolbar')).toBeTruthy()
+    expect(screen.getByTestId('approval-item-req-keep')).toBeTruthy()
+  })
+
 
   it('同一 requestId 去重：重复事件只入队一次', async () => {
     renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
@@ -611,7 +817,7 @@ describe('审批分组列表入口（可见性修复：主动入口 + z 序互�
     useUIStore.setState({ approvalListOpen: false })
   })
 
-  it('approvalListOpen=true 且队列空 → 全屏浮层渲染空态分组列表，退出按钮关闭入口态', async () => {
+  it('approvalListOpen=true 且队列空 → 浮窗渲染空态分组列表，缩小按钮关闭入口态', async () => {
     renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
     await act(async () => {
       await Promise.resolve()
@@ -627,8 +833,8 @@ describe('审批分组列表入口（可见性修复：主动入口 + z 序互�
     expect(screen.getByText('暂无待决策')).toBeTruthy()
     expect(screen.queryByTestId('approval-item-*')).toBeNull()
 
-    // 退出全屏 → 仅关闭入口态（无 current 可移除），浮层消失
-    fireEvent.click(screen.getByRole('button', { name: /退出全屏/ }))
+    // 缩小 → 仅关闭浮窗入口态（无 current 可移除），浮层消失
+    fireEvent.click(screen.getByRole('button', { name: '缩小' }))
     expect(useUIStore.getState().approvalListOpen).toBe(false)
     expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
   })
@@ -648,5 +854,105 @@ describe('审批分组列表入口（可见性修复：主动入口 + z 序互�
     expect(await screen.findByTestId('approval-item-req-entry')).toBeTruthy()
     // 操作栏在位（有 current → 可批）
     expect(screen.getByRole('button', { name: '批准' })).toBeTruthy()
+  })
+
+  it('缩小浮窗保留待决策条目：再展开仍在（缩小 ≠ 丢弃审批）', async () => {
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    await act(async () => {
+      await Promise.resolve()
+    })
+    act(() => useUIStore.getState().setApprovalListOpen(true))
+    fireApprovalCreated({
+      request_id: 'req-min',
+      title: '缩小保留',
+      options: ['批准', '拒绝'],
+      mode: 'choice',
+    })
+    expect(await screen.findByTestId('approval-item-req-min')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '缩小' }))
+    expect(useUIStore.getState().approvalListOpen).toBe(false)
+    expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
+
+    act(() => useUIStore.getState().setApprovalListOpen(true))
+    expect(await screen.findByTestId('approval-item-req-min')).toBeTruthy()
+  })
+})
+
+describe('审批面板回复收尾闸（目标任务已收尾：提交不出站、条目保留、引导走上级）', () => {
+  beforeEach(() => {
+    handlers.clear()
+    sendInteractionResponseMock.mockClear()
+    apiClientGet.mockReset()
+    apiClientGet.mockResolvedValue({ data: { pipelines: [] } })
+    queryClient.clear()
+    useNotificationStore.setState(useNotificationStore.getInitialState(), true)
+    // 前一组用例会把审批列表入口态留成打开（空态浮层仍在）——归零，提交后浮层去留只由队列决定
+    useUIStore.setState({ approvalListOpen: false })
+  })
+  afterEach(() => queryClient.clear())
+
+  /** runs 快照经应用单例 queryClient 播种（出站闸 readPipelineRuns() 读同一张缓存） */
+  function seedRunStatus(pipelineId: string, status: 'completed' | 'failed' | 'running') {
+    queryClient.setQueryData(queryKeys.pipelineRuns, {
+      [pipelineId]: {
+        run_id: `run-${pipelineId}`,
+        pipeline_id: pipelineId,
+        status,
+        started_at: '2026-12-09T03:24:32Z',
+      },
+    })
+  }
+
+  it.each([
+    { status: 'completed', hint: '任务已完成' },
+    { status: 'failed', hint: '任务已失败' },
+  ] as const)('目标 $status：点「批准」不发 interaction_response，条目仍在列，弹引导通知', async ({ status, hint }) => {
+    seedRunStatus('p-done', status)
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    fireApprovalCreated({
+      request_id: 'req-fin',
+      title: '请选择',
+      options: ['批准', '拒绝'],
+      mode: 'choice',
+      run_id: 'run-42',
+      pipeline_id: 'p-done',
+    })
+
+    const approveBtn = await screen.findByRole('button', { name: '批准' })
+    act(() => approveBtn.click())
+
+    expect(sendInteractionResponseMock).not.toHaveBeenCalled()
+    // 条目未被移除 → 浮层仍在、仍可重试/关闭（fail-closed：交互保持可见）
+    expect(screen.getByTestId('fullscreen-toolbar')).toBeTruthy()
+    expect(screen.getByTestId('approval-item-req-fin')).toBeTruthy()
+    const notif = useNotificationStore
+      .getState()
+      .notifications.find((n) => n.title === '审批回复未发送')
+    expect(notif?.message).toContain(hint)
+    expect(notif?.message).toContain('会话主标签')
+  })
+
+  it('目标 run 在跑 → 照常提交并移除条目', async () => {
+    seedRunStatus('p-done', 'running')
+    renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
+    fireApprovalCreated({
+      request_id: 'req-live',
+      title: '请选择',
+      options: ['批准', '拒绝'],
+      mode: 'choice',
+      run_id: 'run-42',
+      pipeline_id: 'p-done',
+    })
+
+    const approveBtn = await screen.findByRole('button', { name: '批准' })
+    act(() => approveBtn.click())
+
+    expect(sendInteractionResponseMock).toHaveBeenCalledWith(
+      'run-42',
+      'req-live',
+      expect.objectContaining({ response_type: 'answered', selected_option: '0' }),
+    )
+    expect(screen.queryByTestId('fullscreen-toolbar')).toBeNull()
   })
 })

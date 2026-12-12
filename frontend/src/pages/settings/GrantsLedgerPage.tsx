@@ -395,4 +395,3 @@ export function GrantsLedgerPage({ embedded = false }: { embedded?: boolean }) {
   return <div className="mx-auto max-w-6xl">{body}</div>
 }
 
-export default GrantsLedgerPage

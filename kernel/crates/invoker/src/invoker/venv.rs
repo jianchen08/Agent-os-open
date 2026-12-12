@@ -62,22 +62,97 @@ fn is_valid_venv_key(key: &str) -> bool {
     !key.is_empty() && key != "." && key != ".." && !key.contains('/') && !key.contains('\\')
 }
 
-/// spawn 期 venv 解析第 2 优先级：用户空间登记处
-/// （`<USER_ROOT>/plugin-venvs/<key>`，[`agentos_core::user_space::user_plugin_venvs_dir`]）。
+/// 供给指纹 marker 文件名（uv_provision 插件写 venv 根，与 Python 侧
+/// `FINGERPRINT_MARKER_NAME` 同源契约）。
+const PROVISION_FINGERPRINT_MARKER: &str = ".provision-fingerprint";
+
+/// 供给指纹（与 uv_provision `provision_fingerprint` 同源契约）：
+/// 「文件名 + NUL + 内容 + NUL」按 pyproject.toml、uv.lock 顺序串接后取
+/// sha256（hex）；缺文件按空内容参与（指纹仍随另一文件变化）。
+pub(super) fn provision_fingerprint(dep_dir: &Path) -> String {
+    let mut buf = Vec::new();
+    for name in ["pyproject.toml", "uv.lock"] {
+        buf.extend_from_slice(name.as_bytes());
+        buf.push(0);
+        if let Ok(bytes) = std::fs::read(dep_dir.join(name)) {
+            buf.extend_from_slice(&bytes);
+        }
+        buf.push(0);
+    }
+    agentos_core::user_space::sha256_hex(&buf)
+}
+
+/// 托管 venv 是否已按当前依赖契约备好：marker 存在且与 `dep_dir` 的
+/// pyproject.toml+uv.lock 指纹一致。
 ///
-/// 插件目录 `.venv` 恒优先——纯 dev 路径零变化；登记处仅在插件目录解释器
-/// 缺席时兜底。登记项探测两形态（2026-12-08 落位迁移）：① `<key>/.venv`
-/// 中间层（装机现役：uv_provision 插件把 venv 本体落登记处 active 位，NSIS
-/// 升级卸载器只删安装目录 → venv 免删除税）；② 登记项本身即 venv 根（移动端
-/// 预烤布局，回退兼容）。用户空间不可用或键非法 → None（调用方沿 fail-closed
-/// 报错）。
-pub fn find_user_space_venv_interpreter(key: &str) -> Option<std::path::PathBuf> {
+/// marker 只有 uv_provision（供给唯一主体）写——命中即「依赖已按当前锁备好」。
+/// 目录 `.venv` 是打包期快照/手工构建物，没有可验证的指纹：锁变动后它不再
+/// 更新，恒优先会遮蔽已供给环境（装机 `rich` 缺失 → 成员 import 失败 → 整组
+/// 驱逐的根因，2026-12-09 WP-M）。
+fn managed_venv_is_current(venv_root: &Path, dep_dir: &Path) -> bool {
+    let Ok(marker) = std::fs::read_to_string(venv_root.join(PROVISION_FINGERPRINT_MARKER)) else {
+        return false;
+    };
+    marker.trim() == provision_fingerprint(dep_dir)
+}
+
+/// 登记处登记项解析：`(venv 根, 解释器)`。探测两形态（2026-12-08 落位迁移）：
+/// ① `<key>/.venv` 中间层（装机现役：uv_provision 把 venv 本体落登记处 active
+/// 位，NSIS 升级卸载器只删安装目录 → venv 免删除税）；② 登记项本身即 venv 根
+/// （移动端预烤布局，回退兼容）。用户空间不可用或键非法 → None。
+fn user_space_venv_entry(key: &str) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     if !is_valid_venv_key(key) {
         return None;
     }
     let entry = agentos_core::user_space::user_plugin_venvs_dir()?.join(key);
-    find_registered_venv_interpreter(&entry.join(".venv"))
-        .or_else(|| find_registered_venv_interpreter(&entry))
+    let active = entry.join(".venv");
+    if let Some(interp) = find_registered_venv_interpreter(&active) {
+        return Some((active, interp));
+    }
+    find_registered_venv_interpreter(&entry).map(|interp| (entry, interp))
+}
+
+/// 用户空间登记处解释器探测（`<USER_ROOT>/plugin-venvs/<key>`，形态见
+/// [`user_space_venv_entry`]）。
+pub fn find_user_space_venv_interpreter(key: &str) -> Option<std::path::PathBuf> {
+    user_space_venv_entry(key).map(|(_, interp)| interp)
+}
+
+/// spawn 期解释器来源（日志与测试按来源断言，判据可观测）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum VenvSource {
+    /// 登记处托管 venv 且供给指纹与当前依赖契约一致。
+    ManagedRegistry,
+    /// 依赖目录内 `.venv`（dev 手工构建 / 打包快照形态）。
+    DirVenv,
+    /// 登记处兜底（marker 失配或旧版无 marker 落位——旧解析序语义）。
+    RegistryFallback,
+}
+
+/// spawn 期 venv 解释器解析（sidecar 插件与合宿宿主共用的单一实现）。
+///
+/// 解析序：
+/// 1. 登记处托管 venv 且 [`managed_venv_is_current`]——依赖已按当前
+///    pyproject.toml+uv.lock 备好，优先于目录 `.venv`；
+/// 2. 依赖目录 `.venv`（dev 手工构建形态；登记处无 marker 时解析结果与旧序
+///    逐位一致）；
+/// 3. 登记处兜底（marker 失配/无 marker——旧序行为，fail-closed 前最后一档）。
+///
+/// 无任何解释器 → None（调用方沿 uv 单轨 fail-closed，禁回退 PATH 裸 python）。
+pub(super) fn resolve_spawn_venv_interpreter(
+    dep_dir: &Path,
+    venv_key: &str,
+) -> Option<(std::path::PathBuf, VenvSource)> {
+    let managed = user_space_venv_entry(venv_key);
+    if let Some((root, interp)) = &managed {
+        if managed_venv_is_current(root, dep_dir) {
+            return Some((interp.clone(), VenvSource::ManagedRegistry));
+        }
+    }
+    if let Some(interp) = find_venv_interpreter(dep_dir) {
+        return Some((interp, VenvSource::DirVenv));
+    }
+    managed.map(|(_, interp)| (interp, VenvSource::RegistryFallback))
 }
 
 /// 判定 entry 首词是否 PATH 裸 python 命令（`python` / `python3`，含 Windows

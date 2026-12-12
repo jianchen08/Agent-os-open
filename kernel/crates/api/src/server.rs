@@ -1,3 +1,4 @@
+// @feature: FP-0.2.一 插件协议 | @ci: rust-test
 //! Axum HTTP/WebSocket API 服务器——RESTful API 端点与 WebSocket 流式通信。
 //! AC-06-3: /health 返回 200；AC-06-4: WebSocket 可连接收发消息；AC-06-5:
 //! Schema 聚合端点。
@@ -36,6 +37,7 @@ use tracing::{debug, error, info, warn};
 
 use self::auth_surface::cors_middleware;
 use self::auth_surface::write_surface_auth;
+// BootGateRouter::call 内透传真路由（Router::oneshot）所需；`as _` 不占名字空间。
 pub(crate) use self::engine_dispatch::EngineOutcome;
 pub(crate) use self::ws_entry::request_tenant_ctx;
 use self::ws_entry::ws_handler;
@@ -80,6 +82,7 @@ pub(crate) use history_recover::*;
 pub(crate) use stage_exec::*;
 #[allow(unused_imports)] // 路径解析面：crate::server::X 经此供给（glob 非直接消费）
 pub(crate) use stages::*;
+use tower::ServiceExt as _;
 #[allow(unused_imports)] // 路径解析面：crate::server::X 经此供给（glob 非直接消费）
 pub(crate) use ws_entry::*;
 
@@ -537,37 +540,141 @@ async fn interaction_response_handler(
     }
 }
 
-/// 启动 API 服务器。
+// ── ㊱ bind 先行 + readiness 门（WP-M 取舍 F，用户裁定 2026-12-11）────────
+//
+// 修前：boot 全串行完成后才 bind——监听就绪前的两段无数据依赖串行段
+// （装机常规 ~7.9s，G2 段最长 9.5s，冷盘更长）里，早到连接一律
+// connection refused，壳侧轮询只能吃超时。修后：boot 一开始就 bind 并先
+// serve「boot 门」——未就绪请求一律 503 + Retry-After（不给半初始化结果）；
+// boot 完成后原子换入真路由（同一 socket 无缝升级，无端口释放窗口）。
+// 消费面兼容：壳侧就绪探测 `probeKernelHealth` 只认 200
+// （electron/kernel-manager.ts:545），503 = 未就绪继续轮询，语义天然兼容。
+
+/// boot 门 Retry-After 值（秒）：早到请求的退避指引，boot 门打开前恒定。
+const BOOT_RETRY_AFTER_SECS: u64 = 2;
+
+type ShutdownInvoker = Arc<dyn agentos_core::traits::PluginInvoker>;
+
+/// boot 门路由服务：升级前所有请求 503 + Retry-After；升级后透传真路由。
 ///
-/// `with_graceful_shutdown` 接线——Ctrl-C（Unix 另含 SIGTERM）
-/// 触发后先 best-effort 杀掉全部缓存 sidecar（`shutdown_all`，防孤儿进程），
-/// 再让 axum 收尾退出（裸 `axum::serve` 会让内核进程死后 sidecar 子进程
-/// 全部变孤儿）。
-pub async fn start_server(addr: SocketAddr, state: AppState) -> Result<(), ApiError> {
-    // invoker 句柄先 clone 进 shutdown future（build_router 消费 state）。
-    let shutdown_invoker = state.invoker.clone();
-    let app = build_router(state);
+/// 升级（[`Self::upgrade`]）是原子换引用：在途请求不受影响，新请求要么拿
+/// 503 要么进真路由，不存在半初始化形态。clone 廉价（内部仅 Arc）——
+/// axum::serve 经 `tower::make::Shared` 按连接克隆。
+#[derive(Clone, Default)]
+pub struct BootGateRouter {
+    inner: Arc<ParkingRwLock<Option<Router>>>,
+}
+
+impl BootGateRouter {
+    /// 换入真路由（boot 完成点调用；一次性）。
+    pub fn upgrade(&self, router: Router) {
+        *self.inner.write() = Some(router);
+    }
+}
+
+fn boot_not_ready_response() -> Response {
+    let mut response = Response::new(Body::from("kernel booting; retry shortly"));
+    *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    if let Ok(value) = HeaderValue::from_str(&BOOT_RETRY_AFTER_SECS.to_string()) {
+        response.headers_mut().insert("retry-after", value);
+    }
+    response
+}
+
+impl tower::Service<Request> for BootGateRouter {
+    type Response = Response;
+    type Error = core::convert::Infallible;
+    type Future = std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Response, core::convert::Infallible>> + Send>,
+    >;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut core::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request) -> Self::Future {
+        let router = self.inner.read().clone();
+        Box::pin(async move {
+            match router {
+                Some(router) => {
+                    // Router 的 Service 调用 infallible（Error = Infallible）。
+                    Ok(router.oneshot(req).await.unwrap())
+                }
+                None => Ok(boot_not_ready_response()),
+            }
+        })
+    }
+}
+
+/// boot 门服务器句柄：早监听 socket 的属主。[`Self::promote`] 换入真路由，
+/// [`Self::join`] 等待 serve 循环退出（停机信号触发 graceful shutdown 后）。
+pub struct BootGateServer {
+    gate: BootGateRouter,
+    shutdown_invoker_tx: tokio::sync::watch::Sender<Option<ShutdownInvoker>>,
+    serve_task: tokio::task::JoinHandle<Result<(), ApiError>>,
+}
+
+/// bind 早监听并先 serve boot 门（㊱ bind 先行的入口）。
+///
+/// bind 失败语义同修前末段 bind（端口占用 → 内核带错退出），但暴露时点从
+/// boot 末尾提前到启动首步：端口占用白占整段启动工作量的形态归零（fail-fast）。
+pub async fn spawn_boot_gate_server(addr: SocketAddr) -> Result<BootGateServer, ApiError> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|e| ApiError::Internal {
             message: format!("Failed to bind {addr}: {e}"),
         })?;
-    info!("API server starting on {}", addr);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal(shutdown_invoker))
-        .await
-        .map_err(|e| ApiError::Internal {
-            message: format!("Server error: {e}"),
-        })?;
-    Ok(())
+    info!("API server starting on {addr} (boot gate: 503+Retry-After until ready)");
+    let (shutdown_invoker_tx, shutdown_invoker_rx) =
+        tokio::sync::watch::channel::<Option<ShutdownInvoker>>(None);
+    let gate = BootGateRouter::default();
+    let shared_gate = gate.clone();
+    let serve_task = tokio::spawn(async move {
+        axum::serve(listener, tower::make::Shared::new(shared_gate))
+            .with_graceful_shutdown(shutdown_signal(shutdown_invoker_rx))
+            .await
+            .map_err(|e| ApiError::Internal {
+                message: format!("Server error: {e}"),
+            })
+    });
+    Ok(BootGateServer {
+        gate,
+        shutdown_invoker_tx,
+        serve_task,
+    })
 }
 
-/// 停机信号等待 + sidecar 清理（`start_server` 的 graceful shutdown future）。
+impl BootGateServer {
+    /// boot 完成点：build_router 后原子换入，并把停机清理所需的 invoker 注入
+    /// 停机 future（门阶段 invoker 尚未创建，watch 里 None = 无 sidecar 可清，
+    /// 与修前信号早于 boot 完成的默认终止语义一致）。
+    pub fn promote(&self, state: AppState) {
+        // invoker 先取（build_router 消费 state）；AppState.invoker 本就是
+        // Option（缺 invoker 的构造形态 None）——直送 watch，None = 无
+        // sidecar 可清，与门阶段语义一致。
+        let shutdown_invoker = state.invoker.clone();
+        self.gate.upgrade(build_router(state));
+        let _ = self.shutdown_invoker_tx.send(shutdown_invoker);
+    }
+
+    /// 等 serve 循环退出（停机信号触发 graceful shutdown 后返回）。
+    pub async fn join(self) -> Result<(), ApiError> {
+        self.serve_task.await.map_err(|e| ApiError::Internal {
+            message: format!("server task panicked: {e}"),
+        })?
+    }
+}
+
+/// 停机信号等待 + sidecar 清理（graceful shutdown future；invoker 经 watch
+/// 注入——boot 门阶段尚未创建，None = 无 sidecar 可清）。
 ///
 /// 信号面：Ctrl-C 全平台；Unix 额外含 SIGTERM（容器/服务管理器标准停机信号）。
 /// 触发后调用 `invoker.shutdown_all()`（drain + 逐 kill，各自带 2s 超时保护，
 /// 见 invoker 实现）——best-effort，不阻塞退出超过秒级。
-async fn shutdown_signal(invoker: Option<Arc<dyn agentos_core::traits::PluginInvoker>>) {
+async fn shutdown_signal(invoker_rx: tokio::sync::watch::Receiver<Option<ShutdownInvoker>>) {
     #[cfg(unix)]
     {
         let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -582,6 +689,7 @@ async fn shutdown_signal(invoker: Option<Arc<dyn agentos_core::traits::PluginInv
         let _ = tokio::signal::ctrl_c().await;
     }
     info!(target: "api-server", "shutdown signal received; killing cached sidecars before exit");
+    let invoker = invoker_rx.borrow().clone();
     if let Some(invoker) = invoker.as_ref() {
         // 总预算 2s：shutdown_all 内部逐 kill 已有各自超时，这里再兜一层，
         // 保证停机信号到进程退出不被卡死的 kill 拖延（best-effort 清理）。

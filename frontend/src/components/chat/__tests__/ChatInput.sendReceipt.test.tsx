@@ -1,4 +1,4 @@
-/** @feature B9 发送受理协议 | @ci: frontend-test
+/** @feature FP-0.2.待发送队列 发送受理协议（未受理保留输入） | @ci: frontend-test
  * 功能测试：ChatInput 仅在发送回调受理（true/void）时清空输入与草稿
  *
  * 受理协议（SendMessageReceipt）：onSendMessage 返回 false = 未受理
@@ -7,53 +7,30 @@
  */
 import { fireEvent, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
-const getModelsMock = vi.fn()
-vi.mock('@/services/api/config', () => ({
-  getModels: (...args: unknown[]) => getModelsMock(...args),
-}))
-// 只走 staticModel 展示路径：模型注册表保持挂起，避免测试结束后异步
-// resolve 触发 act() 告警噪声
-getModelsMock.mockImplementation(() => new Promise(() => {}))
-const fetchStatesMock = vi.fn()
-vi.mock('@/services/api/pipelines', async (importOriginal) => ({
-  ...(await importOriginal<Record<string, unknown>>()),
-  fetchPipelineStates: (...args: unknown[]) => fetchStatesMock(...args),
-}))
-fetchStatesMock.mockImplementation(() => new Promise(() => {}))
 import { useChatInputStore } from '@/stores/chatInputStore'
 import { renderWithProviders as render } from '@/test/renderWithProviders'
 import { ChatInput } from '../ChatInput'
 
-vi.mock('@/hooks/useModelCapabilities', () => ({
-  useModelCapabilities: () => ({
-    inputCapabilities: {
-      canDragDrop: true,
-      canPasteImage: true,
-      showAttachmentButton: true,
-    },
-    capabilities: { supportsAudio: false },
-  }),
-}))
-
-vi.mock('@/hooks/useVoiceInput', () => ({
-  useVoiceInput: () => ({
-    isSupported: false,
-    isRecording: false,
-    state: 'idle',
-    error: null,
-    recordingDuration: 0,
-    startRecording: vi.fn(),
-    stopRecording: vi.fn(),
-  }),
-}))
-
-vi.mock('../VoiceInputButton', () => ({
-  VoiceInputButton: () => <div data-testid="mock-voice-button" />,
-}))
-
-vi.mock('../ChatInputActions', () => ({
-  ChatInputActions: () => <div data-testid="mock-chat-input-actions" />,
-}))
+vi.mock('@/services/api/config', async () =>
+  (await import('./helpers/chatInputTestMocks')).configApiMock(),
+)
+vi.mock('@/services/api/pipelines', async (importOriginal) =>
+  (await import('./helpers/chatInputTestMocks')).pipelinesApiMock(
+    await importOriginal<Record<string, unknown>>(),
+  ),
+)
+vi.mock('@/hooks/useModelCapabilities', async () =>
+  (await import('./helpers/chatInputTestMocks')).modelCapabilitiesMock(),
+)
+vi.mock('@/hooks/useVoiceInput', async () =>
+  (await import('./helpers/chatInputTestMocks')).voiceInputMock(),
+)
+vi.mock('../VoiceInputButton', async () =>
+  (await import('./helpers/chatInputTestMocks')).voiceInputButtonMock(),
+)
+vi.mock('../ChatInputActions', async () =>
+  (await import('./helpers/chatInputTestMocks')).chatInputActionsMock(),
+)
 
 function renderInput(onSendMessage: (params: unknown) => boolean | void, draftKey?: string) {
   return render(

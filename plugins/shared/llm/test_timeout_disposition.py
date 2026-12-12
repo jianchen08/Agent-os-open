@@ -32,14 +32,19 @@ pytestmark = pytest.mark.unit
 _PLUGIN_DIR = str(Path(__file__).resolve().parent)
 if _PLUGIN_DIR not in sys.path:
     sys.path.insert(0, _PLUGIN_DIR)
+# 共享根（_root_api 出口 / _llm_wire_stack 共享件可达）
+_SHARED_ROOT = str(Path(_PLUGIN_DIR).parent)
+if str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
 
-# 注意：裸名 sys.modules.pop 在此禁用——router_factory/wire_client/key_pool 是
+
+# 注意：裸名 sys.modules.pop 在此禁用——router_factory/key_pool 是
 # llm 独有名（不在 plugins/conftest 逐出名单），收集期 pop+重导入会以第二实例
 # 顶掉共享槽位，先收集文件的 monkeypatch 目标与 adapter 消费目标分叉（全量
 # 车道串扰实证）。adapter/exceptions 的跨测试串扰由 plugins/conftest 驱动统一
 # 逐出，本文件不自行处理。
 import adapter as adapter_mod  # noqa: E402
-import wire_client  # noqa: E402
+from _root_api import _llm_wire_stack  # noqa: E402  线材机器共享件（批 4 单源）
 
 from agentos_plugin_sdk.error_classifier import ErrorKind  # noqa: E402
 
@@ -173,7 +178,7 @@ class TestFirstChunkTimeoutRetryable:
         pool = SeqPool([s1, s2])
         _patch_rf(monkeypatch, pool=pool, fallbacks=[])
         adapter = _ScriptedStub(
-            script=[wire_client.WireTimeoutError("Stream first chunk timeout: 180s"), _ok_stream()]
+            script=[_llm_wire_stack.WireTimeoutError("Stream first chunk timeout: 180s"), _ok_stream()]
         )
         out = await adapter._do_completion(
             model="glm-5.3-flash", messages=[], stream=True, timeout=180.0
@@ -222,8 +227,8 @@ class TestFirstChunkTimeoutRetryable:
         _patch_rf(monkeypatch, pool=pool, fallbacks=["glm-5.3-flash"])
         adapter = _ScriptedStub(
             script=[
-                wire_client.WireTimeoutError("first chunk timeout"),  # key 槽整窗黑洞
-                wire_client.WireTimeoutError("first chunk timeout"),  # 链候选1：主模型
+                _llm_wire_stack.WireTimeoutError("first chunk timeout"),  # key 槽整窗黑洞
+                _llm_wire_stack.WireTimeoutError("first chunk timeout"),  # 链候选1：主模型
                 _ok_stream(),  # 链候选2：备用模型成功
             ]
         )
@@ -299,7 +304,7 @@ class TestFallbackBudgetConstraint:
         pool = SeqPool([s1])
         _patch_rf(monkeypatch, pool=pool, fallbacks=["glm-5.3-flash"])
         adapter = _ScriptedStub(
-            script=[(wire_client.WireTimeoutError("first chunk timeout"), 900.0)],
+            script=[(_llm_wire_stack.WireTimeoutError("first chunk timeout"), 900.0)],
             clock=clock,
         )
         with pytest.raises(adapter_mod._PluginProviderFailure) as exc_info:
@@ -322,7 +327,7 @@ class TestFallbackBudgetConstraint:
         pool = SeqPool([s1])
         _patch_rf(monkeypatch, pool=pool, fallbacks=["glm-5.3-flash"])
         adapter = _ScriptedStub(
-            script=[(wire_client.WireTimeoutError("first chunk timeout"), 240.0), _ok_stream()],
+            script=[(_llm_wire_stack.WireTimeoutError("first chunk timeout"), 240.0), _ok_stream()],
             clock=clock,
         )
         out = await adapter._do_completion(
@@ -357,7 +362,7 @@ class TestFallbackBudgetConstraint:
             captured["call_kwargs"] = call_kwargs
             return resp, first
 
-        real_await = adapter_mod._await_with_escape
+        real_await = _llm_wire_stack.stream._await_with_escape  # noqa: SLF001
 
         async def spy_await(coro: Any, timeout: float, *, what: str, abort_event: Any = None) -> Any:
             captured["umbrella"] = timeout
@@ -365,7 +370,7 @@ class TestFallbackBudgetConstraint:
             return await real_await(coro, timeout, what=what, abort_event=abort_event)
 
         monkeypatch.setattr(adapter, "_open_and_first_chunk", fake_open)
-        monkeypatch.setattr(adapter_mod, "_await_with_escape", spy_await)
+        monkeypatch.setattr(_llm_wire_stack.stream, "_await_with_escape", spy_await)  # noqa: SLF001
 
         await adapter._establish_first_chunk(
             "minimax-m3.1", {"model": "minimax-m3.1", "timeout": 180.0}, 180.0
@@ -408,7 +413,7 @@ class TestServiceDownFastRetry:
     @staticmethod
     def _refused_500() -> Any:
         """生产形态桩：CPA 活着、其上游泳道拨号拒绝 → wire 500 内嵌拒连正文。"""
-        return wire_client.WireHTTPError(
+        return _llm_wire_stack.WireHTTPError(
             500,
             '{"error":{"message":"Post \\"http://127.0.0.1:8080/v1/chat/completions\\": '
             'dial tcp 127.0.0.1:8080: connectex: No connection could be made because '
@@ -453,7 +458,7 @@ class TestServiceDownFastRetry:
         recorded = self._instant_sleep_stub(monkeypatch)
         s1 = RecSlot("k1")
         _patch_rf(monkeypatch, pool=_SingleSlotPool(s1), fallbacks=[])
-        upstream_400 = wire_client.WireHTTPError(
+        upstream_400 = _llm_wire_stack.WireHTTPError(
             500,
             '{"error":{"message":"upstream 400: {\\"code\\":11102,\\"msg\\":\\"model '
             '[MiniMax-M3.1-Flash] service info not found\\"}"}}',
@@ -499,7 +504,7 @@ class TestServiceDownFastRetry:
         s1 = RecSlot("k1")
         _patch_rf(monkeypatch, pool=_SingleSlotPool(s1), fallbacks=[])
         adapter = _ScriptedStub(
-            script=[wire_client.WireHTTPError(401, "bad key"), _ok_stream()]
+            script=[_llm_wire_stack.WireHTTPError(401, "bad key"), _ok_stream()]
         )
         out = await adapter._do_completion(
             model="glm-5.3-flash", messages=[], stream=True, timeout=180.0

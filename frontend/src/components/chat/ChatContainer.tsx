@@ -1,6 +1,6 @@
 /** 聊天容器组件 整合消息列表、Agent Tab 导航和输入区域的完整聊天界面。 */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useShallow } from 'zustand/react/shallow'
 import { Loader2 } from '@/assets/icons'
@@ -39,11 +39,18 @@ import { MessageList } from './MessageList'
 import { PendingInputQueueBar } from './PendingInputQueueBar'
 import { ReferenceSelectionRow } from './ReferenceSelectionRow'
 import { VotingPanel } from './VotingPanel'
-import type { ChatContainerProps } from './types'
+import type { ChatContainerProps, SendMessageParams } from './types'
 import type { Message } from '@/types/models'
 import type { PipelineRunInfo } from '@/types/pipeline'
 
 const EMPTY_MESSAGES: Message[] = []
+
+/**
+ * 输入区按 props 浅比较拦截无关重渲染（FE-3 AC-4）：容器随消息流每帧重渲染，
+ * 输入区自身 prop 未变（topSlot/onSendMessage 已 useMemo/useCallback 稳定化）时
+ * 跳过整棵子树。memo 包在调用侧——不改 ChatInput 内部（FE-3 文件归属约束）。
+ */
+const MemoizedChatInput = memo(ChatInput)
 
 /**
  * 一次性降级提示（S4）：同一 key 整个应用生命周期只弹一次通知，
@@ -394,6 +401,86 @@ export const ChatContainer = ({
    */
   const activeMessages = pipelineMessages
 
+  /**
+   * 待处理输入队列槽位（FE-3 流式帧稳定化）：管道 id 与强制发送回调不变则
+   * 同一元素——MemoizedChatInput 浅比较不因槽位元素新引用被击穿。队列条内部
+   * 状态（队列项增删）由其自身 store 订阅驱动，元素引用稳定不影响其更新。
+   */
+  const pendingQueueSlot = useMemo(
+    () =>
+      currentTabPipelineId ? (
+        <PendingInputQueueBar
+          pipelineId={currentTabPipelineId}
+          onForceSend={
+            onForceSendPending
+              ? (inputId) => onForceSendPending(currentTabPipelineId, inputId)
+              : undefined
+          }
+        />
+      ) : undefined,
+    [currentTabPipelineId, onForceSendPending],
+  )
+
+  /**
+   * 发送受理（FE-3 流式帧稳定化）：逻辑与原内联回调逐行相同，仅提升为
+   * useCallback——回调引用随容器逐帧重建会击穿 MemoizedChatInput 的浅比较。
+   */
+  const handleSendMessage = useCallback(
+    (params: SendMessageParams) => {
+      if (isSubTabFinished) return false
+      // 管道 ID 单一来源：当前标签的 pipelineRunId（主标签=后端回填的主管道
+      // ID，子标签=sub_agent_created 事件下发的子管道 ID）。
+      // 主标签兜底：对话框预建会话在缓存重拉/事件回填竞态下 pipelineRunId
+      // 可能短暂为空——回退到会话主管道映射解析（pipelineIds[0]），
+      // 发送不再静默丢失；子标签不兜底（串管道风险）。
+      let pid = currentTabPipelineId
+      if (!pid && !isSubTabActive) {
+        const session = readSessions().find((s) => s.id === sessionId)
+        pid = (session && mainPipelineIdOf(session)) || ''
+      }
+      if (!pid) {
+        // 未受理显式提示 + 返回 false：ChatInput 保留输入与草稿（不再静默丢消息）
+        if (isSubTabActive) {
+          notifyDegradedOnce('chat-subtab-send-unsupported', {
+            title: '子任务标签不支持发送',
+            message: '请回到会话第一个标签发送消息',
+          })
+        } else {
+          // 自愈（BUG-28）：主管道解析失败多为会话缓存陈旧/未就绪（列表拉取
+          // 失败、创建响应与列表重拉的竞态窗口）——强制重拉会话列表拿到权威
+          // 主管道后重建标签面，用户重试即可受理；不绕过受理协议硬发（无主管
+          // 道时硬发会把消息丢进空管道）。重拉失败一次性显式提示，不静默吞错。
+          void forceReloadSessions()
+            .then(() => {
+              // 用户已切走会话时不回写旧会话标签面（陈旧异步不得扰动当前视图）
+              if (useAgentTabStore.getState().currentSessionId === sessionId) {
+                initSessionTabs(sessionId)
+              }
+            })
+            .catch((error) => {
+              console.error('[ChatContainer] 会话列表强制重拉失败:', error)
+              notifyDegradedOnce('chat-sessions-reload-failed', {
+                title: '会话列表刷新失败',
+                message: '会话数据暂不可用，请检查连接后重试',
+              })
+            })
+          useNotificationStore.getState().addNotification({
+            title: '会话未就绪',
+            message: '会话尚未就绪，请稍候重试',
+            priority: 'normal',
+            category: 'error',
+            isBlocking: false,
+            autoDismissMs: 6000,
+            sourceLabel: '系统',
+          })
+        }
+        return false
+      }
+      return onSendMessage({ ...params, pipelineId: pid })
+    },
+    [isSubTabFinished, currentTabPipelineId, isSubTabActive, sessionId, initSessionTabs, onSendMessage],
+  )
+
   /** 将 store Tab 映射为 AgentTabBar 所需格式（状态以 runs 权威态实时投影） */
   const barTabs = useMemo(
     () => mapStoreTabsToBarFormat(tabs, activeTabId, unreadCounts, runsSnapshot),
@@ -587,79 +674,18 @@ export const ChatContainer = ({
           <ReferenceSelectionRow threadId={sessionId} />
           {finishedNotice && <FinishedSubTabNotice message={finishedNotice} />}
           {/* key 强制切换标签时重建 ChatInput，使每个标签的输入状态（text/attachments/pendingFiles）独立 */}
-          <ChatInput
+          <MemoizedChatInput
             key={`input-${activeTabId || sessionId}`}
             draftKey={activeTabId || sessionId}
             disabled={isSubTabFinished}
             disabledNotice={finishedNotice}
             // 待处理输入队列行（ADR-2026-08-26）：执行中发送的消息在输入框容器内
-            // 顶部排队——立即发送/回到输入框/删除；消费激活后进主消息流
-            topSlot={
-              currentTabPipelineId ? (
-                <PendingInputQueueBar
-                  pipelineId={currentTabPipelineId}
-                  onForceSend={
-                    onForceSendPending
-                      ? (inputId) => onForceSendPending(currentTabPipelineId, inputId)
-                      : undefined
-                  }
-                />
-              ) : undefined
-            }
+            // 顶部排队——立即发送/回到输入框/删除；消费激活后进主消息流。
+            // 槽位元素已 useMemo 稳定化（FE-3 AC-4：流式帧不击穿输入区 memo）
+            topSlot={pendingQueueSlot}
             isGenerating={effectiveIsGenerating}
             sendInFlight={sendInFlight}
-            onSendMessage={(params) => {
-              if (isSubTabFinished) return false
-              // 管道 ID 单一来源：当前标签的 pipelineRunId（主标签=后端回填的主管道
-              // ID，子标签=sub_agent_created 事件下发的子管道 ID）。
-              // 主标签兜底：对话框预建会话在缓存重拉/事件回填竞态下 pipelineRunId
-              // 可能短暂为空——回退到会话主管道映射解析（pipelineIds[0]），
-              // 发送不再静默丢失；子标签不兜底（串管道风险）。
-              let pid = activeTab?.pipelineRunId
-              if (!pid && !isSubTabActive) {
-                const session = readSessions().find((s) => s.id === sessionId)
-                pid = (session && mainPipelineIdOf(session)) || ''
-              }
-              if (!pid) {
-                // 未受理显式提示 + 返回 false：ChatInput 保留输入与草稿（不再静默丢消息）
-                if (isSubTabActive) {
-                  notifyDegradedOnce('chat-subtab-send-unsupported', {
-                    title: '子任务标签不支持发送',
-                    message: '请回到会话第一个标签发送消息',
-                  })
-                } else {
-                  // 自愈（BUG-28）：主管道解析失败多为会话缓存陈旧/未就绪（列表拉取
-                  // 失败、创建响应与列表重拉的竞态窗口）——强制重拉会话列表拿到权威
-                  // 主管道后重建标签面，用户重试即可受理；不绕过受理协议硬发（无主管
-                  // 道时硬发会把消息丢进空管道）。重拉失败一次性显式提示，不静默吞错。
-                  void forceReloadSessions()
-                    .then(() => {
-                      // 用户已切走会话时不回写旧会话标签面（陈旧异步不得扰动当前视图）
-                      if (useAgentTabStore.getState().currentSessionId === sessionId) {
-                        initSessionTabs(sessionId)
-                      }
-                    })
-                    .catch((error) => {
-                      console.error('[ChatContainer] 会话列表强制重拉失败:', error)
-                      notifyDegradedOnce('chat-sessions-reload-failed', {
-                        title: '会话列表刷新失败',
-                        message: '会话数据暂不可用，请检查连接后重试',
-                      })
-                    })
-                  useNotificationStore.getState().addNotification({
-                    title: '会话未就绪',
-                    message: '会话尚未就绪，请稍候重试',
-                    priority: 'normal',
-                    category: 'error',
-                    isBlocking: false,
-                    autoDismissMs: 6000,
-                    sourceLabel: '系统',
-                  })
-                }
-                return false
-              }
-              return onSendMessage({ ...params, pipelineId: pid })
-            }}
+            onSendMessage={handleSendMessage}
             onStopGenerate={onStopGenerate}
             enableThinkingMode={true}
             modelName={effectiveModelName}

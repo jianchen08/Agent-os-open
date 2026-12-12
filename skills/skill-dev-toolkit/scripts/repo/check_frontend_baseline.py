@@ -14,6 +14,7 @@ vitest 覆盖率%（Lines）只升不降。
 用法：
     python scripts/check_frontend_baseline.py                                  # 本地：自跑 vitest+eslint 并检查
     python scripts/check_frontend_baseline.py --vitest-file A --eslint-file B   # CI：复用已 tee 的输出
+    python scripts/check_frontend_baseline.py --eslint-type-file C   # 慢车道：只解析尾段汇总（frontend-lint-type 门禁）
     python scripts/check_frontend_baseline.py --init                            # 用当前结果写入/收紧基线
 
 ESLINT_EXIT 退出码标记协议：--eslint-file 的产物须由调用方捕获 eslint 退出码
@@ -35,6 +36,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FRONTEND = ROOT / "frontend"
 BASELINE_FILE = ROOT / ".github" / "frontend-baseline.txt"
+
+#: 慢车道（--eslint-type-file）解析尾段行数上限：lint:type 全量输出带违规明细
+#: （任一 error 都会撑爆产物），全文重扫在大产物上回溯爆炸——汇总行与
+#: ESLINT_EXIT 标记都在尾部，只解析尾段（2026-11-30，实测 13050 errors 产物
+#: 全文解析超时，尾段 40 行毫秒级）。
+TYPE_TAIL_LINES = 40
 
 
 def parse_vitest_failures(output: str) -> int:
@@ -81,9 +88,7 @@ def parse_eslint_errors(output: str) -> int:
     print("原始输出尾部：")
     print(output[-1500:] if output.strip() else "(空输出)")
     if exit_codes:
-        raise RuntimeError(
-            f"eslint 退出码 {exit_codes[-1]} 且无 problems 汇总行（崩溃/配置错误），拒绝记 0"
-        )
+        raise RuntimeError(f"eslint 退出码 {exit_codes[-1]} 且无 problems 汇总行（崩溃/配置错误），拒绝记 0")
     raise RuntimeError(
         "ESLint 输出缺 ESLINT_EXIT 退出码标记，无法区分干净通过与 eslint 崩溃"
         "（调用方须按模块 docstring 协议捕获退出码）"
@@ -212,12 +217,28 @@ def main() -> int:
         metavar="PATH",
         help="复用已 tee 的 eslint 输出文件（CI 用，避免重复跑 lint）",
     )
+    parser.add_argument(
+        "--eslint-type-file",
+        metavar="PATH",
+        help="复用已 tee 的 lint:type 输出（frontend-lint-type 慢车道门禁；只解析尾段汇总）",
+    )
     parser.add_argument("--init", action="store_true", help="用当前结果写入/收紧基线")
     args = parser.parse_args()
 
     base_v, base_e, base_c, base_w = read_baseline()
 
-    if args.vitest_file or args.eslint_file:
+    if args.eslint_type_file:
+        # 慢车道模式（frontend-lint-type 门禁，ADR 2026-11-30-frontend-lint-two-tier-
+        # fast-lane）：type-aware 全量违规明细不进本比较器（提交面零容忍语义归
+        # eslint_commit_face，慢车道走基线锁）；只解析尾段 TYPE_TAIL_LINES 行取
+        # 汇总与退出码标记。覆盖率维度无来源 → None（既有跳过语义承载）。
+        type_out = Path(args.eslint_type_file).read_text(encoding="utf-8", errors="replace")
+        tail = "\n".join(type_out.splitlines()[-TYPE_TAIL_LINES:])
+        cur_v = 0
+        cur_e = parse_eslint_errors(tail)
+        cur_w = parse_eslint_warnings(tail)
+        cur_c = None
+    elif args.vitest_file or args.eslint_file:
         # CI 模式：复用 frontend-test job 已 tee 的输出（N1 修复，避免重跑）。
         # 声明了产物来源而文件为空 = 度量链断裂：parse_* 对空输入抛错
         # （vitest 缺总结行/ESLint 缺标记均 fail-loud），不静默记 0 过闸。
@@ -242,6 +263,14 @@ def main() -> int:
     print(f"覆盖率(Lines):{base_c:<8.2f}  {cov_disp}")
 
     if args.init:
+        if args.eslint_type_file:
+            # 慢车道拒绝 --init：write_baseline 只管理三键，会把 type 数写进
+            # eslint_errors 污染全量基线；收紧走 .github/frontend-baseline.txt
+            # 手动编辑 + commit 归因（棘轮账本语义）
+            print(
+                "\n❌ --init 在慢车道（--eslint-type-file）模式拒绝：比较键 eslint_type_errors 走手动收紧 + commit 归因"
+            )
+            return 1
         if cur_c is not None and cur_c < base_c:
             print(
                 f"\n❌ --init 拒绝降覆盖率基线：实测 {cur_c:.2f}% < 现基线 {base_c:.2f}%（棘轮不可逆）",
@@ -255,6 +284,16 @@ def main() -> int:
 
     failed = False
 
+    if args.eslint_type_file:
+        # 慢车道比较键 = eslint_type_errors（独立棘轮，与全量 eslint_errors 基线
+        # 无关）——不覆盖则 cur_e(千级 type errors) 恒 > base_e(数百全量 errors)，
+        # 慢车道恒红（语义 bug，2026-11-30 修复）
+        base_e = 0
+        if BASELINE_FILE.exists():
+            for line in BASELINE_FILE.read_text(encoding="utf-8").splitlines():
+                if line.startswith("eslint_type_errors="):
+                    base_e = int(line.split("=")[1])
+        print(f"\n（慢车道比较键 eslint_type_errors：基线 {base_e} vs 当前 {cur_e}）")
     increased = (cur_v > base_v) or (cur_e > base_e)
     if base_w >= 0 and cur_w is not None and cur_w > base_w:
         print(f"\n❌ eslint warnings {cur_w} > 基线 {base_w}（批次8-1 棘轮，只减不增）")

@@ -65,7 +65,7 @@ describe('NotificationItem 声明驱动渲染', () => {
     expect(screen.getByText('通知标题')).toBeInTheDocument()
   })
 
-  it('插件声明新分类：按声明词表渲染（progress 特性出进度条）', () => {
+  it('插件声明新分类：按声明词表渲染（progress 特性出进度条）', async () => {
     loadNotificationModes([
       { ui: { notification_modes: [{ category: 'deploy', features: ['status', 'message', 'progress'] }] } },
     ])
@@ -75,7 +75,7 @@ describe('NotificationItem 声明驱动渲染', () => {
       />,
     )
     expect(screen.getByText('80%')).toBeInTheDocument()
-    expect(screen.getByTestId('notif-markdown')).toBeInTheDocument()
+    expect(await screen.findByTestId('notif-markdown')).toBeInTheDocument()
   })
 
   it('插件覆盖内置默认件：progress 分类去掉 progress 特性 → 进度条不渲染', () => {

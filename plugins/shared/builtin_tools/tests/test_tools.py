@@ -132,7 +132,7 @@ class TestFileRead:
     async def test_read_with_line_range(self, tmp_path: Path) -> None:
         f = tmp_path / "lines.txt"
         f.write_text("L1\nL2\nL3\nL4\nL5\n")
-        result = await file_read(str(f), start_line=2, end_line=4, workspace=str(tmp_path))
+        result = await file_read(str(f), offset=2, limit=3, workspace=str(tmp_path))
         assert result.success
         assert "L2" in result.output["content"]
         assert "L4" in result.output["content"]
@@ -176,27 +176,6 @@ class TestFileWrite:
         )
         assert result.success
         assert "Rust" in f.read_text()
-
-    @pytest.mark.asyncio
-    async def test_insert_line(self, tmp_path: Path) -> None:
-        f = tmp_path / "insert.txt"
-        f.write_text("A\nC\n")
-        result = await file_write(
-            str(f), action="insert", content="B", line=1, workspace=str(tmp_path),
-        )
-        assert result.success
-        lines = f.read_text().split("\n")
-        assert lines[1] == "B"
-
-    @pytest.mark.asyncio
-    async def test_delete_lines(self, tmp_path: Path) -> None:
-        f = tmp_path / "del.txt"
-        f.write_text("L1\nL2\nL3\n")
-        result = await file_write(
-            str(f), action="delete_lines", start_line=2, end_line=2, workspace=str(tmp_path),
-        )
-        assert result.success
-        assert "L2" not in f.read_text()
 
 
 class TestFileWriteStatusOnlyOutput:
@@ -264,32 +243,6 @@ class TestFileWriteStatusOnlyOutput:
         assert out["replacements"] == 1
         assert out["delta_bytes"] == -1  # world(5B) -> Rust(4B)
         assert out["action"] == "search_replace"
-
-    @pytest.mark.asyncio
-    async def test_insert_status_only(self, tmp_path: Path) -> None:
-        f = tmp_path / "insert.txt"
-        f.write_text("A\nC", encoding="utf-8")
-        before = f.stat().st_size
-        result = await file_write(
-            str(f), action="insert", content="B", line=1, workspace=str(tmp_path),
-        )
-        out = await self._status_only(result)
-        assert out["delta_bytes"] == f.stat().st_size - before
-        assert out["delta_bytes"] > 0
-        assert out["added"] == 1
-
-    @pytest.mark.asyncio
-    async def test_delete_lines_status_only(self, tmp_path: Path) -> None:
-        f = tmp_path / "del.txt"
-        f.write_text("L1\nL2\nL3", encoding="utf-8")
-        before = f.stat().st_size
-        result = await file_write(
-            str(f), action="delete_lines", start_line=2, end_line=2, workspace=str(tmp_path),
-        )
-        out = await self._status_only(result)
-        assert out["removed"] == 1
-        assert out["delta_bytes"] == f.stat().st_size - before
-        assert out["delta_bytes"] < 0
 
     @pytest.mark.asyncio
     async def test_created_true_for_new_file(self, tmp_path: Path) -> None:
@@ -453,16 +406,6 @@ class TestFileWriteSizeOutput:
         assert result.success
         assert result.output["size"] == f.stat().st_size
         assert result.output["size"] == len(b"hello Rust!")
-
-    @pytest.mark.asyncio
-    async def test_delete_lines_size_matches_disk(self, tmp_path: Path) -> None:
-        f = tmp_path / "del.txt"
-        f.write_text("L1\nL2\nL3", encoding="utf-8")
-        result = await file_write(
-            str(f), action="delete_lines", start_line=2, end_line=2,            workspace=str(tmp_path),
-        )
-        assert result.success
-        assert result.output["size"] == f.stat().st_size
 
     def test_output_schema_declares_size(self) -> None:
         """size 字段必须在 output_schema 声明（契约锁步，防再断链）。"""
@@ -666,9 +609,9 @@ class TestEnhancedSearch:
 
     @pytest.mark.asyncio
     async def test_file_read_string_line_range_via_dispatcher(self, tmp_path: Path) -> None:
-        """LLM 把 start_line/end_line 以字符串传入时，分发层应强转为 int。
+        """LLM 把 offset/limit 以字符串传入时，分发层应强转为 int。
 
-        回归：直接 file_read(start_line=2) 用原生 int 调用永远过测，掩盖了 MCP
+        回归：直接 file_read(offset=2) 用原生 int 调用永远过测，掩盖了 MCP
         透传字符串值导致 ``start_line - 1`` 抛 TypeError 的真问题。这里经由
         McpServer._handle_tools_call（与内核→sidecar 同路径）传字符串验证。
         """
@@ -683,7 +626,7 @@ class TestEnhancedSearch:
         server = McpServer(plugin._tools, plugin._resources, plugin._lifecycle_handlers)
         call_result = await server._handle_tools_call({
             "name": "file_read",
-            "arguments": {"path": str(f), "start_line": "2", "end_line": "4", "workspace": str(tmp_path)},
+            "arguments": {"path": str(f), "offset": "2", "limit": "3", "workspace": str(tmp_path)},
         })
         assert call_result.is_error is False
         content = json.loads(call_result.content[0].text)

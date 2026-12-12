@@ -32,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import yaml
 
@@ -95,13 +96,28 @@ def pruned_files(base: Path) -> list[Path]:
     return sorted(found)
 
 
+def _read_manifest(path: Path) -> dict[str, Any] | None:
+    """读取 manifest；列目录与读取之间的 TOCTOU 窗口内文件消失 → 跳过。
+
+    运行态内核会按 config 目录的 ``mcp.json`` 再生成 ``plugins/shared/mcp_*``（该前缀
+    gitignore，属运行态产物），manifest 可能在 os.walk 列出后被重建/删除；
+    契约面按「读取时刻仍在的 manifest」计，消失件不是契约面成员。
+    """
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+
+
 def load_tool_registry(shared_dir: Path) -> dict[str, list[str]]:
     """plugins/shared 全部 manifest 的工具声明面：工具名 → 声明来源清单。"""
     registry: dict[str, list[str]] = {}
     for path in pruned_files(shared_dir):
         if path.name != "plugin.json":
             continue
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest = _read_manifest(path)
+        if manifest is None:
+            continue
         rel = path.relative_to(shared_dir.parent.parent).as_posix()
         for tool in manifest.get("capabilities", {}).get("tools", []) or []:
             name = tool.get("name")
@@ -120,7 +136,9 @@ def load_plugin_ids_with_tools(shared_dir: Path) -> set[str]:
     for path in pruned_files(shared_dir):
         if path.name != "plugin.json":
             continue
-        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest = _read_manifest(path)
+        if manifest is None:
+            continue
         if manifest.get("capabilities", {}).get("tools"):
             plugin_id = manifest.get("id")
             if plugin_id:

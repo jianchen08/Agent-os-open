@@ -4,7 +4,7 @@
     "packaging"
   ],
   "name": "Mode Godot",
-  "version": "1.2.5",
+  "version": "1.2.7",
   "plugin_type": "system",
   "language": "python",
   "host_type": "sidecar",

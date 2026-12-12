@@ -54,6 +54,12 @@ pub const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 86_400;
 /// 多 MB 大帧把 per-sidecar 行缓冲容量永久棘轮在峰值（35+ sidecar 常驻放大）。
 const LINE_BUF_SHRINK_BYTES: usize = 128 * 1024;
 
+/// 组帧缓冲（`raw_frame_scratch`）收缩阈值（字节）：常规步骤帧是 state 切片 +
+/// messages，数百 KB 到数 MB（装机实测 82 条消息 0.9MB、211 条 2.0MB），容量
+/// 跨步复用；超阈值的大帧（`_full_tool_results` 携带工具全量输出时 40MB+）
+/// 不得把 per-client 容量永久钉在峰值——帧 copy 出去后整只丢弃。
+const FRAME_SCRATCH_SHRINK_BYTES: usize = 8 * 1024 * 1024;
+
 /// notification 派发队列容量（有界）：慢消费 + 高频流式 chunk 下防无界
 /// 积压——待处理条目内存上限恒为容量 × 单条目大小。
 const NOTIFICATION_QUEUE_CAPACITY: usize = 1024;
@@ -191,8 +197,9 @@ pub struct McpClient {
     /// auth 默认头）。stdio 模式为 None。
     http_service: Option<HttpService>,
     /// `call_tool_raw` 组帧缓冲（per-client 复用）：重载荷 state 每步数百 KB，
-    /// 每步新分配大缓冲在长跑下放大分配器压力——容量保留、内容每帧清零重写
-    /// （M3 热路径缓冲复用；stdout/stderr 行缓冲另有容量棘轮治理）。
+    /// 每步新分配大缓冲在长跑下放大分配器压力——容量保留、内容每帧清零重写；
+    /// 帧超过 [`FRAME_SCRATCH_SHRINK_BYTES`] 后容量归还（容量棘轮治理，与
+    /// stdout/stderr 行缓冲同则）。
     raw_frame_scratch: parking_lot::Mutex<Vec<u8>>,
     /// 合宿成员下线观察者（卡3 通知面）：stderr 出现
     /// `[cohost][member-offline]` 结构性行时回调（解析见 member_offline 模块）。
@@ -331,123 +338,7 @@ pub(crate) static ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// 出网守卫单测（安全审查 2026-08-20 B-2）。
 #[cfg(test)]
-mod outbound_guard_tests {
-    use super::*;
-
-    #[test]
-    fn test_private_and_special_ipv4_blocked() {
-        for ip in [
-            "10.0.0.1",
-            "172.16.0.1",
-            "172.31.255.255",
-            "192.168.1.1",
-            "169.254.169.254", // 云元数据
-            "100.64.0.1",      // CGNAT
-            "0.0.0.1",
-            "224.0.0.1",
-            "240.0.0.1",
-        ] {
-            let addr: std::net::IpAddr = ip.parse().unwrap();
-            assert!(ip_address_blocked(addr, false), "应拦截 {ip}");
-        }
-    }
-
-    #[test]
-    fn test_loopback_and_public_allowed() {
-        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
-        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        assert!(!ip_address_blocked(loopback, false), "环回默认放行");
-        assert!(ip_address_blocked(loopback, true), "加固模式禁环回");
-
-        let v6_loopback: std::net::IpAddr = "::1".parse().unwrap();
-        assert!(!ip_address_blocked(v6_loopback, false));
-
-        for ip in ["8.8.8.8", "1.1.1.1", "223.5.5.5"] {
-            let addr: std::net::IpAddr = ip.parse().unwrap();
-            assert!(!ip_address_blocked(addr, false), "公网应放行 {ip}");
-        }
-    }
-
-    #[test]
-    fn test_ipv6_special_blocked() {
-        for ip in ["fc00::1", "fd12:3456::1", "fe80::1", "ff02::1", "::"] {
-            let addr: std::net::IpAddr = ip.parse().unwrap();
-            assert!(ip_address_blocked(addr, false), "应拦截 {ip}");
-        }
-    }
-
-    #[test]
-    fn test_outbound_url_guard() {
-        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
-        // 私网/元数据 → 拒绝
-        assert!(is_outbound_url_allowed("http://192.168.1.5:8080/sse").is_err());
-        assert!(is_outbound_url_allowed("http://10.0.0.2:3000").is_err());
-        assert!(is_outbound_url_allowed("http://169.254.169.254/latest/meta-data").is_err());
-        // 环回/localhost → 放行（本地 LLM 网关合法用例；localhost 解析到环回）
-        assert!(is_outbound_url_allowed("http://127.0.0.1:11434").is_ok());
-        assert!(is_outbound_url_allowed("http://localhost:11434").is_ok());
-        // 公网 → 放行
-        assert!(is_outbound_url_allowed("https://api.openai.com/v1").is_ok());
-        // 非法 URL → fail-closed
-        assert!(is_outbound_url_allowed("not-a-url").is_err());
-    }
-
-    /// 主机名解析成功且解析到禁止网段 → 拒绝（主机名分支的拦截路径）。
-    /// 用 /etc/hosts 级语义：`localtest.me` 之类公共 DNS 不可依赖，
-    /// 故用本机名 + 显式 IPv6 字面量替代，仅验证"解析成功即逐个校验"。
-    #[test]
-    fn test_outbound_url_guard_rejects_resolved_private_host() {
-        // 字面 IPv6 私网/特殊段（走字面 IP 分支，与主机名分支同判据）
-        for url in [
-            "http://[fc00::1]:8080/sse",
-            "http://[fe80::1]:8080",
-            "http://[::]:8080",
-            "http://[ff02::1]:8080",
-        ] {
-            assert!(
-                is_outbound_url_allowed(url).is_err(),
-                "IPv6 特殊段应拒绝: {url}"
-            );
-        }
-        // 对照：IPv6 公网字面量放行
-        assert!(is_outbound_url_allowed("http://[2001:4860:4860::8888]:443").is_ok());
-    }
-
-    /// 无 host 的 URL（file 协议 / 空 host）→ fail-closed 拒绝。
-    #[test]
-    fn test_outbound_url_guard_rejects_urls_without_host() {
-        for url in ["file:///etc/passwd", "unix:///tmp/sock"] {
-            assert!(
-                is_outbound_url_allowed(url).is_err(),
-                "无 host 的 URL 应拒绝: {url}"
-            );
-        }
-    }
-
-    /// 加固模式（AGENTOS_MCP_BLOCK_LOOPBACK=1）连环回一并拒绝——
-    /// 环境变量经进程 globals，故本用例串行化在自身内完成（设置-断言-恢复）。
-    #[test]
-    fn test_outbound_url_guard_block_loopback_env_hardens() {
-        let _guard = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
-        // 先确保未加固时环回放行（对照基线）
-        std::env::remove_var("AGENTOS_MCP_BLOCK_LOOPBACK");
-        assert!(is_outbound_url_allowed("http://127.0.0.1:11434").is_ok());
-
-        std::env::set_var("AGENTOS_MCP_BLOCK_LOOPBACK", "1");
-        assert!(
-            is_outbound_url_allowed("http://127.0.0.1:11434").is_err(),
-            "加固模式应禁环回"
-        );
-        assert!(
-            is_outbound_url_allowed("http://[::1]:11434").is_err(),
-            "加固模式应禁 IPv6 环回"
-        );
-        // 公网不受加固影响
-        assert!(is_outbound_url_allowed("https://api.openai.com/v1").is_ok());
-
-        std::env::remove_var("AGENTOS_MCP_BLOCK_LOOPBACK");
-    }
-}
+mod outbound_guard_tests;
 
 impl McpClient {
     /// 创建 stdio transport 客户端
@@ -1348,7 +1239,8 @@ impl McpClient {
     pub async fn call_tool_raw(&self, name: &str, arguments_json: &str) -> Result<Value, McpError> {
         // 组帧缓冲 per-client 复用（锁只护组帧，帧串 copy 出来后立即放锁——
         // send_request_raw 的 await 不持锁，不阻塞并发调用方）：
-        // 容量保留省每步大分配，内容每帧清零重写，帧字节与一次性分配逐字节一致。
+        // 容量保留省每步大分配，内容每帧清零重写，帧字节与一次性分配逐字节一致
+        // （帧超阈值则容量归还，见 FRAME_SCRATCH_SHRINK_BYTES）。
         let params = {
             let mut buf = self.raw_frame_scratch.lock();
             buf.clear();
@@ -1360,10 +1252,12 @@ impl McpClient {
             buf.extend_from_slice(b",\"arguments\":");
             buf.extend_from_slice(arguments_json.as_bytes());
             buf.extend_from_slice(b"}");
-            // JSON 输出恒为合法 UTF-8；copy 出帧串，scratch 容量留在 client 内复用
-            String::from_utf8(buf.to_vec()).map_err(|e| McpError::Protocol {
-                message: format!("raw params 非 UTF-8: {e}"),
-            })?
+            // JSON 输出恒为合法 UTF-8。小帧 copy 出去（scratch 容量留在 client
+            // 内复用）；超阈值帧的容量本就要被 release 归还——直接移交缓冲所有
+            // 权，省一次整帧拷贝（WP-C #5），归还语义不变。
+            let params = Self::frame_string_from_scratch(&mut buf);
+            Self::release_oversized_frame_scratch(&mut buf);
+            params?
         };
         self.send_request_raw("tools/call", Some(params))
             .await
@@ -1400,10 +1294,12 @@ impl McpClient {
                 message: format!("serialize arguments error: {e}"),
             })?;
             buf.extend_from_slice(b"}");
-            // JSON 输出恒为合法 UTF-8；copy 出帧串，scratch 容量留在 client 内复用
-            String::from_utf8(buf.to_vec()).map_err(|e| McpError::Protocol {
-                message: format!("raw params 非 UTF-8: {e}"),
-            })?
+            // JSON 输出恒为合法 UTF-8。小帧 copy 出去（scratch 容量留在 client
+            // 内复用）；超阈值帧的容量本就要被 release 归还——直接移交缓冲所有
+            // 权，省一次整帧拷贝（WP-C #5），归还语义不变。
+            let params = Self::frame_string_from_scratch(&mut buf);
+            Self::release_oversized_frame_scratch(&mut buf);
+            params?
         };
         self.send_request_raw("tools/call", Some(params))
             .await
@@ -1411,6 +1307,30 @@ impl McpClient {
                 tool_name: name.to_string(),
                 message: e.to_string(),
             })
+    }
+
+    /// 组帧后的容量棘轮治理（与读侧行缓冲同一则）：帧已 copy 出去，容量超过
+    /// [`FRAME_SCRATCH_SHRINK_BYTES`] 即整只丢弃，下次组帧按需重新增长。
+    fn release_oversized_frame_scratch(buf: &mut Vec<u8>) {
+        if buf.capacity() > FRAME_SCRATCH_SHRINK_BYTES {
+            *buf = Vec::new();
+        }
+    }
+
+    /// 帧串出缓冲：超阈值帧移交缓冲所有权（容量反正归还，省一次整帧拷贝，
+    /// WP-C #5）；小帧照旧 copy（scratch 容量留作复用）。JSON 输出恒为合法
+    /// UTF-8，报错分支纯防御。
+    fn frame_string_from_scratch(buf: &mut Vec<u8>) -> Result<String, McpError> {
+        if buf.capacity() > FRAME_SCRATCH_SHRINK_BYTES {
+            let taken = std::mem::take(buf);
+            String::from_utf8(taken).map_err(|e| McpError::Protocol {
+                message: format!("raw params 非 UTF-8: {e}"),
+            })
+        } else {
+            String::from_utf8(buf.to_vec()).map_err(|e| McpError::Protocol {
+                message: format!("raw params 非 UTF-8: {e}"),
+            })
+        }
     }
 
     /// 检查子进程是否存活
@@ -2100,107 +2020,9 @@ sys.stdin.readline()
         client.kill().await.unwrap();
     }
 
-    #[test]
-    fn test_declared_capabilities_when_router_present() {
-        // router 存在时，声明全部标准能力（含 service-registry / tool-executor）。
-        // logger / config-reader 已作为死能力删除（W-A8+M），不再声明。
-        let caps = build_declared_capabilities(true);
-        for ns in [
-            "pipeline-executor",
-            "tenant-context",
-            "event-bus",
-            "metrics",
-            "tool-executor",
-            "service-registry",
-            "frontend",
-        ] {
-            assert!(
-                caps.get(ns).is_some(),
-                "build_declared_capabilities(true) 缺少 {ns}——sidecar 拿不到该 capability 句柄"
-            );
-        }
-        for dead in ["logger", "config-reader"] {
-            assert!(
-                caps.get(dead).is_none(),
-                "死能力 {dead} 不应再声明给 sidecar"
-            );
-        }
-    }
-
-    #[test]
-    fn test_declared_capabilities_when_no_router() {
-        // 无 router 时声明空，sidecar 反调会被拒。
-        let caps = build_declared_capabilities(false);
-        assert!(caps.as_object().map(|o| o.is_empty()).unwrap_or(true));
-    }
-
-    /// 可变 namespace 集合的 mock router：模拟「注册发生在宿主握手之后」
-    /// （缺陷E boot 竞态：chat.send_message 晚于部分宿主 initialize）。
-    struct MutableNsRouter {
-        namespaces: std::sync::Mutex<Vec<String>>,
-    }
-    #[async_trait::async_trait]
-    impl crate::capability::CapabilityRouter for MutableNsRouter {
-        async fn handle(
-            &self,
-            _capability: &str,
-            _method: &str,
-            _params: Value,
-        ) -> Result<Value, McpError> {
-            Ok(json!({}))
-        }
-        fn known_namespaces(&self) -> Vec<String> {
-            self.namespaces.lock().unwrap().clone()
-        }
-    }
-
-    #[tokio::test]
-    async fn declared_capabilities_reflects_live_router_namespaces() {
-        // 缺陷E（台账 R2）：声明面必须**实时**派生自 router——boot 竞态窗口
-        // 里 chat 注册晚于握手，若声明面在客户端构造期定格，宿主重握手也拿
-        // 不到 chat（重载刷新无从谈起）。实时派生下，注册后的 declared_
-        // capabilities()（initialize 与 reload_member 共用）必含新 namespace。
-        let router = Arc::new(MutableNsRouter {
-            namespaces: std::sync::Mutex::new(vec!["pipeline-executor".to_string()]),
-        });
-        let client =
-            McpClient::new_stdio("definitely_missing_cmd_e", vec![]).with_router(router.clone());
-        let before = client.declared_capabilities();
-        assert!(before.get("chat").is_none(), "前置：注册前声明面无 chat");
-
-        router.namespaces.lock().unwrap().push("chat".to_string());
-
-        let after = client.declared_capabilities();
-        assert!(
-            after.get("chat").is_some(),
-            "注册后声明面必须实时含 chat（重载刷新声明面的前提）"
-        );
-        assert!(
-            after.get("pipeline-executor").is_some(),
-            "既有 namespace 保留"
-        );
-    }
-
-    #[test]
-    fn test_declared_capabilities_from_dynamic_namespaces() {
-        // 从 router 提供的动态 namespace 列表派生声明。
-        // 这是 M2 的收口：initialize 声明与白名单统一到注册表单一来源。
-        let namespaces = vec![
-            "pipeline-executor".to_string(),
-            "human-interaction".to_string(), // 注册表里动态加的，不在 STANDARD_CAPABILITIES
-        ];
-        let caps = build_declared_capabilities_from_namespaces(&namespaces);
-        assert!(caps.get("pipeline-executor").is_some());
-        assert!(
-            caps.get("human-interaction").is_some(),
-            "动态注册的 namespace 必须出现在 initialize 声明里"
-        );
-        assert_eq!(
-            caps.as_object().map(|o| o.len()).unwrap_or(0),
-            2,
-            "声明数量应等于 namespace 数量"
-        );
-    }
+    /// initialize 声明面单测（拆分子模块）。
+    #[cfg(test)]
+    mod tests_declared_capabilities;
 
     // ── HTTP transport 测试（rmcp streamable-http 对端形态）────────────
 
@@ -2554,175 +2376,9 @@ sys.stdin.readline()
         assert!(res.is_err(), "required=true 时缺变量应 connect 失败");
     }
 
-    #[test]
-    fn test_resolve_env_placeholders() {
-        std::env::set_var("MCP_PH_TEST", "value123");
-        assert_eq!(
-            resolve_env_placeholders("Bearer ${MCP_PH_TEST}").unwrap(),
-            "Bearer value123"
-        );
-        // 多占位 + 原文混排
-        assert_eq!(
-            resolve_env_placeholders("a${MCP_PH_TEST}b${MCP_PH_TEST}c").unwrap(),
-            "avalue123bvalue123c"
-        );
-        // 无占位原样返回
-        assert_eq!(resolve_env_placeholders("plain").unwrap(), "plain");
-        std::env::remove_var("MCP_PH_TEST");
-        // 未设置变量 → 报错
-        assert!(resolve_env_placeholders("${MCP_PH_TEST_DEFINITELY_UNSET}").is_err());
-    }
-
-    #[test]
-    fn test_resolve_env_placeholders_default_syntax() {
-        // ${VAR:-def}：未设置 → 用默认值
-        std::env::remove_var("MCP_PH_OPT_UNSET");
-        assert_eq!(
-            resolve_env_placeholders("${MCP_PH_OPT_UNSET:-}").unwrap(),
-            ""
-        );
-        assert_eq!(
-            resolve_env_placeholders("k=${MCP_PH_OPT_UNSET:-fallback}").unwrap(),
-            "k=fallback"
-        );
-        // ${VAR:-def}：已设置（非空）→ 用环境值
-        std::env::set_var("MCP_PH_OPT_SET", "real");
-        assert_eq!(
-            resolve_env_placeholders("${MCP_PH_OPT_SET:-fallback}").unwrap(),
-            "real"
-        );
-        // ${VAR:-def}：已设置但为空串 → 用默认值（shell ":-" 语义）
-        std::env::set_var("MCP_PH_OPT_EMPTY", "");
-        assert_eq!(
-            resolve_env_placeholders("${MCP_PH_OPT_EMPTY:-fallback}").unwrap(),
-            "fallback"
-        );
-        // ${VAR-def}：仅未设置才用默认；空串保留空串（shell "-" 语义）
-        assert_eq!(
-            resolve_env_placeholders("${MCP_PH_OPT_EMPTY-fallback}").unwrap(),
-            ""
-        );
-        assert_eq!(
-            resolve_env_placeholders("${MCP_PH_OPT_UNSET-fallback}").unwrap(),
-            "fallback"
-        );
-        std::env::remove_var("MCP_PH_OPT_SET");
-        std::env::remove_var("MCP_PH_OPT_EMPTY");
-    }
-
-    // ── GAP-4a：resolve_env_placeholders 的 .env overlay 回退 ──────────
-
-    #[test]
-    fn test_resolve_placeholders_overlay_fallback_when_env_missing() {
-        // 进程环境未设置、overlay（.env 增量）有值 → 解析成功（mock overlay）
-        std::env::remove_var("MCP_PH_OVERLAY_ONLY");
-        let overlay =
-            HashMap::from([("MCP_PH_OVERLAY_ONLY".to_string(), "from_dotenv".to_string())]);
-        assert_eq!(
-            resolve_env_placeholders_with("Bearer ${MCP_PH_OVERLAY_ONLY}", &overlay).unwrap(),
-            "Bearer from_dotenv"
-        );
-        // 性质断言：多处占位混排时同规则成立
-        assert_eq!(
-            resolve_env_placeholders_with("a${MCP_PH_OVERLAY_ONLY}b", &overlay).unwrap(),
-            "afrom_dotenvb"
-        );
-    }
-
-    #[test]
-    fn test_resolve_placeholders_process_env_priority_over_overlay() {
-        // 两者都有 → 进程环境优先（mock overlay）
-        std::env::set_var("MCP_PH_BOTH", "from_process");
-        let overlay = HashMap::from([("MCP_PH_BOTH".to_string(), "from_dotenv".to_string())]);
-        assert_eq!(
-            resolve_env_placeholders_with("${MCP_PH_BOTH}", &overlay).unwrap(),
-            "from_process"
-        );
-        // 性质断言（优先级可逆）：进程环境删除后，同输入改取 overlay 值
-        std::env::remove_var("MCP_PH_BOTH");
-        assert_eq!(
-            resolve_env_placeholders_with("${MCP_PH_BOTH}", &overlay).unwrap(),
-            "from_dotenv"
-        );
-    }
-
-    #[test]
-    fn test_resolve_placeholders_overlay_respects_default_syntax() {
-        // ${VAR:-def}：进程环境与 overlay 均缺失 → 默认值；overlay 有值 →
-        // overlay 值优先于默认值（查找顺序在默认值之前）
-        std::env::remove_var("MCP_PH_DEF_VAR");
-        let empty: HashMap<String, String> = HashMap::new();
-        assert_eq!(
-            resolve_env_placeholders_with("${MCP_PH_DEF_VAR:-fallback}", &empty).unwrap(),
-            "fallback"
-        );
-        let overlay = HashMap::from([("MCP_PH_DEF_VAR".to_string(), "dotenv_val".to_string())]);
-        assert_eq!(
-            resolve_env_placeholders_with("${MCP_PH_DEF_VAR:-fallback}", &overlay).unwrap(),
-            "dotenv_val"
-        );
-        // 无默认值语法：两处均缺失 → 仍走早失败（GAP-4a 不放松错误路径）
-        assert!(resolve_env_placeholders_with("${MCP_PH_DEF_VAR}", &empty).is_err());
-    }
-
-    #[test]
-    fn test_resolve_placeholders_reads_project_dotenv_file() {
-        // 真实文件依赖的集成路径（GAP-4a 主场景）：临时目录作用户空间根写 .env
-        // （落点＝<USER_ROOT>/.env，ADR 2026-09-13-unified-user-root），
-        // AGENTOS_CONFIG_ROOT 指向项目根 config 子目录（供 project_root 推导）。
-        // 两个变量都是进程级全局，与 env_file::tests 共享互斥锁串行。
-        let _guard = crate::env_file::tests::TEST_ENV_MUTEX
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        let var = format!("MCP_DOTENV_IT_{}", Uuid::new_v4().simple());
-        let tmp =
-            std::env::temp_dir().join(format!("agentos_mcp_envit_{}", Uuid::new_v4().simple()));
-        std::fs::create_dir_all(tmp.join("config")).unwrap();
-        std::fs::write(tmp.join(".env"), format!("{var}=from_dotenv\n")).unwrap();
-
-        // panic 安全地恢复两个进程级环境变量（断言失败也不能污染其他测试）
-        struct RestoreEnv {
-            config_root: Option<String>,
-            user_root: Option<String>,
-        }
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                match &self.config_root {
-                    Some(v) => std::env::set_var("AGENTOS_CONFIG_ROOT", v),
-                    None => std::env::remove_var("AGENTOS_CONFIG_ROOT"),
-                }
-                match &self.user_root {
-                    Some(v) => std::env::set_var(agentos_core::user_space::USER_ROOT_ENV, v),
-                    None => std::env::remove_var(agentos_core::user_space::USER_ROOT_ENV),
-                }
-            }
-        }
-        let _restore = RestoreEnv {
-            config_root: std::env::var("AGENTOS_CONFIG_ROOT").ok(),
-            user_root: std::env::var(agentos_core::user_space::USER_ROOT_ENV).ok(),
-        };
-        std::env::set_var("AGENTOS_CONFIG_ROOT", tmp.join("config"));
-        // 钉住用户空间根＝该临时目录：.env 落点在此，且宿主机真实用户目录
-        // 不参与断言（否则本用例会读到本机 %APPDATA% 下的 .env）
-        std::env::set_var(agentos_core::user_space::USER_ROOT_ENV, &tmp);
-
-        // 1) 进程环境缺失 → .env overlay 提供值（设置页填 key 免重启生效路径）
-        std::env::remove_var(&var);
-        assert_eq!(
-            resolve_env_placeholders(&format!("Bearer ${{{var}}}")).unwrap(),
-            "Bearer from_dotenv"
-        );
-        // 2) 两者都有 → 进程环境优先（真实 env_delta_overlay 语义：系统环境
-        //    显式设置的变量不进 overlay，此处非 vacuous 断言）
-        std::env::set_var(&var, "from_process");
-        assert_eq!(
-            resolve_env_placeholders(&format!("Bearer ${{{var}}}")).unwrap(),
-            "Bearer from_process"
-        );
-
-        std::env::remove_var(&var);
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
+    /// resolve_env_placeholders 单测（GAP-4a，拆分子模块）。
+    #[cfg(test)]
+    mod tests_env_placeholders;
 
     #[test]
     fn test_manifest_mcp_endpoint_deserialize() {
@@ -4083,6 +3739,51 @@ sys.stdin.readline()
         }
     }
 
+    /// 组帧缓冲容量棘轮治理（用完归还）：一次超阈值大帧（如 `_full_tool_results`
+    /// 携带工具全量输出的 40MB 帧）不得把 per-client 组帧缓冲容量永久钉在峰值
+    /// ——帧 copy 出去后超阈值容量立即释放。整串 / 闭包分段两条通道同一契约。
+    #[tokio::test]
+    async fn oversized_frame_releases_frame_scratch_capacity() {
+        let payload = "x".repeat(FRAME_SCRATCH_SHRINK_BYTES + 1);
+
+        let client = McpClient::new_stdio("cat", vec![]);
+        client.call_tool_raw("big", &payload).await.unwrap_err();
+        let capacity = client.raw_frame_scratch.lock().capacity();
+        assert!(
+            capacity <= FRAME_SCRATCH_SHRINK_BYTES,
+            "整串通道：超阈值帧后容量必须归还，实际 {capacity}"
+        );
+
+        let client = McpClient::new_stdio("cat", vec![]);
+        client
+            .call_tool_raw_fragments("big", |buf| {
+                buf.extend_from_slice(payload.as_bytes());
+                Ok::<(), serde_json::Error>(())
+            })
+            .await
+            .unwrap_err();
+        let capacity = client.raw_frame_scratch.lock().capacity();
+        assert!(
+            capacity <= FRAME_SCRATCH_SHRINK_BYTES,
+            "闭包分段通道：超阈值帧后容量必须归还，实际 {capacity}"
+        );
+    }
+
+    /// 对照组：常规帧（每步数百 KB 级 state 切片）容量保留跨步复用——归还只针对
+    /// 超阈值帧，不得退化成每帧丢弃缓冲。
+    #[tokio::test]
+    async fn normal_frame_keeps_frame_scratch_capacity() {
+        let normal = "y".repeat(256 * 1024);
+        let client = McpClient::new_stdio("cat", vec![]);
+        client.call_tool_raw("normal", &normal).await.unwrap_err();
+        let capacity = client.raw_frame_scratch.lock().capacity();
+        assert!(
+            capacity >= normal.len(),
+            "常规帧容量应保留复用，实际 {capacity}"
+        );
+        assert!(capacity <= FRAME_SCRATCH_SHRINK_BYTES);
+    }
+
     /// raw 参数通道的失败映射同样携带工具名（未连接 → ToolCallFailed）。
     #[tokio::test]
     async fn call_tool_raw_send_failure_maps_to_tool_call_failed() {
@@ -4882,32 +4583,5 @@ sys.stdin.readline()
             resolve_reverse_handle_timeout(Some("2.5")),
             Some(Duration::from_millis(2500))
         );
-    }
-
-    /// 出网守卫的 fail-closed 面：无 host 的 URL（如 file 形态）与解析失败
-    /// 主机名（不误伤内网私有 DNS → 放行）两条边界。
-    #[tokio::test]
-    async fn outbound_guard_rejects_hostless_url_and_allows_unresolvable() {
-        let mut client = McpClient::new_http("file:///tmp/mcp.sock", HashMap::new(), None);
-        let err = client.connect().await.unwrap_err();
-        assert!(
-            matches!(err, McpError::ConnectionFailed { .. }),
-            "无 host 的 URL 必须拒连，实际 {err:?}"
-        );
-        // 解析失败的主机名：无法分类 → 放行（不误伤私有 DNS），随后的连接
-        // 失败来自网络层而非守卫——断言不是"命中禁止网段"文案即可。
-        let mut client = McpClient::new_http(
-            "http://mcp-nonexistent-host.invalid:9/mcp",
-            HashMap::new(),
-            None,
-        );
-        match client.connect().await {
-            Ok(()) => {}
-            Err(McpError::ConnectionFailed { message }) => assert!(
-                !message.contains("命中禁止网段"),
-                "解析失败应按放行处理（不误判禁止网段），实际: {message}"
-            ),
-            Err(e) => panic!("预期连接层错误，实际 {e:?}"),
-        }
     }
 }

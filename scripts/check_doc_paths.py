@@ -15,6 +15,10 @@ docs/ARCHITECTURE.md、docs/vision.md、docs/plugin-protocol.md、docs/guides/*.
 （检查集文件）时只看检查集内的活文档——未改动的活文档不在集内，其引用漂移归
 全量车道（ADR 2026-11-25-precommit-incremental-neighborhood）。
 
+判定源：提交通道（检查集旋钮在位）= 暂存面——活文档正文读暂存 blob、被引用
+路径查 git index（= 本次提交后将被存在的文件集）；别人的未跟踪散件、未暂存
+改动既不进判定、也不能替本次提交「证明路径存在」。全量档读磁盘。
+
 用法：python scripts/check_doc_paths.py
 """
 
@@ -30,6 +34,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 import gate_neighborhood as gn  # noqa: E402 —— 检查集读取（提交通道子集模式的唯一契约）
+import judgment_gate as jg  # noqa: E402 —— 执法面档（暂存面读 blob / index 查存在）
 
 LIVE_DOCS = [
     ROOT / "AGENTS.md",
@@ -53,21 +58,27 @@ def main() -> int:
     except gn.CheckSetError as exc:
         print(f"doc-paths: {exc}", file=sys.stderr)
         return 2
+    staged = jg.staged_scope()
     docs = [
         doc
         for doc in LIVE_DOCS
         if check_set is None or doc.relative_to(ROOT).as_posix() in check_set  # 检查集子集：只看集内活文档
     ]
-    for doc in docs:
-        if not doc.exists():
-            errors.append(f"活文档缺失: {doc.relative_to(ROOT)}")
-            continue
-        text = doc.read_text(encoding="utf-8")
-        for m in PATH_RE.finditer(text):
-            rel = m.group(1)
-            checked += 1
-            if not (ROOT / rel).exists():
-                errors.append(f"{doc.relative_to(ROOT)}: 路径不存在 `{rel}`")
+    try:
+        for doc in docs:
+            doc_rel = doc.relative_to(ROOT).as_posix()
+            if not jg.path_exists(ROOT, doc_rel):
+                errors.append(f"活文档缺失: {doc_rel}")
+                continue
+            text = jg.read_index_doc(ROOT, doc_rel) if staged else doc.read_text(encoding="utf-8")
+            for m in PATH_RE.finditer(text):
+                rel = m.group(1)
+                checked += 1
+                if not jg.path_exists(ROOT, rel):
+                    errors.append(f"{doc_rel}: 路径不存在 `{rel}`")
+    except RuntimeError as exc:
+        print(f"doc-paths: 环境不可判：{exc}", file=sys.stderr)
+        return 2
 
     if errors:
         print(f"doc-paths: {len(errors)} 项违规（checked {checked}）：", file=sys.stderr)
@@ -75,7 +86,8 @@ def main() -> int:
             print(f"  - {e}", file=sys.stderr)
         return 1
     scope = f"活文档 {len(LIVE_DOCS)} 篇" if check_set is None else f"检查集内活文档 {len(docs)}/{len(LIVE_DOCS)} 篇"
-    print(f"doc-paths: 通过（{scope}，路径引用 {checked} 处全部存在）。")
+    face = "暂存面" if staged else "磁盘"
+    print(f"doc-paths: 通过（{scope}，判定源={face}，路径引用 {checked} 处全部存在）。")
     return 0
 
 

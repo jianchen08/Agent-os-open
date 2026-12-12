@@ -106,7 +106,7 @@ class _FakeStateCap:
 
 
 def _patch_state(monkeypatch: pytest.MonkeyPatch, state: _FakeStateCap) -> None:
-    monkeypatch.setattr(http_api, "_capability", lambda _name: state)
+    monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: state)
 
 
 def _patch_resume(
@@ -330,7 +330,7 @@ def test_non_list_state_payload_degrades(monkeypatch):
         async def call(self, method: str, params: dict, timeout: float | None = None) -> Any:
             return {"not": "a list"}
 
-    monkeypatch.setattr(http_api, "_capability", lambda _name: _Weird())
+    monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: _Weird())
     assert asyncio.run(http_api.auto_resume_drained_tasks()) == []
     assert calls == []
 
@@ -499,7 +499,7 @@ class _FakeGuardCap:
 
 def _patch_guard(monkeypatch: pytest.MonkeyPatch, rows: list[Any]) -> _FakeGuardCap:
     cap = _FakeGuardCap(rows)
-    monkeypatch.setattr(http_api, "_capability", lambda _name: cap)
+    monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: cap)
     return cap
 
 

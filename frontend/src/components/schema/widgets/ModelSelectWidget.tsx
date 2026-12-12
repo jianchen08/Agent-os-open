@@ -23,7 +23,7 @@
 import { Select } from 'antd'
 import { useMemo } from 'react'
 import { useLlmConfigQuery } from '@/hooks/queries/useLlmQueries'
-import { usePipelineStatesQuery } from '@/hooks/queries/usePipelineRunsQuery'
+import { usePipelineStateDetailQuery } from '@/hooks/queries/usePipelineRunsQuery'
 import { useActiveTabPipelineId } from '@/hooks/useActiveExecutionContext'
 import { mapStateInfoToViewModel } from '@/services/api/pipelines'
 
@@ -62,7 +62,8 @@ export function ModelSelectWidget(props: Record<string, unknown>) {
   const explicit = value?.model_id ?? ''
 
   const { data: llmConfig } = useLlmConfigQuery()
-  const models = llmConfig?.models ?? {}
+  // 稳定引用：llmConfig 未变时不因空对象字面量逐帧触发下游 useMemo
+  const models = useMemo(() => llmConfig?.models ?? {}, [llmConfig])
   const options = useMemo<ModelOption[]>(
     () =>
       Object.entries(models).map(([key, m]) => ({
@@ -73,15 +74,17 @@ export function ModelSelectWidget(props: Record<string, unknown>) {
   )
 
   /** 当前实际模型（管道 state 行 llm_model）→ 反查注册表键：无显式选择时
-   *  停留在当前模型选项；state 行未出（新会话首轮前）→ fallback 或空态占位。 */
+   *  停留在当前模型选项；state 行未出（新会话首轮前）→ fallback 或空态占位。
+   *  数据源 = 单管道全量点拉（FE-10：llm_model 只有当前管道消费面，不进
+   *  常驻索引；与 ContextUsageWidget 同键共享一次请求，事件失效化随
+   *  pipeline-states 前缀覆盖，不轮询）。 */
   const pipelineId = useActiveTabPipelineId()
-  const { data: states } = usePipelineStatesQuery()
+  const { data: row } = usePipelineStateDetailQuery(pipelineId || undefined)
   const restingValue = useMemo(() => {
-    const row = pipelineId && states ? states[pipelineId] : undefined
     const name = row ? mapStateInfoToViewModel(row).llmModel : undefined
     if (!name) return ''
     return lookupRegistryKey(models, name)
-  }, [pipelineId, states, models])
+  }, [row, models])
 
   /** 默认模型名（agent 头/系统默认）→ 反查注册表键；反查失败 '' = 占位 */
   const fallbackValue = useMemo(
@@ -98,8 +101,7 @@ export function ModelSelectWidget(props: Record<string, unknown>) {
     <Select<ModelOption['value']>
       size="small"
       variant="borderless"
-      className="min-w-0"
-      style={{ minWidth: 96, maxWidth: 220 }}
+      className="min-w-[96px] max-w-[220px]"
       showSearch
       placeholder={title ?? '模型'}
       value={shownValue || undefined}
@@ -113,4 +115,3 @@ export function ModelSelectWidget(props: Record<string, unknown>) {
   )
 }
 
-export default ModelSelectWidget

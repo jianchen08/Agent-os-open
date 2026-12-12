@@ -46,7 +46,10 @@ sys.path.insert(0, str(_LLM_CORE_DIR))
 import llm_adapter  # noqa: E402
 import llm_dialects  # noqa: E402
 import llm_dsh  # noqa: E402
-import llm_wire  # noqa: E402
+from _llm_wire_stack import (  # noqa: E402
+    diagnostics as diag_mod,
+    wire as wire_mod,
+)
 
 _KEY_ENV = "AGENTOS_TEST_DSH_KEY"
 _KEY_ENV_B = "AGENTOS_TEST_DSH_KEY_B"
@@ -92,20 +95,34 @@ def _adapter_data(key: str = "sk-direct") -> dict[str, Any]:
 
 
 @pytest.fixture(autouse=True)
+def _wire_diagnostics_default_off() -> Any:
+    """适配面 wire 诊断开关自持（双向防污染）。
+
+    共享件注入开关是进程级单态：网关侧测试（如 llm/test_server_gaps 调
+    ``enable_gateway_diagnostics``）开启后不还原，同会话后续流式用例在
+    诊断开状态下消费流。适配面契约 = 缺省关（批 3：单写者语义，payload
+    落盘/速度统计仅网关进程产出）——本文件每用例前后强制回缺省关：既不被
+    前序网关测试毒化，也不把本文件结束时的状态外泄给后续测试。"""
+    diag_mod.disable()
+    yield
+    diag_mod.disable()
+
+
+@pytest.fixture(autouse=True)
 def _isolated_pool(monkeypatch: pytest.MonkeyPatch) -> Any:
     """每用例独立连接池槽位（关旧池；池语义自身在 wire 测试单测）。"""
-    monkeypatch.setattr(llm_wire, "_shared_client", None)
+    monkeypatch.setattr(wire_mod, "_shared_client", None)
     yield
-    client = llm_wire._shared_client
+    client = wire_mod._shared_client
     if client is not None:
         import asyncio
 
         asyncio.run(client.aclose())
-    llm_wire._shared_client = None
+    wire_mod._shared_client = None
 
 
 def _install_transport(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
-    monkeypatch.setattr(llm_wire, "_shared_client", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(wire_mod, "_shared_client", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
 
 def _sse_event(payload: dict[str, Any]) -> bytes:

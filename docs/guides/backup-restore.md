@@ -6,6 +6,8 @@ status: active
 
 # SQLite 备份与恢复操作指南
 
+> 产物文档（体系外）：面向使用方的操作说明，不参与文档体系门禁。
+
 > 适用：0.2 架构默认存储（SQLite 单文件承载全量数据：runs / messages / traces /
 > blobs / memory / users）。工具入口：`scripts/backup_db.py`（2026-09-11 第七波
 > 建制项新增）。PostgreSQL driver 为留桩，接入后本指南需同步更新。

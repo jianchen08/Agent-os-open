@@ -186,6 +186,11 @@
     'thinking_mode_switch': '/ext/llm_service/thinking-mode/switch',
   } as const
 
+  /** memory_tool（Memory Tool）：plugin.json 声明 1 端点 */
+  export const MEMORY_TOOL_ENDPOINTS = {
+    'memory_import_text': '/ext/memory_tool/import_text',
+  } as const
+
   /** metrics_admin（Metrics Admin HTTP Face）：plugin.json 声明 3 端点 */
   export const METRICS_ADMIN_ENDPOINTS = {
     'prometheus': '/ext/metrics_admin/prometheus',

@@ -19,7 +19,6 @@ env 隔离：AGENTOS_USER_ROOT / AGENTOS_CONFIG_ROOT 钉到 tmp（与 rp_state_s
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import sys
 from pathlib import Path
 from typing import Any
@@ -28,33 +27,21 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-_DIR = Path(__file__).resolve().parent
-_SHARED = _DIR.parents[0]  # plugins/shared/
+_SHARED = Path(__file__).resolve().parents[1]  # plugins/shared/
 
-for _d in [_DIR, _SHARED]:
-    if str(_d) not in sys.path:
-        sys.path.insert(0, str(_d))
+if str(_SHARED) not in sys.path:
+    sys.path.insert(0, str(_SHARED))
 
-from _libs.pipeline_base.plugin import PluginContext  # noqa: E402
 from _libs.testing.card_service_fake import install_card_service_fake  # noqa: E402
+from test_agent_config_load_rp_common import (  # noqa: E402 —— pytest prepend 同目录可达
+    _AGENT_ID,
+    _ctx,
+    _write_agent,
+    _write_builtin_pack,
+    load_plugin_module,
+)
 
-
-def _load_plugin_module() -> Any:
-    mod_name = "agent_config_load_plugin_rp_packs_test"
-    module_path = _DIR / "plugin.py"
-    if mod_name in sys.modules:
-        del sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, str(module_path))
-    assert spec is not None
-    assert spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[mod_name] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
-def _ctx(state: dict[str, Any]) -> PluginContext:
-    return PluginContext(state=dict(state), config={})
+_PACKS_MOD_NAME = "agent_config_load_plugin_rp_packs_test"
 
 
 @pytest.fixture
@@ -69,24 +56,6 @@ def factory_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
-_AGENT_ID = "mode_roleplay/card_rp"
-
-
-def _write_agent(base: Path, agent_yaml: str) -> None:
-    """卡落 factory 配置根（模式命名空间路径形态，与出厂卡同构）。"""
-    agents = base / "factory" / "agents" / "mode_roleplay"
-    agents.mkdir(parents=True, exist_ok=True)
-    (agents / "card_rp.yaml").write_text(agent_yaml, encoding="utf-8")
-
-
-def _write_builtin_pack(base: Path, pack_id: str, text: str) -> None:
-    """包内 pack：经用户插件副本根 staged（find_mode_package_dir 命中位的包内 packs/）。"""
-    pkg = base / "user-root" / "plugins" / "modes" / "mode_roleplay"
-    (pkg / "packs").mkdir(parents=True, exist_ok=True)
-    (pkg / "plugin.json").write_text("{}", encoding="utf-8")
-    (pkg / "packs" / f"{pack_id}.yaml").write_text(text, encoding="utf-8")
-
-
 def _write_user_pack(base: Path, pack_id: str, text: str) -> None:
     """用户层 pack：<user_config_dir>/packs/<id>.yaml（lorebooks 用户层同模式）。"""
     packs = base / "user-root" / "config" / "packs"
@@ -96,7 +65,7 @@ def _write_user_pack(base: Path, pack_id: str, text: str) -> None:
 
 def _run(base: Path, agent_yaml: str) -> dict[str, Any]:
     _write_agent(base, agent_yaml)
-    mod = _load_plugin_module()
+    mod = load_plugin_module(_PACKS_MOD_NAME)
     plugin = mod.AgentConfigLoadPlugin(config={})
     install_card_service_fake(plugin)  # lint/actions 归一走真实 card_lint 后端替身（T6c）
     result = asyncio.run(plugin.execute(_ctx({"agent.id": _AGENT_ID})))
@@ -329,7 +298,7 @@ def _run_with_card_caller(
     base: Path, agent_yaml: str, caller: Any, caplog: pytest.LogCaptureFixture
 ) -> dict[str, Any]:
     _write_agent(base, agent_yaml)
-    mod = _load_plugin_module()
+    mod = load_plugin_module(_PACKS_MOD_NAME)
     plugin = mod.AgentConfigLoadPlugin(config={})
     plugin.set_card_service_caller(caller)
     with caplog.at_level("WARNING", logger="agent_config_load"):
@@ -378,7 +347,7 @@ def test_non_mode_key_pack_user_layer_only(factory_root: Path) -> None:
     _write_builtin_pack(factory_root, "pack_a", "variables:\n  包键: {type: int}\n")
     _write_user_pack(factory_root, "pack_u", "variables:\n  用户键: {type: int}\n")
     _write_agent(factory_root, "pack_ids:\n- pack_a\n- pack_u\n")
-    mod = _load_plugin_module()
+    mod = load_plugin_module(_PACKS_MOD_NAME)
     plugin = mod.AgentConfigLoadPlugin(config={})
     result = asyncio.run(plugin.execute(_ctx({"agent.id": "card_rp"})))  # 裸键非模式形态
 
@@ -389,7 +358,7 @@ def test_builtin_pack_corrupt_raises_seed_damage(factory_root: Path) -> None:
     """包内 pack 损坏（顶层非映射）= 上抛（出厂种子损坏属包事实，不静默当缺席）。"""
     _write_builtin_pack(factory_root, "pack_bad", "- 列表顶层\n")
     _write_agent(factory_root, "pack_ids:\n- pack_bad\n")
-    mod = _load_plugin_module()
+    mod = load_plugin_module(_PACKS_MOD_NAME)
     plugin = mod.AgentConfigLoadPlugin(config={})
     with pytest.raises(ValueError, match="pack 顶层须为映射"):
         asyncio.run(plugin.execute(_ctx({"agent.id": _AGENT_ID})))
@@ -410,8 +379,9 @@ def test_merge_state_decl_non_dict_pack_entry_skipped() -> None:
     """packs 内非映射条目 = 跳过 + warning（防御直测：load_packs 产出恒映射）。"""
     from rp_packs import merge_state_decl
 
+    garbage: Any = "垃圾条目"  # 故意非映射：直击防御分支（签名收正常形态）
     variables, behaviors, warnings = merge_state_decl(
-        {"卡键": {"type": "int"}}, None, ["垃圾条目"]
+        {"卡键": {"type": "int"}}, None, [garbage]
     )
     assert variables == {"卡键": {"type": "int"}}
     assert behaviors is None
@@ -443,7 +413,7 @@ def test_user_packs_dir_resolves_under_user_root(
         if p and str(Path(p).resolve()) != shared_resolved
     ]
     monkeypatch.setattr(sys, "path", stripped)
-    mod = _load_plugin_module()
+    mod = load_plugin_module(_PACKS_MOD_NAME)
     resolved = mod._user_packs_dir()
     assert resolved == str(factory_root / "user-root" / "config" / "packs")
 
@@ -458,5 +428,5 @@ def test_user_packs_dir_unresolvable_degrades_none(
         raise RuntimeError("用户配置层解析失败")
 
     monkeypatch.setattr(user_space, "user_config_dir", _boom)
-    mod = _load_plugin_module()
+    mod = load_plugin_module(_PACKS_MOD_NAME)
     assert mod._user_packs_dir() is None

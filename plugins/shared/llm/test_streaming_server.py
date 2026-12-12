@@ -357,7 +357,7 @@ class TestCompleteStream:
         # plugins/conftest 每测逐出裸名缓存：函数内 import 与被测 server.py
         # 同批装载，类对象同一实例（模块级 import 会持有逐出前的旧类）。
         import exceptions as module_exceptions
-        import wire_client as module_wire
+        from _root_api import _llm_wire_stack as module_wire  # noqa: PLC0415
 
         mod = _load_server()
         bus = FakeBus()
@@ -385,7 +385,7 @@ class TestCompleteStream:
         tools/call——本断言即该形态的边界回归面。
         """
         import exceptions as module_exceptions  # 同批装载见首测注释
-        import wire_client as module_wire
+        from _root_api import _llm_wire_stack as module_wire  # noqa: PLC0415
 
         mod = _load_server()
         bus = FakeBus()

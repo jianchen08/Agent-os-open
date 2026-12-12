@@ -36,6 +36,15 @@ pub trait EventSink: Send + Sync {
     /// 异步发送一条文本消息，返回是否成功（失败 = 连接已断/发送超时）。
     async fn send_text(&self, text: &str) -> bool;
 
+    /// 共享句柄投递（KE-4 续 #6，WP-C §4 #12）：扇出方以**同一份**帧文本
+    /// 句柄投递多个连接，实现方可零拷贝入队（引用计数），N 连接扇出从「每
+    /// 连接一份完整拷贝」降为一次分配 + N 次引用计数。默认回退
+    /// [`Self::send_text`]（实现方按原语义拷贝，行为与开销同旧路径，测试
+    /// mock 零改动）。字节预算/背压语义由实现方按与 `send_text` 同一闸承载。
+    async fn send_shared(&self, text: &std::sync::Arc<str>) -> bool {
+        self.send_text(text).await
+    }
+
     /// 返回 sink 的唯一身份标识（连接注册表去重/超限踢旧 LRU 比较用）。
     fn id(&self) -> u64;
 

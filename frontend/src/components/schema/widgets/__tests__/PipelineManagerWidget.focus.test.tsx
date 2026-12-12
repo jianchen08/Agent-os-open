@@ -89,6 +89,8 @@ vi.mock('@/services/api/tasks', () => ({
 vi.mock('@/hooks/queries/usePipelineRunsQuery', () => ({
   usePipelineRunsQuery: seed.mockUsePipelineRunsQuery,
   usePipelineStatesQuery: seed.mockUsePipelineStatesQuery,
+  // 详情展开按 ids= 点拉（FE-10）：本文件不展开详情，挂起态即可
+  usePipelineStateDetailQuery: () => ({ data: undefined }),
 }))
 vi.mock('@/hooks/queries/useAllTasksQuery', () => ({
   useAllTasksQuery: seed.mockUseAllTasksQuery,

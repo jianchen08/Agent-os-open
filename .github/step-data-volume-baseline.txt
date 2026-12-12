@@ -1,0 +1,4 @@
+# D19 step-data-volume 基线棘轮（只减不增）——scripts/check_step_data_volume.py 消费
+# 首扫冻结 2026-12-11（P5 切片A，统一判断体系 D 表 D19；AC 真值 = M-ENGINE AC-3「数据量可观测」）。
+# 存量 0：观测机制面九锚点全在位（每步 trace 窗口/记录数字节数记账/字节预算阈值与超阈执法/步骤命中原语）。
+volume_surface_missing: 0

@@ -1,0 +1,101 @@
+{
+  "id": "sandbox_service",
+  "name": "Sandbox Service",
+  "description": "沙箱服务二进制边车：Codex 执行器（exec-server）薄入口 + sandbox.capabilities / sandbox.endpoint 两服务；零工具。隔离 provider 经此拿到本机可用的沙箱后端与执行器接入点。",
+  "version": "0.1.0",
+  "plugin_type": "system",
+  "language": "rust",
+  "host_type": "sidecar",
+  "entry": "bin/sandbox_service",
+  "capabilities": {
+    "tools": [],
+    "services": [
+      {
+        "name": "sandbox.capabilities",
+        "description": "本机可用的沙箱后端与不可用原因",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "available": {
+              "type": "boolean"
+            },
+            "executor": {
+              "type": "string"
+            },
+            "os": {
+              "type": "string"
+            },
+            "backends": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "available": {
+                    "type": "boolean"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      {
+        "name": "sandbox.endpoint",
+        "description": "执行器接入点（本地回环 WebSocket 地址）",
+        "input_schema": {
+          "type": "object",
+          "properties": {}
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "url": {
+              "type": "string"
+            },
+            "transport": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    ],
+    "lifecycle_hooks": [
+      "on_load",
+      "on_unload"
+    ]
+  },
+  "permissions": {
+    "filesystem": {
+      "read_paths": [
+        "*"
+      ],
+      "write_paths": [
+        "*"
+      ]
+    },
+    "network": {
+      "allowed_hosts": [
+        "127.0.0.1"
+      ]
+    },
+    "env_vars": [
+      "*"
+    ],
+    "system_calls": [
+      "bwrap",
+      "sandbox-exec",
+      "*"
+    ]
+  },
+  "priority": 20
+}

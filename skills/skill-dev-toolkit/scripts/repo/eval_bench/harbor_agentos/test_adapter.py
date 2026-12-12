@@ -236,9 +236,7 @@ class TestPollTimeoutOptionsDefaultPath:
     ——测试绿实战死。
     """
 
-    def test_options_default_zero_defers_to_env(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_options_default_zero_defers_to_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("AGENTOS_POLL_TIMEOUT_S", "5400")
         agent = _make_agent(tmp_path)
         # 真实 harbor 形态：BaseAgent 构造 options（无 kwargs）→ Field 缺省
@@ -246,17 +244,13 @@ class TestPollTimeoutOptionsDefaultPath:
         resolved = adapter_mod._resolve_poll_timeout(agent.options.poll_timeout_s)
         assert resolved == 5400.0, "env=5400 必须经解析链生效（修前恒 1800）"
 
-    def test_options_default_env_unset_falls_back_1800(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_options_default_env_unset_falls_back_1800(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("AGENTOS_POLL_TIMEOUT_S", raising=False)
         agent = _make_agent(tmp_path)
         assert agent.options.poll_timeout_s == 0.0
         assert adapter_mod._resolve_poll_timeout(agent.options.poll_timeout_s) == 1800.0
 
-    def test_options_explicit_kwargs_still_wins(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_options_explicit_kwargs_still_wins(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """兜底链内显式值 > env 不回归（task.toml 缺席场景）。"""
         monkeypatch.setenv("AGENTOS_POLL_TIMEOUT_S", "999")
         agent = _make_agent(tmp_path)
@@ -296,12 +290,10 @@ class TestTaskTomlBudgetSource:
         (trial_dir / "lock.json").write_text(json.dumps(lock), encoding="utf-8")
         toml = '[task]\nname = "layout-config-recreation"\n'
         if timeout_sec is not None:
-            toml += f'\n[agent]\ntimeout_sec = {timeout_sec}\n'
+            toml += f"\n[agent]\ntimeout_sec = {timeout_sec}\n"
         (task_dir / "task.toml").write_text(toml, encoding="utf-8")
 
-    def test_gate1_toml_value_wins_over_option_and_env(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_gate1_toml_value_wins_over_option_and_env(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """门①：task.toml [agent] timeout_sec=28800 → 解析 28800，
         且压过显式 option 与 env（第一优先源语义）。"""
         task_dir = tmp_path / "task"
@@ -309,14 +301,10 @@ class TestTaskTomlBudgetSource:
         self._write_trial(task_dir, trial_dir, 28800)
         monkeypatch.setenv("AGENTOS_POLL_TIMEOUT_S", "999")
         assert adapter_mod.read_task_toml_agent_timeout_s(trial_dir) == 28800.0
-        resolved = adapter_mod._resolve_poll_timeout(
-            777.0, adapter_mod.read_task_toml_agent_timeout_s(trial_dir)
-        )
+        resolved = adapter_mod._resolve_poll_timeout(777.0, adapter_mod.read_task_toml_agent_timeout_s(trial_dir))
         assert resolved == 28800.0
 
-    def test_gate1_no_agent_section_env_then_default(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_gate1_no_agent_section_env_then_default(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """门①：task.toml 无 [agent] 节 → env → 缺省 1800（兜底链生效）。"""
         task_dir = tmp_path / "task"
         trial_dir = tmp_path / "trial"
@@ -344,7 +332,7 @@ class TestTaskTomlBudgetSource:
             ),
             (
                 '{"task": {"path": "<TASK_DIR>"}}',
-                '[agent]\ntimeout_sec = 0\n',
+                "[agent]\ntimeout_sec = 0\n",
                 "timeout_sec 非正数",
             ),
             (
@@ -369,16 +357,12 @@ class TestTaskTomlBudgetSource:
         task_dir.mkdir(parents=True)
         trial_dir.mkdir(parents=True)
         if lock_body is not None:
-            (trial_dir / "lock.json").write_text(
-                lock_body.replace("<TASK_DIR>", str(task_dir)), encoding="utf-8"
-            )
+            (trial_dir / "lock.json").write_text(lock_body.replace("<TASK_DIR>", str(task_dir)), encoding="utf-8")
         if toml_body is not None:
             (task_dir / "task.toml").write_text(toml_body, encoding="utf-8")
         assert adapter_mod.read_task_toml_agent_timeout_s(trial_dir) is None, label
 
-    def test_run_passes_task_toml_budget_to_bridge(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_run_passes_task_toml_budget_to_bridge(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """真实 run 路径接线：trial 布局在场 → 桥收到的 poll_timeout_s =
         task.toml 值（非 env/缺省），预算注记分钟数同源换算。"""
         task_dir = tmp_path / "task"
@@ -395,14 +379,10 @@ class TestTaskTomlBudgetSource:
         _run(agent.run("x", StubEnv(), context))
         kind, kwargs = bridge.calls[-2]
         assert kind == "run_task"
-        assert kwargs["poll_timeout_s"] == 28800.0, (
-            f"桥必须收到 task.toml 预算（兜底值 1800 不得出现）: {kwargs}"
-        )
+        assert kwargs["poll_timeout_s"] == 28800.0, f"桥必须收到 task.toml 预算（兜底值 1800 不得出现）: {kwargs}"
         assert bridge.calls[-1][0] == "unbind"
 
-    def test_budget_note_minutes_follow_resolved_value(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_budget_note_minutes_follow_resolved_value(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """注记分钟数与解析值同源：28800s→480min；4580s→76min（四舍五入）。"""
         from kernel_bridge import compose_dispatch_message, harness_time_budget_note
 
@@ -410,9 +390,7 @@ class TestTaskTomlBudgetSource:
         task_dir = tmp_path / "task"
         trial_dir = tmp_path / "trial"
         self._write_trial(task_dir, trial_dir, 28800)
-        resolved = adapter_mod._resolve_poll_timeout(
-            0, adapter_mod.read_task_toml_agent_timeout_s(trial_dir)
-        )
+        resolved = adapter_mod._resolve_poll_timeout(0, adapter_mod.read_task_toml_agent_timeout_s(trial_dir))
         assert "about 480 minutes" in harness_time_budget_note(resolved)
         assert "about 76 minutes" in harness_time_budget_note(4580.0)
         # 派发消息形态：原题逐字在前，注记在后（R12 契约不回归）
@@ -469,9 +447,7 @@ class TestSetup:
         assert ws.is_dir()
         assert ws.is_relative_to(tmp_path)
 
-    def test_setup_adopts_kernel_canonical_workspace(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_setup_adopts_kernel_canonical_workspace(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """跨宿主编排（R7）：bind 回传内核侧规范 workspace → 适配器采用之。
 
         适配器在编排器宿主、内核在另一宿主时，本地 workspace 路径在内核侧
@@ -544,9 +520,7 @@ class TestTaskDispatch:
         agent = _make_agent(tmp_path)
         assert agent.options.dispatch_mode == "task"
 
-    def test_task_completed_metadata_and_unbind(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_task_completed_metadata_and_unbind(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         bridge = StubBridge(outcome=_task_completed_outcome())
         agent = _setup_agent(tmp_path, monkeypatch, bridge)
         context = AgentContext()
@@ -566,9 +540,7 @@ class TestTaskDispatch:
         # finally 解绑定照常
         assert bridge.calls[-1][0] == "unbind"
 
-    def test_task_failed_raises_with_task_coordinates(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_task_failed_raises_with_task_coordinates(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """task 终态 failed（评估闸门裁决）→ raise，消息带任务坐标归因。"""
         bridge = StubBridge(outcome=_task_failed_outcome())
         agent = _setup_agent(tmp_path, monkeypatch, bridge)
@@ -580,17 +552,13 @@ class TestTaskDispatch:
         assert meta["task_error"] == "评估提醒耗尽"
         assert bridge.calls[-1][0] == "unbind"
 
-    def test_invalid_dispatch_mode_explicit_error(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_invalid_dispatch_mode_explicit_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         agent = _setup_agent(tmp_path, monkeypatch, StubBridge(outcome=_task_completed_outcome()))
         agent.options = adapter_mod.AgentOSAgentOptions(dispatch_mode="chat")
         with pytest.raises(RuntimeError, match="dispatch_mode 非法"):
             _run(agent.run("x", StubEnv(), AgentContext()))
 
-    def test_session_mode_option_preserves_legacy_path(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_session_mode_option_preserves_legacy_path(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """dispatch_mode=session 显式选项 → WS 会话链路（向后兼容）。"""
         bridge = StubBridge(outcome=_ok_outcome())
         agent = _setup_agent(tmp_path, monkeypatch, bridge)
@@ -602,9 +570,7 @@ class TestTaskDispatch:
         assert context.metadata["agentos"]["dispatch_mode"] == "session"
         assert context.metadata["agentos"]["run_status"] == "completed"
 
-    def test_long_instruction_stages_container_file(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_long_instruction_stages_container_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """超限原题 → base64 直写容器指令文件，桥收指针路径；内容无损回读。
 
         task_submit 描述 2000 字硬闸的补偿路径：原题逐字进容器文件（base64
@@ -618,10 +584,7 @@ class TestTaskDispatch:
         _run(agent.run(instruction, env, context))
         _, kwargs = bridge.calls[-2]
         assert kwargs["dispatch_mode"] == "task"
-        assert (
-            kwargs["instruction_file_path"]
-            == "/workspace/.agentos_task_instruction.md"
-        )
+        assert kwargs["instruction_file_path"] == "/workspace/.agentos_task_instruction.md"
         # staging 是唯一 exec 调用（探针在单测被桩替，真 env.exec 只发生在 run 期 staging）
         assert len(env.exec_calls) == 1
         stage_cmd = env.exec_calls[0]
@@ -631,14 +594,9 @@ class TestTaskDispatch:
         token = stage_cmd.split("printf %s ", 1)[1].split(" ", 1)[0]
         assert base64.b64decode(token).decode("utf-8") == instruction
         # 元数据留痕指针模式
-        assert (
-            context.metadata["agentos"]["instruction_file_path"]
-            == "/workspace/.agentos_task_instruction.md"
-        )
+        assert context.metadata["agentos"]["instruction_file_path"] == "/workspace/.agentos_task_instruction.md"
 
-    def test_short_instruction_skips_staging(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_short_instruction_skips_staging(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """内联形态不写容器文件（run 期零 exec 调用）。"""
         bridge = StubBridge(outcome=_task_completed_outcome())
         agent = _setup_agent(tmp_path, monkeypatch, bridge)
@@ -648,9 +606,7 @@ class TestTaskDispatch:
         assert kwargs["instruction_file_path"] == ""
         assert len(env.exec_calls) == 0, "run 期不碰容器（内联无 staging）"
 
-    def test_staging_failure_fails_loud(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_staging_failure_fails_loud(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """容器写失败（rc!=0）→ 显式失败不静默降级（降级即撞 2000 字闸）。"""
         bridge = StubBridge(outcome=_task_completed_outcome())
         agent = _setup_agent(tmp_path, monkeypatch, bridge)

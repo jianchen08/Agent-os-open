@@ -5,38 +5,16 @@ tool-executor 能力跨进程调用）；直连 litellm 的适配器实现已随
 退役（2026-09-06 T7，见 ADR 2026-09-06-llm-normalize-single-point）。
 本模块保留一份契约：
 
-- ``LLMResponse``：聚合响应结构（与 llm.complete_stream 返回 dict 同构，
-  成功路径由 ``_call_llm`` 组装）
+- ``LLMResponse``：聚合响应结构，归共享件线材机器 ``_llm_wire_stack`` 单源
+  定义（流式消费机产出的就是它）；本模块只留别名，llm_core 既有符号面
+  （``plugin.py`` 与测试面）照旧从 ``adapter`` 取。
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from typing import Any
+import _root_api
 
-
-@dataclass
-class LLMResponse:
-    """统一 LLM 响应结构。
-
-    Attributes:
-        text: LLM 响应文本内容
-        tool_calls: 解析后的工具调用列表
-        thinking_text: 思考过程文本（如 DeepSeek reasoning_content）
-        usage: token 用量信息
-        finish_reason: LLM 返回的结束原因（stop/length/tool_calls…）。
-            ``length`` 表示因命中 max_tokens 被截断，此时 tool_call 的
-            arguments JSON 可能不完整，下游需据此识别并处理截断。
-        stream_repetition: 流式退化循环守卫判定并截断（输出原地重复）。
-            True 表示本次输出被主动掐断，``finish_reason`` 收敛为 length。
-        thinking_truncated: 思考内容因超过 max_thinking_chars 被截断
-            （适配服务面流式消费产物；网关聚合同构字段）。
-    """
-
-    text: str | None = None
-    tool_calls: list[dict[str, Any]] = field(default_factory=list)
-    thinking_text: str | None = None
-    usage: dict[str, Any] | None = None
-    finish_reason: str | None = None
-    stream_repetition: bool = False
-    thinking_truncated: bool = False
+# 共享件出口是 PEP 562 动态面，mypy 对别名右侧的点分属性链静态不可见即报
+# name-defined——运行时同一对象，inline ignore 带码标注此缝（与 llm/adapter.py 同口径）。
+_wire_stack = _root_api._llm_wire_stack
+LLMResponse = _wire_stack.LLMResponse  # type: ignore[name-defined]

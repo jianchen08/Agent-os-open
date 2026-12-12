@@ -11,9 +11,15 @@
   app-mobile/package.json              version
   app-mobile/android/app/build.gradle  versionName "..."（移动端应用版本单点，
                                        syncweb 自此处生成 www/shell-config.js）
+  package-lock.json                    version + packages[""].version（桌面壳
+                                       npm 锁根版本；手改 package.json 不跑
+                                       install 即漂移，两键同查）
+  app-mobile/package-lock.json         同上（移动端 npm 锁根版本，两键同查）
 
 `versionCode` 不入闸面：Android 单调递增构建号（平台约束），归移动打包轮
 「版本顺延」契约自管，与统一版本号正交。
+`frontend/package-lock.json` 不入闸面：gitignore 内 dev 本地件（工作区锁真源
+= 根 pnpm-lock.yaml），非提交工件，查它=查本地环境态。
 
 缺失 / 格式非法 / 漂移 / 多处声明一律 exit 1——fail-closed，防闸退化成
 永绿假闸。漂移一次性报全（改 VERSION 后照报错逐面对齐即可）。
@@ -39,6 +45,11 @@ _CARGO_VERSION_RE = re.compile(r'^version\s*=\s*"([^"]+)"', re.MULTILINE)
 _CARGO_NEXT_SECTION_RE = re.compile(r"^\[", re.MULTILINE)
 _GRADLE_VERSION_NAME_RE = re.compile(r'versionName\s+"([^"]+)"')
 
+# npm 锁根版本闸面：只查 git 跟踪件（frontend 锁 gitignore 内，见文件头说明）。
+# lockfileVersion >= 2 顶层 `version` 与 `packages[""].version` 两处都写、npm
+# install 同步回写；手改 package.json 不跑 install 时两键齐漂，同查防漏。
+LOCK_SURFACES = ("package-lock.json", "app-mobile/package-lock.json")
+
 
 def _extract_workspace_cargo_version(text: str) -> str | None:
     """取 [workspace.package] 段内首个 version 键；段缺失/键缺失返回 None。"""
@@ -51,6 +62,35 @@ def _extract_workspace_cargo_version(text: str) -> str | None:
         body = body[: next_section.start()]
     found = _CARGO_VERSION_RE.search(body)
     return found.group(1) if found else None
+
+
+def _lock_version_entries(path: Path, label_prefix: str) -> list[tuple[str, str | None]]:
+    """取 npm 锁文件版本键 [(标签, 值)]；值 None = 缺失/不可解析（fail-closed 面）。
+
+    lockfileVersion >= 2 同时校验顶层 `version` 与 `packages[""].version`；
+    无 `packages` 键的 v1 形态只校验顶层版本。文件缺失或 JSON 不可解析时
+    返回单条 None 值条目，交由统一面循环报 fail-closed 错。
+    """
+    data: object = None
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            data = None
+    if not isinstance(data, dict):
+        return [(f"{label_prefix} version", None)]
+    root_value = data.get("version")
+    entries: list[tuple[str, str | None]] = [
+        (f"{label_prefix} version", root_value if isinstance(root_value, str) else None)
+    ]
+    if "packages" in data:
+        packages = data.get("packages")
+        root_entry = packages.get("") if isinstance(packages, dict) else None
+        pkg_value = root_entry.get("version") if isinstance(root_entry, dict) else None
+        entries.append(
+            (f'{label_prefix} packages[""] version', pkg_value if isinstance(pkg_value, str) else None)
+        )
+    return entries
 
 
 def check_sync(root: Path) -> tuple[str, list[str]]:
@@ -102,6 +142,11 @@ def check_sync(root: Path) -> tuple[str, list[str]]:
             )
     if not gradle_ambiguous:
         surfaces.append(("app-mobile/android/app/build.gradle versionName", gradle, gradle_version))
+
+    for rel in LOCK_SURFACES:
+        lock_path = root / rel
+        for label, value in _lock_version_entries(lock_path, rel):
+            surfaces.append((label, lock_path, value))
 
     for label, path, value in surfaces:
         if value is None:

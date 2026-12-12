@@ -201,8 +201,42 @@ export default defineConfig(({ mode }) => {
           // 合理分包：按依赖域拆分 vendor chunk，避免所有第三方库挤进单个大 chunk
           // （首屏 JS 过大 → 下载/解析慢）。登录页/壳层不依赖聊天重库
           // （@lobehub/ui、mermaid、highlight.js 等），分包后首屏只加载轻量 chunk。
-          manualChunks(id) {
+          manualChunks(rawId) {
+            // 统一正斜杠：Windows 上部分模块 id 带反斜杠，按片段判定的规则会漏
+            // （2026-12-10 实测：@primer/octicons 因 `@primer\octicons` 漏判，
+            // 1.15MB 留在首屏）。
+            const id = rawId.replace(/\\/g, '/')
             if (!id.includes('node_modules')) return undefined
+            // 仅懒加载可达的重库必须单独成 chunk，且判定排在按域分组之前：
+            // catch-all `vendor` 被入口静态 preload（首屏必载），会把只被懒加载
+            // chunk 引用的重库一起拖进首屏。2026-12-10 构建探针实测（未压缩口径）：
+            // elkjs 2.49MB（经 beautiful-mermaid→@lobehub/ui，聊天面才触达）、
+            // RJSF 表单链 0.83MB（@rjsf/* + ajv + fast-uri，widget 表单才触达）、
+            // lodash-es 0.15MB；单列后首屏静态闭包 12.84MB → 9.61MB。
+            if (id.includes('elkjs')) return 'vendor-elk'
+            if (id.includes('@rjsf') || id.includes('ajv') || id.includes('fast-uri')) {
+              return 'vendor-rjsf'
+            }
+            if (id.includes('lodash-es')) return 'vendor-lodash'
+            // markdown 渲染链（streamdown + remark-obsidian + react-markdown + 解析器）
+            // 只被懒加载的 markdown 渲染边界（LazyMarkdown）引用；不给它独立 chunk
+            // 就会被 catch-all `vendor` 吞下并随首屏 preload（2026-12-10 实测：
+            // 静态不可达但仍在首屏 chunk 里）。
+            if (
+              /node_modules\/(streamdown|react-markdown|@quartz-community\/|remark-|rehype-|micromark|mdast-|hast-|unified|unist-|parse5|marked|vfile|decode-named-character-reference|property-information)/.test(
+                id,
+              )
+            ) {
+              return 'vendor-markdown'
+            }
+            if (id.includes('@primer/octicons') || id.includes('rehype-github-alerts')) return 'vendor-alerts'
+            if (
+              id.includes('node_modules/motion-dom/') ||
+              id.includes('node_modules/framer-motion/') ||
+              id.includes('node_modules/motion/')
+            ) {
+              return 'vendor-motion'
+            }
             if (id.includes('@lobehub') || id.includes('@emoji-mart')) return 'vendor-lobehub'
             if (id.includes('mermaid') || id.includes('d3-') || id.includes('cytoscape')) return 'vendor-mermaid'
             if (id.includes('highlight.js') || id.includes('lowlight') || id.includes('prismjs')) return 'vendor-syntax'
@@ -212,6 +246,17 @@ export default defineConfig(({ mode }) => {
             // 静态边把整个 vendor-shiki（≈10MB，含 shiki 引擎）拖回首屏 modulepreload
             // （2026-10-15 shiki 懒化刀实测归因，基线 16 chunk preload 含 vendor-shiki）。
             if (id.includes('react-syntax-highlighter') || id.includes('refractor')) return 'vendor-syntax'
+            // antd 组件体（含 rc-* 底层组件）只被懒加载页面 / 表单 widget / 设置页触达；
+            // 入口静态需要的只有 ConfigProvider / theme / style / _util / locale 内核。
+            // 混在 vendor-antd 里会随入口一起 preload，等于首屏白载整套组件体
+            // （同 catch-all 拖带问题的按域变体，2026-12-10 构建探针实测）。
+            if (id.includes('@rc-component') || id.includes('/rc-')) return 'vendor-antd-ui'
+            if (
+              id.includes('/node_modules/antd/es/') &&
+              !/\/node_modules\/antd\/es\/(config-provider|theme|style|_util|locale)\//.test(id)
+            ) {
+              return 'vendor-antd-ui'
+            }
             if (id.includes('antd') || id.includes('@ant-design') || id.includes('/rc-') || id.includes('@rc-component')) return 'vendor-antd'
             if (id.includes('lucide-react')) return 'vendor-icons'
             if (id.includes('/react/') || id.includes('react-dom') || id.includes('scheduler')) return 'vendor-react'

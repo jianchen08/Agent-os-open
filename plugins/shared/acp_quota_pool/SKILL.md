@@ -22,14 +22,22 @@ description: 把编码任务派发给本机多个编码 agent（OpenCode/ZCode �
 | **S1** 常规 | 模块级实现/修复/补测试/文档 | baseline 线以上优先；池内无 baseline 家时可落到 unverified 家并如实告知 |
 | **S2** 关键 | 架构/跨模块/难回归/生产面 | **仅 strength=baseline 家；weak/unverified 禁接** |
 
-## provider 定档表（2026-10-16 M1 更新，随 M1.5/M2 实测更新）
+## provider 定档表（2026-12-11 FP-EXTAGENT 扩容更新；改档必须基准题实测，随 B3 定档轮更新）
 
 | Provider | cost_class | strength | ACP 入口 | 额度模型 | 批次 |
 |---|---|---|---|---|---|
 | opencode | free | unverified（免费档模型未对标，S2 禁接） | `opencode acp`（原生，本机 1.18.18 已实证） | Zen 免费模型档（按模型计费） | **M0 现役** |
 | zcode | paid（GLM coding plan，1.5x 促销） | unverified（基准题定档前，S2 禁接执法照旧） | 无原生 ACP；one-shot `zcode -p <goal> --json`（M1 接入，`--mode yolo` 免审批，无会话续做） | 官方 glm-plan-usage 额度面（M1.5 接账本）；无头实际落 GLM-5.3（standalone 目录限制，上游 zai-org/feedback#744） | **M1 现役** |
-| gemini CLI | free（个人号 1000 请求/天） | baseline（对标后改档） | `gemini --experimental-acp` | 个人 Google 账号日额度 | M2 |
-| codebuddy / trae | free 有限额 | 未验 | 无 ACP → 适配器 | 国内免费每日/每月额度 | M2 |
+| codebuddy | 待 B3 实测 | unverified（S2 禁接） | npx `@tencent-ai/codebuddy-code --acp`（registry 一手） | 国内免费额度（待 B3 实机冒烟+记账） | FP-EXTAGENT B1 |
+| qwen | 待 B3 实测 | unverified（S2 禁接） | npx `@qwen-code/qwen-code --acp`（registry 一手） | 待 B3 实测 | FP-EXTAGENT B1 |
+| kimi | 待 B3 实测 | unverified（S2 禁接） | npx `@moonshot-ai/kimi-code acp`（registry 一手） | 待 B3 实测 | FP-EXTAGENT B1 |
+| qoder | 待 B3 实测 | unverified（S2 禁接） | npx `@qoder-ai/qodercli --acp`（registry 一手） | 待 B3 实测 | FP-EXTAGENT B1 |
+| minimax | 待 B3 实测 | unverified（S2 禁接） | npx `@minimax-ai/code-acp acp`（registry 一手） | 待 B3 实测 | FP-EXTAGENT B1 |
+| gemini | free（个人号日额度，待复验） | unverified（旧记录 baseline 作废——未实测不得预标） | `gemini --acp`（registry 0.73.0 版旗标；旧记录 `--experimental-acp` 已作废，design §四.1 矛盾裁定） | 个人 Google 账号日额度 | FP-EXTAGENT B1 |
+| claude | 待 B3 实测 | unverified（S2 禁接） | npx `@agentclientprotocol/claude-agent-acp`（官方适配器） | 待 B3 实测 | FP-EXTAGENT B1 |
+| codex | 待 B3 实测 | unverified（S2 禁接） | npx `@agentclientprotocol/codex-acp`（官方适配器） | 待 B3 实测 | FP-EXTAGENT B1 |
+| cursor | 待 B3 实测 | unverified（S2 禁接） | `cursor-agent acp`（binary 自 downloads.cursor.com，registry 一手） | 待 B3 实测 | FP-EXTAGENT B1 |
+| trae | — | 暂缓 | 无 ACP；上游停更约 10 个月且不在 registry（design §二） | — | 暂缓（不排批次） |
 
 定档变更 = 改 `providers.toml`（spawn/记账面）+ 本表（路由口径）同刀。
 
@@ -64,10 +72,13 @@ python skills/acp-quota-pool/scripts/acp_pool.py report
   gemini CLI `--yolo` [M2 待验]。
 - 撞墙信号（quota/rate-limit、auth）入账本后，本轮选型自动降级下一家；不依赖静态档位。
 
-## 已知边界（2026-10-16）
+## 已知边界（2026-12-11 FP-EXTAGENT 扩容更新）
 
-- 池内现役两家：opencode（ACP，有会话）+ zcode（one-shot，无会话）；路由策略
-  （自动选家/换家重试）M2 接线，多家属显式指定制（`--provider` 必填）。
+- 池内在册 11 家：opencode（ACP，有会话）+ zcode（one-shot，无会话）为现役；
+  FP-EXTAGENT 第一批九家（codebuddy/qwen/kimi/qoder/minimax/gemini/claude/
+  codex/cursor）已入注册表，strength=unverified（S2 禁接），装机实机冒烟与
+  基准题定档待 B3 轮；路由策略（自动选家/换家重试）M2 接线，多家属显式
+  指定制（`--provider` 必填）。
 - `agent-client-protocol` 0.12.1 客户端序列化有判别字段违约（引擎内已按线缆规范
   补丁，升级 ≥1.0 复验）。
 - 账本 v0 = 被动记账（派发计数/撞墙归类），主动额度查询面 M1.5 起（glm-plan-usage）。

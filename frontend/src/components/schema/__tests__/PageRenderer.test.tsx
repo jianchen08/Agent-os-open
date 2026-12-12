@@ -1,3 +1,4 @@
+// @feature FP-T12 前端适配 | @ci: frontend-test
 /**
  * PageRenderer 测试（阶段2 前端部分B — 渲染侧直接消费 pages）
  *
@@ -11,9 +12,9 @@
  * - StatusBar 迁移后：getPagesBySpace('dock') + slot==='status'
  */
 
-import { screen } from '@testing-library/react'
+import { configure, screen } from '@testing-library/react'
 import React from 'react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Sidebar } from '@/components/layout/Sidebar'
 import { PluginStatusItems } from '@/components/layout/StatusItems'
 import { contributionRegistry } from '@/services/schema/ContributionRegistry'
@@ -21,6 +22,17 @@ import { widgetRegistry } from '@/services/schema/WidgetRegistry'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { PageRenderer, renderPageContent, schemaToFields } from '../PageRenderer'
 import type { PageDeclaration } from '@/services/schema/ContributionRegistry'
+
+// SchemaDriver 表单引擎已改懒加载：首例触发动态 import 时 vitest 要现场转换
+// @rjsf/antd 的 antd 模块图（每 worker 一次，约 6–15s），默认 1s 异步窗与
+// 10s 测试窗都盖不住——本文件涉及真实表单渲染，两窗同步抬高（断言语义不变）
+configure({ asyncUtilTimeout: 30000 })
+vi.setConfig({ testTimeout: 60000, hookTimeout: 60000 })
+// 懒加载的 RjsfForm 链首载要在测试环境现场转换 antd 模块图（每 worker 一次）：
+// beforeAll 预热进模块缓存，测试体内的 findBy/交互不再承担这笔成本
+beforeAll(async () => {
+  await import('@/services/schema/RjsfForm')
+})
 
 function makePage(overrides: Partial<PageDeclaration> = {}): PageDeclaration {
   return { type: 'pages', id: 'p1', space: 'workspace', ...overrides } as PageDeclaration
@@ -76,7 +88,7 @@ describe('PageRenderer — 按 space 分发', () => {
     expect(screen.getByText('未知组件页')).toBeInTheDocument()
   })
 
-  it('settings page 带 schema.fields → 渲染 SchemaDriver 表单', () => {
+  it('settings page 带 schema.fields → 渲染 SchemaDriver 表单', async () => {
     const page = makePage({
       id: 'cfg-1',
       title: '配置页',
@@ -90,9 +102,9 @@ describe('PageRenderer — 按 space 分发', () => {
     })
     renderWithProviders(<PageRenderer pages={[page]} />)
     // RjsfForm（antd 主题）渲染：label 即字段存在证明，保存按钮由 SchemaDriver 透传
-    expect(screen.getByText('模型')).toBeInTheDocument()
-    expect(screen.getByText('名称')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /保\s*存/ })).toBeInTheDocument()
+    expect(await screen.findByText('模型')).toBeInTheDocument()
+    expect(await screen.findByText('名称')).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: /保\s*存/ })).toBeInTheDocument()
   })
 
   it('dock page（slot=status）→ 渲染状态条目', () => {

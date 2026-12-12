@@ -9,11 +9,13 @@ import {
 } from '@/stores/fileEditorRegistry'
 import { useLayoutModeStore } from '@/stores/layoutModeStore'
 
-/** 文件编辑器自动刷新逻辑 每 3 秒轮询检查已打开的文件编辑器 Tab 对应的文件是否被外部修改， */
+/** 文件编辑器自动刷新逻辑 每 3 秒轮询检查已打开的文件编辑器 Tab 对应的文件是否被外部修改。
+ * 页面隐藏期间不探测，回到前台立即补探一次；上一轮探测未返回时不重入。 */
 export function useFileEditorAutoRefresh(): void {
   useEffect(() => {
     const intervalMs = 3000
-    const timer = setInterval(async () => {
+
+    const probeOpenFileTabs = async (): Promise<void> => {
       const tabs = useLayoutModeStore.getState().workspaceTabs
       const fileEditorTabs = tabs.filter(
         (t) => t.moduleId === '__file_editor__' && t.isActive
@@ -39,7 +41,9 @@ export function useFileEditorAutoRefresh(): void {
           if (resp.data?.success && resp.data.content !== undefined) {
             const newContent = resp.data.content
             const newSize = resp.data.size
-            // 仅当内容真正变化时才更新
+            // 与请求发出时的基准内容比较（不是响应时刻的实时值）：在途期间用户
+            // 保存成功、基准内容已前移时，返回的旧磁盘读数不得把它冲回去。
+            // 仅当内容真正变化时才更新。
             if (newContent !== editorData.content) {
               updateFileEditorData(tab.id, {
                 content: newContent,
@@ -52,8 +56,28 @@ export function useFileEditorAutoRefresh(): void {
           // 静默失败，不影响用户体验
         }
       }
-    }, intervalMs)
+    }
 
-    return () => clearInterval(timer)
+    let probing = false
+    /** 页面隐藏时不探测；上一轮未返回时不重入 */
+    const runProbe = (): void => {
+      if (document.visibilityState === 'hidden' || probing) return
+      probing = true
+      void probeOpenFileTabs().finally(() => {
+        probing = false
+      })
+    }
+
+    const timer = setInterval(runProbe, intervalMs)
+    // 回到前台立即补探：隐藏期间发生的外部修改不等下一个周期
+    const handleVisibilityChange = (): void => {
+      if (document.visibilityState === 'visible') runProbe()
+    }
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', handleVisibilityChange)
+    }
   }, [])
 }

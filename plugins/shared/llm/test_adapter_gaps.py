@@ -22,7 +22,7 @@
   first_chunk_timeout、worker 异常装箱透传（循环内/循环后两个出口）、
   建连超时 deadline 到点抛 TimeoutError 并置 close_evt
 
-外部依赖全桩（wire_client / KeyPool / router_factory 查表 / 时钟经 fake sleep 注入），
+外部依赖全桩（线材机器共享件 _llm_wire_stack / KeyPool / router_factory 查表 / 时钟经 fake sleep 注入），
 绝不触网。
 """
 
@@ -46,6 +46,10 @@ _s = str(_PLUGIN_DIR)
 while _s in sys.path:
     sys.path.remove(_s)
 sys.path.insert(0, _s)
+# 共享根（_root_api 出口 / _llm_wire_stack 共享件可达）
+_SHARED_ROOT = _PLUGIN_DIR.parent
+if str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
 
 # 裸名逐出：exceptions 等平铺名遍布各插件（cost_control 有同名 exceptions.py），
 # 收集期被别的插件占位会让 key_pool 的 `from exceptions import ...` 打到错误
@@ -53,11 +57,13 @@ sys.path.insert(0, _s)
 for _bare in ("adapter", "exceptions", "key_pool", "router_factory", "stream_client"):
     sys.modules.pop(_bare, None)
 
-import adapter as adapter_mod
+import adapter as adapter_mod  # noqa: E402  平铺 import，与生产代码一致
 import exceptions as _llm_exceptions  # noqa: E402
 import key_pool as _kp_mod  # noqa: E402
 import router_factory as _rf_mod  # noqa: E402
-import wire_client as _wire  # noqa: E402  平铺 import，与生产代码一致
+from _root_api import _llm_wire_stack  # noqa: E402  线材机器共享件（批 4 单源）
+
+_extract_thinking = _llm_wire_stack.minimax._extract_thinking_from_content  # noqa: SLF001
 
 
 @pytest.fixture(autouse=True)
@@ -98,7 +104,7 @@ class _ListHandler(logging.Handler):
 def stream_log_capture(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ListHandler]:
     """_stream_logger 挂直采 handler 并放开 DEBUG（测试后还原）。"""
     h = _ListHandler()
-    logger = adapter_mod._stream_logger
+    logger = _llm_wire_stack.stream._stream_logger  # noqa: SLF001
     old_level = logger.level
     logger.addHandler(h)
     logger.setLevel(logging.DEBUG)
@@ -213,7 +219,7 @@ def _non_stream_response(
     )
 
 
-class _NonStreamStub(adapter_mod._BaseLLMAdapter):
+class _NonStreamStub(_llm_wire_stack.WireStreamAdapter):
     """_do_completion 返回预设非流式响应并记录 kwargs 的桩适配器。"""
 
     def __init__(self, response: Any, exc: Exception | None = None) -> None:
@@ -282,7 +288,7 @@ def test_resolve_prompt_log_path_anchors_to_user_space(
 @pytest.mark.parametrize("content", [None, ""])
 def test_extract_thinking_empty_content_passthrough(content: str | None) -> None:
     """空内容零处理：thinking None，content 原样（None/空串语义保留）。"""
-    assert adapter_mod._extract_thinking_from_content(content) == (None, content)
+    assert _extract_thinking(content) == (None, content)
 
 
 @pytest.mark.parametrize(
@@ -299,32 +305,17 @@ def test_extract_thinking_empty_content_passthrough(content: str | None) -> None
 def test_extract_thinking_separates_content(
     content: str, expected_thinking: str, expected_clean: str
 ) -> None:
-    assert adapter_mod._extract_thinking_from_content(content) == (
+    assert _extract_thinking(content) == (
         expected_thinking, expected_clean,
     )
 
 
 def test_extract_thinking_whitespace_only_yields_none_thinking() -> None:
     """标签内纯空白 → thinking 为 None（不产空思考事件），正文照常。"""
-    thinking, clean = adapter_mod._extract_thinking_from_content("<think>   </think>body")
+    thinking, clean = _extract_thinking("<think>   </think>body")
 
     assert thinking is None
     assert clean == "body"
-
-
-# ─────────────────────────── LLMAdapter Protocol ───────────────────────────
-
-
-async def test_protocol_method_bodies_are_noop_stubs() -> None:
-    """接口方法体为 no-op 桩（返回 None）；实现类满足 runtime_checkable 协议。"""
-
-    class _Impl(adapter_mod._BaseLLMAdapter):
-        async def _do_completion(self, **kwargs: Any) -> Any:  # noqa: D102
-            return None
-
-    assert isinstance(_Impl(), adapter_mod.LLMAdapter)  # 结构化协议判定
-    assert await adapter_mod.LLMAdapter.completion(None, "m", []) is None  # type: ignore[arg-type]
-    assert await adapter_mod.LLMAdapter.health_check(None, "m") is None  # type: ignore[arg-type]
 
 
 # ─────────────────────────── minimax 角色兜底 ───────────────────────────
@@ -338,7 +329,7 @@ def test_minimax_role_safety_converts_non_leading_system() -> None:
         {"role": "user", "content": "hi"},
     ]
 
-    out = adapter_mod._BaseLLMAdapter._ensure_minimax_role_safety(
+    out = _llm_wire_stack.WireStreamAdapter._ensure_minimax_role_safety(
         "minimax/MiniMax-M3", messages
     )
 
@@ -365,7 +356,7 @@ def test_minimax_role_safety_noop_cases(model: str, messages: list[dict[str, Any
     """无需修正 → 原样返回（逐字不动）。"""
     snapshot = [dict(m) for m in messages]
 
-    out = adapter_mod._BaseLLMAdapter._ensure_minimax_role_safety(model, messages)
+    out = _llm_wire_stack.WireStreamAdapter._ensure_minimax_role_safety(model, messages)
 
     assert out == snapshot
 
@@ -472,7 +463,7 @@ async def test_stream_heartbeat_reports_idle_and_closed_signal(
 ) -> None:
     """静默超阈值 → WARNING 级心跳，携带 idle 时长 / chunk 序号 / stream_closed。"""
     task = asyncio.ensure_future(
-        adapter_mod._BaseLLMAdapter._stream_heartbeat(
+        _llm_wire_stack.WireStreamAdapter._stream_heartbeat(
             None,  # self 未用（方法内无 self 引用）
             "m",
             10.0,  # inter_chunk_timeout，half=5
@@ -501,7 +492,7 @@ async def test_stream_heartbeat_idle_below_half_is_debug_and_none_closed(
     stream_log_capture: _ListHandler,
 ) -> None:
     task = asyncio.ensure_future(
-        adapter_mod._BaseLLMAdapter._stream_heartbeat(
+        _llm_wire_stack.WireStreamAdapter._stream_heartbeat(
             None,
             "m",
             10.0,
@@ -535,7 +526,7 @@ def test_parse_tool_calls_maps_id_name_arguments_with_fallback() -> None:
         SimpleNamespace(id=None, function=SimpleNamespace(name="f1", arguments='{"a"')),
     ]
 
-    parsed = adapter_mod._BaseLLMAdapter._parse_tool_calls(None, raw)
+    parsed = _llm_wire_stack.WireStreamAdapter._parse_tool_calls(None, raw)
 
     assert parsed == [
         {"id": "call_0", "name": "f0", "arguments": "{}"},
@@ -800,7 +791,7 @@ async def test_direct_call_numeric_timeout_forwarded(
         captured["base"] = base_url
         return SimpleNamespace(ok=1)
 
-    monkeypatch.setattr(_wire, "stream_chat", fake_stream)
+    monkeypatch.setattr(_llm_wire_stack, "stream_chat", fake_stream)
     adapter = adapter_mod.KeyPoolAdapter(router=None)
 
     await adapter._direct_call_with_slot(
@@ -824,7 +815,7 @@ async def test_direct_call_non_numeric_timeout_keeps_first_chunk_timeout(
         captured["timeout"] = timeout
         return SimpleNamespace(ok=1)
 
-    monkeypatch.setattr(_wire, "stream_chat", fake_stream)
+    monkeypatch.setattr(_llm_wire_stack, "stream_chat", fake_stream)
     adapter = adapter_mod.KeyPoolAdapter(router=None)
 
     await adapter._direct_call_with_slot(
@@ -853,12 +844,12 @@ async def test_direct_call_deadline_exceeded_raises_timeout(
     async def hanging_stream(*_a: Any, **_k: Any) -> Any:
         return _HangStream()
 
-    monkeypatch.setattr(_wire, "stream_chat", hanging_stream)
+    monkeypatch.setattr(_llm_wire_stack, "stream_chat", hanging_stream)
     monkeypatch.setattr(_rf_mod, "get_key_pool", lambda _provider: None)
     monkeypatch.setattr(_rf_mod, "get_plugin_provider_route", lambda _model_id: None)
     adapter = adapter_mod.KeyPoolAdapter(router=None)
 
-    with pytest.raises(_wire.WireTimeoutError, match="first chunk"):
+    with pytest.raises(_llm_wire_stack.WireTimeoutError, match="first chunk"):
         await adapter._call_streaming(
             "minimax-m3.1", [{"role": "user", "content": "hi"}], first_chunk_timeout=0.3,
             api_base="https://api.test/v1",

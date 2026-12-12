@@ -121,6 +121,45 @@ fn test_resolve_group_host_command_falls_back_to_user_space_venv() {
     );
 }
 #[test]
+fn test_resolve_group_host_command_managed_host_venv_wins_when_fingerprint_current() {
+    // 合宿宿主侧同序：登记处 `plugin-venvs/_host/.venv` 的供给指纹与宿主目录
+    // 当前 pyproject.toml+uv.lock 一致 → 取托管 venv，装机包内 `_host/.venv`
+    //（打包期快照，可能缺成员依赖）不再遮蔽已供给的共享环境。
+    let tmp = tempfile::tempdir().unwrap();
+    let host_dir = tmp.path().join(GROUP_HOST_DIR);
+    let shipped = fake_venv(&host_dir, true);
+    std::fs::write(host_dir.join("uv.lock"), b"version = 1\n").unwrap();
+    std::fs::write(host_dir.join("host.py"), b"# host stub").unwrap();
+    let member_dir = tmp.path().join("pipeline").join("input").join("guard_a");
+    std::fs::create_dir_all(&member_dir).unwrap();
+
+    let user_root = tempfile::tempdir().unwrap();
+    let _guard = UserRootGuard::pin_to(user_root.path());
+    let managed = fake_managed_venv(&host_dir, user_root.path(), GROUP_HOST_DIR, true);
+    assert_ne!(managed, shipped, "两级共享解释器路径必须可区分");
+
+    let loader = Arc::new(MockLoader::new());
+    loader.plugin_dirs.write().insert(
+        "a_guard".to_string(),
+        member_dir.to_string_lossy().into_owned(),
+    );
+    let invoker = PluginInvokerImpl::new(loader);
+
+    let (cmd, _args, workdir) = invoker
+        .resolve_group_host_command("light", 1, &["a_guard".to_string()], None)
+        .expect("托管共享解释器必须被命中");
+    assert_eq!(
+        cmd,
+        managed.to_string_lossy().into_owned(),
+        "供给指纹命中时托管共享 venv 优先于包内目录快照"
+    );
+    assert_eq!(
+        workdir,
+        host_dir.to_string_lossy().into_owned(),
+        "工作目录不变：host.py 仍是宿主目录的种子"
+    );
+}
+#[test]
 fn test_resolve_group_host_command_falls_back_to_builtin_root_host_dir() {
     // 回退场景①：全组成员落非内置根（模式包用户副本赢后合宿组全落用户空间，
     // 祖先链无 _host）→ 探测全空回退内置根 _host/，workdir/解释器 = 内置根侧
@@ -297,8 +336,10 @@ fn test_light_host_max_members_env_and_default() {
     // 设备档位派生（P2 接线：手机全成员装入 / 桌面收敛值）。回退断言用生产
     // 同源表达式（slot_capacity_for_tier(detect_device_tier())）而非字面量
     // ——派生值随宿主机档位而变，字面量会在手机档宿主机上误红。
-    // 仅本测试触碰该环境变量（其他装箱测试全部走 assign_light_host_with 注入
-    // 或以同源表达式自洽推导），无并发污染。
+    // 设钉值用例与观测面用例（test_light_slot_capacity_observation_*）同持
+    // ENV_SENSITIVE_LOCK 互斥；router_packing 的 EnvVarGuard 钉值不受本锁管
+    // （其断言自洽推导，不依赖具体环境态）。
+    let _serial = ENV_SENSITIVE_LOCK.lock();
     std::env::set_var("AGENTOS_LIGHT_HOST_MAX_MEMBERS", "3");
     assert_eq!(light_host_max_members(), 3);
     std::env::set_var("AGENTOS_LIGHT_HOST_MAX_MEMBERS", "0");
@@ -320,19 +361,67 @@ fn test_light_host_max_members_env_and_default() {
     );
 }
 #[test]
+fn test_light_slot_capacity_observation_source_and_divergence() {
+    // 观测面单源：resolve 与 light_host_max_members 同一判定序——合法钉值
+    // （>0 数字）→ source=env；未钉/钉值非法 → source=tier。分叉判定（boot
+    // warn 条件）：合法钉值存在且 ≠ 档位派生。等价断言用生产同源表达式而非
+    // 字面量（派生值随宿主机档位而变，字面量会在手机档宿主机上误红）。
+    let _serial = ENV_SENSITIVE_LOCK.lock();
+    let tier_default = slot_capacity_for_tier(agentos_core::device_profile::detect_device_tier());
+
+    // 未钉 → 档位派生生效，无分叉；观测值与调用面同源
+    std::env::remove_var("AGENTOS_LIGHT_HOST_MAX_MEMBERS");
+    let obs = resolve_light_slot_capacity();
+    assert_eq!(obs.source, "tier", "未钉 env → 来源=档位派生");
+    assert_eq!(obs.effective, tier_default);
+    assert_eq!(obs.tier_default, tier_default);
+    assert!(!obs.pin_diverges_from_tier(), "档位派生不是钉值，不算分叉");
+    assert_eq!(obs.effective, light_host_max_members(), "观测与调用面同源");
+
+    // 合法钉值 ≠ 档位默认 → env 生效 + 分叉为真（boot warn 判定条件）
+    std::env::set_var("AGENTOS_LIGHT_HOST_MAX_MEMBERS", "7");
+    let obs = resolve_light_slot_capacity();
+    assert_eq!(obs.source, "env");
+    assert_eq!(obs.effective, 7, "7 ≠ 任一档位默认（32/1024）");
+    assert!(
+        obs.pin_diverges_from_tier(),
+        "钉值 7 ≠ 档位默认 {tier_default}，必须告警"
+    );
+    assert_eq!(obs.effective, light_host_max_members());
+
+    // 合法钉值 = 档位默认 → env 生效但行为等价，无分叉（不该告警）
+    std::env::set_var("AGENTOS_LIGHT_HOST_MAX_MEMBERS", tier_default.to_string());
+    let obs = resolve_light_slot_capacity();
+    assert_eq!(obs.source, "env");
+    assert_eq!(obs.effective, tier_default);
+    assert!(!obs.pin_diverges_from_tier(), "钉值=档位默认行为等价");
+
+    // 钉值非法 → 回退档位派生（source=tier，无分叉）
+    std::env::set_var("AGENTOS_LIGHT_HOST_MAX_MEMBERS", "not-a-number");
+    let obs = resolve_light_slot_capacity();
+    assert_eq!(obs.source, "tier", "非法钉值不构成生效钉值");
+    assert_eq!(obs.effective, tier_default);
+    assert!(!obs.pin_diverges_from_tier());
+
+    // 收尾清钉：不留钉值污染并行/后续测试
+    std::env::remove_var("AGENTOS_LIGHT_HOST_MAX_MEMBERS");
+}
+#[test]
 fn test_slot_capacity_follows_device_tier() {
     // 档位 → 槽容量纯函数：手机档全成员装入（上限兜底，槽位结构性 ∈[1,2]）；
-    // 桌面/云档收敛值 20（2×light + stable + longwait = 4 宿主的前提）。
+    // 桌面/云档收敛值 32（2026-12-10 内存轮裁定 ⑩：20→32 少起一个合宿进程
+    // 省每宿主进程底座约 110 MB [估]，代价 = 单槽崩溃连坐半径 32、respawn
+    // 窗变长；宿主数随成员集按槽容量自然重排）。
     use agentos_core::device_profile::DeviceTier;
     assert_eq!(slot_capacity_for_tier(DeviceTier::Phone), 1024);
     assert!(
         slot_capacity_for_tier(DeviceTier::Phone) >= 67,
         "≥ light 组声明面全集"
     );
-    assert_eq!(slot_capacity_for_tier(DeviceTier::Desktop), 20);
+    assert_eq!(slot_capacity_for_tier(DeviceTier::Desktop), 32);
     assert_eq!(
         slot_capacity_for_tier(DeviceTier::Cloud),
-        20,
+        32,
         "云与桌面同值（现役部署同律）"
     );
 }

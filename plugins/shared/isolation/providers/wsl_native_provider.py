@@ -24,7 +24,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import os
 import re
 import shutil
 import subprocess
@@ -34,7 +33,7 @@ from pathlib import Path
 from typing import Any
 
 from providers import env_metadata
-from providers.base import IsolationProvider
+from providers._native_common import NativeProviderBase
 
 from agentos_plugin_sdk.isolation_types import (
     EnvironmentStatus,
@@ -123,7 +122,7 @@ _SEED_PY_SCRIPT = (
 # 对钉发行版持久 home（见 _runtime_env_pairs 与 _TOOLCHAIN_BOOTSTRAP_SH）。
 
 
-class WslNativeProvider(IsolationProvider):
+class WslNativeProvider(NativeProviderBase):
     """WSL 原生隔离提供者。
 
     config 键：
@@ -139,7 +138,11 @@ class WslNativeProvider(IsolationProvider):
       工具链直接 env 对的锚点）
     - cargo_source_config: cargo 源单源文件路径（注入交付；未注入=跳过播种，
       单源内容与 Dockerfile COPY 的那份一致）
-    """
+
+    等价面（level/status/操作分派/文件操作/bridge env/解码）单源在
+    NativeProviderBase；本类只持 wsl 机制面（传输前缀/探测/收养容错/工具链
+    种子/映射）。
+"""
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
         self._config = config or {}
@@ -206,9 +209,6 @@ class WslNativeProvider(IsolationProvider):
         )
 
     # ── IsolationProvider 接口 ──────────────────────────────────
-
-    def get_level(self) -> IsolationLevel:
-        return IsolationLevel.CONTAINER
 
     async def is_available(self) -> tuple[bool, str | None]:
         """检查 WSL 后端可用性：wsl.exe → 发行版 → 用户 → sandbox 二进制。
@@ -381,34 +381,6 @@ class WslNativeProvider(IsolationProvider):
         context.workspace = str(workspace)
         return self._build_env(name, context, now, workspace_wsl)
 
-    async def execute_in_environment(
-        self,
-        env_id: str,
-        operation: dict[str, Any],
-    ) -> ExecutionResult:
-        """在环境中执行操作（一次性 wsl.exe 进程，无常驻环境可寻址）。"""
-        env = self._environments.get(env_id)
-        if not env:
-            return ExecutionResult(success=False, output=None, error=f"环境不存在: {env_id}")
-        if env.status == EnvironmentStatus.ERROR.value:
-            return ExecutionResult(
-                success=False,
-                output=None,
-                error=str(env.provider_info.get("error", "环境处于错误状态")),
-            )
-
-        op_type = operation.get("type")
-        if op_type == "command":
-            return await self._exec(operation)
-        if op_type == "file_operation":
-            return await self._file_op(operation)
-        return ExecutionResult(success=False, output=None, error=f"不支持的操作类型: {op_type}")
-
-    async def get_environment_status(self, env_id: str) -> EnvironmentStatus:
-        """环境状态：wsl_native 环境无运行态（随用随起），登记即 READY。"""
-        if env_id in self._environments:
-            return EnvironmentStatus.READY
-        return EnvironmentStatus.STOPPED
 
     # ── 执行内部 ────────────────────────────────────────────────
 
@@ -448,51 +420,10 @@ class WslNativeProvider(IsolationProvider):
             error=None if success else (stderr_text or stdout_text or f"exit code {rc}"),
         )
 
-    async def _file_op(self, operation: dict[str, Any]) -> ExecutionResult:
-        """文件操作：read/write/exists 语义与 DockerProvider._file_op_in_container 对齐。"""
-        op = operation.get("operation")
-        # /workspace 约定路径映射到环境 workspace（与命令 working_dir 同规则）
-        path = self._map_working_dir(str(operation.get("path", "")))
-        try:
-            if op == "read":
-                rc, stdout, stderr = await self._popen_run(self._wsl_argv(["--exec", "cat", path]), timeout=10)
-                if rc != 0:
-                    return ExecutionResult(success=False, output=None, error=f"读取失败: {self._decode(stderr)}")
-                return ExecutionResult(success=True, output=self._decode(stdout))
 
-            if op == "write":
-                content = str(operation.get("content", ""))
-                dir_path = path.rsplit("/", 1)[0] if "/" in path else "."
-                encoded = json.dumps(content)
-                rc, _, stderr = await self._popen_run(
-                    self._wsl_argv(
-                        [
-                            "--exec",
-                            "sh",
-                            "-c",
-                            'mkdir -p "$1" && python3 -c '
-                            "'import json,sys; open(sys.argv[1],\"w\").write(json.loads(sys.argv[2]))' "
-                            '"$2" "$3"',
-                            "--",
-                            dir_path,
-                            path,
-                            encoded,
-                        ]
-                    ),
-                    timeout=10,
-                )
-                if rc != 0:
-                    return ExecutionResult(success=False, output=None, error=f"写入失败: {self._decode(stderr)}")
-                return ExecutionResult(success=True, output=None)
-
-            if op == "exists":
-                result = await self._exec({"command": f"test -e {path} && echo yes || echo no"})
-                stdout = (result.output or {}).get("stdout", "")
-                return ExecutionResult(success=True, output={"exists": "yes" in stdout})
-
-            return ExecutionResult(success=False, output=None, error=f"不支持的文件操作: {op}")
-        except Exception as e:
-            return ExecutionResult(success=False, output=None, error=f"文件操作失败: {e}")
+    def _sandbox_argv_tail(self, tail: list[str]) -> list[str]:
+        """文件操作 argv 尾段包上 wsl 传输前缀（逐字传递走 --exec）。"""
+        return self._wsl_argv(["--exec", *tail])
 
     # ── argv 构建 ───────────────────────────────────────────────
 
@@ -727,17 +658,6 @@ class WslNativeProvider(IsolationProvider):
             return base if rel in ("", ".") else f"{base}/{rel}"
         return working_dir
 
-    def _bridge_env(self) -> dict[str, str]:
-        """bridge 通路环境变量（与 DockerProvider._bridge_url_for_container 同源）。"""
-        env: dict[str, str] = {}
-        url = self._bridge_url or os.environ.get("AGENTOS_BRIDGE_URL") or ""
-        if url:
-            env["AGENTOS_BRIDGE_URL"] = url
-        token = os.environ.get("AGENTOS_BRIDGE_TOKEN", "")
-        if token:
-            env["AGENTOS_BRIDGE_TOKEN"] = token
-        return env
-
     # ── wsl 子进程 ──────────────────────────────────────────────
 
     async def _popen_run(self, args: list[str], timeout: float) -> tuple[int, bytes, bytes]:
@@ -766,10 +686,6 @@ class WslNativeProvider(IsolationProvider):
 
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(None, _sync)
-
-    @staticmethod
-    def _decode(data: bytes | None) -> str:
-        return (data or b"").decode("utf-8", errors="replace").strip()
 
     @staticmethod
     def _decode_wsl_list(data: bytes) -> list[str]:

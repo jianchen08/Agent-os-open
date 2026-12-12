@@ -132,6 +132,15 @@ providers:
     network: false        # 默认禁网（--unshare-net）；true 放开
     # bwrap_path: bwrap                          # 缺省即 PATH 解析
     # state_dir: .ai_workspaces/linux_native_envs # 缺省即此值（相对仓库根）
+  # Codex 执行器沙箱（sandbox_service 插件，FP-EXEC B2）。显式 opt-in 的
+  # CONTAINER 槽位后端：命令经沙箱插件拉起的 Codex 执行器（本地回环
+  # WebSocket）执行，沙箱变换/进程管理/PTY 全在执行器内；隔离 provider 经
+  # sandbox.capabilities / sandbox.endpoint 取后端与接入点。启用前置：
+  # plugins/shared/sandbox_service/bin/sandbox_service 已构建。
+  # Windows 受限令牌档的辅助二进制分发/提权链未收口（B2 余项），当前该档
+  # 只保证执行器可用性；linux/macOS 走 workspace-write 意图。
+  sandbox_service:
+    enabled: false
   # MXC 原生隔离后端（Microsoft eXecution Container；Windows 专属，槽位顺序在
   # wsl_native 之前）。设计真值 = docs/working/MXC隔离后端_设计草案_20261117.md。
   # 选择真值 = 本段 backends 注册表（profile → MXC containment），装载期按

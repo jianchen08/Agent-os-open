@@ -22,8 +22,8 @@ pytestmark = pytest.mark.unit
 
 _PLUGIN_DIR = Path(__file__).resolve().parent  # plugins/shared/isolation/
 _SHARED_DIR = _PLUGIN_DIR.parent  # plugins/shared/
-_TASK_EVALUATE_DIR = _SHARED_DIR / "task_evaluate"  # worktree_merge（合并门控机制）
-for _d in (_PLUGIN_DIR, _SHARED_DIR, _TASK_EVALUATE_DIR):
+_TASKS_DIR = _SHARED_DIR / "tasks"  # worktree_merge（合并门控机制，0.2 平铺后居 tasks/）
+for _d in (_PLUGIN_DIR, _SHARED_DIR, _TASKS_DIR):
     if str(_d) not in sys.path:
         sys.path.insert(0, str(_d))
 

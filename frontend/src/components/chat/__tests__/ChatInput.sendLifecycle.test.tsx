@@ -9,52 +9,31 @@
  */
 import { act, fireEvent, screen } from '@testing-library/react'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-const getModelsMock = vi.fn()
-vi.mock('@/services/api/config', () => ({
-  getModels: (...args: unknown[]) => getModelsMock(...args),
-}))
-getModelsMock.mockImplementation(() => new Promise(() => {}))
-const fetchStatesMock = vi.fn()
-vi.mock('@/services/api/pipelines', async (importOriginal) => ({
-  ...(await importOriginal<Record<string, unknown>>()),
-  fetchPipelineStates: (...args: unknown[]) => fetchStatesMock(...args),
-}))
-fetchStatesMock.mockImplementation(() => new Promise(() => {}))
 import { useChatInputStore } from '@/stores/chatInputStore'
 import { renderWithProviders as render } from '@/test/renderWithProviders'
 import { parseCitationBlocks } from '@/utils/citationBlocks'
 import { ChatInput } from '../ChatInput'
 
-vi.mock('@/hooks/useModelCapabilities', () => ({
-  useModelCapabilities: () => ({
-    inputCapabilities: {
-      canDragDrop: true,
-      canPasteImage: true,
-      showAttachmentButton: true,
-    },
-    capabilities: { supportsAudio: false },
-  }),
-}))
-
-vi.mock('@/hooks/useVoiceInput', () => ({
-  useVoiceInput: () => ({
-    isSupported: false,
-    isRecording: false,
-    state: 'idle',
-    error: null,
-    recordingDuration: 0,
-    startRecording: vi.fn(),
-    stopRecording: vi.fn(),
-  }),
-}))
-
-vi.mock('../VoiceInputButton', () => ({
-  VoiceInputButton: () => <div data-testid="mock-voice-button" />,
-}))
-
-vi.mock('../ChatInputActions', () => ({
-  ChatInputActions: () => <div data-testid="mock-chat-input-actions" />,
-}))
+vi.mock('@/services/api/config', async () =>
+  (await import('./helpers/chatInputTestMocks')).configApiMock(),
+)
+vi.mock('@/services/api/pipelines', async (importOriginal) =>
+  (await import('./helpers/chatInputTestMocks')).pipelinesApiMock(
+    await importOriginal<Record<string, unknown>>(),
+  ),
+)
+vi.mock('@/hooks/useModelCapabilities', async () =>
+  (await import('./helpers/chatInputTestMocks')).modelCapabilitiesMock(),
+)
+vi.mock('@/hooks/useVoiceInput', async () =>
+  (await import('./helpers/chatInputTestMocks')).voiceInputMock(),
+)
+vi.mock('../VoiceInputButton', async () =>
+  (await import('./helpers/chatInputTestMocks')).voiceInputButtonMock(),
+)
+vi.mock('../ChatInputActions', async () =>
+  (await import('./helpers/chatInputTestMocks')).chatInputActionsMock(),
+)
 
 const DRAFT_KEY = 'send-lifecycle-draft'
 const PIPELINE_ID = 'pipe-lifecycle-1'

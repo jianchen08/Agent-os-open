@@ -27,16 +27,16 @@ pytestmark = pytest.mark.unit
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SDK_DIR = _REPO_ROOT / "plugins" / "sdk" / "src"
 _TASKS_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"
-_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "task_submit"
+_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"  # 三插件合并后提交面实现 = submit_tool.py
 _SYSTEM_DIR = _REPO_ROOT / "plugins" / "shared"
 
 _PROBE_PARTS = ("config", "plugins", "evaluation", "evaluation_metrics.yaml")
 
 # 布局名 → (布局根目录名, 插件文件相对布局根路径)
 _LAYOUTS = {
-    "repo": ("repo", "plugins/shared/task_submit/tool.py"),
-    "installed_tree": ("resources", "plugins/shared/task_submit/tool.py"),
-    "user_flat": ("agentos", "plugins/task_submit/tool.py"),
+    "repo": ("repo", "plugins/shared/tasks/submit_tool.py"),
+    "installed_tree": ("resources", "plugins/shared/tasks/submit_tool.py"),
+    "user_flat": ("agentos", "plugins/tasks/submit_tool.py"),
 }
 
 
@@ -56,9 +56,9 @@ def _module_sys_path():
 
 @pytest.fixture(scope="module")
 def tool_module() -> Any:
-    """用 importlib 以唯一模块名加载真实 tool.py（防平铺 tool 冲突）。"""
+    """用 importlib 以唯一模块名加载真实 submit_tool.py（防平铺 tool 冲突）。"""
     spec = importlib.util.spec_from_file_location(
-        "task_submit_metrics_path_test_mod", _TOOL_DIR / "tool.py"
+        "task_submit_metrics_path_test_mod", _TOOL_DIR / "submit_tool.py"
     )
     assert spec is not None
     assert spec.loader is not None

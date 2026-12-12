@@ -24,7 +24,7 @@ import {
   X,
 } from '@/assets/icons'
 import { ErrorSourceBadge } from '@/components/shared/ErrorSourceBadge'
-import { MarkdownRenderer } from '@/components/shared/markdown/MarkdownRenderer'
+import { LazyMarkdown } from '@/components/shared/markdown/LazyMarkdown'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { PRIORITY_STYLES } from '@/types/notification'
@@ -212,7 +212,7 @@ export function NotificationItemComponent({
         {/* 消息内容（message 特性） */}
         {layout.features.has('message') && notification.message && (
           <div className="mt-2 text-sm text-muted-foreground pl-6 max-h-[300px] overflow-y-auto overscroll-contain rounded">
-            <MarkdownRenderer content={notification.message} />
+            <LazyMarkdown content={notification.message} />
           </div>
         )}
 

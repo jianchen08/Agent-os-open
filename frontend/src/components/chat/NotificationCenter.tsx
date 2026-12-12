@@ -19,7 +19,7 @@ import { createPortal } from 'react-dom'
 import { Bell, BellOff, X } from '@/assets/icons'
 import { runLayoutAlertAction, type LayoutAlertActionPayload } from '@/components/layout/LayoutAlertNotifications'
 import { ConfirmDialog } from '@/components/shared/ConfirmDialog'
-import { MarkdownRenderer } from '@/components/shared/markdown/MarkdownRenderer'
+import { LazyMarkdown } from '@/components/shared/markdown/LazyMarkdown'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -97,6 +97,24 @@ export function NotificationCenter({ className, hideTrigger = false }: Notificat
   useEffect(() => {
     if (isPanelOpen) setVisibleCount(INITIAL_VISIBLE_COUNT)
   }, [isPanelOpen])
+
+  /**
+   * 首帧后空闲预取通知正文的 markdown 链（懒加载边界见 LazyMarkdown）：该链不进首屏
+   * preload，但通知面板/阻塞弹窗随时可能打开，空闲预取把「纯文本占位→markdown」的
+   * 替换成本压到不可感知；预取失败静默，真正渲染时 lazy 会重试。
+   */
+  useEffect(() => {
+    // 与 LazyMarkdown 内同一 import 说明符：模块加载器去重，不会重复下载
+    const preload = (): void => {
+      void import('@/components/shared/markdown/MarkdownRenderer')
+    }
+    if (typeof window.requestIdleCallback === 'function') {
+      const idleId = window.requestIdleCallback(() => preload(), { timeout: 4000 })
+      return () => window.cancelIdleCallback(idleId)
+    }
+    const timer = window.setTimeout(preload, 2000)
+    return () => window.clearTimeout(timer)
+  }, [])
 
   const visibleNotifications = useMemo(
     () => sortedNotifications.slice(0, visibleCount),
@@ -255,7 +273,7 @@ export function NotificationCenter({ className, hideTrigger = false }: Notificat
             </DialogTitle>
             <DialogDescription className="text-sm text-muted-foreground">
               {activeBlockingNotification.message
-                ? <MarkdownRenderer content={activeBlockingNotification.message} />
+                ? <LazyMarkdown content={activeBlockingNotification.message} />
                 : '请确认后继续执行'}
             </DialogDescription>
           </DialogHeader>
@@ -266,6 +284,7 @@ export function NotificationCenter({ className, hideTrigger = false }: Notificat
                 <div className="h-2 w-full rounded-full bg-muted overflow-hidden">
                   <div
                     className="h-full rounded-full bg-primary transition-all duration-300"
+                    // eslint-disable-next-line no-restricted-syntax -- 存量：进度宽度是运行时百分比，无 Tailwind 等价写法
                     style={{
                       width: `${Math.min(100, Math.max(0, activeBlockingNotification.progress))}%`,
                     }}
@@ -335,8 +354,7 @@ export function NotificationCenter({ className, hideTrigger = false }: Notificat
       {isPanelOpen && createPortal(
         <>
           <div
-            className="fixed inset-0 bg-[var(--overlay-subtle)]"
-            style={{ zIndex: 9998 }}
+            className="fixed inset-0 bg-[var(--overlay-subtle)] z-[9998]"
             onClick={closePanel}
             data-testid="notification-overlay"
           />
@@ -348,6 +366,7 @@ export function NotificationCenter({ className, hideTrigger = false }: Notificat
               'flex flex-col',
               className,
             )}
+            // eslint-disable-next-line no-restricted-syntax -- 安全区 CSS 变量 + calc 组合，Tailwind 任意值需转义空格，易产出无效 CSS
             style={{
               zIndex: 9999,
               width: '400px',
@@ -393,8 +412,7 @@ export function NotificationCenter({ className, hideTrigger = false }: Notificat
             </div>
 
             <div
-              className="flex-1 overflow-y-auto p-3"
-              style={{ minHeight: 0 }}
+              className="flex-1 overflow-y-auto p-3 min-h-0"
               data-testid="notification-scroll-area"
             >
               {hasNotifications ? (

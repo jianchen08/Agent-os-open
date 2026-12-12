@@ -21,6 +21,10 @@ import pytest
 SCRIPTS = Path(__file__).resolve().parents[2] / "scripts"
 pytestmark = pytest.mark.unit
 
+# 被测模块顶层 import 同目录 ci_changed_areas——按文件装载时补 scripts 锚。
+if str(SCRIPTS) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS))
+
 
 def _load():
     spec = importlib.util.spec_from_file_location("check_ci_gate", SCRIPTS / "check_ci_gate.py")
@@ -177,6 +181,34 @@ class TestPackageFastSemantics:
     def test_full_lane_scripts_prefix(self):
         filters = mod.compute_package_filters({"full": True}, ["scripts/foo.py"])
         assert "scripts-lint" in filters and "kernel-fmt" not in filters
+
+    def test_full_lane_mixed_kernel_plugins_keeps_python_lane(self):
+        """kernel+plugins 混合改动：full 前缀细分不得吞掉 python_full 域。"""
+        filters = mod.compute_package_filters(
+            {"full": True},
+            [
+                "kernel/crates/api/src/routes.rs",
+                "plugins/shared/_libs/testing/tool_ids_contract.py",
+            ],
+        )
+        assert "kernel-fmt" in filters
+        assert "plugins-coverage" in filters
+        assert "frontend-typecheck" not in filters
+
+    def test_full_lane_kernel_only_does_not_add_python_lane(self):
+        """kernel 单域改动不得顺带拉起 python/frontend 车道（只跑相关的）。"""
+        filters = mod.compute_package_filters({"full": True}, ["kernel/crates/api/src/routes.rs"])
+        assert "kernel-fmt" in filters
+        assert "plugins-coverage" not in filters
+        assert "frontend-typecheck" not in filters
+
+    def test_full_lane_mixed_frontend_runs_frontend_filters(self):
+        filters = mod.compute_package_filters(
+            {"full": True},
+            ["kernel/src/a.rs", "frontend/src/App.tsx"],
+        )
+        assert "kernel-fmt" in filters
+        assert "frontend-typecheck" in filters
 
     def test_full_lane_workflows_prefix(self):
         filters = mod.compute_package_filters({"full": True}, [".github/workflows/ci.yml"])

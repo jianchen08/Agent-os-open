@@ -25,7 +25,7 @@ use agentos_plugin_loader::NativePluginLoader;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde_json::Value;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 mod host_acquire;
 mod host_job;
@@ -51,7 +51,7 @@ use spawn_backoff::{GateDecision, SpawnBackoffLedger};
 // 拆分的契约面零漂移锚）。
 pub use host_key::{
     builtin_group_host_dir, compute_plugin_fingerprint, find_group_host_dir, is_cohost_member,
-    PluginScopedRouter, GROUP_HOST_DIR,
+    resolve_light_slot_capacity, LightSlotCapacityObservation, PluginScopedRouter, GROUP_HOST_DIR,
 };
 pub use host_pool::{pool_keepwarm_from_env, pool_max_requests_from_env, pool_ttl_secs_from_env};
 pub use monitoring::HostProcSnapshot;
@@ -65,9 +65,10 @@ use host_key::LightPacking;
 use mcp_result::{pipeline_error_params, tool_error_params};
 pub use timeout::state_plugin_call_timeout;
 use timeout::{
-    pre_dispatch_timeout_error, raised_need_from_inputs, resolve_call_limit, tool_timeout_ms,
-    with_capability_timeout, with_pre_dispatch_timeout, with_pre_dispatch_timeout_opt,
-    with_raisable_call_timeout, RaisedCallNeeds, PRE_DISPATCH_TIMEOUT_MS,
+    call_context_pipeline_id, pre_dispatch_timeout_error, raised_need_from_inputs,
+    resolve_call_limit, tool_timeout_ms, with_capability_timeout, with_pre_dispatch_timeout,
+    with_pre_dispatch_timeout_opt, with_raisable_call_timeout, RaisedCallNeeds,
+    PRE_DISPATCH_TIMEOUT_MS,
 };
 
 // tests.rs 以 `use super::*` 全量 glob 取名；符号搬入子模块后经本组 cfg(test)
@@ -247,6 +248,14 @@ pub struct PluginInvokerImpl {
     /// `load_member` 应答成功或 respawn 重建快照时撤销；宿主驱逐/停机随
     /// `spawned_members` 一并清空。
     pending_rejoin_members: RwLock<HashMap<String, std::collections::HashSet<String>>>,
+    /// 成员补齐失败冷却表 {宿主键: {plugin_id: 下次允许重试时刻}}（WP-M `[OPT] D`）。
+    ///
+    /// 坏成员（缺依赖/代码错误）在冷却窗内不再探测：没有它，漂移检测每一轮都会
+    /// 为它付一次 `load_member` 失败往返 + 一条同文 warn（2026-12-09 实证同秒 4 次
+    /// swap-in、4 条同文日志）。窗口过期后放行一次重试（自愈面：用户补依赖/改代码
+    /// 不必重启内核）；装载成功即清条目。判据与写入点只在
+    /// [`Self::sync_host_member_set`]（唯一补齐循环）。
+    member_retry_cooldown: RwLock<HashMap<String, std::collections::HashMap<String, Instant>>>,
     /// 组宿主 **spawn 时刻**每成员指纹表 {宿主键: {plugin_id: 插件指纹}}
     /// （ADR 2026-10-19 D2：pull 路径成员级热换的定位基准）。
     ///
@@ -284,6 +293,12 @@ pub struct PluginInvokerImpl {
     /// 该成员有调用在飞时不卸该成员；宿主仍由 [`Self::inflight_calls`] 守整组
     /// kill 面）。RAII 语义与 [`Self::inflight_calls`] 同构。
     member_inflight_calls: RwLock<HashMap<String, Arc<AtomicUsize>>>,
+    /// 成员 → 使用过它的在飞管道集 {plugin_id: pipeline_id 集}（A5 空闲 GC 门：
+    /// 活跃 run 期间不卸载其用过的成员，延到 run 结束后的空闲拍）。写入点 =
+    /// 两条 capability 调用入口（pipeline ctx.state.pipeline_id /
+    /// tool `_call_context.pipeline_id`）；GC 拍首按 core `run_activity` 在飞表
+    /// 裁剪，条目随 run 结束自然清空（有界 = 在飞 run 数 × 其用过的成员数）。
+    member_run_pipelines: RwLock<HashMap<String, std::collections::HashSet<String>>>,
     /// sidecar 在飞 guard 创建时刻记账 {宿主键: {token: (创建时刻, 成员 id)}}：
     /// 残留 pin 判定的记账面（R7 F1，见 inflight_gc 模块文档）。条目生命周期
     /// 与 [`Self::inflight_calls`] 同构（unload_host 同刀清理）；guard 持 Arc
@@ -359,10 +374,12 @@ impl PluginInvokerImpl {
             light_packing: RwLock::new(LightPacking::default()),
             spawned_members: RwLock::new(HashMap::new()),
             pending_rejoin_members: RwLock::new(HashMap::new()),
+            member_retry_cooldown: RwLock::new(HashMap::new()),
             host_member_fingerprints: RwLock::new(HashMap::new()),
             keep_warm_plugins: RwLock::new(std::collections::HashSet::new()),
             inflight_calls: RwLock::new(HashMap::new()),
             member_inflight_calls: RwLock::new(HashMap::new()),
+            member_run_pipelines: RwLock::new(HashMap::new()),
             inflight_since: RwLock::new(HashMap::new()),
             starting_plugins: RwLock::new(std::collections::HashSet::new()),
             tool_admission: Arc::new(tokio::sync::Semaphore::new(DEFAULT_TOOL_ADMISSION_LIMIT)),
@@ -530,7 +547,13 @@ impl PluginInvokerImpl {
     /// 权限留痕"。
     ///
     /// 该函数不返回错误，**永远不阻断** invoke 流程。
-    fn check_permissions(&self, plugin_id: &str, manifest: &PluginManifest) {
+    ///
+    /// 留痕级别（KE-2 降噪订正）：逐调用一条 debug。原 INFO 曾是 WP-H/WP-I 的
+    /// 步骤起点标记；每次真实调用的权限留痕已并入调用结束行
+    /// [`CallFinishGuard`] 的权限四标志字段（enforced=false 原样），步骤起点
+    /// = 结束行时间戳 − duration_ms。声明联网的 host 清单同步降 debug，并
+    /// 随结束行的 hosts 字段常驻。
+    fn check_permissions(&self, plugin_id: &str, manifest: &PluginManifest) -> PermissionTrace {
         let perms = &manifest.permissions;
 
         // 记录声明：network/filesystem/env_vars/system_calls 是否声明
@@ -540,7 +563,7 @@ impl PluginInvokerImpl {
         let has_env = !perms.env_vars.is_empty();
         let has_syscalls = !perms.system_calls.is_empty();
 
-        info!(
+        debug!(
             plugin_id = plugin_id,
             network = has_network,
             filesystem = has_fs,
@@ -551,18 +574,130 @@ impl PluginInvokerImpl {
             "Plugin permission declaration"
         );
 
-        // 声明了要联网（有非空 host 列表）说明确实要联网，记 info 留痕。
-        // 注：0.2 不强制 enforce，仅日志留痕供审计。
-        if has_network {
-            info!(
+        // 声明了要联网（有非空 host 列表）：host 清单 debug 留痕 + 结束行 hosts 字段。
+        let trace = PermissionTrace {
+            network: has_network,
+            filesystem: has_fs,
+            env_vars: has_env,
+            system_calls: has_syscalls,
+            hosts: has_network.then(|| format!("{:?}", perms.network.allowed_hosts)),
+        };
+        if let Some(hosts) = &trace.hosts {
+            debug!(
                 plugin_id = plugin_id,
-                hosts = ?perms.network.allowed_hosts,
+                hosts = %hosts,
                 enforced = false,
                 "Plugin declared network access"
             );
         }
+        trace
     }
 }
+
+/// 一次插件调用的权限声明留痕（[`Self::check_permissions`] 产物）：四组声明
+/// 是否非空 + 联网 host 清单的渲染串（随调用结束行常驻，审计口径不变）。
+struct PermissionTrace {
+    network: bool,
+    filesystem: bool,
+    env_vars: bool,
+    system_calls: bool,
+    /// `{:?}` 渲染的 allowed_hosts；未声明网络 = None。
+    hosts: Option<String>,
+}
+
+/// 调用结束留痕守卫（KE-2 测量钩子，WP-H/WP-I 的步骤耗时单源）：
+/// 构造于调用入口（原权限留痕点），正常收口走 [`Self::finish`]——每次调用
+/// 恰好一条 INFO `Plugin call finished`（plugin_id / kind / name / duration_ms /
+/// payload_bytes / success + 权限四标志 + enforced=false [+ hosts]）；
+/// future 被取消或 panic 随 drop 补发 `cancelled=true` 行（无 payload/success）。
+/// **步骤耗时从此行起量**：起点 = 行时间戳 − duration_ms（duration 在收口
+/// 时刻定格，不含载荷字节数的序列化耗时）。
+struct CallFinishGuard {
+    started: Instant,
+    plugin_id: String,
+    /// pipeline / tool / hook（调用类别）。
+    kind: &'static str,
+    /// 调用目标：pipeline = 具名步骤 `_step_method`（回退 invoke_entry）、
+    /// tool = 工具名、hook = 钩子名。
+    name: String,
+    permissions: PermissionTrace,
+    /// finish 已发；true 后 drop 不再补发 cancelled。
+    done: bool,
+}
+
+impl CallFinishGuard {
+    fn new(
+        plugin_id: &str,
+        kind: &'static str,
+        name: String,
+        permissions: PermissionTrace,
+    ) -> Self {
+        Self {
+            started: Instant::now(),
+            plugin_id: plugin_id.to_string(),
+            kind,
+            name,
+            permissions,
+            done: false,
+        }
+    }
+
+    /// 正常收口：一次性结束行，此后 drop 不再补发。
+    fn finish(mut self, payload_bytes: u64, success: bool) {
+        self.done = true;
+        self.emit(Some(payload_bytes), Some(success));
+    }
+
+    fn emit(&self, payload_bytes: Option<u64>, success: Option<bool>) {
+        let duration_ms = self.started.elapsed().as_millis() as u64;
+        let p = &self.permissions;
+        let hosts = p.hosts.as_deref().unwrap_or("");
+        match (payload_bytes, success) {
+            (Some(bytes), Some(ok)) => info!(
+                target: "plugin-invoke",
+                plugin_id = %self.plugin_id,
+                kind = self.kind,
+                name = %self.name,
+                duration_ms,
+                payload_bytes = bytes,
+                success = ok,
+                network = p.network,
+                filesystem = p.filesystem,
+                env_vars = p.env_vars,
+                system_calls = p.system_calls,
+                enforced = false,
+                hosts = %hosts,
+                "Plugin call finished"
+            ),
+            _ => info!(
+                target: "plugin-invoke",
+                plugin_id = %self.plugin_id,
+                kind = self.kind,
+                name = %self.name,
+                duration_ms,
+                cancelled = true,
+                network = p.network,
+                filesystem = p.filesystem,
+                env_vars = p.env_vars,
+                system_calls = p.system_calls,
+                enforced = false,
+                hosts = %hosts,
+                "Plugin call finished"
+            ),
+        }
+    }
+}
+
+impl Drop for CallFinishGuard {
+    /// 取消/panic 路径：补发 `cancelled=true` 结束行——"每调用恰好一条结束行"
+    /// 不变量在取消路径成立（超时路径走正常 Err 收口，不算取消）。
+    fn drop(&mut self) {
+        if !self.done {
+            self.emit(None, None);
+        }
+    }
+}
+
 #[async_trait]
 impl PluginInvoker for PluginInvokerImpl {
     /// 调用管道插件执行。
@@ -578,9 +713,16 @@ impl PluginInvoker for PluginInvokerImpl {
         let loaded = self.loader.load(plugin_id).await?;
         let manifest = &loaded.manifest;
 
-        // P2-2 插件权限声明前置日志校验（不阻断）
-        self.check_permissions(plugin_id, manifest);
-
+        // P2-2 权限留痕（debug）+ 调用结束守卫（KE-2 测量钩子）：起点即原权限
+        // 留痕点；name = 具名步骤 `_step_method` 优先，回退 invoke_entry。
+        let permissions = self.check_permissions(plugin_id, manifest);
+        let step_name = ctx
+            .config
+            .get(crate::shared::STEP_METHOD_KEY)
+            .and_then(Value::as_str)
+            .map(std::string::ToString::to_string)
+            .unwrap_or_else(|| manifest.invoke_entry.clone().unwrap_or_default());
+        let finish = CallFinishGuard::new(plugin_id, "pipeline", step_name, permissions);
         // 冻结根因根修的插件级延伸刀（ADR 2026-10-15-plugin-call-timeout）+ L1
         // 让位机制（ADR 2026-11-05-timeout-taxonomy-and-merge §5.1）：有效界解析
         // 单点（[`timeout::resolve_call_limit`]，M3）——state 显式收紧 = Fixed
@@ -598,6 +740,10 @@ impl PluginInvoker for PluginInvokerImpl {
             .get("pipeline_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty());
+        // A5：记录成员被该管道的 run 使用（空闲 GC 门数据面；run 结束即失效）。
+        if let Some(pid) = pipeline_key {
+            self.note_member_used_by_pipeline(plugin_id, pid);
+        }
         let limit = resolve_call_limit(manifest.capabilities.call_timeout_seconds, ctx.state);
         let raised = &self.raised_call_needs;
         let raise_lookup =
@@ -629,6 +775,18 @@ impl PluginInvoker for PluginInvokerImpl {
         })
         .await;
 
+        // 调用结束行（KE-2 测量钩子）：duration 在此处定格（不含下行 OnError
+        // 广播）；payload_bytes = state_updates 的紧凑 JSON 字节数（Ok 时）。
+        match &result {
+            Ok(r) => {
+                let bytes = serde_json::to_vec(&r.state_updates)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0);
+                finish.finish(bytes, r.error.is_none());
+            }
+            Err(_) => finish.finish(0, false),
+        }
+
         // 旁路广播 OnError：插件调用失败即在此中央返回处 emit 一次（审计日志 /
         // `lifecycle.plugin_error_total` 计数）。失败 = Err（进程崩溃/MCP/解析）
         // **或** Ok 携带失败结果（error 字段）——业务失败若不计，计数器恒零。
@@ -654,8 +812,9 @@ impl PluginInvoker for PluginInvokerImpl {
         let loaded = self.loader.load(plugin_id).await?;
         let manifest = &loaded.manifest;
 
-        // P2-2 插件权限声明前置日志校验（不阻断）
-        self.check_permissions(plugin_id, manifest);
+        // P2-2 权限留痕（debug）+ 调用结束守卫（KE-2 测量钩子）：name = 工具名。
+        let permissions = self.check_permissions(plugin_id, manifest);
+        let finish = CallFinishGuard::new(plugin_id, "tool", tool_name.to_string(), permissions);
 
         // 非流式调用总时长超时（P12，ADR 2026-09-07）：整体包界（含冷启动
         // spawn），到点放弃内层 future 返回结构化 CAPABILITY_TIMEOUT，in-flight
@@ -671,6 +830,10 @@ impl PluginInvoker for PluginInvokerImpl {
         // 调用的管道步壳（A5）在缺省档到点时据此让位。guard 活到本调用结束
         // （含超时/取消——future drop 时随局部变量递减，登记面不漏）。
         let tool_bound_ms = tool_timeout_ms(manifest, tool_name);
+        // A5：记录成员被该管道的 run 使用（空闲 GC 门数据面；run 结束即失效）。
+        if let Some(pipeline_id) = call_context_pipeline_id(inputs) {
+            self.note_member_used_by_pipeline(plugin_id, pipeline_id);
+        }
         let _raised_need =
             raised_need_from_inputs(inputs, tool_bound_ms).map(|(pipeline_id, need_secs)| {
                 self.raised_call_needs.register(&pipeline_id, need_secs)
@@ -706,6 +869,18 @@ impl PluginInvoker for PluginInvokerImpl {
         })
         .await;
 
+        // 调用结束行（KE-2 测量钩子）：payload_bytes = data 的紧凑 JSON 字节数，
+        // success = 信封显式 success（Err 收口 = false）。
+        match &result {
+            Ok(r) => {
+                let bytes = serde_json::to_vec(&r.data)
+                    .map(|b| b.len() as u64)
+                    .unwrap_or(0);
+                finish.finish(bytes, r.success);
+            }
+            Err(_) => finish.finish(0, false),
+        }
+
         // 旁路广播 OnError：工具插件调用失败即在此中央返回处 emit 一次（审计日志 /
         // `lifecycle.plugin_error_total` 计数）。失败 = Err（进程崩溃/MCP/解析）
         // **或** Ok 携带 success=false（isError/失败信封）——业务失败若不计，
@@ -727,15 +902,6 @@ impl PluginInvoker for PluginInvokerImpl {
         let loaded = self.loader.load(plugin_id).await?;
         let manifest = &loaded.manifest;
 
-        // 权限声明留痕：钩子路径同样启动插件代码，须与 invoke 路径同面记录
-        // （否则"换个入口调用就没有权限留痕"，审计面出现按入口分叉的盲区）。
-        self.check_permissions(plugin_id, manifest);
-
-        // 组合插件不需要生命周期钩子（ADR ⑥）
-        if manifest.plugin_type == PluginType::Composite {
-            return Ok(());
-        }
-
         let hook_name = match hook {
             LifecycleHook::OnLoad => "on_load",
             LifecycleHook::OnUnload => "on_unload",
@@ -744,6 +910,18 @@ impl PluginInvoker for PluginInvokerImpl {
             LifecycleHook::OnError => "on_error",
             LifecycleHook::DomainEvent => "domain_event",
         };
+        // 权限声明留痕（debug）+ 调用结束守卫（KE-2 测量钩子）：钩子路径同样
+        // 启动插件代码，权限留痕与结束行同 invoke 路径同面（审计不分叉）；
+        // name = 钩子名。组合插件早退也走守卫收口（finish(0, true)）。
+        let permissions = self.check_permissions(plugin_id, manifest);
+        let finish = CallFinishGuard::new(plugin_id, "hook", hook_name.to_string(), permissions);
+
+        // 组合插件不需要生命周期钩子（ADR ⑥）
+        if manifest.plugin_type == PluginType::Composite {
+            finish.finish(0, true);
+            return Ok(());
+        }
+
         let tags = serde_json::to_value(context.tags()).unwrap_or_default();
 
         match manifest.host_type {
@@ -783,6 +961,7 @@ impl PluginInvoker for PluginInvokerImpl {
             }
         }
 
+        finish.finish(0, true);
         Ok(())
     }
 
@@ -918,10 +1097,21 @@ impl PluginInvoker for PluginInvokerImpl {
             // spawn 成员集快照与缓存条目同生命周期：回收即清（下次调用重记）
             self.spawned_members.write().remove(&host_key_probe);
             self.pending_rejoin_members.write().remove(&host_key_probe);
+            // 补齐冷却表同理：宿主换了进程，旧进程的"成员载不进"结论不再适用
+            self.member_retry_cooldown.write().remove(&host_key_probe);
             // Job 守卫随记录释放（kill-on-close 兜底整树，见 host_jobs 字段注释）
             self.release_host_job(&host_key_probe);
         }
         Ok(raw)
+    }
+
+    /// 插件内容指纹（覆盖 trait 默认 `None`）：与 respawn 判定同一把指纹
+    /// （[`compute_plugin_fingerprint`]：插件目录源码面 mtime + 声明
+    /// config_files + 项目 .env），拿不到插件目录（已移除）→ `None`。
+    fn plugin_content_fingerprint(&self, manifest: &PluginManifest) -> Option<u64> {
+        self.loader
+            .get_plugin_dir(&manifest.id)
+            .map(|dir| compute_plugin_fingerprint(std::path::Path::new(&dir), manifest))
     }
 
     /// 内核停机口（覆盖 trait 默认 no-op）：drain + 逐个 kill 全部缓存 sidecar。
@@ -961,6 +1151,14 @@ impl PluginInvoker for PluginInvokerImpl {
     /// 有界并行拉起 + 就绪等待 + 失败隔离，不动 keep-warm/idle GC 治理）。
     async fn ensure_hosts_ready(&self, plugin_ids: &[String]) {
         self.ensure_hosts_ready_impl(plugin_ids).await
+    }
+
+    /// 全体成员最近一次调用距今秒数（覆盖 trait 默认 None）。
+    ///
+    /// 实现体见 [`PluginInvokerImpl::last_call_age_secs_impl`]（inflight_gc
+    /// 只读面，排水活跃度门控 KE-5 b4 消费）。
+    fn last_call_age_secs(&self) -> Option<u64> {
+        self.last_call_age_secs_impl()
     }
 }
 

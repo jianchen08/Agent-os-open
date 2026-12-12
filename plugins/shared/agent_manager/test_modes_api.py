@@ -13,7 +13,8 @@
 5. http 分发：GET /ext/agent_manager/modes 走 http_handle 分支
 6. mode.list 服务：{{mode_catalog}} 渲染取数单源——条目
    [{mode,name,description,pipelines:[{name,context}],chain:{entry}}]、按 mode 键
-   排序确定性、声明缺省回落（空列表/None）、坏包缺位同口径
+   排序确定性、声明缺省回落（空列表/None）、坏包缺位同口径；skills = 包内技能
+   清单聚合（约定目录即注册，随载荷透出、不进目录文本）
 
 mock 仅用于目录根注入（monkeypatch _factory_modes_dir），文件 IO 一律真实。
 """
@@ -398,6 +399,7 @@ def test_list_modes_real_factory_packages() -> None:
         "plan_spec": None,  # 批 B2：roleplay/evolution 显式缺省零声明
         "planning_executors": None,  # 批 B4：本批六包零声明（机制先行）
         "default": False,  # M1 并入刀：出生默认绑定标志（仅 personal 声明 true）
+        "skills": [],  # 包内无 skills/ 目录 = 空列表（约定目录即注册，无需声明）
     }
     coding = next(e for e in entries if e["mode"] == "coding")
     assert coding["pipelines"] == []
@@ -462,10 +464,27 @@ def test_mode_list_service_envelope_shape() -> None:
     assert all(
         {
             "mode", "name", "description", "pipelines", "chain", "icon", "theme",
-            "plan_spec", "planning_executors",
+            "plan_spec", "planning_executors", "skills",
         } <= set(e)
         for e in out["modes"]
     )
+
+
+def test_list_modes_aggregates_pack_skills() -> None:
+    """mode.list 载荷带 skills：该模式包 skills/<name>/SKILL.md 全集（约定目录即
+    注册，免声明）——模式插件据此告诉智能体每个模式有哪些技能可用；技能说明取
+    各 SKILL.md 的 description。"""
+    mod = _load_module()
+    entries = {e["mode"]: e for e in mod.list_modes()}
+    skills_dir = Path(mod._factory_modes_dir()) / "mode_coding" / "skills"
+    expected = sorted(p.name for p in skills_dir.iterdir() if (p / "SKILL.md").is_file())
+
+    coding = entries["coding"]["skills"]
+    assert expected, "出厂 coding 包应带技能，否则本断言空转"
+    assert [item["name"] for item in coding] == expected
+    assert all(item["description"] for item in coding)
+    # 取数面同源：技能清单与 mode.yaml 读自同一个包目录（双根胜负只有一套）
+    assert all(isinstance(e["skills"], list) for e in entries.values())
 
 
 def test_aggregate_transports_declared_theme_icon(
@@ -496,15 +515,20 @@ def test_list_modes_shapes_declared_fields(tmp_path: Path, monkeypatch: pytest.M
     """声明面映射：description/pipelines/chain.entry 按声明透出，缺省回落
     空列表 / None；排序与包目录创建顺序无关（确定性）。"""
     mod = _load_module()
-    _write_pkg(
+    zeta = _write_pkg(
         tmp_path, "mode_zeta",
         {"mode": "zeta", "name": "Z", "description": "Z 类任务",
          "pipelines": [{"name": "zeta_pipe", "context": "conversation"}],
          "chain": {"entry": "main"}},
     )
+    zeta_skill = zeta / "skills" / "zeta-flow" / "SKILL.md"
+    zeta_skill.parent.mkdir(parents=True)
+    zeta_skill.write_text(
+        "---\nname: zeta-flow\ndescription: zeta 做法\n---\n", encoding="utf-8"
+    )
     _write_pkg(
         tmp_path, "mode_alpha",
-        {"mode": "alpha", "name": "A"},  # 无 description/pipelines/chain
+        {"mode": "alpha", "name": "A"},  # 无 description/pipelines/chain/skills
     )
     monkeypatch.setattr(mod, "_factory_modes_dir", lambda: tmp_path)
     entries = mod.list_modes()
@@ -514,10 +538,12 @@ def test_list_modes_shapes_declared_fields(tmp_path: Path, monkeypatch: pytest.M
         "pipelines": [], "chain": {"entry": None},
         "icon": None, "theme": None, "plan_spec": None,
         "planning_executors": None, "default": False,
+        "skills": [],  # 包内无 skills/ 目录 = 空列表（约定目录即注册，无需声明）
     }
     assert entries[1]["description"] == "Z 类任务"
     assert entries[1]["pipelines"] == [{"name": "zeta_pipe", "context": "conversation"}]
     assert entries[1]["chain"] == {"entry": "main"}
+    assert entries[1]["skills"] == [{"name": "zeta-flow", "description": "zeta 做法"}]
 
 
 def test_list_modes_skips_bad_packages_like_aggregate(

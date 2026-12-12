@@ -16,7 +16,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import importlib.util
 import json
@@ -33,6 +32,13 @@ pytestmark = pytest.mark.unit
 _PLUGIN_DIR = Path(__file__).resolve().parent
 if str(_PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_DIR))
+
+# plugins/shared（_libs 命名空间包根）：活性锁装配单源 LoopTicker 所在。
+_SHARED_ROOT = str(_PLUGIN_DIR.parents[0])
+if _SHARED_ROOT not in sys.path:
+    sys.path.insert(0, _SHARED_ROOT)
+
+from _libs.testing.loop_liveness import LoopTicker as _Ticker  # noqa: E402
 
 
 def _load_module() -> Any:
@@ -227,48 +233,9 @@ async def test_unknown_path_404(form_project: dict[str, Any]) -> None:
 # ``_agent_options()`` 是同步全量扫描——``config/agents/**`` 逐文件 yaml.safe_load，
 # 量级随配置树增长。锁面 = 取数段出事件循环（心跳 tick 间隔不出现 ≥0.1s 空窗）。
 
+# （阈值归本文件：装配单源收敛不弱化断言强度。）
 _MAX_TICK_GAP = 0.1
 _BLOCK_SECS = 0.3
-
-
-class _Ticker:
-    """心跳协程：记录 tick 间隔 + 被测段收尾时刻（末段计入，防整段停滞漏判）。"""
-
-    def __init__(self, interval: float = 0.01) -> None:
-        self._interval = interval
-        self._ticks: list[float] = []
-        self._stop: asyncio.Event | None = None
-        self._task: asyncio.Task[None] | None = None
-        self._end = 0.0
-
-    async def __aenter__(self) -> _Ticker:
-        self._stop = asyncio.Event()
-        self._task = asyncio.create_task(self._run())
-        await asyncio.sleep(self._interval * 3)
-        return self
-
-    async def __aexit__(self, *_exc: Any) -> None:
-        assert self._stop is not None
-        assert self._task is not None
-        self._end = time.monotonic()
-        self._stop.set()
-        await self._task
-
-    async def _run(self) -> None:
-        assert self._stop is not None
-        while not self._stop.is_set():
-            self._ticks.append(time.monotonic())
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self._interval)
-            except TimeoutError:
-                continue
-
-    @property
-    def max_gap(self) -> float:
-        points = [*self._ticks, self._end]
-        return max(
-            (b - a for a, b in zip(points, points[1:], strict=False)), default=0.0
-        )
 
 
 async def test_ticker_detects_blocking_call() -> None:

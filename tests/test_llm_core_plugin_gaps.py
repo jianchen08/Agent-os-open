@@ -51,6 +51,11 @@ def _load_plugin_module():
     for stale in list(sys.modules):
         if stale == "llm_core" or stale.startswith("llm_core."):
             sys.modules.pop(stale, None)
+    # 平铺 `from adapter import LLMResponse` 在 plugin.py 执行期解析：同会话
+    # 其他测试的失败绑定会把 llm 版 adapter.py 缓存进 sys.modules（模块 import
+    # 成功、名字绑定失败即缓存），加载前必须逐出（批 4 后仅 llm_core 版定义
+    # LLMResponse）。
+    sys.modules.pop("adapter", None)
     name = "_llm_core_gaps_under_test"
     sys.modules.pop(name, None)
     spec = importlib.util.spec_from_file_location(name, _LLM_CORE_DIR / "plugin.py")

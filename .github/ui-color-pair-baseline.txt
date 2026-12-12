@@ -35,7 +35,6 @@
 /components/layout/WorkspaceNavPage.tsx|bg=background|fg=muted-foreground
 /components/media/ImageGallery.tsx|bg=card|fg=muted-foreground
 /components/review/ReviewDiff.tsx|bg=background|fg=muted-foreground
-/components/schema/SchemaFullscreenHost.tsx|bg=primary|fg=primary
 /components/schema/widgets/DigitalHumanWidget.tsx|bg=primary|fg=primary
 # 2026-11-22 FileTreeWidget 拆分重键（1504 行触硬拆线，TreeNode+状态图标迁
 # FileTreeWidgetNode.tsx，实现逐字搬移零行为改动）：原单文件级键随代码落点

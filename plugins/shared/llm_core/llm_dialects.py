@@ -5,10 +5,10 @@
 ``_plugin_provider_routes`` 路由键同源升格）。本模块是适配服务面的路由表：
 配置侧的 type 词 → 方言实现（wire 执行 + payload 构建 + 非流式发送）。
 
-首发方言 ``openai-compat``：wire 机器 = ``llm_wire``（复制改造自
-``plugins/shared/llm/wire_client.py`` @ c0fe6922fc，锚点见该文件头）。
+首发方言 ``openai-compat``：wire 机器 = Tier1 共享件 ``_llm_wire_stack``
+（llm/llm_core 单一真源，经 ``_root_api`` 显式出口消费，E2 闸执法）。
 配置现状里 openai/deepseek/minimax/zai 四类 type 都走同一条 OpenAI
-chat.completions wire（消息适配差异在 ``llm_provider_adapters``），注册表
+chat.completions wire（消息适配差异在共享件 ``provider_adapters``），注册表
 如实承载该事实。**未登记的 type fail-closed**（不回退默认方言）——与批 1
 「方言键缺失即构建期 ValueError」同一纪律；anthropic 原生协议当前无 wire
 实现、也无配置条目在用，保持未注册可辨形态。
@@ -29,8 +29,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+import _root_api
 import llm_dsh
-import llm_wire
 
 #: 首发方言实现键（OpenAI 兼容 wire）。
 OPENAI_COMPAT = "openai-compat"
@@ -137,9 +137,9 @@ register_dialect(
     Dialect(
         key=OPENAI_COMPAT,
         type_keys=("openai", "deepseek", "minimax", "zai"),
-        build_payload=llm_wire.build_body,
-        stream=llm_wire.stream_chat,
-        post=llm_wire.post_chat,
+        build_payload=_root_api._llm_wire_stack.build_body,
+        stream=_root_api._llm_wire_stack.stream_chat,
+        post=_root_api._llm_wire_stack.post_chat,
     )
 )
 

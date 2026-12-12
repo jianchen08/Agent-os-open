@@ -10,17 +10,35 @@
  * 关联：统一能力架构第四章 — 渲染层按 space 分发（PageRenderer 即分发器）。
  */
 
-import { useMemo } from 'react'
+import {
+  lazy,
+  Suspense,
+  useMemo,
+  type ComponentProps,
+  type ReactNode,
+} from 'react'
 import { DeclaredWidgetLayer } from '@/components/schema/DeclaredWidgetLayer'
 import { cn } from '@/lib/utils'
 import apiClient from '@/services/api/client'
 import { contributionRegistry, isImageIcon } from '@/services/schema/ContributionRegistry'
-import { SchemaDriver } from '@/services/schema/SchemaDriver'
 import { widgetRegistry } from '@/services/schema/WidgetRegistry'
 import { windowManager } from '@/services/window/WindowManager'
 import type { PageDeclaration, PageSlot, PageSpace } from '@/services/schema/ContributionRegistry'
 import type { UIInputFormField } from '@/types/schema'
-import type { ReactNode } from 'react'
+
+const SchemaDriverLazy = lazy(() =>
+  import('@/services/schema/SchemaDriver').then((m) => ({ default: m.SchemaDriver })),
+)
+
+/** SchemaDriver 表单引擎（RJSF + ajv）按需加载：页面渲染器随工作区常驻首屏静态图，
+ *  只有声明了 schema 的页面才需要表单引擎——经动态 import 进入，首屏不解析 */
+function SchemaDriver(props: ComponentProps<typeof SchemaDriverLazy>) {
+  return (
+    <Suspense fallback={null}>
+      <SchemaDriverLazy {...props} />
+    </Suspense>
+  )
+}
 
 /** SchemaDriver 支持的字段类型集合（统一词汇表：未知类型回退 string） */
 const FORM_FIELD_TYPES = new Set([
@@ -35,6 +53,7 @@ const FORM_FIELD_TYPES = new Set([
  * 1. `{ fields: UIInputFormField[] }`（统一模型推荐形态）——逐项收窄类型，未知类型回退 string
  * 2. JSON Schema `{ type: 'object', properties: {...} }` ——properties 转字段（enum → select）
  */
+// eslint-disable-next-line react-refresh/only-export-components -- 纯适配函数（fields 适配单测直接消费），随渲染器同文件导出为有意归置
 export function schemaToFields(schema: Record<string, unknown>): UIInputFormField[] {
   if (!schema || typeof schema !== 'object') return []
 
@@ -165,6 +184,7 @@ function PagePlaceholder({
  *
  * 用于决定是否显示「弹出」入口（页面渲染区按钮 / 工作区页签右键菜单共用）。
  */
+// eslint-disable-next-line react-refresh/only-export-components -- 纯判定函数（弹出入口判定单测直接消费），随渲染器同文件导出为有意归置
 export function isDetachable(page: PageDeclaration): boolean {
   const d = page.detachable
   if (!d) return false
@@ -219,6 +239,7 @@ function PagePopoutButton({ page }: { page: PageDeclaration }) {
  * 3. dock 空间 → 状态条目行
  * 4. 其余 → 占位
  */
+// eslint-disable-next-line react-refresh/only-export-components -- 纯分发函数（PageRenderer 与外部组件共用），随渲染器同文件导出为有意归置
 export function renderPageContent(page: PageDeclaration): ReactNode {
   // 1) widget 优先（workspace/settings/chat 等空间的 L3 自定义组件）
   //    精确注册优先；降级映射命中的渲染打 data-fallback 标记（声明↔注册断链可排查）；
@@ -322,4 +343,3 @@ export function PageRenderer({ pages, space, slot, className }: PageRendererProp
   )
 }
 
-export default PageRenderer

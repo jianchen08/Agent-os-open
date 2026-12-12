@@ -1,0 +1,97 @@
+{
+  "version": 1,
+  "updated": "2026-12-12",
+  "note": "首版阈值，逐项带来源；读数只收报告真实值，不臆造。口径注记：S0 = 整应用（含壳与渲染进程，ACC 分账口径，含 pyhost 搁置面 398 MB）；S1-S4 = 内核进程树（Q11 §三 C 构建行 aa82d51a2，不含桌面壳与向量模型进程）。全部为 direction=max 上限判定（内存越大越坏），容差 15%。S0 与 S1-S4 口径不同源，跨组不可直接相减。",
+  "metrics": {
+    "S0.ws_private_mean": {
+      "scenario": "S0",
+      "metric": "ws_private_mean",
+      "value": 645.0,
+      "unit": "MB",
+      "direction": "max",
+      "tolerance_pct": 15,
+      "source": "docs/working/perf_20261209/内核前端实际场景分账.md §2.1 空载整应用私有工作集均值（30 拍，645.0 MB = pyhost 398 + 前端面 + 内核 59）"
+    },
+    "S0.commit_mean": {
+      "scenario": "S0",
+      "metric": "commit_mean",
+      "value": 991.7,
+      "unit": "MB",
+      "direction": "max",
+      "tolerance_pct": 15,
+      "source": "docs/working/perf_20261209/内核前端实际场景分账.md §2.1 空载整应用 commit 均值（991.7 MB；任务书口径取整 992）"
+    },
+    "S1.ws_private_mean": {
+      "scenario": "S1",
+      "metric": "ws_private_mean",
+      "value": 478.8,
+      "unit": "MB",
+      "direction": "max",
+      "tolerance_pct": 15,
+      "source": "docs/working/perf_20261209/Q11_基准测量报告.md §三 逐指标表 C 构建行（aa82d51a2，status final；S1 私有 WS 均值，120 拍零错误）"
+    },
+    "S1.commit_mean": {
+      "scenario": "S1",
+      "metric": "commit_mean",
+      "value": 528.0,
+      "unit": "MB",
+      "direction": "max",
+      "tolerance_pct": 15,
+      "source": "docs/working/perf_20261209/Q11_基准测量报告.md §三 逐指标表 C 构建行（S1 提交量均值）"
+    },
+    "S2.ws_private_mean": {
+      "scenario": "S2",
+      "metric": "ws_private_mean",
+      "value": 586.6,
+      "unit": "MB",
+      "direction": "max",
+      "tolerance_pct": 15,
+      "source": "docs/working/perf_20261209/Q11_基准测量报告.md §三 逐指标表 C 构建行（S2 私有 WS 均值；07:21 重测有效腿）"
+    },
+    "S2.commit_mean": {
+      "scenario": "S2",
+      "metric": "commit_mean",
+      "value": 649.4,
+      "unit": "MB",
+      "direction": "max",
+      "tolerance_pct": 15,
+      "source": "docs/working/perf_20261209/Q11_基准测量报告.md §三 逐指标表 C 构建行（S2 提交量均值）"
+    },
+    "S3.ws_private_mean": {
+      "scenario": "S3",
+      "metric": "ws_private_mean",
+      "value": 499.3,
+      "unit": "MB",
+      "direction": "max",
+      "tolerance_pct": 15,
+      "source": "docs/working/perf_20261209/Q11_基准测量报告.md §三 逐指标表 C 构建行（S3 私有 WS 均值）"
+    },
+    "S3.commit_mean": {
+      "scenario": "S3",
+      "metric": "commit_mean",
+      "value": 547.6,
+      "unit": "MB",
+      "direction": "max",
+      "tolerance_pct": 15,
+      "source": "docs/working/perf_20261209/Q11_基准测量报告.md §三 逐指标表 C 构建行（S3 提交量均值）"
+    },
+    "S4.ws_private_mean": {
+      "scenario": "S4",
+      "metric": "ws_private_mean",
+      "value": 592.2,
+      "unit": "MB",
+      "direction": "max",
+      "tolerance_pct": 15,
+      "source": "docs/working/perf_20261209/Q11_基准测量报告.md §三 逐指标表 C 构建行（S4 私有 WS 均值；07:21 重测有效腿）"
+    },
+    "S4.commit_mean": {
+      "scenario": "S4",
+      "metric": "commit_mean",
+      "value": 654.8,
+      "unit": "MB",
+      "direction": "max",
+      "tolerance_pct": 15,
+      "source": "docs/working/perf_20261209/Q11_基准测量报告.md §三 逐指标表 C 构建行（S4 提交量均值）"
+    }
+  }
+}

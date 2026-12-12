@@ -10,6 +10,41 @@ use serde_json::json;
 /// (pipeline_id, thread_id, user_id, state_overlay)。
 type DispatchedResumes = std::sync::Mutex<Vec<(String, String, String, Option<serde_json::Value>)>>;
 
+/// resume_pipeline 用例族的标准装配（CD-K 测试去重 2026-12-10）：内存库 +
+/// store 出口 + 记录型 PipelineResumerFn（恢复派发四元组进 dispatched）。
+/// 返回 (router, store, sqlite 原始句柄, dispatched)——按站点需要解构。
+fn resume_recorder_router() -> (
+    KernelCapabilityRouter,
+    Arc<dyn StorageBackend>,
+    Arc<agentos_engine::SqliteStore>,
+    Arc<DispatchedResumes>,
+) {
+    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
+    let store: Arc<dyn StorageBackend> = sqlite.clone();
+    let dispatched: Arc<DispatchedResumes> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = dispatched.clone();
+    let router = KernelCapabilityRouter::with_metrics(MetricsAggregator::new())
+        .with_store(store.clone())
+        .with_pipeline_resumer(Arc::new(
+            move |pipeline_id: String,
+                  thread_id: String,
+                  user_id: String,
+                  state_overlay: Option<serde_json::Value>| {
+                let sink = sink.clone();
+                Box::pin(async move {
+                    sink.lock()
+                        .unwrap()
+                        .push((pipeline_id, thread_id, user_id, state_overlay));
+                    Ok(())
+                })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
+                    >
+            },
+        ));
+    (router, store, sqlite, dispatched)
+}
+
 fn router_with_metrics() -> (KernelCapabilityRouter, MetricsAggregator) {
     let agg = MetricsAggregator::new();
     // pipeline-state.list 摘要测试预接任务域出口声明（声明收集本身在
@@ -1265,29 +1300,7 @@ async fn test_suspend_resume_pipeline_by_id() {
     // GAP-1 统一：task = pipeline——按管道挂起/恢复（stop/resume 映射）。
     // resume_pipeline 三分语义：停泊挂起拉起续跑轮（PipelineResumerFn 派发）、
     // 审批挂起翻 Running 簿记、执行在飞幂等空转（见 resume_pipeline_* 用例族）。
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    let dispatched: Arc<DispatchedResumes> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = dispatched.clone();
-    let router = KernelCapabilityRouter::with_metrics(MetricsAggregator::new())
-        .with_store(store.clone())
-        .with_pipeline_resumer(Arc::new(
-            move |pipeline_id: String,
-                  thread_id: String,
-                  user_id: String,
-                  state_overlay: Option<serde_json::Value>| {
-                let sink = sink.clone();
-                Box::pin(async move {
-                    sink.lock()
-                        .unwrap()
-                        .push((pipeline_id, thread_id, user_id, state_overlay));
-                    Ok(())
-                })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                    >
-            },
-        ));
+    let (router, store, _sqlite, dispatched) = resume_recorder_router();
 
     let mut scope_ctx = agentos_core::types::TenantContext::new("tenant_sr", "thread_sr");
     scope_ctx.user_id = Some("u_injected".to_string());
@@ -1391,29 +1404,7 @@ async fn test_suspend_resume_pipeline_by_id() {
 async fn resume_pipeline_ignores_params_user_prefers_injected() {
     // 刀3 身份契约：反调面 params.user_id 不可指派身份——注入 user 在场时
     // 覆盖手传值（伪造/旧插件传值一律忽略，原头 = 内核执行上下文回显）。
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    let dispatched: Arc<DispatchedResumes> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = dispatched.clone();
-    let router = KernelCapabilityRouter::with_metrics(MetricsAggregator::new())
-        .with_store(store.clone())
-        .with_pipeline_resumer(Arc::new(
-            move |pipeline_id: String,
-                  thread_id: String,
-                  user_id: String,
-                  state_overlay: Option<serde_json::Value>| {
-                let sink = sink.clone();
-                Box::pin(async move {
-                    sink.lock()
-                        .unwrap()
-                        .push((pipeline_id, thread_id, user_id, state_overlay));
-                    Ok(())
-                })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                    >
-            },
-        ));
+    let (router, store, _sqlite, dispatched) = resume_recorder_router();
 
     let mut scope_ctx = agentos_core::types::TenantContext::new("t_forge", "th_forge");
     scope_ctx.user_id = Some("u_real".to_string());
@@ -1470,29 +1461,7 @@ async fn resume_pipeline_without_injected_identity_fails_fast() {
     // 刀3 fail-fast：scope 无注入 user（桥仅建 tenant scope，`_user_id` 缺席
     // 形态）→ 显式拒绝，不得以空串透传派发（空身份曾飘到 WS 分发层才炸，
     // 文案误导为「token 持有者已删除」，装机 2026-11-02 实证）。
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    let dispatched: Arc<DispatchedResumes> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = dispatched.clone();
-    let router = KernelCapabilityRouter::with_metrics(MetricsAggregator::new())
-        .with_store(store.clone())
-        .with_pipeline_resumer(Arc::new(
-            move |pipeline_id: String,
-                  thread_id: String,
-                  user_id: String,
-                  state_overlay: Option<serde_json::Value>| {
-                let sink = sink.clone();
-                Box::pin(async move {
-                    sink.lock()
-                        .unwrap()
-                        .push((pipeline_id, thread_id, user_id, state_overlay));
-                    Ok(())
-                })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                    >
-            },
-        ));
+    let (router, store, _sqlite, dispatched) = resume_recorder_router();
 
     let scope_ctx = agentos_core::types::TenantContext::new("t_nouser", "th_nouser");
     agentos_tenant::scope(scope_ctx, async {
@@ -1544,29 +1513,7 @@ async fn resume_pipeline_without_injected_identity_fails_fast() {
 async fn resume_pipeline_boot_fallback_uses_persisted_owner() {
     // 启动期系统面（插件 on_load 排空自动恢复）无注入身份：回落内核持久化
     // 身份键 `user_id` 续跑——身份仍非调用方手传（信任模型不变），内核零业务域知识。
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    let dispatched: Arc<DispatchedResumes> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = dispatched.clone();
-    let router = KernelCapabilityRouter::with_metrics(MetricsAggregator::new())
-        .with_store(store.clone())
-        .with_pipeline_resumer(Arc::new(
-            move |pipeline_id: String,
-                  thread_id: String,
-                  user_id: String,
-                  state_overlay: Option<serde_json::Value>| {
-                let sink = sink.clone();
-                Box::pin(async move {
-                    sink.lock()
-                        .unwrap()
-                        .push((pipeline_id, thread_id, user_id, state_overlay));
-                    Ok(())
-                })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                    >
-            },
-        ));
+    let (router, store, _sqlite, dispatched) = resume_recorder_router();
 
     let scope_ctx = agentos_core::types::TenantContext::new("t_boot", "th_boot");
     agentos_tenant::scope(scope_ctx, async {
@@ -1630,29 +1577,7 @@ async fn resume_pipeline_approval_pending_flips_only() {
     // 审批挂起（metadata.pending_interaction_request_id 署名，run 在飞未收束）：
     // 翻 Running 簿记，真唤醒走 interaction.respond——不派发续跑轮（重复派发
     // 会在旧 run 仍执行时叠出第二轮）。
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    let dispatched: Arc<DispatchedResumes> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = dispatched.clone();
-    let router = KernelCapabilityRouter::with_metrics(MetricsAggregator::new())
-        .with_store(store.clone())
-        .with_pipeline_resumer(Arc::new(
-            move |pipeline_id: String,
-                  thread_id: String,
-                  user_id: String,
-                  state_overlay: Option<serde_json::Value>| {
-                let sink = sink.clone();
-                Box::pin(async move {
-                    sink.lock()
-                        .unwrap()
-                        .push((pipeline_id, thread_id, user_id, state_overlay));
-                    Ok(())
-                })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                    >
-            },
-        ));
+    let (router, store, sqlite, dispatched) = resume_recorder_router();
 
     agentos_tenant::scope(
         agentos_core::types::TenantContext::new("tenant_ap", "thread_ap"),
@@ -1808,29 +1733,7 @@ async fn suspend_without_request_id_leaves_metadata_absent() {
 #[tokio::test]
 async fn resume_pipeline_running_in_flight_idempotent() {
     // 最新 run Running（执行在飞）：幂等空转——不翻状态、不重复派发。
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    let dispatched: Arc<DispatchedResumes> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = dispatched.clone();
-    let router = KernelCapabilityRouter::with_metrics(MetricsAggregator::new())
-        .with_store(store.clone())
-        .with_pipeline_resumer(Arc::new(
-            move |pipeline_id: String,
-                  thread_id: String,
-                  user_id: String,
-                  state_overlay: Option<serde_json::Value>| {
-                let sink = sink.clone();
-                Box::pin(async move {
-                    sink.lock()
-                        .unwrap()
-                        .push((pipeline_id, thread_id, user_id, state_overlay));
-                    Ok(())
-                })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                    >
-            },
-        ));
+    let (router, store, _sqlite, dispatched) = resume_recorder_router();
 
     agentos_tenant::scope(
         agentos_core::types::TenantContext::new("tenant_rf", "thread_rf"),
@@ -1873,29 +1776,7 @@ async fn resume_pipeline_running_in_flight_idempotent() {
 async fn resume_pipeline_terminal_history_dispatches_new_round() {
     // 无在飞 run（最新 run 已终态 Cancelled——面板 pause 后 llm_core 中断收束的
     // 主路径，suspended run 不存在）：仍拉起续跑轮，state 由快照恢复。
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    let dispatched: Arc<DispatchedResumes> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = dispatched.clone();
-    let router = KernelCapabilityRouter::with_metrics(MetricsAggregator::new())
-        .with_store(store.clone())
-        .with_pipeline_resumer(Arc::new(
-            move |pipeline_id: String,
-                  thread_id: String,
-                  user_id: String,
-                  state_overlay: Option<serde_json::Value>| {
-                let sink = sink.clone();
-                Box::pin(async move {
-                    sink.lock()
-                        .unwrap()
-                        .push((pipeline_id, thread_id, user_id, state_overlay));
-                    Ok(())
-                })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                    >
-            },
-        ));
+    let (router, store, sqlite, dispatched) = resume_recorder_router();
 
     let mut th_ctx = agentos_core::types::TenantContext::new("tenant_th", "thread_th");
     th_ctx.user_id = Some("u_th".to_string());
@@ -1946,29 +1827,7 @@ async fn resume_pipeline_forwards_state_overlay_to_dispatch() {
     // B13①（ADR 2026-09-06）：resume_pipeline 的 state_overlay 参数必须原样
     // 透传给续跑派发——任务域 resume 链据此携带终态键复位（task.status 回
     // running），内核不解构不解释（零任务域知识）。
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    let dispatched: Arc<DispatchedResumes> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = dispatched.clone();
-    let router = KernelCapabilityRouter::with_metrics(MetricsAggregator::new())
-        .with_store(store.clone())
-        .with_pipeline_resumer(Arc::new(
-            move |pipeline_id: String,
-                  thread_id: String,
-                  user_id: String,
-                  state_overlay: Option<serde_json::Value>| {
-                let sink = sink.clone();
-                Box::pin(async move {
-                    sink.lock()
-                        .unwrap()
-                        .push((pipeline_id, thread_id, user_id, state_overlay));
-                    Ok(())
-                })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                    >
-            },
-        ));
+    let (router, store, sqlite, dispatched) = resume_recorder_router();
 
     let mut ov_ctx = agentos_core::types::TenantContext::new("tenant_ov", "thread_ov");
     ov_ctx.user_id = Some("u_ov".to_string());
@@ -4586,29 +4445,7 @@ async fn suspend_pipeline_without_active_run_is_idempotent_ok() {
 /// （静默跑完会把回复发到无人订阅的频道）。
 #[tokio::test]
 async fn resume_pipeline_without_session_link_is_rejected() {
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    let dispatched: Arc<DispatchedResumes> = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let sink = dispatched.clone();
-    let router = KernelCapabilityRouter::with_metrics(MetricsAggregator::new())
-        .with_store(store.clone())
-        .with_pipeline_resumer(Arc::new(
-            move |pipeline_id: String,
-                  thread_id: String,
-                  user_id: String,
-                  state_overlay: Option<serde_json::Value>| {
-                let sink = sink.clone();
-                Box::pin(async move {
-                    sink.lock()
-                        .unwrap()
-                        .push((pipeline_id, thread_id, user_id, state_overlay));
-                    Ok(())
-                })
-                    as std::pin::Pin<
-                        Box<dyn std::future::Future<Output = Result<(), String>> + Send>,
-                    >
-            },
-        ));
+    let (router, _store, _sqlite, dispatched) = resume_recorder_router();
 
     let err = router
         .handle(
@@ -5589,4 +5426,47 @@ async fn test_pipeline_state_update_delete_keys_store_absent_honest_report() {
     let entry = reg.get(&tenant, &pid).unwrap();
     let st = entry.read();
     assert!(st.state.get("approval.tickets.t1").is_none());
+}
+
+/// KE-4 量测探针（#[ignore]，手工跑；WP-C §4 #7 量化）：pipeline-state.list
+/// 结果（缓存命中路径每次调用的整 Value 深拷面）在代表性规模下的拷贝成本。
+/// 行形态 = summarize_state 产物（STATE_BASELINE_KEYS + 插件出口标量键 +
+/// message_count，messages 全文不出口）。
+/// 运行：cargo test -p agentos-api --lib pipeline_state_list_clone_volume -- --ignored --nocapture
+#[test]
+#[ignore]
+fn pipeline_state_list_clone_volume_probe() {
+    use std::time::Instant;
+
+    // 代表性行：基线键 + task.*/lineage.* 标量 + message_count（~20 键/行）。
+    let row = || {
+        json!({
+            "pipeline_id": "0198-test-pipeline",
+            "thread_id": "thread-1",
+            "session_id": "sess-1",
+            "task.status": "completed",
+            "task.owned.t1.title": "合并分支",
+            "task.progress": 0.8,
+            "lineage.parent": "pipe-0",
+            "message_count": 128,
+            "model_tier": "heavy",
+            "source": "memory",
+        })
+    };
+    for rows in [50usize, 200, 1000] {
+        let list: Vec<serde_json::Value> = (0..rows).map(|_| row()).collect();
+        let value = serde_json::Value::Array(list);
+        let bytes = serde_json::to_string(&value).unwrap().len();
+        // 单次 clone（缓存命中路径的真实动作：Ok(value.clone())）。
+        let rounds = 100;
+        let t0 = Instant::now();
+        let mut cloned_bytes = 0usize;
+        for _ in 0..rounds {
+            cloned_bytes += value.clone().to_string().len();
+        }
+        let per_call_us = t0.elapsed().as_micros() as f64 / rounds as f64;
+        println!(
+            "list 结果 {rows} 行 ≈ {bytes} B：clone+串化均摊 {per_call_us:.1} µs/次（总克隆 {cloned_bytes} B）"
+        );
+    }
 }

@@ -28,6 +28,7 @@ pub mod panic_log;
 pub mod pipeline_loader;
 pub mod plugin_lifecycle;
 pub mod plugin_notices;
+pub mod plugin_verify_ledger;
 pub mod plugin_watcher;
 pub mod routes;
 pub mod run_chain;
@@ -50,4 +51,4 @@ pub use pipeline_loader::{
     load_pipeline_config, load_pipeline_config_by_name, load_step_library,
     validate_no_name_conflicts,
 };
-pub use server::start_server;
+pub use server::{spawn_boot_gate_server, BootGateServer};

@@ -259,13 +259,12 @@ class CallTool:
                     "tool": {
                         "type": "string",
                         "description": (
-                            "目标工具名，须是已由 resource_search(mode='detailed') "
-                            "引入过的动态工具之一（引入一次长期有效，跨轮与跨 run 持久，不必重搜）"
+                            "目标工具名：须是 resource_search 已引入的动态工具（引入一次长期有效）"
                         ),
                     },
                     "arguments": {
                         "type": "object",
-                        "description": "目标工具参数对象，结构遵循该工具 tool_defs 里的 input_schema",
+                        "description": "目标工具参数，结构遵循其 tool_defs 里的 input_schema",
                     },
                 },
                 "required": ["tool", "arguments"],

@@ -235,9 +235,11 @@ impl PluginContractState {
         Self::derived(plugin, enabled, None)
     }
 
-    /// 预烤发现缓存已验证（T4/R-2 层 2，2026-11-01）：boot G2 免 spawn 复验
-    /// 的登记——插件面字节经打包期摘要对账逐一匹配（不变不重来），本 boot 未
-    /// spawn 观测。与 not_covered 可区分：契约页如实显示缓存对账已过、观测未跑。
+    /// 预烤发现缓存已验证（T4/R-2 层 2，2026-11-01）/ 内容指纹账本命中
+    /// （K1，`plugin_verify_ledger`）：boot G2 免 spawn 复验的两类登记——前者
+    /// 插件面字节经打包期摘要对账逐一匹配，后者与上一轮判定 verified 时的内容
+    /// 指纹一致（不变不重来），本 boot 均未 spawn 观测。与 not_covered 可区分：
+    /// 契约页如实显示"已过对账、观测未跑"。
     pub fn cache_verified(plugin: &PluginManifest, enabled: bool) -> Self {
         Self {
             plugin_id: plugin.id.clone(),

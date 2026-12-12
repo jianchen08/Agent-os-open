@@ -149,7 +149,7 @@ def hub() -> _FakeCapabilityHub:
 def _install(monkeypatch: pytest.MonkeyPatch, hub: _FakeCapabilityHub) -> None:
     import http_api
 
-    monkeypatch.setattr(http_api, "_capability", hub.get)
+    monkeypatch.setattr(http_api._caps, "get_capability", hub.get)
 
 
 def _make_token(user_id: str, username: str = "tester") -> str:
@@ -187,7 +187,7 @@ class TestCapabilityContract:
 
         monkeypatch.setattr(http_api, "_plugin_instance", None)
         with pytest.raises(KeyError, match="capability not injected"):
-            http_api._capability("pipeline-state")
+            http_api._caps.get_capability("pipeline-state")
 
     def test_set_plugin_instance_roundtrip(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """set_plugin_instance 注入后 _capability 走实例面；get_capability
@@ -199,14 +199,14 @@ class TestCapabilityContract:
         ok_instance = type("_Inst", (), {"get_capability": lambda self, name: sentinel})()
         try:
             http_api.set_plugin_instance(ok_instance)
-            assert http_api._capability("pipeline-state") is sentinel
+            assert http_api._caps.get_capability("pipeline-state") is sentinel
 
             bad_instance = type(
                 "_Bad", (), {"get_capability": lambda self, name: 1 / 0}
             )()
             http_api.set_plugin_instance(bad_instance)
             with pytest.raises(KeyError, match="capability not injected"):
-                http_api._capability("pipeline-state")
+                http_api._caps.get_capability("pipeline-state")
 
             http_api.set_plugin_instance(None)
             assert http_api._plugin_instance is None
@@ -215,38 +215,12 @@ class TestCapabilityContract:
 
 
 # ═══════════════════════════════════════════════════════════
-# _read_task_status / _list_tasks_from_state 读面
+# _list_tasks_from_state 读面
 # ═══════════════════════════════════════════════════════════
 
 
 class TestStateReadFaces:
-    async def test_read_status_missing_row_returns_none(
-        self, monkeypatch: pytest.MonkeyPatch, hub: _FakeCapabilityHub
-    ) -> None:
-        import http_api
-
-        _install(monkeypatch, hub)
-        _seed_state(hub, [{"pipeline_id": "other", "task.status": "running"}])
-        assert await http_api._read_task_status("t-miss") is None
-
-    async def test_read_status_non_list_rows_returns_none(
-        self, monkeypatch: pytest.MonkeyPatch, hub: _FakeCapabilityHub
-    ) -> None:
-        import http_api
-
-        _install(monkeypatch, hub)
-        _seed_state(hub, {"unexpected": "shape"})
-        assert await http_api._read_task_status("t1") is None
-
-    async def test_read_status_call_failure_returns_none(
-        self, monkeypatch: pytest.MonkeyPatch, hub: _FakeCapabilityHub
-    ) -> None:
-        """投影读面调用失败 → None（恢复仲裁降级放行）。"""
-        import http_api
-
-        hub.set_exc("pipeline-state", RuntimeError("state bridge down"))
-        _install(monkeypatch, hub)
-        assert await http_api._read_task_status("t1") is None
+    """state 聚合读面降级语义（任务投影读面；恢复链点查读面 = _read_task_row）。"""
 
     async def test_state_rows_non_list_returns_none(
         self, monkeypatch: pytest.MonkeyPatch, hub: _FakeCapabilityHub
@@ -398,7 +372,7 @@ class TestInvokeTaskSubmitFailures:
                 raise KeyError("capability not injected: chat")
             return hub.get(name)
 
-        monkeypatch.setattr(http_api, "_capability", _selective)
+        monkeypatch.setattr(http_api._caps, "get_capability", _selective)
         result = await http_api.handle_http(
             "/ext/task_service/tasks/pipe-1/submit", "POST", "", None,
             {"Authorization": f"Bearer {_make_token('u-1')}"},

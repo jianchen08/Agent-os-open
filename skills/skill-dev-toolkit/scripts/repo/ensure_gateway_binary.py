@@ -168,7 +168,9 @@ def download_and_install(platform_id: str) -> Path:
     member_sha = sha256_of(source)
     sidecar = BIN_DIR / f"{member}.sha256"
     sidecar.write_text(f"{member_sha}  {member}\n", encoding="utf-8")
-    print(f"[ensure_gateway_binary] 已落位 {target}（{target.stat().st_size / 1e6:.1f} MB，成员 SHA-256 {member_sha[:12]}…）")
+    print(
+        f"[ensure_gateway_binary] 已落位 {target}（{target.stat().st_size / 1e6:.1f} MB，成员 SHA-256 {member_sha[:12]}…）"
+    )
     return target
 
 
@@ -200,8 +202,7 @@ def main() -> int:
         if args.check:
             if not existing_binary_matches(platform_id):
                 print(
-                    "[ensure_gateway_binary] 在盘产物成员哈希不匹配或完整性记录缺席"
-                    "——重跑本脚本（下载路径）重建对账依据"
+                    "[ensure_gateway_binary] 在盘产物成员哈希不匹配或完整性记录缺席——重跑本脚本（下载路径）重建对账依据"
                 )
                 return 1
             print(f"[ensure_gateway_binary] 产物校验通过: {existing}")

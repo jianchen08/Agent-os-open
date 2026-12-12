@@ -411,11 +411,14 @@ jobs:
         # state-reads-declaration（2026-11-12 ADR plugin-state-reads-
         # declaration-gate）：插件 manifest state.reads 漏声明守卫（切片投喂
         # 下关缺省键恒读不到，静默降级；基线双向棘轮）。
+        # manifest-schema（2026-12-10 元任务，事故 96bed734c）：插件清单未知
+        # 字段守卫（字段集运行时解析 Rust deny_unknown_fields 真源，fail-closed）；
+        # kernel/ 真源与 plugins/ 清单任一变更都点亮 python_full，本车道无盲区。
         # gate-protected 不在此列（2026-11-04 P-04 评估，ADR
         # 2026-11-04-gate-protected-always-on-job）——本 job 有 if: python_full，
         # 纯 docs/ / 纯 config/ 变更跳过它，而保护清单里恰有 docs/schemas/、
         # docs/graph/viewer.html 与两个 config/ 文件：标记校验已挪恒跑 job。
-        run: uv run --frozen python scripts/run_gates.py --filter sdk-lint,sdk-mypy,config-direct-reads,kernel-db-direct-reads,scripts-lint,plugins-lint,tool-contract-completeness,tool-schema-contract,agent-tool-ids,step-declaration-parity,config-static,config-seed-ver,plugin-venv-health,enforcement-tier,state-reads-declaration
+        run: uv run --frozen python scripts/run_gates.py --filter sdk-lint,sdk-mypy,config-direct-reads,kernel-db-direct-reads,scripts-lint,plugins-lint,tool-contract-completeness,tool-schema-contract,agent-tool-ids,step-declaration-parity,config-static,config-seed-ver,plugin-venv-health,enforcement-tier,state-reads-declaration,manifest-schema,module-boundaries,single-write-surface,judgment-readonly-surfaces,ac-signed-audit,demotion-proposal-baseline
 
   # ── Python Test（插件 SDK）─────────────────────────────────
   python-test:
@@ -611,6 +614,30 @@ jobs:
       - name: Run gates (plugins-related-tests)
         run: python scripts/run_gates.py --filter plugins-related-tests
 
+  # ── Perf harness（性能基准脚手架 CI 闸，gate-change ADR
+  #    docs/decisions/2026-12-12-perf-harness-ci-gate.md）──────────────────
+  # 确定性子集进 CI：bench 测试族（8 文件行为测试）+ 五场景开环计划干跑
+  # （bench_load --dry-run 离线校验，零进程零内核零环境变量）。stdlib-only，
+  # 裸 python + pytest 即可跑，恒跑不受路径过滤。环境内存实测（真实
+  # stub/sampler/load 15 分钟级、Windows CIM、读数噪声）不进 per-push——
+  # 走发布前 perf 车道（scripts/perf_baseline/README.md）。
+  perf-harness:
+    name: Perf harness (bench tests + plan dry-run)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+
+      - name: Install pytest
+        run: pip install pytest
+
+      - name: Run gates (perf-harness)
+        run: python scripts/run_gates.py --filter perf-harness
+
   # ── 前端端点供给一致性（生成物漂移闸 + /ext/ 手写棘轮闸）──────────────
   # 插件端点 URL 唯一真值源 = 各插件 plugin.json 的 http_endpoints 声明
   # （ADR 2026-08-21 channel_api 退役：前端端点供给模型改生成式）。
@@ -781,18 +808,19 @@ jobs:
       - name: Install dependencies (pnpm workspace,根 lock；不同步直接红——安全审查：禁 fallback 绕过锁定)
         run: pnpm install --frozen-lockfile
 
-      - name: Run gates (typecheck + lint 基线 + coverage 基线 + 改动行 100% + any/大文件冻结 + 主题色卫生 + 主题对比度)
+      - name: Run gates (typecheck + lint 基线 + coverage 基线 + 改动行 100% + any/大文件冻结 + 主题色卫生 + 主题对比度 + knip 基线棘轮)
         env:
           GITHUB_BASE_REF: ${{ github.base_ref }}
-        run: python scripts/run_gates.py --filter frontend-typecheck,frontend-lint,frontend-lint-type,frontend-coverage,frontend-diff-coverage,frontend-any-baseline,frontend-theme-color-hygiene,frontend-theme-contrast
+        run: python scripts/run_gates.py --filter frontend-typecheck,frontend-lint,frontend-lint-type,frontend-coverage,frontend-diff-coverage,frontend-any-baseline,frontend-knip-baseline,frontend-theme-color-hygiene,frontend-theme-contrast
 
-      # ── knip/jscpd 跨平台计数观察（执行方案 0-1 前置，2026-09-24）──
-      # 基线已按 Windows pnpm 口径收紧（99/547）。本观察态步骤收集 Linux 侧
-      # 计数供两平台口径比对；一致（或按 CI 实测再收紧）后转正式执法——
-      # 加入上方 --filter 并把两 gate 的 wiring=local 转 ci（V1 可核）。
-      - name: knip/jscpd Linux observation (cross-platform count check)
+      # ── jscpd 跨平台计数观察（执行方案 0-1 前置，2026-09-24）──────────
+      # knip 已转正式执法（2026-12-10 元任务，加入上方 --filter；wiring=ci）。
+      # jscpd 仍为观察态：基线 547 按 Windows pnpm 口径收紧，Linux 侧计数
+      # 比对一致（或按 CI 实测再收紧）后同刀转正——加入上方 --filter 并把
+      # wiring=local 转 ci（V1 可核）。
+      - name: jscpd Linux observation (cross-platform count check)
         continue-on-error: true
-        run: python scripts/run_gates.py --filter frontend-knip-baseline,frontend-jscpd-baseline
+        run: python scripts/run_gates.py --filter frontend-jscpd-baseline
 
   # ── Frontend E2E 冒烟（零后端依赖）──────────────────────────────────────
   # PR 级 e2e 门禁：构建前端 → vite preview 服务于 5188 → 跑零外部依赖冒烟子集
@@ -1033,7 +1061,12 @@ jobs:
         # AST 值流连通注入链，豁免字段可判定，基线双向棘轮。恒跑落点：步骤经
         # config/pipelines 接进每轮路径时插件目录可能零改动（check_ci_gate.
         # ALWAYS_FILTERS 同源）。纯 stdlib + 复用既有检查器模块。
-        run: pip install -q pyyaml && python scripts/run_gates.py --filter traceability-gate,doc-baseline-sync,doc-paths,doc-frontmatter,working-index-fresh,dev-artifacts,kernel-port-sync,openapi-drift,file-length-baseline,async-blocking,render-card-sync,shell-config-sync,frontend-plugin-pages-sync,shared-root-imports,service-declaration,observability-config,gate-protected,plugin-tiers,plugin-uv-lock,taskid-dynamic-vars,electron-boundary,graph-check,pipeline-step-io,ref-closure,fallback-chain
+        # ac-completeness/carrier-exists/ac-dependencies/ac-judgment-coverage
+        # （gate-change ADR docs/decisions/2026-12-09-ac-judgment-coverage-gate.md）：
+        # AC 判断体系 D 族四闸——判定条件完整性/载体真实存在/功能点依赖/判断点
+        # 覆盖+测试质量。docs/req 判定条件改动不点亮 tests 车道，恒跑 job 是
+        # docs 面无盲区落点（同 graph-check 先例）；纯 stdlib + judgment_gate 族。
+        run: pip install -q pyyaml && python scripts/run_gates.py --filter traceability-gate,doc-baseline-sync,doc-paths,doc-frontmatter,working-index-fresh,dev-artifacts,kernel-port-sync,openapi-drift,file-length-baseline,async-blocking,render-card-sync,shell-config-sync,frontend-plugin-pages-sync,shared-root-imports,llm-stack-single-source,service-declaration,observability-config,gate-protected,plugin-tiers,plugin-uv-lock,taskid-dynamic-vars,electron-boundary,graph-check,pipeline-step-io,ref-closure,fallback-chain,ac-completeness,carrier-exists,ac-dependencies,ac-judgment-coverage
 
   # ── All Checks Passed（汇总门禁，分支保护唯一入口）───────────────────────
   # Phase 1（2026-08-23）：分支保护规则只挂本 job 一个名字。
@@ -1105,6 +1138,7 @@ jobs:
       - python-coverage
       - python-heavy-suites
       - python-related
+      - perf-harness
       - frontend-endpoints-sync
       - timing
       - frontend-test

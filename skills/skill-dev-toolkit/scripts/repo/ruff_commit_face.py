@@ -34,6 +34,9 @@ check_ruff_baseline 判红），不退化成更少的规则继续扫：
 用法（run_gates.py 车道 shell）：
     python scripts/ruff_commit_face.py plugins/ mcp-servers/
     python scripts/ruff_commit_face.py scripts/
+
+要退出码语义的门禁（sdk-lint 执行壳 scripts/gate_sdk_lint.py）不读汇总行，直接调
+:func:`measure` 取计数（None = 判不了，按失败处理），同一份扫描与配置发现单源。
 """
 
 from __future__ import annotations
@@ -270,14 +273,31 @@ class _CheckSetUnavailable(RuntimeError):
     """检查集文件不可读：无法判定。"""
 
 
+_UNMEASURED_NOTE = "ruff_commit_face: 扫描未完成（见上），未输出汇总行——车道应按失败处理。\n"
+
+
 def run(scopes: list[str]) -> int:
+    """门禁形态：输出明细 + 末尾恰一条 `Found N errors.`（check_ruff_baseline 消费）。"""
+    body, total = measure(scopes)
+    sys.stdout.write(body)
+    if total is None:
+        return 1
+    sys.stdout.write(f"{FOUND_LINE_PREFIX}{total} errors.\n")
+    return 0
+
+
+def measure(scopes: list[str]) -> tuple[str, int | None]:
+    """扫描并返回（明细输出, 违规计数），供要退出码语义的调用方（sdk-lint 执行壳）复用。
+
+    计数 None = 有环节没测成（检查集不可读 / ruff 起不来 / 索引内容读不到）：
+    调用方须按失败处理，不得把「没数到」当「零违规」。
+    """
     try:
         scoped = _scoped_files(scopes)
     except _CheckSetUnavailable as exc:
-        sys.stdout.write(f"ruff_commit_face: {exc}——未输出汇总行，车道应按失败处理。\n")
-        return 1
+        return f"ruff_commit_face: {exc}——未输出汇总行，车道应按失败处理。\n", None
     if scoped is not None:
-        return _run_scoped(scoped)
+        return _measure_scoped(scoped)
     status_z = _git("status", "--porcelain", "-z", "--no-renames", "-uall", "--", *scopes)
     parts: list[str] = []
     total = 0
@@ -316,15 +336,12 @@ def run(scopes: list[str]) -> int:
     if not measured:
         # 有环节没测成 → 不合成汇总行：下游 check_ruff_baseline 见无汇总行即判红，
         # 不把"没数到"当"零违规"。
-        parts.append("ruff_commit_face: 扫描未完成（见上），未输出汇总行——车道应按失败处理。\n")
-        sys.stdout.write("".join(parts))
-        return 1
-    parts.append(f"{FOUND_LINE_PREFIX}{total} errors.\n")
-    sys.stdout.write("".join(parts))
-    return 0
+        parts.append(_UNMEASURED_NOTE)
+        return "".join(parts), None
+    return "".join(parts), total
 
 
-def _run_scoped(files: list[str]) -> int:
+def _measure_scoped(files: list[str]) -> tuple[str, int | None]:
     """检查集子集扫描：逐文件按索引内容（``git show :<path>``）喂 ruff，输出形态同全量。"""
     parts: list[str] = []
     total = 0
@@ -338,14 +355,20 @@ def _run_scoped(files: list[str]) -> int:
         measured = measured and count is not None
         total += count or 0
     if not measured:
-        parts.append("ruff_commit_face: 扫描未完成（见上），未输出汇总行——车道应按失败处理。\n")
-        sys.stdout.write("".join(parts))
-        return 1
+        parts.append(_UNMEASURED_NOTE)
+        return "".join(parts), None
     if not parts:
         parts.append("ruff_commit_face: 检查集内无索引面上的 Python 文件，零扫描。\n")
-    parts.append(f"{FOUND_LINE_PREFIX}{total} errors.\n")
-    sys.stdout.write("".join(parts))
-    return 0
+    return "".join(parts), total
+
+
+def verify_environment() -> str | None:
+    """两道环境校验（ruff 可执行 + 仓内配置发现）；通过返回 None，否则返回失败说明。"""
+    try:
+        _verify_config(resolve_ruff())
+    except RuffUnavailable as exc:
+        return str(exc)
+    return None
 
 
 def main() -> int:
@@ -353,10 +376,8 @@ def main() -> int:
     if not scopes:
         print("usage: ruff_commit_face.py <scope>...", file=sys.stderr)
         return 2
-    try:
-        _verify_config(resolve_ruff())
-    except RuffUnavailable as exc:
-        sys.stdout.write(f"ruff_commit_face: {exc}——未输出汇总行，车道应按失败处理。\n")
+    if (failure := verify_environment()) is not None:
+        sys.stdout.write(f"ruff_commit_face: {failure}——未输出汇总行，车道应按失败处理。\n")
         return 2
     return run(scopes)
 

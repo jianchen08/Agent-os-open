@@ -116,6 +116,8 @@ const LightboxImage: FC<{ image: ImageItem; style?: CSSProperties }> = ({ image,
       src={src}
       alt={image.title}
       className="max-h-[70vh] rounded-lg object-contain select-none"
+      // 缩略图尺寸/对象适配取自调用方运行期 props，静态类名无法承载
+      // eslint-disable-next-line no-restricted-syntax -- 同上
       style={style}
       onError={(e) => {
         const img = e.currentTarget
@@ -403,10 +405,14 @@ export const ImageGallery = memo<ImageGalleryProps>(
               onMouseUp={handleMouseUp}
               onMouseLeave={handleMouseUp}
               onDoubleClick={handleDoubleClick}
+              // 光标随缩放/拖拽运行态切换，静态类名无法承载
+              // eslint-disable-next-line no-restricted-syntax -- 同上
               style={{ cursor: scale > 1 ? (isDragging.current ? 'grabbing' : 'grab') : 'zoom-in' }}
             >
               <LightboxImage
                 image={currentImage}
+                // 平移/缩放为逐帧运行态数值，只能以内联 transform 表达
+                // eslint-disable-next-line no-restricted-syntax -- 同上
                 style={{
                   transform: `translate(${translate.x}px, ${translate.y}px) scale(${scale})`,
                   transition: isDragging.current ? 'none' : 'transform 0.2s ease-out',
@@ -504,4 +510,3 @@ export const ImageGallery = memo<ImageGalleryProps>(
 
 ImageGallery.displayName = 'ImageGallery'
 
-export default ImageGallery

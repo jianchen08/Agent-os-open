@@ -626,7 +626,7 @@ class TestCreateRootTaskAcceptanceCriteria:
         handle = _FakeToolExecutorHandle(
             calls, {"success": True, "output": {"task_id": "rt-ac-1"}}
         )
-        monkeypatch.setattr(http_api, "_capability", lambda _name: handle)
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: handle)
 
         criteria = {"items": [{"id": "m1", "desc": "跑通"}]}
         resp = await http_api.create_root_task(
@@ -652,7 +652,7 @@ class TestCreateRootTaskAcceptanceCriteria:
         handle = _FakeToolExecutorHandle(
             calls, {"success": True, "output": {"task_id": "rt-ac-2"}}
         )
-        monkeypatch.setattr(http_api, "_capability", lambda _name: handle)
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: handle)
 
         await http_api.create_root_task(
             {"title": "根任务", "target_id": "agent-1", "thread_id": "thread-1"}
@@ -873,7 +873,7 @@ class TestResumeHonestSubmission:
             "pipeline-state": _Handle(),
             "pipeline-executor": _Handle(),
         }
-        monkeypatch.setattr(http_api, "_capability", lambda name: handles[name])
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda name: handles[name])
         return calls
 
     async def test_dispatched_continuation_reports_submitted(
@@ -1064,7 +1064,7 @@ class TestResumeTerminalStateGuard:
             "pipeline-state": _StateHandle(),
             "pipeline-executor": _ExecutorHandle(),
         }
-        monkeypatch.setattr(http_api, "_capability", lambda name: handles[name])
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda name: handles[name])
         return calls
 
     async def test_completed_resume_rejected_without_dispatch(

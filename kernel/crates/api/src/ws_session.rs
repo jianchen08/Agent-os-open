@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
@@ -130,24 +130,37 @@ pub fn outcome_waiters_count() -> usize {
 /// （2026-09-09 minidump 归因：无界 mpsc 是内核驻留内存的候选结构之一）。
 const WS_OUTBOUND_CAPACITY: usize = 512;
 
+/// 单连接出站队列字节上界（WP-C #13）：帧数上界只钉积压帧数，大帧场景
+/// （40 MB 级工具结果广播）下 512 帧 × 帧大小会把每连接积压推到 GB 级——
+/// 帧数上界之外按队列在途字节硬封顶，二者先到者生效。预算是背压护栏不是
+/// 精确会计（多生产方并发计数近似，超计即拒，保守方向）；排空端逐帧回减，
+/// 停滞解除后预算恢复。
+const WS_OUTBOUND_MAX_BYTES: usize = 8 * 1024 * 1024;
+
 /// axum WebSocket 的 EventSink 适配。
 ///
 /// 帧队列 = **有界** mpsc + 关闭信号走 watch（`shutdown` 是同步方法，队列满时
 /// 空串哨兵会 `try_send` 失败，故关闭不依赖队列）。`send_text` 用 `try_send`：
 /// 队列满 = 消费端停滞 → 返回 `false`（registry 既有语义：注销该连接，背压
 /// 兜底）+ 置关闭标志让排空任务发 Close 帧自愈——前端重连后经重放/整树刷新
-/// 恢复，内存不随断连时长增长。
+/// 恢复，内存不随断连时长增长。KE-4 续 #6（WP-C §4 #12）：帧载荷为
+/// `Arc<str>` 共享句柄——扇出走 [`EventSink::send_shared`]（同一帧文本跨连接
+/// 引用计数共享，每连接零拷贝入队）；排空侧经
+/// `Utf8Bytes::try_from(Bytes::from_owner)` 零拷贝进 ws 写面。
 pub struct WsSink {
     id: u64,
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<Arc<str>>,
     close_tx: watch::Sender<u8>,
     /// 只告警一次：Full 后连接即将被注销/关闭，逐帧 warn 是噪声。
     full_warned: AtomicBool,
+    /// 队列在途字节记账（WP-C #13 字节上界）：send 侧预加、投递失败回滚、
+    /// 排空侧逐帧回减。
+    queued_bytes: AtomicUsize,
 }
 
 impl WsSink {
     /// 创建 sink + （帧接收端, 关闭信号接收端），均供出站排空任务消费。
-    pub fn new() -> (Arc<Self>, mpsc::Receiver<String>, watch::Receiver<u8>) {
+    pub fn new() -> (Arc<Self>, mpsc::Receiver<Arc<str>>, watch::Receiver<u8>) {
         let (tx, rx) = mpsc::channel(WS_OUTBOUND_CAPACITY);
         let (close_tx, close_rx) = watch::channel(CLOSE_NONE);
         let sink = Arc::new(Self {
@@ -155,30 +168,84 @@ impl WsSink {
             tx,
             close_tx,
             full_warned: AtomicBool::new(false),
+            queued_bytes: AtomicUsize::new(0),
         });
         (sink, rx, close_rx)
     }
+
+    /// 队列满/字节预算超限的统一背压路径：一次性告警 + 置 CLOSE_BACKPRESSURE
+    /// （排空任务发 Close 帧自愈，前端重连后经重放/整树刷新恢复）。
+    async fn reject_backpressure(&self) -> bool {
+        if !self.full_warned.swap(true, Ordering::Relaxed) {
+            warn!(
+                target: "agentos-ws",
+                sink = self.id,
+                capacity = WS_OUTBOUND_CAPACITY,
+                max_bytes = WS_OUTBOUND_MAX_BYTES,
+                queued_bytes = self.queued_bytes.load(Ordering::SeqCst),
+                "出站队列已满（消费端停滞）：注销本连接交由重连自愈"
+            );
+        }
+        self.close_tx.send_replace(CLOSE_BACKPRESSURE);
+        false
+    }
+
+    /// 入队公共路径（KE-4 续 #6：send_text / send_shared 汇合点）。字节预算
+    /// 闸（WP-C #13）逐行同源：先记账后投递，投递失败回滚——没进队列的帧
+    /// 不占账。扇出共享句柄按帧计账（同一缓冲被 N 连接各记一份）= 保守上界。
+    async fn enqueue(&self, frame: Arc<str>) -> bool {
+        let len = frame.len();
+        let prev = self.queued_bytes.fetch_add(len, Ordering::SeqCst);
+        if prev.saturating_add(len) > WS_OUTBOUND_MAX_BYTES {
+            self.queued_bytes.fetch_sub(len, Ordering::SeqCst);
+            return self.reject_backpressure().await;
+        }
+        match self.tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.queued_bytes.fetch_sub(len, Ordering::SeqCst);
+                self.reject_backpressure().await
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                self.queued_bytes.fetch_sub(len, Ordering::SeqCst);
+                false
+            }
+        }
+    }
+}
+
+/// [`bytes::Bytes::from_owner`] 的共享句柄所有者（KE-4 续 #6）：`Arc<str>`
+/// 无 `AsRef<[u8]>` 转发实现，新类型补上——零拷贝语义不变，文本分配随
+/// Bytes 生命周期由引用计数托管。
+struct SharedStrOwner(Arc<str>);
+
+impl AsRef<[u8]> for SharedStrOwner {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+/// Arc<str> → axum 帧文本（KE-4 续 #6 零拷贝）：`Bytes::from_owner` 共享
+/// 同一份分配（引用计数，无数据拷贝），`TryFrom` 的 UTF-8 校验为只读扫描
+/// （`Arc<str>` 类型上恒合法，expect 不可达）。
+fn frame_text(text: &Arc<str>) -> axum::extract::ws::Utf8Bytes {
+    axum::extract::ws::Utf8Bytes::try_from(bytes::Bytes::from_owner(SharedStrOwner(Arc::clone(
+        text,
+    ))))
+    .expect("Arc<str> 恒为合法 UTF-8")
 }
 
 #[async_trait::async_trait]
 impl EventSink for WsSink {
     async fn send_text(&self, text: &str) -> bool {
-        match self.tx.try_send(text.to_string()) {
-            Ok(()) => true,
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                if !self.full_warned.swap(true, Ordering::Relaxed) {
-                    warn!(
-                        target: "agentos-ws",
-                        sink = self.id,
-                        capacity = WS_OUTBOUND_CAPACITY,
-                        "出站队列已满（消费端停滞）：注销本连接交由重连自愈"
-                    );
-                }
-                self.close_tx.send_replace(CLOSE_BACKPRESSURE);
-                false
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => false,
-        }
+        // 单连接直投路径：拷贝一次成共享句柄（与旧 to_string 同一次分配成本）。
+        self.enqueue(Arc::from(text)).await
+    }
+
+    async fn send_shared(&self, text: &Arc<str>) -> bool {
+        // 扇出路径（KE-4 续 #6）：同一帧文本跨连接共享，零拷贝入队（引用
+        // 计数）；字节预算闸与 send_text 同源（enqueue）。
+        self.enqueue(Arc::clone(text)).await
     }
     fn id(&self) -> u64 {
         self.id
@@ -334,7 +401,7 @@ pub async fn run_ws_session_with_auth(
 async fn run_socket_loop(
     socket: WebSocket,
     sink: Arc<WsSink>,
-    mut out_rx: mpsc::Receiver<String>,
+    mut out_rx: mpsc::Receiver<Arc<str>>,
     mut close_rx: watch::Receiver<u8>,
     session: Arc<SessionCoordinator>,
     router: Arc<InboundRouter>,
@@ -381,9 +448,11 @@ async fn run_socket_loop(
     // select! 的等待语义），断开自动注销——task-dump 可见每连接任务。
     let out_activity = agentos_core::task_activity::global_registry()
         .register(&format!("ws-outbound-drain:{user_id}"));
+    let sink_for_drain = sink.clone();
     let mut send_task = tokio::spawn(agentos_core::task_activity::scope(
         out_activity,
         async move {
+            let sink = sink_for_drain;
             agentos_core::task_activity::set_current_label("waiting outbound frames");
             loop {
                 tokio::select! {
@@ -428,8 +497,9 @@ async fn run_socket_loop(
                                 // 不因拒绝而 regression），再发 Close(4001)：前端
                                 // 走 refreshToken → 重连自愈。
                                 while let Ok(text) = out_rx.try_recv() {
+                                    sink.queued_bytes.fetch_sub(text.len(), Ordering::SeqCst);
                                     if sender
-                                        .send(Message::Text(text.into()))
+                                        .send(Message::Text(frame_text(&text)))
                                         .await
                                         .is_err()
                                     {
@@ -449,7 +519,10 @@ async fn run_socket_loop(
                     }
                     text = out_rx.recv() => match text {
                         Some(text) => {
-                            if sender.send(Message::Text(text.into())).await.is_err() {
+                            sink.queued_bytes.fetch_sub(text.len(), Ordering::SeqCst);
+                            // KE-4 续 #6 零拷贝：Arc<str> 共享句柄直接进 ws
+                            // 写面（Bytes::from_owner，无数据拷贝）。
+                            if sender.send(Message::Text(frame_text(&text))).await.is_err() {
                                 break;
                             }
                         }
@@ -3135,6 +3208,7 @@ use dispatch_support::{
 };
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
 
     use super::frame_overlay_fields_from_manifests;
@@ -3570,6 +3644,106 @@ mod tests {
         let (sink, rx, _close_rx) = WsSink::new();
         drop(rx);
         assert!(!sink.send_text("orphan").await, "Closed 通道应投递失败");
+    }
+
+    #[tokio::test]
+    async fn ws_sink_byte_budget_rejects_large_frames_before_frame_cap() {
+        // 字节上界（WP-C #13）：两帧各 5MB 合计 10MB > 8MB 上界——第二帧被拒
+        // （帧数上界 512 远未触达），置 CLOSE_BACKPRESSURE；排空一帧预算回减，
+        // 小帧恢复可投。投递失败的帧不占账（回滚）。
+        let (sink, mut rx, mut close_rx) = WsSink::new();
+        let big = "x".repeat(5 * 1024 * 1024);
+        assert!(sink.send_text(&big).await, "首帧 5MB 应在字节预算内");
+        assert!(
+            !sink.send_text(&big).await,
+            "第二帧超字节预算应被拒（帧数上界远未到）"
+        );
+        assert_eq!(
+            *close_rx.borrow_and_update(),
+            CLOSE_BACKPRESSURE,
+            "字节预算超限与队列满同走背压自愈"
+        );
+        let drained = rx.recv().await.expect("首帧应可出队");
+        assert_eq!(drained.len(), 5 * 1024 * 1024);
+        assert!(sink.send_text("small").await, "排空回减后小帧恢复可投");
+    }
+
+    /// KE-4 续 #6 零拷贝性质（WP-C §4 #12）：send_shared 扇出共享同一文本
+    /// 句柄——队列内各帧的 Arc 指针同一（无每连接拷贝）；单帧字节预算记账
+    /// 与 send_text 同源（enqueue）。
+    #[tokio::test]
+    async fn ws_sink_send_shared_frames_share_one_text_allocation() {
+        let (sink, mut rx, _close_rx) = WsSink::new();
+        let shared: Arc<str> = Arc::from("{\"type\":\"broadcast\"}");
+        assert!(sink.send_shared(&shared).await);
+        assert!(sink.send_shared(&shared).await);
+        let f1 = rx.recv().await.expect("帧 1");
+        let f2 = rx.recv().await.expect("帧 2");
+        assert!(
+            Arc::ptr_eq(&f1, &f2),
+            "两帧必须共享同一文本分配（零拷贝扇出，无每连接拷贝）"
+        );
+        assert_eq!(f1.as_ref(), shared.as_ref(), "帧文本字节一致");
+        // 账本语义与已落库版一致：回减由排空任务在 recv 时承载（本测试直取
+        // rx 不经排空），两帧字节仍挂账 = 21 + 19。
+        assert_eq!(
+            sink.queued_bytes.load(Ordering::SeqCst),
+            shared.len() * 2,
+            "直取 rx 不触发排空回减，账本保持两帧字节（无虚减）"
+        );
+    }
+
+    /// KE-4 续 #6 与字节上界协同（WP-C #13）：send_shared 走同一预算闸——
+    /// 大帧经 send_shared 超界同样拒收（8MB 预算不被零拷贝路径绕过）；小帧
+    /// 帧数上界原语义保持（512 帧内照常入队）。
+    #[tokio::test]
+    async fn ws_sink_send_shared_respects_byte_budget_and_frame_cap() {
+        let (sink, mut rx, mut close_rx) = WsSink::new();
+        let big = "x".repeat(5 * 1024 * 1024); // 5MB × 2 > 8MB 预算
+        let shared_big: Arc<str> = Arc::from(big.as_str());
+        assert!(sink.send_shared(&shared_big).await, "首帧 5MB 应在预算内");
+        assert!(
+            !sink.send_shared(&shared_big).await,
+            "第二帧（零拷贝路径）超预算同样拒收"
+        );
+        assert_eq!(
+            *close_rx.borrow_and_update(),
+            CLOSE_BACKPRESSURE,
+            "共享句柄路径超界走同一背压信号"
+        );
+        // 排空回减 → 预算恢复 → 小帧照常；512 帧数上界原语义不变（1KB × 512
+        // = 0.5MB ≪ 8MB 预算，帧数先到者生效）。
+        let f1 = rx.recv().await.expect("首帧应可出队");
+        assert_eq!(f1.len(), 5 * 1024 * 1024);
+        let small = "s".repeat(1024);
+        for i in 0..WS_OUTBOUND_CAPACITY {
+            assert!(
+                sink.send_shared(&Arc::from(small.as_str())).await,
+                "第 {i} 小帧（预算内）照常入队"
+            );
+        }
+        assert!(
+            !sink.send_text(&small).await,
+            "第 513 帧被帧数上界拒收（原语义）"
+        );
+    }
+
+    /// KE-4 续 #6 排空零拷贝构造面：frame_text 产物与原文本逐字节一致（写面
+    /// 字节不变量）；两条入队路径（send_text 拷贝句柄 / send_shared 共享句柄）
+    /// 出队帧字节一致——行为无差锚。
+    #[tokio::test]
+    async fn ws_sink_frame_text_bytes_identical_across_both_enqueue_paths() {
+        let payload = "{\"type\":\"state\",\"data\":[1,2,3]}";
+        let (sink, mut rx, _close_rx) = WsSink::new();
+        assert!(sink.send_text(payload).await);
+        let via_text = rx.recv().await.expect("send_text 帧");
+        assert!(sink.send_shared(&Arc::from(payload)).await);
+        let via_shared = rx.recv().await.expect("send_shared 帧");
+        assert_eq!(via_text.as_ref(), payload);
+        assert_eq!(via_shared.as_ref(), payload);
+        // 零拷贝构造产物：frame_text 借用同一分配，as_str 与原文本一致。
+        let wire = super::frame_text(&via_shared);
+        assert_eq!(wire.as_str(), payload, "ws 写面帧字节逐字节不变");
     }
 
     // ── 帧字段 overlay 名单收集（widget 声明推导）────────────────────────

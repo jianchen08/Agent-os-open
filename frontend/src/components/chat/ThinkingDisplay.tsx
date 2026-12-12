@@ -73,9 +73,11 @@ const ThinkingStepItem: FC<{
         onClick={() => setExpanded(!expanded)}
       >
         {expanded ? <ChevronDown className="h-icon-xs w-icon-xs" /> : <ChevronRight className="h-icon-xs w-icon-xs" />}
+        {/* eslint-disable-next-line no-restricted-syntax -- 主题字号/字色取自运行时 CSS 变量，静态 Tailwind 类无法承载 */}
         <span className="text-xs font-medium" style={thinkingTextStyle}>
           步骤 {typeof index === 'number' ? index + 1 : index}
         </span>
+        {/* eslint-disable-next-line no-restricted-syntax -- 主题字号/字色取自运行时 CSS 变量，静态 Tailwind 类无法承载 */}
         <span className="bg-muted/50 rounded px-1.5 py-0.5 text-xs" style={thinkingTextStyle}>
           {getStepTypeLabel(step.type)}
         </span>
@@ -85,6 +87,7 @@ const ThinkingStepItem: FC<{
       {/* 步骤内容 */}
       {expanded && (
         <div className="pl-5">
+          {/* eslint-disable-next-line no-restricted-syntax -- 主题字号/字色取自运行时 CSS 变量，静态 Tailwind 类无法承载 */}
           <div className="whitespace-pre-wrap" style={thinkingTextStyle}>
             {step.content}
           </div>
@@ -184,6 +187,8 @@ export const ThinkingDisplay: FC<{
           ref={scrollRef}
           onScroll={handleScroll}
           className="thinking-text-content border-border/50 space-y-3 overflow-y-auto border-t px-3 py-2"
+          // 主题文本令牌 + 运行期最大高度（33vh），静态类名无法同时承载
+          // eslint-disable-next-line no-restricted-syntax -- 同上
           style={{ ...thinkingTextStyle, maxHeight: '33vh' }}
           data-testid="message-think-body"
         >
@@ -201,10 +206,16 @@ export const ThinkingDisplay: FC<{
             <div className="border-border/30 border-t pt-2">
               <div
                 className="prose prose-sm dark:prose-invert max-w-none"
+                // 字号取自主题令牌语义（inherit 透传到嵌套 pre），静态类名只能钉固定档位
+                // eslint-disable-next-line no-restricted-syntax -- 同上
                 style={{ fontSize: '0.8125rem', color: 'inherit' }}
               >
                 {thinking.isThinking ? (
-                  <pre className="whitespace-pre-wrap font-sans text-inherit" style={{ fontSize: 'inherit' }}>
+                  <pre
+                    className="whitespace-pre-wrap font-sans text-inherit"
+                    // eslint-disable-next-line no-restricted-syntax -- 同上
+                    style={{ fontSize: 'inherit' }}
+                  >
                     {thinking.content}
                   </pre>
                 ) : (
@@ -219,4 +230,3 @@ export const ThinkingDisplay: FC<{
   )
 }
 
-export default ThinkingDisplay

@@ -6,6 +6,8 @@ status: active
 
 # Native 插件开发（Rust cdylib）
 
+> 产物文档（体系外）：面向使用方的操作说明，不参与文档体系门禁。
+
 > 返回 [开发指南索引](README.md)。前置阅读：[插件协议规则](plugin-protocol.md)。
 
 ## 1. 何时选 native

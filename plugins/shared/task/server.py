@@ -22,7 +22,24 @@ _paths = bootstrap_plugin(__file__, extra=("tasks",))
 # 等成员在 exec 期绑定后占据槽位），运行期 import 会命中异成员模块；exec 期
 # 处于宿主 loader 的裸名遮蔽保护窗口（异成员模块已摘除、自身目录在 sys.path
 # 首位），解析结果必为本插件 tool.py。
-import tool as tool_mod  # noqa: E402
+# C4/三插件合并后（2026-12-10）裸名 `tool` 出现第二个同名件 tasks/tool.py，
+# 且本文件 bootstrap 的 extra=("tasks",) 把 tasks 目录置前——任何语境下裸名
+# `import tool` 都解析到 tasks 件（其命名空间无 TaskTool，模块级
+# `_TASK_MANAGE_SCHEMA` 直接 AttributeError，集合期实锤）。故改为按显式路径
+# 绑定本插件 tool.py（模块名仍占 `tool` 槽位，遮蔽窗口语义不变；其裸名依赖
+# service/state_machine/task_types 经 bootstrap 置前的 tasks 权威位解析，不受
+# 影响）。
+import importlib.util  # noqa: E402
+import sys as _sys  # noqa: E402
+from pathlib import Path as _Path  # noqa: E402
+
+_tool_path = _Path(__file__).resolve().parent / "tool.py"
+_tool_spec = importlib.util.spec_from_file_location("tool", str(_tool_path))
+assert _tool_spec is not None, f"tool.py spec 解析失败: {_tool_path}"
+assert _tool_spec.loader is not None, f"tool.py loader 缺失: {_tool_path}"
+tool_mod = importlib.util.module_from_spec(_tool_spec)
+_sys.modules["tool"] = tool_mod
+_tool_spec.loader.exec_module(tool_mod)  # noqa: E402
 
 from agentos_plugin_sdk import AgentOSPlugin  # noqa: E402
 
@@ -37,6 +54,15 @@ async def _on_load(_params: dict[str, Any]) -> None:
     async def _read_state_rows() -> list[dict[str, Any]]:
         handle = plugin.get_capability("pipeline-state")
         rows = await handle.call("list", {})
+        return rows if isinstance(rows, list) else []
+
+    async def _read_state_rows_point(
+        pipeline_ids: list[str], keys: list[str]
+    ) -> list[dict[str, Any]]:
+        # pipeline-state.get：按管道 id 取指定键的单行读面（个别任务行读点用，
+        # 不读全租户聚合；读取失败由 tool 侧回落聚合读面）。
+        handle = plugin.get_capability("pipeline-state")
+        rows = await handle.call("get", {"pipeline_ids": pipeline_ids, "keys": keys})
         return rows if isinstance(rows, list) else []
 
     async def _update_state(pipeline_id: str, fields: dict[str, Any]) -> dict[str, Any]:
@@ -72,6 +98,7 @@ async def _on_load(_params: dict[str, Any]) -> None:
 
     tool_mod.set_chat_sender(_chat)
     tool_mod.set_state_reader(_read_state_rows)
+    tool_mod.set_state_point_reader(_read_state_rows_point)
     tool_mod.set_state_writer(_update_state)
     tool_mod.set_pipeline_executor(_exec)
     tool_mod.set_traces_reader(_list_traces)
@@ -80,106 +107,16 @@ async def _on_load(_params: dict[str, Any]) -> None:
 
 
 
+# 声明单源：schema 取自 tool.py 的 ToolDefinition，避免与 manifest 三处复制漂移
+# （2026-12-10：task_scope / container_reason 两个死参数与 change 的 target_status 口径以 tool.py 为准）。
+_TASK_MANAGE_SCHEMA = tool_mod.TaskTool.get_tool_definition().input_schema
+
 # 注意：@plugin.tool 装饰器必须落在真正的 handler（task_manage）上——
 # 若装在工厂函数上，SDK 会把工厂注册为 handler，调用时它忽略 kwargs、
 # 直接返回内部闭包，工具结果序列化成 "<function ...>"。
 @plugin.tool(
     name="task_manage",
-    schema={
-            'type': 'object',
-            'properties': {
-                'action': {
-                    'type': 'string',
-                    'enum': [
-                        'get',
-                        'continue',
-                        'stop',
-                        'delete',
-                        'change',
-                    ],
-                    'default': 'get',
-                    'description': '操作类型（缺省 get）：\n- get：查询任务。不传 task_id 返回列表简表，传 task_id 返回详情\n- continue：继续执行（重试/恢复/注入指令/已完成任务带 message 返工重开，针对非容器任务）。同一任务链续作/回归审查/验证复跑一律用本动作，不新开任务；completed 返工必须带 message，验收标准变更带 acceptance_criteria\n- stop：停止任务（统一进入 stopped 状态，针对非容器任务）\n- delete：删除任务\n- change：变更容器任务状态（仅L1，仅容器任务）。通过 status 参数指定目标状态，容器只是子任务集合，状态可自由变更（completed/failed/pending/running/stopped/timeout）。status=completed 时会清理子任务 worktree。',
-                },
-                'task_scope': {
-                    'type': 'string',
-                    'enum': [
-                        'all',
-                        'container',
-                        'non_container',
-                    ],
-                    'description': '任务范围过滤（get 列表模式时生效）',
-                    'default': 'all',
-                },
-                'task_id': {
-                    'type': 'string',
-                    'description': '目标任务 ID',
-                },
-                'task_ids': {
-                    'type': 'array',
-                    'items': {
-                        'type': 'string',
-                    },
-                    'description': '批量任务 ID 列表（与 task_id 二选一）。适用于 continue/stop/delete 操作',
-                },
-                'status': {
-                    'type': 'string',
-                    'enum': [
-                        'pending',
-                        'running',
-                        'stopped',
-                        'completed',
-                        'failed',
-                        'timeout',
-                    ],
-                    'description': '双重用途：\n- get 列表模式：按状态筛选\n- change 操作：目标状态（必填），如 completed/failed/pending/running/stopped/timeout',
-                },
-                'reason': {
-                    'type': 'string',
-                    'description': '操作原因说明（stop/delete 时推荐填写）',
-                },
-                'message': {
-                    'type': 'string',
-                    'description': '注入的指令内容（continue 操作时可选）。\n该消息会以 user 角色注入到子任务的下一轮对话中。\n【内容粒度规则】\n1. 常规检查/提醒：只给方向性提示，不给具体执行步骤\n2. 纠正性注入（下级理解偏了、方向错了）：给出具体的纠正意见\n3. 错误修正（提交参数有误、路径错误）：给出具体修正内容\n4. 用户指令传递（用户有新要求或变更）：给出用户的具体要求\n禁止任何情况下给出工作流程级别的建议，下级 Agent 比你更清楚怎么执行。',
-                },
-                'acceptance_criteria': {
-                    'type': 'object',
-                    'description': '验收指标整组覆盖（仅 continue 时可选）。传入即整体替换 task.acceptance_criteria，同时清零评估进度（task.evaluation/重试计数，防旧判定串联新指标），覆盖留痕 task.acceptance_criteria_overridden（时间+调用方层级）。需要复用同一管道与上下文但目标/验收标准已变时使用；缺省 = 不改动。',
-                },
-                'container_reason': {
-                    'type': 'string',
-                    'description': '变更原因（change 操作时填写，记录到任务 metadata）',
-                },
-                'include_details': {
-                    'type': 'boolean',
-                    'description': '是否包含详细信息（get 详情模式生效）。设为 true 时返回 recent_activities 和 elapsed_seconds',
-                    'default': False,
-                },
-                'include_agent_calls': {
-                    'type': 'boolean',
-                    'description': '是否只返回工具调用类型的活动记录（get 详情模式生效，自动启用详细信息）',
-                    'default': False,
-                },
-                'parent_task_id': {
-                    'type': 'string',
-                    'description': '父任务 ID（get 列表模式时传入可筛选其下子任务）',
-                },
-                'project_id': {
-                    'type': 'string',
-                    'description': '项目 ID，用于筛选特定项目的任务',
-                },
-                'limit': {
-                    'type': 'integer',
-                    'description': '返回数量限制，默认为50，最大100',
-                    'default': 50,
-                    'maximum': 100,
-                },
-                'show_all': {
-                    'type': 'boolean',
-                    'description': '是否显示当前会话的所有任务（含子任务的子任务）。默认 false，L1 只显示自己提交的任务。仅 L1 生效。',
-                    'default': False,
-                },
-            },
-        },
+    schema=_TASK_MANAGE_SCHEMA,
     description="任务管理工具",
 )
 async def task_manage(**kwargs: dict[str, Any]) -> dict[str, Any]:

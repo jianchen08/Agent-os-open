@@ -8,7 +8,7 @@ backend_rules §3.1「捕获具体异常而非 Exception」。
 - ADR 2026-10-16 错误分类透传：LLMProviderError 稳定中文前缀经 MCP 错误链
   透传，内核折叠文案（280 字截断保头部）能保留分类摘要；
 - ADR 2026-11-05 L5 超时后处置归类律：超时到点必须产生归类后处置，禁止裸
-  异常穿透调用边界——分类表自持（wire_client / httpx 自有词汇），无第三方
+  异常穿透调用边界——分类表自持（线材机器共享件 / httpx 自有词汇），无第三方
   LLM 依赖。
 """
 
@@ -16,8 +16,11 @@ from __future__ import annotations
 
 from typing import NoReturn
 
+import _root_api
 import httpx
-import wire_client
+
+# E2 显式出口（批 4 单源）：线材机器共享件模块绑定经 _root_api 出口取包模块对象。
+_wire_stack = _root_api._llm_wire_stack
 
 
 class LLMProviderError(Exception):
@@ -40,7 +43,7 @@ class LLMProviderError(Exception):
         super().__init__(f"LLM 供应商调用失败[{category}]（model={model}）: {cause}")
 
 
-# HTTP 失败契约 code → 分类摘要（wire_client._STATUS_KIND 产物的边界翻译；
+# HTTP 失败契约 code → 分类摘要（共享件 wire._STATUS_KIND 产物的边界翻译；
 # 未登记 code 落 service_down 兜底类目）。
 _WIRE_HTTP_CODE_CATEGORIES: dict[str, str] = {
     "auth": "认证失败（API Key 无效或未授权，请检查模型配置的 api_key）",
@@ -58,7 +61,7 @@ _NETWORK_CATEGORY = "网络连接失败（请检查网络与 api_base 端点）"
 # 必须前置（表顺序即 isinstance 匹配顺序）。全表为静态自有类型——无运行时
 # 缺席面，不需要按第三方暴露面动态构建。
 _PROVIDER_ERROR_RULES: tuple[tuple[type[BaseException], str], ...] = (
-    (wire_client.WireTimeoutError, _TIMEOUT_CATEGORY),
+    (_wire_stack.WireTimeoutError, _TIMEOUT_CATEGORY),
     (httpx.TimeoutException, _TIMEOUT_CATEGORY),
     (httpx.TransportError, _NETWORK_CATEGORY),
 )
@@ -80,7 +83,7 @@ def classified_provider_raise(exc: BaseException, model: str) -> NoReturn:
         LLMProviderError: ``exc`` 命中分类表（HTTP 码 / 超时 / 网络传输）时。
         BaseException: 未命中时原对象原样上抛（``raise exc`` 保持类型与 traceback）。
     """
-    if isinstance(exc, wire_client.WireHTTPError):
+    if isinstance(exc, _wire_stack.WireHTTPError):
         category = _WIRE_HTTP_CODE_CATEGORIES.get(exc.code) or _WIRE_HTTP_CODE_CATEGORIES["service_down"]
         raise LLMProviderError(category, model, f"{type(exc).__name__}: {exc}") from exc
     for exc_type, category in _PROVIDER_ERROR_RULES:

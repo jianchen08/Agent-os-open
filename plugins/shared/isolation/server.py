@@ -42,6 +42,30 @@ _permission_checker: PermissionChecker | None = None
 _config_watcher_task: asyncio.Task[Any] | None = None
 
 
+def _make_sandbox_service_caller() -> Any:
+    """sandbox_service 能力调用器（provider 消费 sandbox.capabilities/endpoint）。
+
+    句柄懒解析：能力面在 initialize 后可用，构造期只捕获 plugin 单例。
+    """
+
+    async def _call(method: str, params: dict[str, Any]) -> Any:
+        handle = plugin.get_capability("sandbox")
+        return await handle.call(method, params)
+
+    return _call
+
+
+def _make_state_point_provider() -> Any:
+    """构造 pipeline_state 点查读取器（坐标解析点查面，pipeline-state.get）。"""
+
+    async def _provide(pipeline_ids: list[str], keys: list[str]) -> list[dict[str, Any]]:
+        handle = plugin.get_capability("pipeline-state")
+        rows = await handle.call("get", {"pipeline_ids": pipeline_ids, "keys": keys})
+        return rows if isinstance(rows, list) else []
+
+    return _provide
+
+
 def _make_state_rows_provider() -> Any:
     """构造 pipeline_state 聚合行提供者（销毁面 ``task.ws_meta`` 坐标通道）。
 
@@ -70,8 +94,12 @@ async def _on_load(params: dict[str, Any]) -> None:
     # 初始化隔离管理器。get_config() 含内核按 config_files 注入的
     # isolation_config.yaml 快照（providers.cua.limits 显式配额等），
     # 经 override 通路生效（config 中心在插件侧不可达，见 P1-7 DEBT）。
-    _manager = IsolationManager(providers_config_override=extract_providers_config(config))
+    _manager = IsolationManager(
+        providers_config_override=extract_providers_config(config),
+        sandbox_service_caller=_make_sandbox_service_caller(),
+    )
     _manager.set_state_rows_provider(_make_state_rows_provider())
+    _manager.set_state_point_provider(_make_state_point_provider())
     await _manager.start()
 
     # 配置热更新：前端设置页保存 isolation_config.yaml 后按 mtime 重建 manager，
@@ -109,6 +137,7 @@ async def _watch_config_reload() -> None:
                     providers_config_override=extract_providers_config({"isolation": {"isolation_config": raw}})
                 )
                 new_manager.set_state_rows_provider(_make_state_rows_provider())
+                new_manager.set_state_point_provider(_make_state_point_provider())
                 await new_manager.start()
                 old = _manager
                 _manager = new_manager

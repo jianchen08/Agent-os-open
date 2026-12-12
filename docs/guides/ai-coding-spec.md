@@ -6,6 +6,8 @@ status: active
 
 # AI 编码规则总纲
 
+> 产物文档（体系外）：面向使用方的操作说明，不参与文档体系门禁。
+
 > 规则物料（可注入遵守）：编码/审查 agent 的总纲。核心编码/审查/测试规则的**权威载体**在
 > `config/rules/`（`per_domain/coding_domain_rules.md`、`per_agent/*`、`testing_rules.md`），本篇不复制其条目，只写总纲与模式体系增量约束。
 > 已落地不标；（规划中 P2/P3）= 已定稿未建成，不得按其编写集成。
@@ -24,7 +26,7 @@ status: active
 ## 三、审查规则（审查 AI，一票否决）
 
 - 需求追溯：每行新增代码在需求/AC 清单中找依据，无依据强制删除。
-- 架构四问：散点 / 分叉点 / 信息泄漏 / 变化方向，违者驳回。权威条目见 `plugins/shared/mode_coding/rules/code_reviewer_rules.md` §0（包专属物料，随 ADR 2026-09-29-pack-prompt-material-self-contained 迁入包）。
+- 架构四问：散点 / 分叉点 / 信息泄漏 / 变化方向，违者驳回。权威条目见 `plugins/shared/mode_coding/rules/code_reviewer_rules.md` §0（包专属物料，随 ADR `docs/decisions/2026-09-29-pack-prompt-material-self-contained.md` 迁入包）。
 - 铁面裁决：只认规则与自动化工具的客观结果，不接受"为了好看/稳妥"的主观辩解。
 
 ## 四、模式体系约束（横切，2026-09-15 定稿）

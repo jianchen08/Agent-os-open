@@ -1,6 +1,6 @@
 # 出厂播种版本（seedConfigTree 裁决：用户副本严格大于才保留；本文件是
 # 出厂安全策略默认值，不声明版本会让用户空间陈旧副本永久遮蔽包内修复）。
-version: 3
+version: 4
 mode: blacklist
 
 rules:
@@ -219,8 +219,8 @@ rules:
   # priority: 1 —— 位置闸优先级高于白名单（默认 0）：引擎按优先级裁决 allow 与
   # 拦截并存，平级 allow 生效（白名单豁免关键词子串噪音），高优先级审批不被掩蔽。
   - name: "host_path_access"
-    tools: ["bash"]
-    params: ["command", "working_dir"]
+    tools: ["bash", "shell"]
+    params: ["command", "working_dir", "cmd", "workdir"]
     action: needs_approval
     priority: 1
     workspace_boundary_exempt: true
@@ -236,7 +236,7 @@ rules:
   # 这类以安全命令为载体注入第二条命令或重定向写文件的组合不再享受 allow，
   # 危险关键词（curl / pip install / rm -rf 等）正常命中 needs_approval。
   - name: "safe_commands"
-    tools: ["bash"]
+    tools: ["bash", "shell"]
     params: ["command", "cmd"]
     action: allow
     patterns:

@@ -22,9 +22,10 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-# read_faces.yaml 初版四面档位（C2 刀1）；自定义注册表可经 scopes 覆盖
+# read_faces.yaml 面档位（C2 刀1 + FP-PSLIST 重建面）；自定义注册表可经 scopes 覆盖
 DEFAULT_FACE_SCOPES: dict[str, str] = {
     "pipeline_state": "tenant",
+    "pipeline_state_resolved": "tenant",
     "pipeline_state_admin": "global",
     "sessions": "tenant",
     "traces": "tenant",

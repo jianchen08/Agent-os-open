@@ -18,16 +18,16 @@
     "tools": [
       {
         "name": "dingtalk.send_message",
-        "description": "Send a text message to a DingTalk user via Stream API",
+        "description": "给钉钉用户发消息（Stream API）",
         "input_schema": {
           "properties": {
             "user_id": {
               "type": "string",
-              "description": "DingTalk user staff_id"
+              "description": "钉钉 staff_id"
             },
             "content": {
               "type": "string",
-              "description": "Message content text"
+              "description": "消息文本（msg_type=markdown 时为 Markdown）"
             },
             "msg_type": {
               "type": "string",
@@ -47,8 +47,9 @@
         "output_schema": {
           "type": "object",
           "properties": {
-            "success": {
-              "type": "boolean"
+            "processQueryKey": {
+              "type": "string",
+              "description": "批量发送任务查询 key"
             }
           }
         },

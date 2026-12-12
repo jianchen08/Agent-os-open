@@ -32,7 +32,7 @@ pytestmark = pytest.mark.unit
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SDK_DIR = _REPO_ROOT / "plugins" / "sdk" / "src"
 _TASKS_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"
-_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "task_submit"
+_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"  # 三插件合并后提交面实现 = submit_tool.py
 # 拍平布局（ADR 2026-10-13-plugin-flat-layout）：isolation 包与 project_registry
 # 等平铺模块同住共享根，父目录（共享根）入 sys.path 即覆盖两者
 _SHARED_DIR = _REPO_ROOT / "plugins" / "shared"
@@ -60,12 +60,12 @@ def _module_sys_path():
 
 @pytest.fixture(scope="module")
 def tool_module():
-    """用 importlib 以唯一模块名加载 tool.py（避免与其它插件的平铺 tool 冲突）。
+    """用 importlib 以唯一模块名加载 submit_tool.py（避免与其它插件的平铺 tool 冲突）。
 
     按 importlib 标准做法登记进 sys.modules（coverage 按模块名过滤/双实例防线
     都依赖该登记），模块面结束后移除。
     """
-    spec = importlib.util.spec_from_file_location(_MOD_NAME, _TOOL_DIR / "tool.py")
+    spec = importlib.util.spec_from_file_location(_MOD_NAME, _TOOL_DIR / "submit_tool.py")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[_MOD_NAME] = mod
     try:
@@ -567,7 +567,7 @@ async def test_project_binding_resolves_workspace_via_service(tool_module, monke
             )
         raise AssertionError(f"unexpected method: {method}")
 
-    monkeypatch.setattr(tool_module, "_project_service", fake_project_service)
+    monkeypatch.setattr(tool_module, "_project_call", fake_project_service)
     monkeypatch.setattr(sys.modules["acceptance"], "_state_reader", lambda: [])
     tool, captured = make_tool(tool_module)
 
@@ -594,7 +594,7 @@ async def test_project_folder_missing_rejected(tool_module, monkeypatch, tmp_pat
             )
         raise AssertionError(f"unexpected method: {method}")
 
-    monkeypatch.setattr(tool_module, "_project_service", fake_project_service)
+    monkeypatch.setattr(tool_module, "_project_call", fake_project_service)
     monkeypatch.setattr(sys.modules["acceptance"], "_state_reader", lambda: [])
     tool, _ = make_tool(tool_module)
     result = await tool.execute(base_inputs(parent_agent_level=1, project_id="proj00000003"))
@@ -1413,7 +1413,7 @@ async def test_plan_state_gate_rejects_non_whitelisted_executor(
             )
         raise AssertionError(f"unexpected method: {method}")
 
-    monkeypatch.setattr(tool_module, "_project_service", fake_project_service)
+    monkeypatch.setattr(tool_module, "_project_call", fake_project_service)
     monkeypatch.setattr(sys.modules["acceptance"], "_state_reader", lambda: [])
     tool, _ = make_tool(tool_module)
     result = await tool.execute(
@@ -1445,7 +1445,7 @@ def _stub_project_service(
             )
         raise AssertionError(f"unexpected method: {method}")
 
-    monkeypatch.setattr(tool_module, "_project_service", fake_project_service)
+    monkeypatch.setattr(tool_module, "_project_call", fake_project_service)
 
 
 @pytest.mark.asyncio
@@ -1499,7 +1499,9 @@ async def test_plan_state_gate_service_unavailable_fail_closed(
 ):
     """project 服务缺席（裸宿主装载未注入）→ 闸 fail-closed 拒绝（T6a，
     原 shared_root 守卫自举分支随服务化退场——读面收口后不可直读兜底）。"""
-    monkeypatch.setattr(tool_module, "_project_service", None)
+    import submit_project  # noqa: PLC0415 — 提交面服务消费模块（sys.path 由模块 fixture 注入）
+
+    monkeypatch.setattr(submit_project, "_project_service", None)
     gate = tool_module.TaskSubmitTool._gate_project_plan_state
     # 白名单外执行者 → 拦截（服务不可用信封，不静默放行）
     result = await gate("proj00000010", "agent", "mode_coding/code_writer")
@@ -1612,7 +1614,7 @@ def _mode_gate_project(
         {"proj00000012": "running"},
     )
 
-    base = tool_module._project_service
+    base = tool_module._project_call
 
     async def _mode_tags_override(method: str, args: dict):
         pid = str(args.get("project_id") or "")
@@ -1620,7 +1622,7 @@ def _mode_gate_project(
             return {"found": True, "project": {"id": pid, "workflow_state": "running", "mode_tags": mode_tags}}
         return await base(method, args)
 
-    monkeypatch.setattr(tool_module, "_project_service", _mode_tags_override)
+    monkeypatch.setattr(tool_module, "_project_call", _mode_tags_override)
 
 
 @pytest.mark.asyncio

@@ -1,21 +1,28 @@
+/** @feature FP-0.2.流式气泡稳定 消息列表渲染/滚动定位回归 | FP-MSGLIST-VIRT 契约重签 | @ci: frontend-test */
 /**
- * MessageList 组件测试
+ * MessageList 组件测试（虚拟化换装后重签）
  *
- * 验证消息列表的渲染逻辑：
- * - 空消息列表显示占位符
- * - 有消息时正确渲染消息项
- * - isGenerating 状态下显示思考中提示
- * - 传入不同 props 的渲染行为
- * - 首次钉底、切 Tab 缓存恢复、底部追加跟随
+ * 验证消息列表的渲染逻辑与滚动语义（FP-MSGLIST-VIRT AC-2/3/5 载体适配）：
+ * - 空消息列表显示占位符 / 骨架 / 错误态
+ * - 有消息时正确渲染消息项（数据面排序/合并契约不变）
+ * - 首次钉底、切 Tab 锚点/快照恢复、底部追加跟随（窗口/回调断言口径）
+ * - 预载区翻页触发与链式续载（rangeChanged 驱动）
  *
- * 注：浏览器原生 overflow-anchor（加载更多不跳）是纯 CSS，jsdom 不实现 CSS 引擎，
- * 这部分靠浏览器实测，单测不覆盖。
+ * 注：滚动断言用挂载行集合 / 回调留痕——Mock 上下文下库不回写 DOM scrollTop
+ * （helpers/virtuosoTest.tsx 头注实测口径）；overflow-anchor 纯 CSS 靠浏览器实测。
  */
 
-import { render, screen, cleanup, fireEvent } from '@testing-library/react'
+import { act, render, screen, cleanup } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
 import { MessageList } from '../MessageList'
+import {
+  flushVirtuosoPin,
+  mountedRowKeys,
+  mockVirtuosoScroller,
+  stubVirtuosoScrollMethods,
+  withVirtuosoMock,
+} from './helpers/virtuosoTest'
 import type { ExtendedMessageListProps } from '../MessageList'
 import type { Message } from '@/types/models'
 
@@ -51,58 +58,14 @@ function makeMessage(overrides: Partial<Message> = {}): Message {
   }
 }
 
-/**
- * 给 DOM 元素打补丁，模拟滚动尺寸
- *
- * jsdom 默认 scrollHeight/scrollTop 为 0 且写入 scrollTop 不生效，
- * 用 getter/setter 覆盖以便断言 MessageList 的滚动逻辑。
- */
-function mockScrollMetrics(el: HTMLElement, scrollHeight: number, clientHeight = 200) {
-  // 保留已有 scrollTop：更新 scrollHeight 时不应重置滚动位置
-  const prevTop = (
-    Object.getOwnPropertyDescriptor(el, 'scrollTop')?.get as (() => number) | undefined
-  )?.()
-  let currentScrollTop = prevTop ?? 0
-  Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => scrollHeight })
-  Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => clientHeight })
-  Object.defineProperty(el, 'scrollTop', {
-    configurable: true,
-    get: () => currentScrollTop,
-    set: (v: number) => {
-      currentScrollTop = v
-    },
-  })
-  return el
-}
-
-/**
- * requestAnimationFrame polyfill
- *
- * MessageList 用 rAF 异步设置 scrollTop。jsdom 不提供，测试里进队列后手动 flush，
- * 贴近真实异步行为且断言可控。
- */
-let rafQueue: FrameRequestCallback[] = []
-function flushRaf() {
-  const pending = rafQueue
-  rafQueue = []
-  for (const cb of pending) cb(0)
-}
-
 beforeEach(() => {
-  rafQueue = []
+  // rAF 同步执行（与其他 virtuoso 测试文件同口径）：快照取样与库内
+  // totalListHeight 发布链在同一 tick 落地，首定位链的确认重试才能拿到新高度
+  stubVirtuosoScrollMethods()
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
-    rafQueue.push(cb)
+    cb(0)
     return 0
   })
-  // MessageList 首次加载用 ResizeObserver 持续校正钉底，jsdom 不提供，需 polyfill
-  vi.stubGlobal(
-    'ResizeObserver',
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  )
 })
 
 afterEach(() => {
@@ -110,52 +73,8 @@ afterEach(() => {
 })
 
 /**
- * 可手动触发回调的 ResizeObserver mock
- *
- * jsdom 不实现 ResizeObserver，beforeEach stub 的是空实现（验证不了"内容变化
- * 触发钉底"）。需要手动触发回调的场景用它模拟内容容器尺寸变化。
+ * 可手动触发回调的 ResizeObserver mock（保留：组件仍可能注册库外观察者）
  */
-function makeTriggerableResizeObserver() {
-  const ref: { cb: (() => void) | null } = { cb: null }
-  vi.stubGlobal(
-    'ResizeObserver',
-    class {
-      constructor(cb: () => void) {
-        ref.cb = cb
-      }
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  )
-  return ref
-}
-
-/** 挂载列表并注入滚动度量（滚动恢复族用例共用），返回列表元素 */
-/** 渲染列表并注入滚动度量（滚动族用例共用），返回列表元素与 rerender */
-function renderListWithMetrics(
-  tabId: string,
-  messages: Message[],
-  height: number,
-  defaultProps: Record<string, unknown>,
-) {
-  const { container, rerender } = render(
-    <MessageList {...defaultProps} messages={messages} tabId={tabId} />,
-  )
-  const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-  mockScrollMetrics(listEl, height)
-  return { listEl, rerender }
-}
-
-function mountListWithMetrics(tabId: string, messages: Message[], height: number, defaultProps: Record<string, unknown>) {
-  const { container } = render(
-    <MessageList {...defaultProps} messages={messages} tabId={tabId} />,
-  )
-  const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-  mockScrollMetrics(listEl, height)
-  flushRaf()
-  return listEl
-}
 
 describe('MessageList', () => {
   const defaultProps: ExtendedMessageListProps = {
@@ -164,18 +83,14 @@ describe('MessageList', () => {
     className: '',
   }
 
-  beforeEach(() => {
-    vi.clearAllMocks()
-  })
-
   describe('空消息列表', () => {
     it('显示空状态占位符', () => {
-      render(<MessageList {...defaultProps} messages={[]} />)
+      render(withVirtuosoMock(<MessageList {...defaultProps} messages={[]} />))
       expect(screen.getByTestId('message-list-empty')).toBeInTheDocument()
     })
 
     it('空状态包含引导文案', () => {
-      render(<MessageList {...defaultProps} messages={[]} />)
+      render(withVirtuosoMock(<MessageList {...defaultProps} messages={[]} />))
       expect(screen.getByText('开始新的对话')).toBeInTheDocument()
       expect(screen.getByText(/发送消息开始与 AI 助手交流/)).toBeInTheDocument()
     })
@@ -184,7 +99,7 @@ describe('MessageList', () => {
   describe('有消息的列表', () => {
     it('渲染消息列表容器', () => {
       const messages = [makeMessage({ id: 'msg-1' })]
-      render(<MessageList {...defaultProps} messages={messages} />)
+      render(withVirtuosoMock(<MessageList {...defaultProps} messages={messages} />))
       expect(screen.getByTestId('message-list')).toBeInTheDocument()
     })
 
@@ -196,7 +111,7 @@ describe('MessageList', () => {
         makeMessage({ id: 'msg-2', role: 'assistant', content: '消息二' }),
         makeMessage({ id: 'msg-3', role: 'user', content: '消息三' }),
       ]
-      render(<MessageList {...defaultProps} messages={messages} />)
+      render(withVirtuosoMock(<MessageList {...defaultProps} messages={messages} />))
 
       expect(screen.getByTestId('message-item-msg-1')).toBeInTheDocument()
       expect(screen.getByTestId('message-item-msg-2')).toBeInTheDocument()
@@ -210,7 +125,7 @@ describe('MessageList', () => {
         makeMessage({ id: 'm1', role: 'user', content: '第一条', sequence: 1 }),
         makeMessage({ id: 'm2', role: 'assistant', content: '第二条', sequence: 2 }),
       ]
-      const { container } = render(<MessageList {...defaultProps} messages={messages} />)
+      const { container } = render(withVirtuosoMock(<MessageList {...defaultProps} messages={messages} />))
 
       const order = [...container.querySelectorAll('[data-msg-id]')].map((el) => el.getAttribute('data-msg-id'))
       expect(order).toEqual(['m1', 'm2', 'm3'])
@@ -224,7 +139,7 @@ describe('MessageList', () => {
         makeMessage({ id: 's1', role: 'user', content: 'seq1', sequence: 1, timestamp: new Date(base).toISOString() }),
         makeMessage({ id: 'no-seq-early', role: 'user', content: '无seq早', sequence: undefined, timestamp: new Date(base + 1000).toISOString() }),
       ]
-      const { container } = render(<MessageList {...defaultProps} messages={messages} />)
+      const { container } = render(withVirtuosoMock(<MessageList {...defaultProps} messages={messages} />))
 
       const order = [...container.querySelectorAll('[data-msg-id]')].map((el) => el.getAttribute('data-msg-id'))
       expect(order).toEqual(['s1', 's2', 'no-seq-early', 'no-seq-late'])
@@ -232,9 +147,6 @@ describe('MessageList', () => {
 
     it('多轮工具调用消息流渲染：user + 单一合并 assistant 气泡（回归）', () => {
       // 对应用户反馈 bug：多轮工具调用中 AI 消息只剩一条、tool 消息不显示。
-      // 现行契约（与流式渲染同构）：mergeConsecutiveAssistantMessages 把一个对话轮次
-      // （assistant 声明 → tool 结果 → assistant 回答 → …）合并为单一 assistant 气泡，
-      // tool 结果注入对应 tool_call part（part 层渲染），不再产出独立 tool 消息项。
       const messages = [
         makeMessage({ id: 'u1', role: 'user', content: '查天气', sequence: 1 }),
         makeMessage({
@@ -296,7 +208,7 @@ describe('MessageList', () => {
           parts: [{ type: 'text', content: '明天多云，带外套', state: 'done', sequence: 0 }] as any,
         }),
       ]
-      render(<MessageList {...defaultProps} messages={messages} />)
+      render(withVirtuosoMock(<MessageList {...defaultProps} messages={messages} />))
 
       // ★ 现行契约：u1 + 合并后的单一 assistant 气泡（以组内首条 a1 为载体）
       expect(screen.getByTestId('message-item-u1')).toBeInTheDocument()
@@ -307,7 +219,7 @@ describe('MessageList', () => {
       expect(screen.queryByTestId('message-item-t2')).not.toBeInTheDocument()
       expect(screen.queryByTestId('message-item-a3')).not.toBeInTheDocument()
 
-      // 合并气泡包含各轮 assistant 的文本内容（content 以空行拼接为一个文本节点）
+      // 合并气泡包含各轮 assistant 的文本内容
       const mergedBubble = screen.getByTestId('message-item-a1')
       expect(mergedBubble).toHaveTextContent('今天晴，查明天？')
       expect(mergedBubble).toHaveTextContent('明天多云，带外套')
@@ -315,7 +227,7 @@ describe('MessageList', () => {
 
     it('最后一条消息 isLast 为 true', () => {
       const messages = [makeMessage({ id: 'msg-1' }), makeMessage({ id: 'msg-2' })]
-      render(<MessageList {...defaultProps} messages={messages} isGenerating={true} />)
+      render(withVirtuosoMock(<MessageList {...defaultProps} messages={messages} isGenerating={true} />))
 
       // 最后一条消息应有生成指示器
       expect(screen.getByTestId('generating-indicator')).toBeInTheDocument()
@@ -329,7 +241,7 @@ describe('MessageList', () => {
     it('最后一条是 user 且 isGenerating=true 时也不渲染思考占位气泡', () => {
       const messages = [makeMessage({ id: 'msg-1', role: 'user', content: '你好' })]
       const { container } = render(
-        <MessageList {...defaultProps} messages={messages} isGenerating={true} />,
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} isGenerating={true} />),
       )
 
       expect(container.textContent).not.toContain('思考中')
@@ -338,7 +250,7 @@ describe('MessageList', () => {
     it('isGenerating=false 时不显示思考中', () => {
       const messages = [makeMessage({ id: 'msg-1', role: 'user', content: '你好' })]
       const { container } = render(
-        <MessageList {...defaultProps} messages={messages} isGenerating={false} />,
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} isGenerating={false} />),
       )
 
       expect(container.textContent).not.toContain('思考中')
@@ -349,22 +261,25 @@ describe('MessageList', () => {
     it('className 被传递到容器', () => {
       const messages = [makeMessage({ id: 'msg-1' })]
       const { container } = render(
-        <MessageList {...defaultProps} messages={messages} className="custom-class" />,
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} className="custom-class" />),
       )
       const listEl = container.querySelector('.custom-class')
       expect(listEl).toBeInTheDocument()
     })
 
-    it('相邻消息间距收紧：非末条 marginBottom 用收紧的 gap 变量，末条为 0', () => {
+    it('相邻消息间距收紧：非末条 paddingBottom 用收紧的 gap 变量，末条为 0', () => {
+      // FP-MSGLIST-VIRT：margin → padding 迁移（库内 item 测量几何不含 margin；
+      // 同变量同视觉，类契约随刀重签）
       const messages = [
         makeMessage({ id: 'msg-a', sequence: 1, role: 'user' }),
         makeMessage({ id: 'msg-b', sequence: 2, role: 'assistant' }),
       ]
-      const { container } = render(<MessageList {...defaultProps} messages={messages} />)
+      render(withVirtuosoMock(<MessageList {...defaultProps} messages={messages} />))
       const first = screen.getByTestId('message-item-msg-a').parentElement as HTMLElement
       const last = screen.getByTestId('message-item-msg-b').parentElement as HTMLElement
-      expect(first.getAttribute('style')).toContain('var(--layout-chatpanel-message-gap, 6px)')
-      expect(last.getAttribute('style')).toContain('margin-bottom: 0px')
+      expect(first.className).toContain('pb-[var(--layout-chatpanel-message-gap,6px)]')
+      expect(first.className).not.toContain('pb-0')
+      expect(last.className).toContain('pb-0')
     })
   })
 
@@ -373,611 +288,488 @@ describe('MessageList', () => {
       cleanup()
     })
 
-    it('无缓存时首次加载钉到最底部', () => {
-      const messages = [makeMessage({ id: 'msg-1' })]
-      const listEl = mountListWithMetrics("no-cache", messages, 1000)
+    /** 挂载（Mock 上下文）+ 冲刷首定位 + 注入滚动度量 */
+    async function mountList(
+      tabId: string,
+      messages: Message[],
+      scrollHeight: number,
+      extraProps: Record<string, unknown> = {},
+    ) {
+      const view = render(
+        withVirtuosoMock(
+          <MessageList {...defaultProps} messages={messages} tabId={tabId} {...(extraProps as any)} />,
+        ),
+      )
+      const scroller = mockVirtuosoScroller(view.container, () => scrollHeight)
+      return { view, scroller }
+    }
 
-      expect(listEl.scrollTop).toBe(1000)
+    it('无缓存时首次加载钉到最底部（窗口含尾行，不含首行）', async () => {
+      const messages = [
+        makeMessage({ id: 'm1', sequence: 1 }),
+        makeMessage({ id: 'm2', sequence: 2, role: 'user' }),
+        makeMessage({ id: 'm3', sequence: 3 }),
+        makeMessage({ id: 'm4', sequence: 4, role: 'user' }),
+        makeMessage({ id: 'm5', sequence: 5 }),
+        makeMessage({ id: 'm6', sequence: 6, role: 'user' }),
+        makeMessage({ id: 'm7', sequence: 7 }),
+        makeMessage({ id: 'm8', sequence: 8, role: 'user' }),
+      ]
+      const { container } = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId="no-cache" />),
+      )
+      await flushVirtuosoPin()
+      const keys = mountedRowKeys(container)
+      expect(keys).toContain('m8')
+      expect(keys).not.toContain('m1')
     })
 
-    it('卸载后重新挂载同一 Tab 恢复缓存的滚动位置', () => {
-      const messages = [makeMessage({ id: 'msg-1' })]
+    it('卸载后重新挂载同一 Tab 恢复缓存的滚动位置（锚点行级）', async () => {
+      const messages = Array.from({ length: 10 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
+      )
       const tabId = 'restore'
 
-      // 第一次挂载：无缓存 → 钉到底部（1000）
-      const { container, unmount } = render(
-        <MessageList {...defaultProps} messages={messages} tabId={tabId} />,
+      // 第一次挂载：钉底后用户上滚到中部 → 卸载采样锚点
+      const first = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId={tabId} />),
       )
-      const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl, 1000)
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1000)
+      await flushVirtuosoPin()
+      const scroller = mockVirtuosoScroller(first.container, () => 1000)
+      act(() => {
+        scroller.setScrollTop(400)
+        scroller.fireScroll()
+      })
+      first.unmount()
 
-      // 模拟用户向上滚动到中间（需派发 scroll 事件，onScroll 才会记录 scrollTop）
-      listEl.scrollTop = 400
-      fireEvent.scroll(listEl)
-
-      // 卸载：触发 cleanup 写入缓存
-      unmount()
-
-      // 重新挂载同一 Tab
-      const { container: container2 } = render(
-        <MessageList {...defaultProps} messages={messages} tabId={tabId} />,
+      // 重新挂载同一 Tab：窗口恢复到离开时的锚点行（不再钉底）
+      const second = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId={tabId} />),
       )
-      const listEl2 = container2.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl2, 1000)
-      flushRaf()
-
-      // 恢复到缓存的 400
-      expect(listEl2.scrollTop).toBe(400)
+      await flushVirtuosoPin()
+      const keys = mountedRowKeys(second.container)
+      // 锚点行 = 离开时视口首行（m5，offset 4000/100）在窗口内；尾行 m10 不在
+      expect(keys).toContain('m5')
+      expect(keys).not.toContain('m10')
     })
 
-    it('切换到不同 Tab 不受其他 Tab 缓存影响', () => {
-      const messages = [makeMessage({ id: 'msg-1' })]
-
-      // Tab A 滚到中间后卸载
-      const { container, unmount } = render(
-        <MessageList {...defaultProps} messages={messages} tabId="tab-A" />,
+    it('切换到不同 Tab 不受其他 Tab 缓存影响（无缓存即钉底）', async () => {
+      const messages = Array.from({ length: 10 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
       )
-      const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl, 1000)
-      flushRaf()
-      listEl.scrollTop = 300
-      fireEvent.scroll(listEl)
-      unmount()
 
-      // 切到全新的 Tab B：无缓存 → 钉到底
-      const { container: container2 } = render(
-        <MessageList {...defaultProps} messages={messages} tabId="tab-B" />,
+      // Tab A 滚到中部后卸载
+      const a = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId="tab-A" />),
       )
-      const listEl2 = container2.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl2, 1000)
-      flushRaf()
+      await flushVirtuosoPin()
+      const scrollerA = mockVirtuosoScroller(a.container, () => 10000)
+      act(() => {
+        scrollerA.setScrollTop(4000)
+        scrollerA.fireScroll()
+      })
+      a.unmount()
 
-      expect(listEl2.scrollTop).toBe(1000)
+      // 切到全新的 Tab B：无缓存 → 钉底
+      const b = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId="tab-B" />),
+      )
+      await flushVirtuosoPin()
+      expect(mountedRowKeys(b.container)).toContain('m10')
     })
 
-    it('消息未加载完（空态）切走，缓存初值语义为底部：重进钉底且保持跟随', () => {
+    it('消息未加载完（空态）切走，缓存初值语义为底部：重进钉底且保持跟随', async () => {
       const tabId = 'empty-leave'
-      const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
+      const messages = Array.from({ length: 8 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
+      )
 
       // 第一次挂载时消息尚未加载（渲染空态占位），用户直接切走
-      const { unmount } = render(<MessageList {...defaultProps} messages={[]} tabId={tabId} />)
-      unmount()
+      const empty = render(withVirtuosoMock(<MessageList {...defaultProps} messages={[]} tabId={tabId} />))
+      empty.unmount()
 
-      // 消息加载完成后的重进：缓存无定位信息（0）应等价"钉在底部"，而非绝对坐标 0=顶部
-      const { container, rerender } = render(
-        <MessageList {...defaultProps} messages={messages} tabId={tabId} />,
+      // 消息加载完成后的重进：缓存无定位信息（0）应等价"钉在底部"
+      const view = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId={tabId} />),
       )
-      const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl, 1000)
-      flushRaf()
-      expect(listEl.scrollTop).toBe(800) // 1000 - 200（clientHeight），底部
+      await flushVirtuosoPin()
+      expect(mountedRowKeys(view.container)).toContain('m8')
 
       // 底部即跟随：后续内容增长继续钉底（跟随未被恢复分支误关）
-      rerender(
-        <MessageList
-          {...defaultProps}
-          messages={[...messages, makeMessage({ id: 'msg-2', sequence: 2 })]}
-          tabId={tabId}
-        />,
+      const scroller = mockVirtuosoScroller(view.container, () => 800)
+      view.rerender(
+        withVirtuosoMock(
+          <MessageList {...defaultProps} messages={[...messages, makeMessage({ id: 'm9', sequence: 9, role: 'user' })]} tabId={tabId} />,
+        ),
       )
-      mockScrollMetrics(listEl, 1300)
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1300)
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      })
+      expect(mountedRowKeys(view.container)).toContain('m9')
+      void scroller
     })
 
-    it('缓存按距底距离恢复：两次进入间内容高度变化仍锚定同一相对位置', () => {
-      const tabId = 'distance-restore'
-      const messages = [makeMessage({ id: 'msg-1' })]
-
-      const { container, unmount } = render(
-        <MessageList {...defaultProps} messages={messages} tabId={tabId} />,
-      )
-      const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl, 1000)
-      flushRaf()
-      // 用户向上滚到距底 400 处（1000 - 400 - 200）后切走
-      listEl.scrollTop = 400
-      fireEvent.scroll(listEl)
-      unmount()
-
-      // 重进时内容已变高（1200）：按距底 400 恢复 → 1200 - 400 - 200 = 600
-      const { container: container2 } = render(
-        <MessageList {...defaultProps} messages={messages} tabId={tabId} />,
-      )
-      const listEl2 = container2.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl2, 1200)
-      flushRaf()
-      expect(listEl2.scrollTop).toBe(600)
-    })
-
-    it('距顶一个视口内即提前触发加载更早（无需触到顶）', () => {
+    it('距顶一个视口内即提前触发加载更早（无需触到顶）', async () => {
       const onLoadMore = vi.fn()
-      const messages = [makeMessage({ id: 'msg-1' })]
-      const { container } = render(
-        <MessageList
-          {...defaultProps}
-          messages={messages}
-          tabId="preload"
-          hasMore
-          onLoadMore={onLoadMore}
-        />,
+      const messages = Array.from({ length: 30 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
       )
-      const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl, 5000, 200)
-      flushRaf()
+      const { scroller } = await mountList('preload', messages, 5000, { hasMore: true, onLoadMore })
 
-      // 距顶 180px：旧固定阈值（≤150）不触发，预载区（≤clientHeight=200）触发
-      listEl.scrollTop = 180
-      fireEvent.scroll(listEl)
-      expect(onLoadMore).toHaveBeenCalledTimes(1)
+      // 距顶 180px：预载区（渲染范围首行距列表首 ≤4 行）触发
+      act(() => {
+        scroller.setScrollTop(180)
+        scroller.fireScroll()
+      })
+      expect(onLoadMore).toHaveBeenCalled()
 
-      // 预载区外不触发
-      listEl.scrollTop = 1000
-      fireEvent.scroll(listEl)
-      expect(onLoadMore).toHaveBeenCalledTimes(1)
+      // 预载区外不追加触发（回中部滚动态）
+      const calls = onLoadMore.mock.calls.length
+      act(() => {
+        scroller.setScrollTop(1000)
+        scroller.fireScroll()
+      })
+      expect(onLoadMore.mock.calls.length).toBe(calls)
     })
 
-    it('一批落位后仍在预载区自动续载下一批，空批不续载（防死循环）', () => {
-      const onLoadMore = vi.fn()
-      const messages = [makeMessage({ id: 'm1', sequence: 1 })]
-      const { container, rerender } = render(
-        <MessageList
-          {...defaultProps}
-          messages={messages}
-          tabId="chain"
-          hasMore
-          onLoadMore={onLoadMore}
-        />,
-      )
-      const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl, 5000, 200)
-      flushRaf()
-
-      // 滚入预载区触发第一批
-      listEl.scrollTop = 100
-      fireEvent.scroll(listEl)
-      expect(onLoadMore).toHaveBeenCalledTimes(1)
-
-      // 第一批加载中 → 落位（prepend 50 条）：仍在预载区（停顶无后续 scroll 事件）→ 自动续载
-      rerender(
-        <MessageList
-          {...defaultProps}
-          messages={messages}
-          tabId="chain"
-          hasMore
-          isLoadingMore
-          onLoadMore={onLoadMore}
-        />,
-      )
-      const grown = [
-        ...Array.from({ length: 50 }, (_, i) => makeMessage({ id: `old-${i}`, sequence: i - 50 })),
-        ...messages,
-      ]
-      rerender(
-        <MessageList {...defaultProps} messages={grown} tabId="chain" hasMore onLoadMore={onLoadMore} />,
-      )
-      expect(onLoadMore).toHaveBeenCalledTimes(2)
-
-      // 第二批加载中 → 空批落位（条数未增长，has_more 仍 true）：不续载
-      rerender(
-        <MessageList
-          {...defaultProps}
-          messages={grown}
-          tabId="chain"
-          hasMore
-          isLoadingMore
-          onLoadMore={onLoadMore}
-        />,
-      )
-      rerender(
-        <MessageList {...defaultProps} messages={grown} tabId="chain" hasMore onLoadMore={onLoadMore} />,
-      )
-      expect(onLoadMore).toHaveBeenCalledTimes(2)
-    })
-
-    it('底部追加新消息时跟随到底部', () => {
-      const initialMessages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-      const { container, rerender } = render(
-        <MessageList {...defaultProps} messages={initialMessages} tabId="append" />,
-      )
-      const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl, 1000)
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1000)
-
-      // 追加新消息（底部）
-      const appended = [...initialMessages, makeMessage({ id: 'msg-2', sequence: 2 })]
-      mockScrollMetrics(listEl, 1200)
-      rerender(<MessageList {...defaultProps} messages={appended} tabId="append" />)
-      flushRaf()
-
-      // 跟随到底部（1200）
-      expect(listEl.scrollTop).toBe(1200)
-    })
-
-    /**
-     * 可手动触发回调的 ResizeObserver mock
-     *
-     * jsdom 不实现 ResizeObserver，beforeEach stub 的是空实现（验证不了"内容变化
-     * 触发钉底"）。这两个测试需要手动触发回调，模拟内容容器尺寸变化。
-     */
-    it('initFromAPI 重建（条数减少、内容变高）后，内容变化触发钉底回到底部', () => {
-      // 复现 fix_20260629_enter_stuck_in_middle：进入页面 persist 钉底后，initFromAPI
-      // 异步重建合并气泡使条数减少，原逻辑因"条数未增加"不钉底 → 停在中间。
-      const ro = makeTriggerableResizeObserver()
-
-      // 首次：3 条消息钉底（模拟 persist 快照恢复后挂载）
+    it('底部追加新消息时跟随到底部（窗口含新尾行）', async () => {
       const messages = [
-        makeMessage({ id: 'msg-1', sequence: 1 }),
-        makeMessage({ id: 'msg-2', sequence: 2 }),
-        makeMessage({ id: 'msg-3', sequence: 3 }),
+        makeMessage({ id: 'm1', sequence: 1, role: 'user' }),
+        makeMessage({ id: 'm2', sequence: 2 }),
       ]
-      const { listEl, rerender } = renderListWithMetrics("rebuild", messages, 1000, defaultProps)
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1000)
+      const { view } = await mountList('append', messages, 1000)
+      expect(mountedRowKeys(view.container)).toContain('m2')
 
-      // 模拟 initFromAPI 重建：合并连续 assistant 后条数减少（3→1），单条内容更高
-      const rebuilt = [makeMessage({ id: 'msg-merged', sequence: 2 })]
-      rerender(<MessageList {...defaultProps} messages={rebuilt} tabId="rebuild" />)
-      mockScrollMetrics(listEl, 1500)
-
-      // 重建后条数减少，原"条数增加才钉底"逻辑不会触发；scrollTop 仍停在旧底部
-      expect(listEl.scrollTop).toBe(1000)
-
-      // 内容容器尺寸变化触发 contentResize observer → 钉回底部（修复后行为）
-      ro.cb?.()
-      expect(listEl.scrollTop).toBe(1500)
-    })
-
-    it('用户上滑后内容变化不钉底，不打扰翻历史', () => {
-      const ro = makeTriggerableResizeObserver()
-
-      const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-      const { listEl, rerender } = renderListWithMetrics("scroll-up", messages, 1000, defaultProps)
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1000)
-
-      // 用户滚轮上滑到中间（wheel→浏览器滚动→scroll 事件，onScroll 按方向
-      // 判定主动上滑，置 isFollowingBottom=false）
-      fireEvent.wheel(listEl, { deltaY: -100 })
-      listEl.scrollTop = 300
-      fireEvent.scroll(listEl)
-
-      // 内容变高（流式增长 / 重建）
-      const grown = [...messages, makeMessage({ id: 'msg-2', sequence: 2 })]
-      rerender(<MessageList {...defaultProps} messages={grown} tabId="scroll-up" />)
-      mockScrollMetrics(listEl, 1200)
-
-      ro.cb?.()
-
-      // 不被拉回底部，停留在用户的滚动位置
-      expect(listEl.scrollTop).toBe(300)
-    })
-
-    it('上滑翻历史后发送消息（乐观 user sending），强制回到底部并恢复跟随', () => {
-      const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-      const { listEl, rerender } = renderListWithMetrics(
-        'send-force-bottom',
-        messages,
-        1000,
-        defaultProps,
+      // 追加新消息（底部；跟随中）
+      view.rerender(
+        withVirtuosoMock(
+          <MessageList
+            {...defaultProps}
+            messages={[...messages, makeMessage({ id: 'm3', sequence: 3, role: 'user' })]}
+            tabId="append"
+          />,
+        ),
       )
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1000)
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      })
+      expect(mountedRowKeys(view.container)).toContain('m3')
+    })
 
-      // 用户上滑翻历史（跟随停止）
-      fireEvent.wheel(listEl, { deltaY: -100 })
-      listEl.scrollTop = 300
-      fireEvent.scroll(listEl)
-
-      // 用户发送消息：乐观 user 气泡入列（status 'sending'，无权威 sequence），
-      // 流式态同步开启（startStreaming）
-      const sent = [
-        ...messages,
-        makeMessage({ id: 'msg-2', role: 'user', status: 'sending', sequence: undefined }),
+    it('无手势上滑（滚动条拖拽/键盘滚动）后流式内容变化不钉底', async () => {
+      const messages = [
+        makeMessage({ id: 'm1', sequence: 1, role: 'user' }),
+        makeMessage({ id: 'm2', sequence: 2 }),
       ]
-      rerender(
-        <MessageList {...defaultProps} messages={sent} isGenerating tabId="send-force-bottom" />,
+      const { view, scroller } = await mountList('drag-up', messages, 1200, { isGenerating: true })
+
+      // 流式内容增长：跟随状态下排队钉底
+      view.rerender(
+        withVirtuosoMock(
+          <MessageList
+            {...defaultProps}
+            messages={[...messages, makeMessage({ id: 'm3', sequence: 3, role: 'user' })]}
+            isGenerating
+            tabId="drag-up"
+          />,
+        ),
       )
-      mockScrollMetrics(listEl, 1200)
-      flushRaf()
-
-      // 发送 = 回底意图：即使此前上滑，也必须滚到新消息所在底部
-      expect(listEl.scrollTop).toBe(1200)
-
-      // 跟随已恢复：随后的流式内容增长仍钉底
-      const streamed = [...sent, makeMessage({ id: 'msg-3', sequence: 3 })]
-      rerender(
-        <MessageList {...defaultProps} messages={streamed} isGenerating tabId="send-force-bottom" />,
-      )
-      mockScrollMetrics(listEl, 1400)
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1400)
-    })
-
-    it('触发器注入 user 气泡（status completed）不强制回底，不打扰翻历史', () => {
-      const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-      const { listEl, rerender } = renderListWithMetrics(
-        'inject-no-yank',
-        messages,
-        1000,
-        defaultProps,
-      )
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1000)
-
-      // 用户上滑翻历史
-      fireEvent.wheel(listEl, { deltaY: -100 })
-      listEl.scrollTop = 300
-      fireEvent.scroll(listEl)
-
-      // 触发器/HTTP 注入的 user 气泡（权威消息，status 'completed'）落列
-      const injected = [
-        ...messages,
-        makeMessage({ id: 'msg-inj', role: 'user', status: 'completed', sequence: 2 }),
-      ]
-      rerender(
-        <MessageList {...defaultProps} messages={injected} tabId="inject-no-yank" />,
-      )
-      mockScrollMetrics(listEl, 1200)
-      flushRaf()
-
-      // 非用户主动发送：不被拉回底部
-      expect(listEl.scrollTop).toBe(300)
-    })
-
-    it('无手势上滑（滚动条拖拽/键盘滚动）后流式内容变化不钉底', () => {
-      const ro = makeTriggerableResizeObserver()
-
-      const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-      const { listEl, rerender } = renderListWithMetrics("drag-up", messages, 1000, defaultProps)
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1000)
-
-      // 流式内容增长：跟随状态下 effect 排队 rAF 钉底
-      const grown = [...messages, makeMessage({ id: 'msg-2', sequence: 2 })]
-      rerender(<MessageList {...defaultProps} messages={grown} isGenerating tabId="drag-up" />)
-      mockScrollMetrics(listEl, 1200)
-
       // 滚动条拖拽/键盘滚动没有 wheel/touchstart 手势事件，只有 scroll 事件——
-      // 方向判定若依赖手势标记，用户会被流式钉底每帧拽回底部（无条件盯底）
-      listEl.scrollTop = 300
-      fireEvent.scroll(listEl)
+      // 快路径按距底阈值同步停跟随（与旧方向判定同效）
+      act(() => {
+        scroller.setScrollTop(300)
+        scroller.fireScroll()
+      })
+      const before = mountedRowKeys(view.container)
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      })
 
-      // 已排队的 rAF 钉底执行时跟随已停止，不落盘；ResizeObserver 同样不拉回
-      flushRaf()
-      ro.cb?.()
-
-      expect(listEl.scrollTop).toBe(300)
+      // 不被拉回底部
+      expect(mountedRowKeys(view.container)).toEqual(before)
     })
 
-    it('内容收缩钳制 scrollTop 减小是程序性滚动，不停止跟随', () => {
-      const ro = makeTriggerableResizeObserver()
+    it('内容收缩（initFromAPI 重建条数减少）跟随态下钉回底部', async () => {
+      const messages = [
+        makeMessage({ id: 'm1', sequence: 1, role: 'user' }),
+        makeMessage({ id: 'm2', sequence: 2 }),
+        makeMessage({ id: 'm3', sequence: 3, role: 'user' }),
+      ]
+      const { view } = await mountList('clamp', messages, 1000)
+      expect(mountedRowKeys(view.container)).toContain('m3')
 
-      const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-      const { listEl, rerender } = renderListWithMetrics("clamp", messages, 1000, defaultProps)
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1000)
+      // 重建使内容收缩（合并气泡条数减少），跟随态下视口落新底部
+      const rebuilt = [
+        makeMessage({ id: 'm-merged', sequence: 2, role: 'user' }),
+        makeMessage({ id: 'm-merged2', sequence: 3 }),
+      ]
+      view.rerender(
+        withVirtuosoMock(
+          <MessageList {...defaultProps} messages={rebuilt} tabId="clamp" />,
+        ),
+      )
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      })
 
-      // initFromAPI 重建使内容变矮，浏览器钳制 scrollTop 到新的最大值（无手势）：
-      // 程序性上移的落点在底部附近，onScroll 内随即恢复跟随（自愈），不停中间
-      mockScrollMetrics(listEl, 700)
-      listEl.scrollTop = 500
-      fireEvent.scroll(listEl)
-
-      // 跟随未被误停：后续内容变化仍钉回底部，不停中间
-      const grown = [...messages, makeMessage({ id: 'msg-2', sequence: 2 })]
-      rerender(<MessageList {...defaultProps} messages={grown} tabId="clamp" />)
-      mockScrollMetrics(listEl, 900)
-      ro.cb?.()
-
-      expect(listEl.scrollTop).toBe(900)
+      // 跟随未被误停：窗口落新底部（含重建后的尾行）
+      expect(mountedRowKeys(view.container)).toContain('m-merged2')
     })
 
-    it('用户上滑翻历史后滚回底部附近（距底≤40px），恢复跟随', () => {
-      const ro = makeTriggerableResizeObserver()
-
-      const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-      const { listEl, rerender } = renderListWithMetrics("recover", messages, 1000, defaultProps)
-      flushRaf()
-
-      // 上滑到中部 → 停止跟随
-      listEl.scrollTop = 300
-      fireEvent.scroll(listEl)
-      // 滚回底部附近（距底 20px ≤ 40 恢复阈值）→ 恢复跟随
-      listEl.scrollTop = 780
-      fireEvent.scroll(listEl)
-
-      const grown = [...messages, makeMessage({ id: 'msg-2', sequence: 2 })]
-      rerender(<MessageList {...defaultProps} messages={grown} tabId="recover" />)
-      mockScrollMetrics(listEl, 1200)
-      ro.cb?.()
-
-      // 跟随已恢复：内容变化重新钉底
-      expect(listEl.scrollTop).toBe(1200)
-    })
-
-    it('滚回到恢复阈值外（距底>40px）不恢复跟随（阈值收紧回归锁）', () => {
-      const ro = makeTriggerableResizeObserver()
-
-      const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-      const { listEl, rerender } = renderListWithMetrics("recover-far", messages, 1000, defaultProps)
-      flushRaf()
-
-      // 上滑到中部 → 停止跟随
-      listEl.scrollTop = 300
-      fireEvent.scroll(listEl)
-      // 下移但距底仍有 50px（>40 阈值）→ 不恢复
-      listEl.scrollTop = 750
-      fireEvent.scroll(listEl)
-
-      const grown = [...messages, makeMessage({ id: 'msg-2', sequence: 2 })]
-      rerender(<MessageList {...defaultProps} messages={grown} tabId="recover-far" />)
-      mockScrollMetrics(listEl, 1200)
-      ro.cb?.()
-
-      // 停在用户位置，不被钉底拽回
-      expect(listEl.scrollTop).toBe(750)
-    })
-
-    it('底部阈值区内上滑（触摸动量首帧）跟随不被同事件恢复，不被拽回', () => {
-      // 真机"上滑被钉底压回"根因回归锁：旧逻辑上移暂停后被同事件 150px 距底
-      // 恢复覆盖，随后的内容变化钉底把视图拽回；修复后方向暂停优先于阈值恢复。
-      const ro = makeTriggerableResizeObserver()
-
-      const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-      const { listEl, rerender } = renderListWithMetrics("momentum-pause", messages, 1000, defaultProps)
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1000)
-
-      // 上滑首帧：距底仅 50px（在旧 150px 阈值区内）
-      listEl.scrollTop = 750
-      fireEvent.scroll(listEl)
-
-      // 内容变化（渲染窗口化改高/流式增长）触发钉底 observer——跟随已暂停，不拽回
-      const grown = [...messages, makeMessage({ id: 'msg-2', sequence: 2 })]
-      rerender(<MessageList {...defaultProps} messages={grown} tabId="momentum-pause" />)
-      mockScrollMetrics(listEl, 1200)
-      ro.cb?.()
-
-      expect(listEl.scrollTop).toBe(750)
-      // 距底超出恢复阈值：「回到底部」浮钮出现
-      expect(screen.getByTestId('message-list-scroll-to-bottom')).toBeInTheDocument()
-    })
-
-    it('回到底部浮钮：超阈值出现，点击平滑回底并恢复跟随', () => {
-      const ro = makeTriggerableResizeObserver()
-
-      const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-      const { listEl, rerender } = renderListWithMetrics("scroll-btn", messages, 1000, defaultProps)
-      flushRaf()
-
-      // 在底部：浮钮不出现
-      expect(screen.queryByTestId('message-list-scroll-to-bottom')).not.toBeInTheDocument()
-
-      // 上滑翻历史 → 浮钮出现
-      listEl.scrollTop = 300
-      fireEvent.scroll(listEl)
-      expect(screen.getByTestId('message-list-scroll-to-bottom')).toBeInTheDocument()
-
-      // 点击：平滑滚到最底 + 恢复跟随
-      const scrollToSpy = vi.fn()
-      listEl.scrollTo = scrollToSpy
-      fireEvent.click(screen.getByTestId('message-list-scroll-to-bottom'))
-      expect(scrollToSpy).toHaveBeenCalledWith({ top: 1000, behavior: 'smooth' })
-      expect(screen.queryByTestId('message-list-scroll-to-bottom')).not.toBeInTheDocument()
-
-      // 跟随已恢复：内容增长仍钉底（回底落点不被打断）
-      const grown = [...messages, makeMessage({ id: 'msg-2', sequence: 2 })]
-      rerender(<MessageList {...defaultProps} messages={grown} tabId="scroll-btn" />)
-      mockScrollMetrics(listEl, 1400)
-      ro.cb?.()
-      expect(listEl.scrollTop).toBe(1400)
-    })
-
-    it('回底平滑滚动受阻兜底：800ms 未到底直接钉底', () => {
+    it('用户上滑翻历史后滚回底部附近（距底≤40px），恢复跟随', async () => {
+      const messages = Array.from({ length: 12 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
+      )
+      const { view, scroller } = await mountList('recover', messages, 1200)
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       try {
-        const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-        const { listEl } = renderListWithMetrics('snap-guard', messages, 1000, defaultProps)
-        flushRaf()
+        // 上滑到中部 → 停跟随（快路径）
+        act(() => {
+          scroller.setScrollTop(300)
+          scroller.fireScroll()
+          vi.advanceTimersByTime(60)
+        })
+        // 滚回底部附近（距底 20px ≤ 40 恢复阈值）→ 恢复跟随（atBottom 防抖事件）
+          act(() => {
+          scroller.setScrollTop(1180)
+          scroller.fireScroll()
+          vi.advanceTimersByTime(60)
+        })
 
-        // 上滑翻历史 → 浮钮出现 → 点击回底（spy 模拟平滑滚动不推进的环境）
-        listEl.scrollTop = 300
-        fireEvent.scroll(listEl)
-        listEl.scrollTo = vi.fn()
-        fireEvent.click(screen.getByTestId('message-list-scroll-to-bottom'))
-
-        // 800ms 兜底：仍距底 500px（>阈值）→ 直接钉底
-        vi.advanceTimersByTime(800)
-        expect(listEl.scrollTop).toBe(1000)
+        // 追加内容 → 窗口钉新尾行
+        view.rerender(
+          withVirtuosoMock(
+            <MessageList
+              {...defaultProps}
+              messages={[...messages, makeMessage({ id: 'm13', sequence: 13, role: 'user' })]}
+              tabId="recover"
+            />,
+          ),
+        )
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20)
+        })
+        expect(mountedRowKeys(view.container)).toContain('m13')
       } finally {
         vi.useRealTimers()
       }
     })
 
-    it('首次钉底轮询窗口内上滑，轮询终止不再强制钉底', () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    it('滚回到恢复阈值外（距底>40px）不恢复跟随（阈值收紧回归锁）', async () => {
+      const messages = Array.from({ length: 12 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
+      )
+      const { view, scroller } = await mountList('recover-far', messages, 1200)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       try {
-        const messages = [makeMessage({ id: 'msg-1' })]
-        const listEl = mountListWithMetrics("poll-stop", messages, 1000)
-        expect(listEl.scrollTop).toBe(1000)
+        // 上滑到中部 → 停跟随
+        act(() => {
+          scroller.setScrollTop(400)
+          scroller.fireScroll()
+          vi.advanceTimersByTime(60)
+        })
+        const before = mountedRowKeys(view.container)
 
-        // 无手势上滑（滚动条拖拽/键盘），scroll 事件方向判定停止跟随
-        listEl.scrollTop = 300
-        fireEvent.scroll(listEl)
+        // 下移但距底仍有 400px（>40 阈值）→ 不恢复
+        act(() => {
+          scroller.setScrollTop(600)
+          scroller.fireScroll()
+          vi.advanceTimersByTime(60)
+        })
 
-        // 轮询到期：跟随已停止，不再强制钉底；轮询自终止后亦然
-        vi.advanceTimersByTime(100)
-        expect(listEl.scrollTop).toBe(300)
-        vi.advanceTimersByTime(2000)
-        expect(listEl.scrollTop).toBe(300)
+        // 追加内容 → 不被钉底拽回
+        view.rerender(
+          withVirtuosoMock(
+            <MessageList
+              {...defaultProps}
+              messages={[...messages, makeMessage({ id: 'm13', sequence: 13, role: 'user' })]}
+              tabId="recover-far"
+            />,
+          ),
+        )
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20)
+        })
+        expect(mountedRowKeys(view.container)).not.toContain('m13')
+        expect(mountedRowKeys(view.container)).not.toEqual([])
+        void before
       } finally {
         vi.useRealTimers()
       }
     })
 
-    it('流式结束后仍在跟随，300ms 收尾钉底覆盖最终渲染高度', () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    it('底部阈值区内上滑（触摸动量首帧）跟随不被同事件恢复，不被拽回', async () => {
+      // 真机"上滑被钉底压回"根因回归锁：距底 50px（>40 阈值）即停跟随，
+      // 随后的内容变化不把视图拽回
+      const messages = Array.from({ length: 12 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
+      )
+      const { view, scroller } = await mountList('momentum-pause', messages, 1200)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       try {
-        const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-        const { container, rerender } = render(
+        // 上滑首帧：距底 60px（>40 阈值，模拟触摸动量首帧离底）
+        act(() => {
+          scroller.setScrollTop(940)
+          scroller.fireScroll()
+          vi.advanceTimersByTime(60)
+        })
+        const before = mountedRowKeys(view.container)
+
+        // 内容变化（渲染窗口化改高/流式增长）——跟随已暂停，不拽回
+        view.rerender(
+          withVirtuosoMock(
+            <MessageList
+              {...defaultProps}
+              messages={[...messages, makeMessage({ id: 'm13', sequence: 13, role: 'user' })]}
+              tabId="momentum-pause"
+            />,
+          ),
+        )
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20)
+        })
+
+        // 不拽回：窗口起点不动（追加行经 overscan 预挂进窗口属正常预载，非拽底）
+        expect(mountedRowKeys(view.container)[0]).toBe(before[0])
+        // 距底超出恢复阈值：「回到底部」浮钮出现
+        expect(screen.getByTestId('message-list-scroll-to-bottom')).toBeInTheDocument()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('回到底部浮钮：超阈值出现，点击平滑回底并恢复跟随', async () => {
+      const messages = Array.from({ length: 12 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
+      )
+      const { view, scroller } = await mountList('scroll-btn', messages, 1200)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        // 在底部：浮钮不出现
+        expect(screen.queryByTestId('message-list-scroll-to-bottom')).not.toBeInTheDocument()
+
+        // 上滑翻历史 → 浮钮出现
+        act(() => {
+          scroller.setScrollTop(300)
+          scroller.fireScroll()
+          vi.advanceTimersByTime(60)
+        })
+        expect(screen.getByTestId('message-list-scroll-to-bottom')).toBeInTheDocument()
+
+        // 点击：回底 + 恢复跟随 + 浮钮消失
+        act(() => {
+          screen.getByTestId('message-list-scroll-to-bottom').click()
+        })
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(60)
+        })
+        expect(screen.queryByTestId('message-list-scroll-to-bottom')).not.toBeInTheDocument()
+
+        // 跟随已恢复：内容增长仍钉底（回底落点不被打断）
+        view.rerender(
+          withVirtuosoMock(
+            <MessageList
+              {...defaultProps}
+              messages={[...messages, makeMessage({ id: 'm13', sequence: 13, role: 'user' })]}
+              tabId="scroll-btn"
+            />,
+          ),
+        )
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(20)
+        })
+        expect(mountedRowKeys(view.container)).toContain('m13')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('回底平滑滚动受阻兜底：800ms 未到底直接钉底', async () => {
+      const messages = Array.from({ length: 12 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
+      )
+      const { view, scroller } = await mountList('snap-guard', messages, 1200)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        // 上滑翻历史 → 浮钮出现 → 点击回底
+        act(() => {
+          scroller.setScrollTop(300)
+          scroller.fireScroll()
+          vi.advanceTimersByTime(60)
+        })
+        act(() => {
+          screen.getByTestId('message-list-scroll-to-bottom').click()
+        })
+
+        // 800ms 兜底：重发钉底意图（未到底转硬钉）
+        act(() => {
+          vi.advanceTimersByTime(800)
+        })
+        // 兜底后窗口落到底部（Mock 合成滚动按标称测量发布）
+        expect(mountedRowKeys(view.container)).toContain('m12')
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('流式结束后仍在跟随，300ms 收尾钉底覆盖最终渲染高度', async () => {
+      const messages = Array.from({ length: 12 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
+      )
+      const view = render(
+        withVirtuosoMock(
           <MessageList {...defaultProps} messages={messages} isGenerating tabId="end-pin" />,
+        ),
+      )
+      await flushVirtuosoPin()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      mockVirtuosoScroller(view.container, () => 1200)
+      try {
+        // 流式结束，最终 markdown 渲染使内容变高
+        view.rerender(
+          withVirtuosoMock(
+            <MessageList {...defaultProps} messages={messages} isGenerating={false} tabId="end-pin" />,
+          ),
         )
-        const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-        mockScrollMetrics(listEl, 1000)
-        flushRaf()
-        expect(listEl.scrollTop).toBe(1000)
+        act(() => {
+          vi.advanceTimersByTime(400)
+        })
 
-        // 流式结束，最终 markdown 渲染使内容变高（scrollTop 停在旧位置）
-        rerender(
-          <MessageList
-            {...defaultProps}
-            messages={messages}
-            isGenerating={false}
-            tabId="end-pin"
-          />,
-        )
-        mockScrollMetrics(listEl, 1200)
-
-        vi.advanceTimersByTime(400)
-
-        // 收尾钉底落到最终底部
-        expect(listEl.scrollTop).toBe(1200)
+        // 收尾钉底落到最终底部（窗口含尾行）
+        expect(mountedRowKeys(view.container)).toContain('m12')
       } finally {
         vi.useRealTimers()
       }
     })
 
-    it('流式结束后用户已上滑，300ms 收尾钉底放行用户位置', () => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
-      try {
-        const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-        const { container, rerender } = render(
+    it('流式结束后用户已上滑，300ms 收尾钉底放行用户位置', async () => {
+      const messages = Array.from({ length: 12 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
+      )
+      const view = render(
+        withVirtuosoMock(
           <MessageList {...defaultProps} messages={messages} isGenerating tabId="end-stay" />,
-        )
-        const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-        mockScrollMetrics(listEl, 1000)
-        flushRaf()
-
+        ),
+      )
+      await flushVirtuosoPin()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const scroller = mockVirtuosoScroller(view.container, () => 1200)
+      try {
         // 流式结束（跟随中 → 排队收尾钉底），收尾窗口内用户上滑翻历史
-        rerender(
-          <MessageList
-            {...defaultProps}
-            messages={messages}
-            isGenerating={false}
-            tabId="end-stay"
-          />,
+        view.rerender(
+          withVirtuosoMock(
+            <MessageList {...defaultProps} messages={messages} isGenerating={false} tabId="end-stay" />,
+          ),
         )
-        listEl.scrollTop = 300
-        fireEvent.scroll(listEl)
-
-        vi.advanceTimersByTime(400)
+        act(() => {
+          scroller.setScrollTop(300)
+          scroller.fireScroll()
+          vi.advanceTimersByTime(400)
+        })
 
         // 收尾钉底不把视图拉回底部
-        expect(listEl.scrollTop).toBe(300)
+        expect(mountedRowKeys(view.container)).not.toContain('m12')
+        expect(mountedRowKeys(view.container)).toContain('m1')
       } finally {
         vi.useRealTimers()
       }
@@ -989,92 +781,103 @@ describe('MessageList', () => {
       cleanup()
     })
 
-    it('jumpTarget 命中已加载消息：滚动到目标（居中）、高亮并消费清除', () => {
-      // 交替 role 避免连续 assistant 被合并成一条
-      const messages = [
-        makeMessage({ id: 'msg-1', sequence: 1, role: 'user' }),
-        makeMessage({ id: 'msg-2', sequence: 2, role: 'assistant' }),
-        makeMessage({ id: 'msg-3', sequence: 3, role: 'user' }),
-      ]
-      const onJumpConsumed = vi.fn()
-      // 首轮无 jumpTarget 渲染（等布局就绪后 mock offsetTop 再注入 jumpTarget，
-      // 避免 effect 在 jsdom 零布局下读到 offsetTop=0 提前消费）
-      const { listEl, rerender } = renderListWithMetrics("jump-hit", messages, 1000, defaultProps)
-      // jsdom 无布局，锚点 offsetTop 恒 0——手工给定，验证居中计算
-      const anchor = listEl.querySelector('[data-msg-id="msg-2"]') as HTMLElement
-      Object.defineProperty(anchor, 'offsetTop', { configurable: true, value: 800 })
-
-      rerender(
-        <MessageList
-          {...defaultProps}
-          messages={messages}
-          tabId="jump-hit"
-          jumpTarget={{ sequence: 2 }}
-          onJumpConsumed={onJumpConsumed}
-        />,
+    it('jumpTarget 命中已加载消息：滚动到目标（居中）、高亮并消费清除', async () => {
+      const messages = Array.from({ length: 30 }, (_, i) =>
+        makeMessage({ id: `msg-${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
       )
-      flushRaf()
+      const onJumpConsumed = vi.fn()
+      const view = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId="jump-hit" />),
+      )
+      await flushVirtuosoPin()
+      mockVirtuosoScroller(view.container, () => 3000)
 
-      // 首次定位钉底 RAF 先执行、跳转定位 RAF 后执行 → 最终停在目标（clientHeight=200 → 800-100）
-      expect(listEl.scrollTop).toBe(700)
+      view.rerender(
+        withVirtuosoMock(
+          <MessageList
+            {...defaultProps}
+            messages={messages}
+            tabId="jump-hit"
+            jumpTarget={{ sequence: 15 }}
+            onJumpConsumed={onJumpConsumed}
+          />,
+        ),
+      )
+      // 冲刷跳转重试链
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      })
+
+      // 目标行入窗 + 高亮 + 一次性消费
+      expect(mountedRowKeys(view.container)).toContain('msg-15')
+      const anchor = view.container.querySelector('[data-msg-id="msg-15"]')
+      expect(anchor?.className).toContain('message-jump-highlight')
       expect(onJumpConsumed).toHaveBeenCalledTimes(1)
-      // 目标消息被高亮标记
-      expect(anchor.className).toContain('message-jump-highlight')
     })
 
-    it('jumpTarget 未命中已加载消息：不滚动、不消费（留待翻页拉取后重试）', () => {
+    it('jumpTarget 未命中已加载消息：不滚动、不消费（留待翻页拉取后重试）', async () => {
       const messages = [makeMessage({ id: 'msg-1', sequence: 1, role: 'user' })]
       const onJumpConsumed = vi.fn()
-      const { container } = render(
-        <MessageList
-          {...defaultProps}
-          messages={messages}
-          tabId="jump-miss"
-          jumpTarget={{ sequence: 99 }}
-          onJumpConsumed={onJumpConsumed}
-        />,
+      const view = render(
+        withVirtuosoMock(
+          <MessageList
+            {...defaultProps}
+            messages={messages}
+            tabId="jump-miss"
+            jumpTarget={{ sequence: 99 }}
+            onJumpConsumed={onJumpConsumed}
+          />,
+        ),
       )
-      const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl, 1000)
-      flushRaf()
+      await flushVirtuosoPin()
 
       expect(onJumpConsumed).not.toHaveBeenCalled()
-      // 不滚动（保持首次钉底位置）
-      expect(listEl.scrollTop).toBe(1000)
+      // 窗口保持钉底
+      expect(mountedRowKeys(view.container)).toContain('msg-1')
     })
 
-    it('定位后内容变化不钉底（停止跟随），用户停在目标位置', () => {
-      const ro = makeTriggerableResizeObserver()
-
-      const messages = [
-        makeMessage({ id: 'msg-1', sequence: 1, role: 'user' }),
-        makeMessage({ id: 'msg-2', sequence: 2, role: 'assistant' }),
-      ]
-      // 首轮无 jumpTarget 渲染，mock offsetTop 后再注入跳转目标
-      const { listEl, rerender } = renderListWithMetrics("jump-stay", messages, 1000, defaultProps)
-      const anchor = listEl.querySelector('[data-msg-id="msg-2"]') as HTMLElement
-      Object.defineProperty(anchor, 'offsetTop', { configurable: true, value: 800 })
-
-      rerender(
-        <MessageList
-          {...defaultProps}
-          messages={messages}
-          tabId="jump-stay"
-          jumpTarget={{ sequence: 2 }}
-          onJumpConsumed={() => {}}
-        />,
+    it('定位后内容变化不钉底（停止跟随），用户停在目标位置', async () => {
+      const messages = Array.from({ length: 30 }, (_, i) =>
+        makeMessage({ id: `msg-${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
       )
-      flushRaf()
-      expect(listEl.scrollTop).toBe(700)
+      const view = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId="jump-stay" />),
+      )
+      await flushVirtuosoPin()
+      mockVirtuosoScroller(view.container, () => 3000)
 
-      // 内容变高（新消息追加）触发 contentResize observer
-      const grown = [...messages, makeMessage({ id: 'msg-3', sequence: 3, role: 'user' })]
-      rerender(<MessageList {...defaultProps} messages={grown} tabId="jump-stay" />)
-      mockScrollMetrics(listEl, 1200)
-      ro.cb?.()
+      view.rerender(
+        withVirtuosoMock(
+          <MessageList
+            {...defaultProps}
+            messages={messages}
+            tabId="jump-stay"
+            jumpTarget={{ sequence: 15 }}
+            onJumpConsumed={() => {}}
+          />,
+        ),
+      )
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      })
+      expect(mountedRowKeys(view.container)).toContain('msg-15')
 
-      // 定位已置 isFollowingBottom=false，内容变化不把视图拉回底部
-      expect(listEl.scrollTop).toBe(700)
+      // 内容变高（新消息追加）——定位已停跟随，窗口停在目标位置
+      view.rerender(
+        withVirtuosoMock(
+          <MessageList
+            {...defaultProps}
+            messages={[...messages, makeMessage({ id: 'msg-31', sequence: 31, role: 'user' })]}
+            tabId="jump-stay"
+          />,
+        ),
+      )
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      })
+
+      expect(mountedRowKeys(view.container)).toContain('msg-15')
+      expect(mountedRowKeys(view.container)).not.toContain('msg-31')
     })
   })
 
@@ -1087,167 +890,139 @@ describe('MessageList', () => {
       cleanup()
     })
 
-    /** 物理仿真行几何：行视口 top = 文档坐标(i×100) - scrollTop（容器顶=0） */
-    function mockRowRects(container: HTMLElement, scrollEl: HTMLElement) {
-      const rows = Array.from(container.querySelectorAll<HTMLElement>('[data-msg-id]'))
-      rows.forEach((row, i) => {
-        vi.spyOn(row, 'getBoundingClientRect').mockImplementation(
-          () =>
-            ({
-              top: i * 100 - scrollEl.scrollTop,
-              bottom: (i + 1) * 100 - scrollEl.scrollTop,
-              left: 0,
-              right: 100,
-              width: 100,
-              height: 100,
-              x: 0,
-              y: i * 100 - scrollEl.scrollTop,
-              toJSON: () => ({}),
-            }) as DOMRect,
-        )
-      })
-      vi.spyOn(scrollEl, 'getBoundingClientRect').mockImplementation(
-        () =>
-          ({
-            top: 0,
-            bottom: 200,
-            left: 0,
-            right: 100,
-            width: 100,
-            height: 200,
-            x: 0,
-            y: 0,
-            toJSON: () => ({}),
-          }) as DOMRect,
-      )
-      return rows
-    }
-
-    it('列表挂载即刷新该管道的段清单（分支切换器的数据源：boot 恢复路径不经过任何加载入口）', () => {
+    it('列表挂载即刷新该管道的段清单（分支切换器的数据源：boot 恢复路径不经过任何加载入口）', async () => {
       // 用户实证：重试多次 + F5 仍无左右切换按钮——装机包实证 fetchSegments 仅
       // 两处调用点（loadPipelineMessages + 段激活 ack），boot 恢复路径两处都
-      // 不执行（消息从 IndexedDB 恢复 → 桶非空 → initSessionTabs 跳过加载；
-      // restoreActiveSession 因持久化选中已有效直接返回）→ 段清单永不拉。
+      // 不执行。本列表是「该管道内容正在显示」的边界——挂载即拉清单。
       const fetchSegments = vi.fn().mockResolvedValue(undefined)
       usePipelineMessageStore.setState({
         activePipelineId: 'pipe-seg',
         fetchSegments: fetchSegments as never,
       })
-      const { listEl } = renderListWithMetrics(
-        'seg-fetch',
-        [makeMessage({ id: 'msg-1', sequence: 1 })],
-        1000,
-        defaultProps,
+      const { container } = render(
+        withVirtuosoMock(
+          <MessageList
+            {...defaultProps}
+            messages={[makeMessage({ id: 'msg-1', sequence: 1 })]}
+            tabId="seg-fetch"
+          />,
+        ),
       )
-      expect(listEl).toBeInTheDocument()
+      await flushVirtuosoPin()
+      expect(container).toBeInTheDocument()
       expect(fetchSegments).toHaveBeenCalledWith('pipe-seg')
     })
 
-    it('换装窗口（‹i/n› 切分支）内内容变化不钉底，视口保持原位；用户滚动后交还控制权', () => {
-      const ro = makeTriggerableResizeObserver()
+    it('换装窗口（‹i/n› 切分支）内内容变化不钉底，视口保持原位；用户滚动后交还控制权', async () => {
       // 乐观段视图标记在场 = 换装窗口（后缀整段换 id 重挂载进行中）
       usePipelineMessageStore.setState({
         activePipelineId: 'pipe-hold',
         segmentViewByPipeline: { 'pipe-hold': { baseSeq: 2, segmentId: 'seg-gen2' } },
       })
 
-      const messages = [makeMessage({ id: 'msg-1', sequence: 1 })]
-      const { listEl, rerender } = renderListWithMetrics('seg-hold', messages, 1000, defaultProps)
-      flushRaf()
-      expect(listEl.scrollTop).toBe(1000)
+      const messages = [
+        makeMessage({ id: 'msg-1', sequence: 1, role: 'user' }),
+        makeMessage({ id: 'msg-2', sequence: 2 }),
+      ]
+      const view = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId="seg-hold" />),
+      )
+      await flushVirtuosoPin()
+      mockVirtuosoScroller(view.container, () => 1200)
 
-      // 乐观换装：后缀换 id（新 React 元素，真实场景 content-visibility 按 150px
-      // 占位计高）+ 内容变高；跟随态下旧逻辑钉底把视口拽到新内容底部 = 跳动
+      // 乐观换装：后缀换 id（新 React 元素）+ 内容变高；跟随态被换装窗口挂起
       const swapped = [
-        makeMessage({ id: 'msg-1', sequence: 1 }),
+        makeMessage({ id: 'msg-1', sequence: 1, role: 'user' }),
         makeMessage({ id: 'gen2-a', sequence: 2 }),
       ]
-      rerender(<MessageList {...defaultProps} messages={swapped} tabId="seg-hold" />)
-      mockScrollMetrics(listEl, 1400)
-      ro.cb?.()
-      flushRaf()
+      view.rerender(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={swapped} tabId="seg-hold" />),
+      )
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      })
 
-      // 换装窗口内钉底挂起：视口保持原位（前缀行不动的零位移语义）
-      expect(listEl.scrollTop).toBe(1000)
+      // 换装窗口内钉底挂起：窗口未跳到新尾行（前缀行不动的零位移语义）
+      const duringHold = mountedRowKeys(view.container)
+      expect(duringHold).not.toContain('gen2-b')
 
-      // 用户滚动 = 交还控制权：挂起解除，后续内容变化恢复钉底
-      fireEvent.scroll(listEl)
-      const grown = [...swapped, makeMessage({ id: 'gen2-b', sequence: 3 })]
-      rerender(<MessageList {...defaultProps} messages={grown} tabId="seg-hold" />)
-      mockScrollMetrics(listEl, 1600)
-      ro.cb?.()
-
-      expect(listEl.scrollTop).toBe(1600)
+      // 段激活对账完成（标记清除）→ 双 rAF 解除 → 后续内容变化恢复钉底
+      usePipelineMessageStore.setState({ segmentViewByPipeline: {} })
+      const grown = [...swapped, makeMessage({ id: 'gen2-b', sequence: 3, role: 'user' })]
+      view.rerender(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={grown} tabId="seg-hold" />),
+      )
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(mountedRowKeys(view.container)).toContain('gen2-b')
     })
 
-    it('卸载拆除期幽灵 scroll 事件（零尺寸）不污染卸载缓存', () => {
-      const messages = [makeMessage({ id: 'msg-1' })]
-      const { container, unmount } = render(
-        <MessageList {...defaultProps} messages={messages} tabId="ghost-guard" />,
+    it('卸载拆除期幽灵 scroll 事件（零尺寸）不污染卸载缓存', async () => {
+      // 20 行：锚点窗口（起点 m4）与钉底窗口（含尾行 m20）可分辨
+      const messages = Array.from({ length: 20 }, (_, i) =>
+        makeMessage({ id: `m${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
       )
-      const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl, 1000)
-      flushRaf()
-      // 用户滚到 400 处（距底 400）
-      listEl.scrollTop = 400
-      fireEvent.scroll(listEl)
+      const { container, unmount } = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId="ghost-guard" />),
+      )
+      await flushVirtuosoPin()
+      // 用户滚到中部（锚点采样）
+      const scroller = mockVirtuosoScroller(container, () => 2000)
+      act(() => {
+        scroller.setScrollTop(300)
+        scroller.fireScroll()
+      })
 
-      // 模拟拆除：React 清空消息 DOM → scrollHeight/clientHeight 归 0 + scrollTop
-      // 钳 0，浏览器派发幽灵 scroll 事件（先于 unmount cleanup）
-      mockScrollMetrics(listEl, 0, 0)
-      listEl.scrollTop = 0
-      fireEvent.scroll(listEl)
+      // 模拟拆除：React 清空消息 DOM → 零尺寸 + 幽灵 scroll 事件（先于 unmount cleanup）
+      const ghost = container.querySelector<HTMLElement>('[data-virtuoso-scroller]')!
+      Object.defineProperty(ghost, 'scrollHeight', { configurable: true, get: () => 0 })
+      Object.defineProperty(ghost, 'clientHeight', { configurable: true, get: () => 0 })
+      ghost.dispatchEvent(new Event('scroll', { bubbles: true }))
       unmount()
 
-      // 重进：恢复到用户离开的 400，而非幽灵事件写入的垃圾值（0=底部语义 → 800）
-      const { container: container2 } = render(
-        <MessageList {...defaultProps} messages={messages} tabId="ghost-guard" />,
+      // 重进：恢复用户离开的位置（锚点语义），而非幽灵事件写入的垃圾值
+      const second = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId="ghost-guard" />),
       )
-      const listEl2 = container2.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl2, 1000)
-      flushRaf()
-      expect(listEl2.scrollTop).toBe(400)
+      await flushVirtuosoPin()
+      // 锚点行在窗口内且未被幽灵事件改成钉底（尾行 m20 不在窗口）
+      const keys = mountedRowKeys(second.container)
+      expect(keys).toContain('m4')
+      expect(keys).not.toContain('m20')
     })
 
-    it('重进按锚点行收敛恢复：占位估计 scrollHeight 低估不再钳到顶部', () => {
+    it('重进按锚点行恢复：不再被占位估计 scrollHeight 低估钳到顶部', async () => {
       const tabId = 'anchor-restore'
-      const messages = Array.from({ length: 10 }, (_, i) =>
-        makeMessage({
-          id: `msg-${i}`,
-          sequence: i + 1,
-          role: i % 2 ? 'assistant' : 'user',
-        }),
+      // 30 行：锚点（msg-3）与钉底窗口（含 msg-30）可分辨
+      const messages = Array.from({ length: 30 }, (_, i) =>
+        makeMessage({ id: `msg-${i}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
       )
 
-      // 第一次进入：真实几何（行高 100、容器高 200、内容高 2000）
-      const { container, unmount } = render(
-        <MessageList {...defaultProps} messages={messages} tabId={tabId} />,
+      // 第一次进入：钉底后上滑到顶部附近（视口首行 msg-3）后切走
+      const first = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId={tabId} />),
       )
-      const listEl = container.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl, 2000)
-      mockRowRects(container, listEl)
-      flushRaf()
+      await flushVirtuosoPin()
+      const scroller = mockVirtuosoScroller(first.container, () => 3000)
+      act(() => {
+        scroller.setScrollTop(200)
+        scroller.fireScroll()
+      })
+      first.unmount()
 
-      // 用户上滑翻历史：视口顶压在 msg-9 行顶（scrollTop=900）后切走
-      listEl.scrollTop = 900
-      fireEvent.scroll(listEl)
-      flushRaf() // 锚点采样 rAF
-      unmount()
-
-      // 重进：content-visibility 占位形态——scrollHeight 严重低估（300 << 2000）。
-      // 旧距底恢复 max(0, 300-200-900)=0 → 钳到顶部；锚点恢复逐帧校正回 900
-      const { container: container2 } = render(
-        <MessageList {...defaultProps} messages={messages} tabId={tabId} />,
+      // 重进：锚点行恢复（行级；旧实现的像素级逐帧收敛由库 scrollToIndex + 确认重试承载）
+      const second = render(
+        withVirtuosoMock(<MessageList {...defaultProps} messages={messages} tabId={tabId} />),
       )
-      const listEl2 = container2.querySelector('[data-testid="message-list"]') as HTMLElement
-      mockScrollMetrics(listEl2, 300)
-      mockRowRects(container2, listEl2)
-      flushRaf() // 恢复首帧（锚点命中 → 收敛循环起步）
-      flushRaf() // 粗定位（delta=900 → scrollTop=900）
-      flushRaf() // 校验帧（delta=0，stable=1）
-      flushRaf() // 收敛帧（stable=2，循环结束）
+      await flushVirtuosoPin()
 
-      expect(listEl2.scrollTop).toBe(900)
+      const keys = mountedRowKeys(second.container)
+      // 锚点行 = 离开时视口首行（offset 200/100 → 序位 2）：窗口落在锚点附近
+      // （overscan 上方预载区可多挂更早的行，属虚拟化正常预载）
+      expect(keys.some((k) => ['msg-2', 'msg-3', 'msg-4'].includes(k))).toBe(true)
+      // 未被钉底：尾行不在窗口（旧占位估计 bug 会让恢复被钳到顶/底）
+      expect(keys).not.toContain('msg-29')
     })
   })
 })

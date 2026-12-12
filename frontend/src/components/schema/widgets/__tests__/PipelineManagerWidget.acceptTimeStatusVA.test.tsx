@@ -37,6 +37,8 @@ vi.mock('@/hooks/queries/useAllTasksQuery', () => ({ useAllTasksQuery: () => ({ 
 vi.mock('@/hooks/queries/usePipelineRunsQuery', () => ({
   usePipelineRunsQuery: () => ({ data: fx.runs }),
   usePipelineStatesQuery: () => ({ data: fx.states }),
+  // 详情展开按 ids= 点拉（FE-10）：本文件不展开详情，挂起态即可
+  usePipelineStateDetailQuery: () => ({ data: undefined }),
   readPipelineRuns: () => ({ ...fx.runs }),
   updatePipelineRunsCache: vi.fn(),
 }))

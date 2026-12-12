@@ -2,24 +2,15 @@
 """Python 簇 H 缺口补测（cost_control 观测族）——coverage.xml 2026-09-14 口径缺行。
 
 靶单：
-- server.py `_trace_stats_dict` 读面单点（F10：真库连接 + 日/月共享 SQL 求和
-  + 明细累计；库缺失/查询失败降级全 0 + 留痕）、`_reshape_usage_statistics`
+- server.py traces 用量读面单点（F10：真库连接 + 统计 SQL 聚合
+  `_trace_usage_stats` / 明细 `_trace_usage_records`；库缺失/查询失败降级 + 留痕）、
+  `_reshape_usage_statistics`
   消耗字段单源消费该单点（manager 内存账本只持限额与费率派生基准）；
 - exceptions.py 50,52-54（_default_code 类名归一：去 Exception 后缀大写）、
-  62（__str__ 信封形态）；
-- tokenizer.py 41（构造期 KeyError 回退 encoding_for_model）、91-92
-  （count_messages 取编码器 KeyError 包装为 ValueError）。
-
-不可达行说明（逐条）：
-- tokenizer.py 41 与 91-92 的 except 支在 tiktoken 0.13 下**不可达**——该版本
-  对未知编码名抛 ValueError（非 KeyError），仓库现有测试也如实断言了这一事实
-  （tests/plugins/system/cost_control/test_tokenizer.py::test_invalid_encoding_name_fallback_unreachable）。
-  本文件用 monkeypatch 把外部依赖 tiktoken.get_encoding 改成抛 KeyError，恢复
-  "依赖升级/降级到抛 KeyError 的版本"时的分支语义，使该防御分支保持可执行、
-  可回归——这是外部依赖替身（非内部 mock），符合测试纪律。
+  62（__str__ 信封形态）。
 
 外部依赖替身：sqlite 走真实临时库（含真库 / 非数据库文件两种形态）；BudgetManager
-走真实实现（on_load 装配 + record_usage 记账）；tiktoken 按上条处理。
+走真实实现（on_load 装配 + record_usage 记账）。
 """
 
 from __future__ import annotations
@@ -37,7 +28,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import tiktoken
 
 pytestmark = pytest.mark.unit
 
@@ -48,12 +38,11 @@ sys.path.insert(0, str(_PLUGIN_DIR))
 
 # 裸名逐出：exceptions/budget_manager/config 等平铺名遍布各插件（llm 有同名
 # exceptions.py），收集期被别的插件占位会让本文件的平铺 import 打到错误实现。
-for _bare in ("exceptions", "budget_manager", "tokenizer", "config"):
+for _bare in ("exceptions", "budget_manager", "config"):
     sys.modules.pop(_bare, None)
 
 from budget_manager import reset_budget_manager  # noqa: E402
-from exceptions import BaseAppException, CostControlException  # noqa: E402
-from tokenizer import TokenCounter  # noqa: E402
+from agentos_plugin_sdk.exceptions import BaseAppException, CostControlException  # noqa: E402
 
 # 共享根（db_read / _libs 测试替身）：本文件自补（去重插入）
 _SHARED_ROOT = str(_PLUGIN_DIR.parent)
@@ -163,7 +152,7 @@ def _seed_trace_rows(path: Path, rows: list[tuple[int, str, str]]) -> None:
 
 
 # ═══════════════════════════════════════════════════════════
-# server.py：_trace_stats_dict 读面单点（F10）与 _reshape_usage_statistics 单源消费
+# server.py：traces 用量读面单点（F10）与 _reshape_usage_statistics 单源消费
 # ═══════════════════════════════════════════════════════════
 
 
@@ -257,15 +246,17 @@ class TestUsageStatisticsTracesAggregation:
 
 
 class TestTraceStatsSinglePoint:
-    """_trace_stats_dict 聚合单点（F10）：daily/monthly/total 共用一处，窗口语义
-    与 db-read 契约 traces 面（UTC）一致，替换前日/月按本地日期累计的旁路口径。"""
+    """traces 用量读面单点（F10）：统计走 `_trace_usage_stats`（SQL 聚合）、明细
+    走 `_trace_usage_records`，窗口语义与 db-read 契约 traces 面（UTC）一致，
+    替换前日/月按本地日期累计的旁路口径。"""
 
     def test_missing_tenant_fails_closed_without_query(self) -> None:
         """身份缺失组：tenant_id 空 = fail-closed 全 0，契约查询一次不发。"""
-        db = Path("unused.db")
-        fake = _install_db_read(server_mod, db)
-        stats = _run(server_mod._trace_stats_dict("", _TOK_A))
-        assert stats == {"daily": 0, "monthly": 0, "total": 0, "by_model": {}, "records": []}
+        fake = _install_db_read(server_mod, Path("unused.db"))
+        stats = _run(server_mod._trace_usage_stats("", _TOK_A))
+        records = _run(server_mod._trace_usage_records("", _TOK_A))
+        assert stats == {"daily": 0, "monthly": 0, "total": 0, "by_model": {}}
+        assert records == []
         assert fake.calls == []
 
     def test_empty_traces_table_all_zero(
@@ -275,8 +266,10 @@ class TestTraceStatsSinglePoint:
         db = tmp_path / "empty.db"
         _seed_trace_rows(db, [])
         _install_db_read(server_mod, db)
-        stats = _run(server_mod._trace_stats_dict("tenant-a", _TOK_A))
-        assert stats == {"daily": 0, "monthly": 0, "total": 0, "by_model": {}, "records": []}
+        stats = _run(server_mod._trace_usage_stats("tenant-a", _TOK_A))
+        records = _run(server_mod._trace_usage_records("tenant-a", _TOK_A))
+        assert stats == {"daily": 0, "monthly": 0, "total": 0, "by_model": {}}
+        assert records == []
 
     def test_multi_day_buckets_match_utc_windows(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
@@ -297,7 +290,8 @@ class TestTraceStatsSinglePoint:
         _seed_trace_rows(db, rows)
         _install_db_read(server_mod, db)
 
-        stats = _run(server_mod._trace_stats_dict("tenant-a", _TOK_A))
+        stats = _run(server_mod._trace_usage_stats("tenant-a", _TOK_A))
+        records = _run(server_mod._trace_usage_records("tenant-a", _TOK_A))
 
         assert stats["total"] == 700
         assert stats["daily"] == 100
@@ -310,8 +304,8 @@ class TestTraceStatsSinglePoint:
         assert stats["monthly"] == expected_monthly
         assert stats["monthly"] <= stats["total"]
         assert stats["by_model"] == {"m1": 500, "m2": 200}
-        assert [r["tokens"] for r in stats["records"]] == [100, 200, 400]
-        assert len(stats["records"]) == 3
+        assert [r["tokens"] for r in records] == [100, 200, 400]
+        assert len(records) == 3
 
 
 # ═══════════════════════════════════════════════════════════
@@ -364,62 +358,6 @@ class TestDefaultCodeDerivation:
         assert str(exc) == "[COSTCONTROL] 磁盘写入失败"
         assert repr(exc).startswith("CostControlException(message=")
         assert exc.to_dict()["code"] == "COSTCONTROL"
-
-
-# ═══════════════════════════════════════════════════════════
-# tokenizer.py：编码器回退与 KeyError 包装（外部依赖替身）
-# ═══════════════════════════════════════════════════════════
-
-
-class TestTokenizerEncodingKeyErrorBranches:
-    """tiktoken 抛 KeyError 版本下的两条防御分支（见模块 docstring 不可达说明）。"""
-
-    def test_constructor_falls_back_to_gpt4_encoding(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """41：构造期 get_encoding 抛 KeyError → 回退 encoding_for_model("gpt-4")。
-
-        断言可观察行为：实例可用且编码名与 gpt-4 的编码一致（cl100k_base）。
-        """
-        def _raising(name: str) -> Any:
-            raise KeyError(name)
-
-        monkeypatch.setattr(tiktoken, "get_encoding", _raising)
-        counter = TokenCounter("some-unknown-encoding")
-        assert counter.encoding.name == tiktoken.encoding_for_model("gpt-4").name
-        assert counter.count_tokens("hello") > 0
-
-    def test_count_messages_wraps_key_error_as_value_error(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """91-92：取编码器抛 KeyError → 包装为 ValueError（含编码名，fail-visible）。"""
-        def _raising(name: str) -> Any:
-            raise KeyError(name)
-
-        monkeypatch.setattr(tiktoken, "get_encoding", _raising)
-        counter = TokenCounter()
-        with pytest.raises(ValueError, match="无法获取编码器 cl100k_base") as excinfo:
-            counter.count_messages([{"role": "user", "content": "hi"}], model="gpt-4")
-        assert isinstance(excinfo.value.__cause__, KeyError)
-
-    def test_healthy_dependency_matches_real_encoder(self) -> None:
-        """对照支（真实依赖）：未替身时计数与 tiktoken 真值一致，包装分支不触发。"""
-        counter = TokenCounter()
-        messages = [
-            {"role": "user", "content": "你好世界"},
-            {"role": "assistant", "content": "ok"},
-        ]
-        encoding = tiktoken.get_encoding("cl100k_base")
-        expected = len(messages) * 4 + 3  # 每条消息开销 + 回复辅助开销
-        for message in messages:
-            expected += len(encoding.encode(message["role"]))
-            expected += len(encoding.encode(message["content"]))
-            expected += 4  # "role" + ": " 与 "content" + ": " 两档字段名开销
-        total = counter.count_messages(messages, model="gpt-4")
-        assert total == expected
-        assert total > len(messages) * 4  # 性质：含内容必高于纯开销下界
-
-    def test_unsupported_model_still_raises_value_error(self) -> None:
-        """守卫支：模型前缀不匹配 → ValueError（在取编码器之前拦截，不进 91-92）。"""
-        counter = TokenCounter()
-        with pytest.raises(ValueError, match="不支持的模型名称"):
-            counter.count_messages([{"role": "user", "content": "x"}], model="mystery-model")
 
 
 @pytest.mark.parametrize("suffix", ["Exception", "Fault"])

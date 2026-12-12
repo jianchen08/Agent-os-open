@@ -15,7 +15,7 @@ pytestmark = pytest.mark.unit
 
 class TestNewlineFidelityAndInsertCount:
     @pytest.mark.asyncio
-    async def test_all_five_write_actions_preserve_crlf_and_lf(self, tmp_path: Path) -> None:
+    async def test_all_write_actions_preserve_crlf_and_lf(self, tmp_path: Path) -> None:
         ws = tmp_path / "ws"
         ws.mkdir()
 
@@ -48,26 +48,6 @@ class TestNewlineFidelityAndInsertCount:
         assert sr_res.success is True
         assert crlf_file.read_bytes() == b"a\r\nB\r\nc\r\n"
 
-        ins_res = await fs_tools.file_write(
-            path="win.txt",
-            action="insert",
-            line=1,
-            content="X\r",
-            workspace=str(ws),
-        )
-        assert ins_res.success is True
-        assert crlf_file.read_bytes() == b"a\r\nX\r\nB\r\nc\r\n"
-
-        del_res = await fs_tools.file_write(
-            path="win.txt",
-            action="delete_lines",
-            start_line=2,
-            end_line=2,
-            workspace=str(ws),
-        )
-        assert del_res.success is True
-        assert crlf_file.read_bytes() == b"a\r\nB\r\nc\r\n"
-
         lf_file = ws / "unix.txt"
         lf_res = await fs_tools.file_write(
             path="unix.txt",
@@ -82,32 +62,29 @@ class TestNewlineFidelityAndInsertCount:
     @pytest.mark.parametrize(
         ("content", "expected_added"),
         [
-            ("", 1),
+            ("", 0),
             ("single", 1),
             ("one\ntwo", 2),
-            ("trailing\n", 2),
+            ("trailing\n", 1),
         ],
     )
-    async def test_insert_added_matches_actual_new_lines(
+    async def test_append_added_counts_content_lines(
         self, tmp_path: Path, content: str, expected_added: int
     ) -> None:
         ws = tmp_path / "ws"
         ws.mkdir()
         target = ws / "lines.txt"
-        target.write_bytes(b"first\nlast")
-        before_count = len(target.read_bytes().decode("utf-8").split("\n"))
+        target.write_bytes(b"first\nlast\n")
 
         res = await fs_tools.file_write(
             path="lines.txt",
-            action="insert",
-            line=1,
+            action="append",
             content=content,
             workspace=str(ws),
         )
         assert res.success is True
-        after_count = len(target.read_bytes().decode("utf-8").split("\n"))
         assert res.output["added"] == expected_added
-        assert after_count - before_count == expected_added
+        assert target.read_bytes() == b"first\nlast\n" + content.encode("utf-8")
 
 
 class TestCopyMoveDeleteContracts:

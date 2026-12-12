@@ -1,4 +1,4 @@
-/**
+/** @feature FP-INTERACT 交互能力（多轮交互流程） | @ci: frontend-test
  * MultiRoundInteractionFlow.test.tsx
  *
  * 验证 AC-1j: 多轮交互流程跑通（工具+交互+继续的循环）
@@ -20,12 +20,12 @@ import { useRealtimeEvents } from '@/hooks/useRealtimeEvents'
 import { useInteractionStore } from '@/stores/interactionStore'
 import { useLayoutModeStore } from '@/stores/layoutModeStore'
 import {
+  createCardProps,
   createMockMessage,
+  createPendingInteraction,
   createTextPart,
   createToolCallPart,
 } from './testUtils'
-import type { InteractionCardProps } from '@/components/chat/InteractionCard'
-import type { PendingInteraction } from '@/stores/interactionStore'
 
 // ---------------------------------------------------------------------------
 //  Mock: lucide-react
@@ -132,39 +132,6 @@ vi.mock('@/stores/sessionListStore', () => ({
 // ---------------------------------------------------------------------------
 //  工厂与辅助函数
 // ---------------------------------------------------------------------------
-
-/** 创建 PendingInteraction */
-function createPendingInteraction(
-  overrides: Partial<PendingInteraction> = {},
-): PendingInteraction {
-  return {
-    requestId: 'req-1',
-    mode: 'choice',
-    title: '交互请求',
-    description: '',
-    threadId: 'thread-1',
-    tabId: 'tab-1',
-    agentId: 'agent-1',
-    timestamp: new Date().toISOString(),
-    status: 'pending',
-    ...overrides,
-  }
-}
-
-/** 创建完整的 InteractionCardProps */
-function createCardProps(
-  overrides: Partial<InteractionCardProps> = {},
-): InteractionCardProps {
-  return {
-    interaction: createPendingInteraction(
-      overrides.interaction as Partial<PendingInteraction> | undefined,
-    ),
-    onRespondChoice: overrides.onRespondChoice ?? vi.fn(),
-    onRespondText: overrides.onRespondText ?? vi.fn(),
-    onNavigateToTab: overrides.onNavigateToTab ?? vi.fn(),
-    isSubmitting: overrides.isSubmitting ?? false,
-  }
-}
 
 /** 触发 WebSocket 事件 */
 function emitEvent(event: string, data: Record<string, unknown>) {

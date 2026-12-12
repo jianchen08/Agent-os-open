@@ -251,6 +251,8 @@ export function OnboardingPanel(): ReactNode {
               <div className="bg-border mt-1.5 h-1 w-full overflow-hidden rounded-full">
                 <div
                   className="bg-primary h-full rounded-full transition-all"
+                  // 进度百分比为运行期计算值，静态类名无法承载
+                  // eslint-disable-next-line no-restricted-syntax -- 同上
                   style={{ width: `${all === 0 ? 0 : (done / all) * 100}%` }}
                 />
               </div>
@@ -345,4 +347,3 @@ export function OnboardingPanel(): ReactNode {
   )
 }
 
-export default OnboardingPanel

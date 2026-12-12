@@ -1,9 +1,11 @@
 /**
  * ContextUsageWidget —— 输入框上下文用量指示器（chat-input 空间 context_usage 槽位）
  *
- * 数据源 = 管道 state（唯一真值）：消费共享的 pipelineStates query 缓存
- * （GET /api/v1/pipelines/state，30s 兜底轮询 + WS 重连/轮末 cost_update
- * 事件失效化），组件按当前激活 Tab 的 pipelineRunId 从中挑出本管道行，
+ * 数据源 = 当前管道全量 state 行（唯一真值）：FE-10 后 LLM 观测字段（llm_model
+ * / context_window / track.llm_usage / context.compression）只有当前管道消费面，
+ * 不进常驻索引——按 ids= 点拉单管道行（GET /api/v1/pipelines/state，与
+ * ModelSelectWidget 同键共享一次请求；WS 重连/轮末 cost_update 事件失效化随
+ * pipeline-states 前缀覆盖，不轮询），
  * 模型名、上下文窗口、用量三类真值全部出自该行（llm_model /
  * context_window / track.llm_usage）——不依赖 agents 异步列表，无加载竞态；
  * query 缓存跨消费方共享（任务管理页同源），重挂载/切标签先渲缓存再静默
@@ -21,7 +23,7 @@
 
 import { useMemo } from 'react'
 import { ContextUsageIndicator } from '@/components/chat/ContextUsageIndicator'
-import { usePipelineStatesQuery } from '@/hooks/queries/usePipelineRunsQuery'
+import { usePipelineStateDetailQuery } from '@/hooks/queries/usePipelineRunsQuery'
 import { useActiveTabPipelineId } from '@/hooks/useActiveExecutionContext'
 import { useModelContextInfo } from '@/hooks/useModelContextInfo'
 import { mapStateInfoToViewModel } from '@/services/api/pipelines'
@@ -33,12 +35,13 @@ export function ContextUsageWidget(props: Record<string, unknown>) {
   /** 当前激活 Tab 的管道坐标（响应式：切标签即重算，不串到别的管道） */
   const pipelineId = useActiveTabPipelineId()
 
-  /** 管道 state 摘要（共享 query 缓存；失效化/轮询由 query 层统一承担） */
-  const { data: states } = usePipelineStatesQuery()
+  /** 当前管道全量行（FE-10：LLM 观测字段只有当前管道消费面，不进常驻索引，
+   *  按 ids= 点拉——与 ModelSelectWidget 同键共享一次请求；事件失效化随
+   *  pipeline-states 前缀覆盖，不轮询） */
+  const { data: row } = usePipelineStateDetailQuery(pipelineId || undefined)
 
-  /** 从 state 注册表中挑出当前管道行的模型/窗口/用量（视图模型适配，上游唯一数据源） */
+  /** 从点拉行取模型/窗口/用量（视图模型适配，上游唯一数据源） */
   const { modelName, usage, stateContextWindow, compressionStatus } = useMemo(() => {
-    const row = pipelineId && states ? states[pipelineId] : undefined
     const view = row ? mapStateInfoToViewModel(row) : undefined
     return {
       modelName: view?.llmModel || staticModel,
@@ -46,7 +49,7 @@ export function ContextUsageWidget(props: Record<string, unknown>) {
       stateContextWindow: view?.contextWindow ?? 0,
       compressionStatus: view?.compressionStatus,
     }
-  }, [states, pipelineId, staticModel])
+  }, [row, staticModel])
 
   // 窗口真值=state 行 context_window；模型注册表按键精确查询，而实际模型名
   // （如 MiniMax-M3）与配置键（minimax-m3）大小写形态不一致，仅作行缺字段时兜底
@@ -90,4 +93,3 @@ export function ContextUsageWidget(props: Record<string, unknown>) {
   )
 }
 
-export default ContextUsageWidget

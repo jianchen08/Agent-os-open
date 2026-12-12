@@ -78,7 +78,7 @@ describe('声明注册表', () => {
       ['options', 'options_detail', 'text_input'].sort(),
     )
     expect([...resolveInteractionLayout(makeInteraction({ mode: 'conversation' })).features].sort()).toEqual(
-      ['navigate', 'options', 'options_detail', 'suggestions', 'text_input'].sort(),
+      ['artifacts', 'navigate', 'options', 'options_detail', 'suggestions', 'text_input'].sort(),
     )
     expect([...resolveInteractionLayout(makeInteraction({ mode: 'notification' })).features].sort()).toEqual(
       ['message', 'progress'].sort(),
@@ -145,7 +145,7 @@ describe('InteractionCard 特性驱动渲染', () => {
     expect(screen.queryByPlaceholderText('输入回复...')).not.toBeInTheDocument()
   })
 
-  it('notification 默认：message 特性渲染 markdown 一次、无输入框/选项', () => {
+  it('notification 默认：message 特性渲染 markdown 一次、无输入框/选项', async () => {
     render(
       <InteractionCard
         {...cardProps(
@@ -153,7 +153,7 @@ describe('InteractionCard 特性驱动渲染', () => {
         )}
       />,
     )
-    expect(screen.getAllByTestId('markdown')).toHaveLength(1) // 修复前的双重渲染已除
+    expect(await screen.findAllByTestId('markdown')).toHaveLength(1) // 修复前的双重渲染已除
     expect(screen.queryByPlaceholderText('输入回复...')).not.toBeInTheDocument()
     expect(screen.queryByRole('button', { name: '进入对话' })).not.toBeInTheDocument()
   })

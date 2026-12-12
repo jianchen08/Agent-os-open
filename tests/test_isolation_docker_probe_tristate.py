@@ -143,7 +143,7 @@ def _guard_with_probe(
     """在外部探测边界被 mock 的环境下构造走自动检测路径的 guard。"""
     monkeypatch.setattr("shutil.which", _which_result(which_found))
     monkeypatch.setattr("subprocess.run", run)
-    with patch("decider.IsolationDecider"):
+    with patch("_libs.isolation_decider.IsolationDecider"):
         # 显式钉 docker 后端：本机仓库 yaml 可能启用 wsl_native，探测分派
         # 会随之改道，使本文件锁定的 docker 探测语义失真
         return IsolationGuard(config={"providers": {"wsl_native": {"enabled": False}, "linux_native": {"enabled": False}}})
@@ -202,7 +202,9 @@ class TestProbeErrorFailClosed:
             run=lambda *a, **k: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd="docker", timeout=3)),
         )
         _container_policy(guard)
-        guard._get_or_create_container = AsyncMock(return_value=("mock-container-1", None))
+        guard._get_or_create_container = AsyncMock(
+            return_value=("mock-container-1", None, None)
+        )
 
         # 越过冷却窗口；复检时探测边界转为健康
         monkeypatch.setattr("subprocess.run", lambda *a, **k: _docker_run_ok())

@@ -21,20 +21,34 @@ from pathlib import Path
 
 import pytest
 
-# ── 路径注入：task_submit 工具目录 ──
-# tool.py 顶部仅需 SDK（agentos_plugin_sdk，pip 安装）；state 读面为模块级
-# 注入点（_state_reader），测试以假 reader 替换，不触达内核能力。
+# ── 路径注入：共享根 + tasks 权威目录 ──
+# task_submit 随 C4/三插件合并迁入 tasks（task_service）：权威实现 =
+# plugins/shared/tasks/submit_tool.py（2026-12-10 合并落盘，原
+# task_submit/tool.py 已删）。submit_tool 顶部裸名依赖：_libs/* 与 _root_api
+# 在共享根、submit_identity/acceptance 等任务域模块在 tasks/ 目录——两处都
+# 注入 sys.path（懒加载面同样在 tasks/ 解析）。state 读面为模块级注入点
+# （acceptance._state_reader），测试以假 reader 替换，不触达内核能力。
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_TS_DIR = _REPO_ROOT / "plugins" / "shared" / "task_submit"
-for _p in (str(_TS_DIR),):
+_SHARED_ROOT = _REPO_ROOT / "plugins" / "shared"
+_TASKS_DIR = _SHARED_ROOT / "tasks"
+for _p in (str(_SHARED_ROOT), str(_TASKS_DIR)):
     if _p in sys.path:
         sys.path.remove(_p)
     sys.path.insert(0, _p)
-# 弹出可能被先前测试缓存为别的 tool.py 的同名模块，确保本次拿到 task_submit 的 tool。
-for _m in ("tool",):
-    sys.modules.pop(_m, None)
 
-import tool as ts_tool  # noqa: E402
+# ── 显式路径绑定 tasks/submit_tool.py（TaskSubmitTool 合并权威位）──
+# importlib 唯一模块名载入，不占裸名 `tool` 槽位（合并后该槽位有两份同名件
+# 竞争，跑序无关；同款先例 plugins/shared/task/test_task_submit.py，fb4dd154c）。
+import importlib.util  # noqa: E402
+
+_ts_spec = importlib.util.spec_from_file_location(
+    "task_submit_tool_p0_test", _TASKS_DIR / "submit_tool.py"
+)
+assert _ts_spec is not None, "Cannot load tasks/submit_tool.py"
+assert _ts_spec.loader is not None, "Cannot load tasks/submit_tool.py"
+ts_tool = importlib.util.module_from_spec(_ts_spec)
+sys.modules["task_submit_tool_p0_test"] = ts_tool
+_ts_spec.loader.exec_module(ts_tool)
 
 TaskSubmitTool = ts_tool.TaskSubmitTool
 

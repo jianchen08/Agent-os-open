@@ -18,12 +18,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from _libs.testing.loop_liveness import LoopTicker as _Ticker
 
 from agentos_builtin_tools.fs_tools import (
     _WORKSPACE_ROOT_RESOLVE_CACHE,
@@ -35,50 +35,11 @@ pytestmark = pytest.mark.unit
 # 心跳观测阈值：宿主 watchdog 判停滞 30s 太宽（单测不可等）。0.1s 周期 ping
 # 在 Windows 定时器下抖动 ~0.11s，取 0.5s 为「事件循环未被饿死」机械判据
 # （>4x 抖动余量，假身阻塞 2s 必破——红绿区分度充足）。
+# （阈值与 0.1s tick 周期都归本文件：装配单源收敛不弱化断言强度。）
 _MAX_TICK_GAP = 0.5
 
 # 假身阻塞量级（任务书口径 2s）：修前 resolve 在事件循环内必产生 ≥2s 空窗。
 _RESOLVE_STUB_DELAY = 2.0
-
-
-class _Ticker:
-    """心跳协程：记录 tick 间隔 + 被测段收尾时刻（末段计入，停滞不漏判）。"""
-
-    def __init__(self, interval: float = 0.1) -> None:
-        self._interval = interval
-        self._ticks: list[float] = []
-        self._stop: asyncio.Event | None = None
-        self._task: asyncio.Task[None] | None = None
-        self._end: float = 0.0
-
-    async def __aenter__(self) -> _Ticker:
-        self._stop = asyncio.Event()
-        self._task = asyncio.create_task(self._run())
-        await asyncio.sleep(self._interval * 3)
-        return self
-
-    async def __aexit__(self, *_exc: Any) -> None:
-        assert self._stop is not None
-        assert self._task is not None
-        self._end = time.monotonic()
-        self._stop.set()
-        await self._task
-
-    async def _run(self) -> None:
-        assert self._stop is not None
-        while not self._stop.is_set():
-            self._ticks.append(time.monotonic())
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self._interval)
-            except TimeoutError:
-                continue
-
-    @property
-    def max_gap(self) -> float:
-        points = [*self._ticks, self._end]
-        return max(
-            (b - a for a, b in zip(points, points[1:], strict=False)), default=0.0
-        )
 
 
 @pytest.fixture(autouse=True)
@@ -112,7 +73,8 @@ async def test_file_read_keeps_event_loop_ticking(
     (ws / "hello.txt").write_text("心跳不断", encoding="utf-8")
     _install_slow_resolve(monkeypatch)
 
-    async with _Ticker() as ticker:
+    # tick 周期 0.1s 显式钉住（本文件 0.5s 判据的标定前提，不用单源缺省 0.01s）
+    async with _Ticker(interval=0.1) as ticker:
         result = await file_read("hello.txt", workspace=str(ws))
 
     assert result.success is True, result.error

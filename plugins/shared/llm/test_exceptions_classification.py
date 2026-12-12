@@ -1,7 +1,7 @@
 # @feature: FP-0.2.二 内部模块统一 manifest 化 | @vision: V3 可嵌入 | @ci: python-coverage
 """边界分类契约（exceptions.classified_provider_raise）：自有词汇全表 + 原样上抛保底。
 
-分类表自持（wire_client / httpx 自有异常类型），无第三方 LLM 依赖——
+分类表自持（线材机器共享件 / httpx 自有异常类型），无第三方 LLM 依赖——
 全部类型静态在位，无运行时缺席面。本文件锁定：
 
 - WireHTTPError 按 HTTP 失败契约 code 直译（auth/rate_limit/quota/
@@ -30,12 +30,17 @@ pytestmark = pytest.mark.unit
 _PLUGIN_DIR = str(Path(__file__).resolve().parent)
 if _PLUGIN_DIR not in sys.path:
     sys.path.insert(0, _PLUGIN_DIR)
+# 共享根（_root_api 出口 / _llm_wire_stack 共享件可达）
+_SHARED_ROOT = str(Path(_PLUGIN_DIR).parent)
+if str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
+
 
 for _m in ("exceptions",):
     sys.modules.pop(_m, None)
 
 import exceptions  # noqa: E402
-import wire_client  # noqa: E402
+from _root_api import _llm_wire_stack  # noqa: E402  线材机器共享件（批 4 单源）
 
 
 def _cause_text(exc: BaseException) -> str:
@@ -48,7 +53,7 @@ def test_wire_timeout_classified_not_bare() -> None:
     装机 2026-11-05 反面：19 次首块超时以 RuntimeError 形态炸穿 MCP
     tools/call——本断言即该形态的回归面。
     """
-    cause = wire_client.WireTimeoutError(
+    cause = _llm_wire_stack.WireTimeoutError(
         "Stream first chunk timeout (incl. connect): no response for 180s"
     )
     with pytest.raises(exceptions.LLMProviderError) as exc_info:
@@ -80,7 +85,7 @@ def test_wire_http_error_code_map(status_code: int, code: str | None, category_p
     kwargs: dict[str, Any] = {}
     if code is not None:
         kwargs["kind"] = code
-    cause = wire_client.WireHTTPError(status_code, "upstream said no", **kwargs)
+    cause = _llm_wire_stack.WireHTTPError(status_code, "upstream said no", **kwargs)
     with pytest.raises(exceptions.LLMProviderError) as exc_info:
         exceptions.classified_provider_raise(cause, "m")
     err = exc_info.value

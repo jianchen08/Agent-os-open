@@ -6,6 +6,8 @@ status: active
 
 # 部署指南（0.2）
 
+> 产物文档（体系外）：面向使用方的操作说明，不参与文档体系门禁。
+
 > 适用对象：把 AgentOS 0.2（Rust 微内核 + Python 插件 + React 前端）部署到
 > 生产/常驻环境。所有环境变量名、默认值、文件路径均按当前代码逐一核实
 > （来源标注在表中）。架构基线见 `docs/ARCHITECTURE.md`。
@@ -88,7 +90,7 @@ status: active
 - **Docker**：两种形态的消费——Linux 上显式 opt-out
   （`linux_native.enabled: false`）回 Docker；Windows 上 wsl_native 未启用时
   的兜底。走 Docker 需装 Docker daemon；隔离镜像 `agentos:latest` 首启
-  auto_build（`auto_build: true`，dockerfile `docker/agentos/Dockerfile`，
+  auto_build（`auto_build: true`，dockerfile `docker_assets/agentos/Dockerfile`，
   需 BuildKit）或预先构建/`docker pull` 就绪。
 
 browser_* 通路差异：**wsl_native 档 v1 与 linux_native 档均未覆盖**容器内
@@ -165,7 +167,7 @@ docker run -d --name agentos-web --restart unless-stopped --network host \
 ### 部署后回读校验（本次发版是否真的到位）
 
 发版链在云包内随 `deploy/` 下发 `deploy/deploy-manifest.json`（逐文件 sha256 +
-版本 + build_head，ADR 2026-11-10-deploy-freshness-verification）。`init.sh` 的
+版本 + build_head，ADR `docs/decisions/2026-11-10-deploy-freshness-verification.md`）。`init.sh` 的
 4/4 步与 `start_server.sh` 启动前会自动回读比对，也可手工执行：
 
 ```bash
@@ -191,7 +193,7 @@ bash deploy/verify_deploy.sh --strict                                # 追加「
 git（源码 checkout 部署）、Node 22 + pnpm（前端；根目录 npm 工具链仅桌面壳
 electron 需要）、**bubblewrap**（Linux 隔离默认后端依赖，`apt install
 bubblewrap`；显式 opt-out 回 Docker 时才需要 Docker daemon + 隔离镜像
-auto_build/`docker pull`，dockerfile `docker/agentos/Dockerfile` 需 BuildKit，
+auto_build/`docker pull`，dockerfile `docker_assets/agentos/Dockerfile` 需 BuildKit，
 见「隔离后端选择」）。
 
 ```bash
@@ -230,17 +232,17 @@ done
 | `AGENTOS_DATA_DIR` | 用户数据根（多租户树 / uploads / DB 默认位） | `<USER_ROOT>/data` | 同上（`user_data_dir`） |
 | `AGENTOS_DB_PATH` | SQLite 库文件路径；`:memory:` = 内存库 | `<USER_ROOT>/data/agentos_kernel.db`（用户空间不可得时回落项目根） | `storage_factory.rs`（`ENV_DB_PATH`） |
 | `AGENTOS_STORAGE_DRIVER` | 存储驱动：`sqlite` / `memory`（`postgres` 留桩，显式报错） | `sqlite` | `storage_factory.rs`（`ENV_STORAGE_DRIVER`） |
-| `AGENTOS_KERNEL_PORT` | 内核监听端口 | `9100` | `kernel/crates/api/src/bin/agentos-kernel.rs` |
+| `AGENTOS_KERNEL_PORT` | 内核监听端口 | `9100` | `kernel/crates/api/src/bin/agentos-kernel/main.rs` |
 | `AGENTOS_BIND` | 监听地址；默认仅本机，设 `0.0.0.0` 显式开外网（启动打印告警） | `127.0.0.1` | 同上（`resolve_bind_host`） |
 | `AGENTOS_KERNEL_HOST` | **弃用中**的监听地址别名（过渡期仍采纳，打弃用告警） | 未设 | 同上 |
 | `AGENTOS_CORS_ORIGINS` | 生产 CORS 白名单：逗号分隔的**完整 origin**，精确匹配（无子域/前缀模糊） | 未设 = 仅本地源放行 | `kernel/crates/api/src/server.rs`（`origin_matches_allowlist`） |
 | `AGENTOS_TOKEN_SECRET` | token 签名密钥；**未设 = 进程随机，重启即全量会话失效** | 未设（随机） | `kernel/crates/http/src/auth.rs`（`TOKEN_SECRET_ENV`） |
-| `AGENTOS_ADMIN_PASSWORD` | 内置 admin 口令（播种口令唯一事实源，不置 `must_change_password`）；未设 = 首启生成随机口令并**仅打印一次**（置 `must_change_password`，首登强制改密），置非空值可重置已有 admin 口令 | 未设（随机） | `bin/agentos-kernel.rs`（`resolve_admin_password`） |
+| `AGENTOS_ADMIN_PASSWORD` | 内置 admin 口令（播种口令唯一事实源，不置 `must_change_password`）；未设 = 首启生成随机口令并**仅打印一次**（置 `must_change_password`，首登强制改密），置非空值可重置已有 admin 口令 | 未设（随机） | `bin/agentos-kernel/main.rs`（`resolve_admin_password`） |
 | `AGENTOS_PLUGINS_DIR` | 内置插件根目录（只读） | `<项目根>/plugins/shared` | 同上 |
 | `AGENTOS_USER_PLUGINS_DIR` | 用户插件根目录（可写，第三方插件安装位；同 id 覆盖内置根） | `<USER_ROOT>/plugins` | 同上（`resolve_user_plugins_dir`） |
 | `AGENTOS_CONFIG_ROOT` | 工厂配置根目录（只读基线，用户层优先见上行 `AGENTOS_USER_CONFIG_DIR`）。**装机形态例外**：electron 每次 spawn 内核都显式注入为用户空间配置根 `<USER_ROOT>/config`（包内 `resources/config` 降级为首次播种源）——配置真值可写、升级不丢，且按路径直读配置的插件能真正读到用户改的值 | `<项目根>/config`（装机：`<USER_ROOT>/config`） | 同上；ADR `docs/working/2026-10-17-installed-config-root-user-space-adr-draft.md`（待评审） |
 | `AGENTOS_DB_AUTO_REBUILD` | `=1` 显式允许损坏库自动备份后重建空库继续启动；**默认坏库 fail-closed 拒启** | 未设（拒启） | `kernel/crates/engine/src/store.rs`；ADR `docs/decisions/2026-09-11-corrupt-db-fail-closed.md` |
-| `AGENTOS_ALLOW_EMPTY_PLUGINS` | `=1` 插件 discover 失败时以空插件集启动（嵌入式/最小化部署逃生门） | 未设（discover 失败拒启） | `bin/agentos-kernel.rs` |
+| `AGENTOS_ALLOW_EMPTY_PLUGINS` | `=1` 插件 discover 失败时以空插件集启动（嵌入式/最小化部署逃生门） | 未设（discover 失败拒启） | `bin/agentos-kernel/main.rs` |
 | `AGENTOS_GRANTS_STRICT` | `=1` 插件未声明 `granted_capabilities` 时反向能力调用一律拒绝 | 未设（未声明默认全授予） | 同上 |
 | `AGENTOS_MAX_BLOCKING_THREADS` | tokio 阻塞池上限；未设时按设备档/核数推导：phone `2×核`→[8,24]、desktop `4×核`→[32,96]、cloud `4×核`→[32,128] | 推导值（桌面 16 核=64） | `kernel/crates/memory/src/lib.rs`（`BlockingPoolConfig::resolve`） |
 | `AGENTOS_THREAD_KEEP_ALIVE_SECS` | 阻塞线程空闲保活；到期线程退出，由 mimalloc 退出结算归还页库存。保活窗须短于周期负载的复用间隔——存活期间空闲阻塞线程不 collect，其页库存不归还 | `30` | 同上；ADR `docs/decisions/2026-12-09-blocking-thread-keep-alive-idle-retention.md` |
@@ -358,7 +360,7 @@ nssm start AgentOSKernel
 - **清理前自动快照**：db-admin 全量清理执行数据前自动 `VACUUM INTO` 落
   `<库路径>.clear-backup-<毫秒ts>-<序号>`（失败即中止清理）；恢复 = 直接把备份
   文件改回库名（备份库含清前的 9 表数据）。
-- **坏库现场（ADR 2026-09-11-corrupt-db-fail-closed）**：内核启动遇损坏类错误
+- **坏库现场（ADR `docs/decisions/2026-09-11-corrupt-db-fail-closed.md`）**：内核启动遇损坏类错误
   默认 **fail-closed 拒启**，现场已自动备份为 `<库路径>.corrupt-<ts>` 三件套，
   错误信息含备份路径。处置：离线用 `.corrupt-*` 备份排查恢复数据；确认弃数后设
   `AGENTOS_DB_AUTO_REBUILD=1` 重启（自动备份后重建空库继续启动）。

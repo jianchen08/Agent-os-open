@@ -367,7 +367,13 @@ pub fn validate_boot_roots(
 
     let degenerate = same_root(&config.tier1_root, &config.tier2_root);
     let tier1_scanned = enumerate_plugin_ids(&config.tier1_root, "tier1")?;
-    let tier2_entries = enumerate_plugin_ids(&config.tier2_root, "tier2")?;
+    // 三根同指（dev 退化配置）时 tier2 扫描面与 tier1 逐条相同，且越界检查整段
+    // 跳过——重复走查同一棵插件树纯属浪费（实测单遍 3 s 量级）。
+    let tier2_entries = if degenerate {
+        Vec::new()
+    } else {
+        enumerate_plugin_ids(&config.tier2_root, "tier2")?
+    };
 
     // 越界检查（raw 扫描面，两根不同时）：Tier1 清单内 id 只许出现在
     // tier1_root；Tier1 id 双根同在亦由本检查拒启。Tier2 id 双根共存 = 合法

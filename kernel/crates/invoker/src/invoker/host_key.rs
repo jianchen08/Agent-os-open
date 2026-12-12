@@ -73,11 +73,13 @@ pub(super) fn is_valid_group_name(name: &str) -> bool {
 /// [`light_host_max_members`] 派生，不再依赖部署面手设环境变量。
 pub(super) const PHONE_LIGHT_HOST_MAX_MEMBERS: usize = 1024;
 
-/// 桌面/云档单宿主挂载成员上限：桌面合宿收敛现实（槽容量 20 + pipeline 组
-/// 归并 light → 2×light + light_stable + longwait = 4 宿主；桌面合宿收敛台账
-/// §7.3 dev 四判据验证过、§7.4 装机已 rollout）。环境变量
+/// 桌面/云档单宿主挂载成员上限：**32**（2026-12-10 内存优化轮用户默认裁定，
+/// 台账 ⑩：槽容量 20→32 让合宿装箱少起一个宿主进程，省每宿主进程底座约
+/// 110 MB [估]；代价 = 单槽崩溃连坐半径 20→32 个成员、respawn 窗变长。
+/// 收敛装箱机制（pipeline 组归并 light、组间分域）与装机 rollout 事实
+/// 见桌面合宿收敛台账 §7.3/§7.4，宿主数随成员集自然重排）。环境变量
 /// `AGENTOS_LIGHT_HOST_MAX_MEMBERS` 仍可覆盖（运维逃生口，值不变行为不变）。
-pub(super) const DESKTOP_LIGHT_HOST_MAX_MEMBERS: usize = 20;
+pub(super) const DESKTOP_LIGHT_HOST_MAX_MEMBERS: usize = 32;
 
 /// 档位 → 槽容量（纯函数；环境变量覆盖外的默认派生）。
 pub(super) fn slot_capacity_for_tier(tier: agentos_core::device_profile::DeviceTier) -> usize {
@@ -88,16 +90,57 @@ pub(super) fn slot_capacity_for_tier(tier: agentos_core::device_profile::DeviceT
     }
 }
 
-/// 读取合宿宿主挂载成员上限：环境变量优先（全组名共用同一上限）；未设置时
-/// 按设备档位派生（P2：手机全成员装入 / 桌面收敛值 20）。
+/// 读取合宿宿主挂载成员上限：[`resolve_light_slot_capacity`] 的值投影
+/// （env 合法钉值优先，未钉/钉值非法回落档位派生；全组名共用同一上限）。
 pub(super) fn light_host_max_members() -> usize {
-    std::env::var("AGENTOS_LIGHT_HOST_MAX_MEMBERS")
+    resolve_light_slot_capacity().effective
+}
+
+/// 生效合宿槽容量观测（boot 日志单源）：生效值 + 来源 + 档位派生默认。
+///
+/// 来源语义：`source = "env"` = `AGENTOS_LIGHT_HOST_MAX_MEMBERS` 合法钉值
+/// （>0 数字）生效；`source = "tier"` = 未钉或钉值非法，档位派生生效。
+/// 装箱调用面（`light_host_max_members`）与本观测面同一判定序取值，杜绝
+/// 「日志报档位默认、装箱用钉值」的观测漂移。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LightSlotCapacityObservation {
+    /// 实际生效的单宿主挂载成员上限（装箱/监控/HostBox 消费的就是这个值）。
+    pub effective: usize,
+    /// 生效来源：`"env"`（合法钉值）| `"tier"`（档位派生）。
+    pub source: &'static str,
+    /// 档位派生默认（撤钉后即生效的值）。
+    pub tier_default: usize,
+}
+
+impl LightSlotCapacityObservation {
+    /// 钉值与档位默认是否分叉（boot 告警判定）：合法钉值存在且 ≠ 档位派生
+    /// ——分叉 = 部署面钉值在静默压制档位默认，观测面须显式 warn 而非只报
+    /// 生效值；钉值 = 档位默认时行为等价，不告警。
+    pub fn pin_diverges_from_tier(&self) -> bool {
+        self.source == "env" && self.effective != self.tier_default
+    }
+}
+
+/// 解析生效槽容量观测（env + 档位探测，与 `light_host_max_members` 同一
+/// 判定序：合法钉值（>0 数字）优先，否则档位派生）。
+pub fn resolve_light_slot_capacity() -> LightSlotCapacityObservation {
+    let tier_default = slot_capacity_for_tier(agentos_core::device_profile::detect_device_tier());
+    let pinned = std::env::var("AGENTOS_LIGHT_HOST_MAX_MEMBERS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
-        .filter(|n| *n > 0)
-        .unwrap_or_else(|| {
-            slot_capacity_for_tier(agentos_core::device_profile::detect_device_tier())
-        })
+        .filter(|n| *n > 0);
+    match pinned {
+        Some(pin) => LightSlotCapacityObservation {
+            effective: pin,
+            source: "env",
+            tier_default,
+        },
+        None => LightSlotCapacityObservation {
+            effective: tier_default,
+            source: "tier",
+            tier_default,
+        },
+    }
 }
 
 /// 声明组名 → 装箱域：手机档把全部组名（light_stable/longwait 等桌面隔离域）

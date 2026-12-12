@@ -36,7 +36,7 @@ _PLUGIN_DIR = str(Path(__file__).resolve().parent)
 while _PLUGIN_DIR in sys.path:
     sys.path.remove(_PLUGIN_DIR)
 sys.path.insert(0, _PLUGIN_DIR)
-for _bare in ("exceptions", "budget_manager", "constants", "config", "tokenizer"):
+for _bare in ("exceptions", "budget_manager", "constants", "config"):
     sys.modules.pop(_bare, None)
 
 from budget_manager import (
@@ -48,7 +48,7 @@ from budget_manager import (
     reset_budget_manager,
 )
 from constants import CostControl
-from exceptions import BudgetExceededException, QuotaExhaustedException
+from agentos_plugin_sdk.exceptions import BudgetExceededException, QuotaExhaustedException
 
 from config import (
     CostControlConfig,

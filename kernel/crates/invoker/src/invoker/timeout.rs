@@ -306,18 +306,23 @@ impl Drop for RaisedNeedGuard<'_> {
     }
 }
 
+/// 工具调用参数 → 所属管道 id（`_call_context.pipeline_id`，引擎注入单点；
+/// 空/缺席 → None）。让位登记与 A5 空闲 GC 门的管道归属共用本解析。
+pub(super) fn call_context_pipeline_id(inputs: &Value) -> Option<&str> {
+    inputs
+        .get("_call_context")
+        .and_then(|c| c.get("pipeline_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
 /// 从工具调用参数解析让位登记键：`_call_context.pipeline_id` 在场（非空）且
 /// 声明毫秒界折算秒 ≥1 才登记（亚秒界对缺省壳无让位意义）。
 pub(super) fn raised_need_from_inputs(
     inputs: &Value,
     bound_ms: Option<u64>,
 ) -> Option<(String, u64)> {
-    let pipeline_id = inputs
-        .get("_call_context")
-        .and_then(|c| c.get("pipeline_id"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?
-        .to_string();
+    let pipeline_id = call_context_pipeline_id(inputs)?.to_string();
     let secs = bound_ms? / 1000;
     if secs == 0 {
         return None;

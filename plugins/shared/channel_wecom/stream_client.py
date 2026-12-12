@@ -17,11 +17,16 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import aiohttp
+if TYPE_CHECKING:
+    import aiohttp
 
 logger = logging.getLogger(__name__)
+
+# aiohttp 惰性导入契约：模块装载不带 aiohttp（Q17 §3 懒导入候选 2，
+# 通道未配置的部署纯白付），仅在 connect() 建 HTTP 会话时首调导入；
+# 缺依赖时在首调建连处抛 ImportError（原模块级导入同一报错，时点后移）。
 
 # 类型别名
 MessageCallback = Callable[[dict[str, Any]], Awaitable[None]]
@@ -80,6 +85,8 @@ class WeComStreamClient:
 
     async def connect(self) -> None:
         """初始化 HTTP 会话并获取 access_token。"""
+        import aiohttp  # noqa: PLC0415 — 惰性：建连首调才导入（模块装载不带 aiohttp）
+
         self._session = aiohttp.ClientSession()
         await self._ensure_token()
         logger.info(

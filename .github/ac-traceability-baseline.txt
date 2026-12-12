@@ -1,0 +1,8 @@
+# D9 ac-traceability 基线棘轮（只减不增）——scripts/check_ac_traceability.py 消费
+# 首扫冻结 2026-12-11（P5 切片A，统一判断体系 D 表 D9；AC 真值 = M-ENGINE AC-2 +
+# FP-JUDGMENT AC-3）。dangling_ac_refs 零容忍不进棘轮（存量 0，新增即红）。
+# misbound 存量 1 例归因：FP-TASK AC-21「审批回复出站前拦截」三载体行中的
+# SchemaFullscreenHost.test.tsx 带标记 AC-14/15（FP-APV）而无 AC-21 标记——该绑定
+# 缺口已计入 ac-judgment-coverage 基线 uncovered_judgments（sibling 闸棘轮在管），
+# 本行随该载体补标记/重构 carriers 同刀摘除收紧。
+misbound_ac_markers: 1

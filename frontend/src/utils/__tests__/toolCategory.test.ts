@@ -22,6 +22,8 @@ import {
 describe('deriveSceneCategory — 类别派生', () => {
   it('bash → terminal；浏览器两工具同属 browser 且与 terminal 互不相同', () => {
     expect(deriveSceneCategory('bash')).toBe('terminal')
+    expect(deriveSceneCategory('shell')).toBe('terminal')
+    expect(deriveSceneCategory('write_stdin')).toBe('terminal')
     expect(deriveSceneCategory('browser_navigate')).toBe('browser')
     expect(deriveSceneCategory('browser_take_screenshot')).toBe('browser')
     // 三类行图标互不相同的判据：三个工具名派生出的集合至少含 2 个不同值
@@ -133,6 +135,8 @@ describe('describeXAction — 动作文案据实取参', () => {
       expect(text.length).toBeGreaterThan(0)
     }
     expect(describeToolAction('bash', { command: 'ls -la' })).toBe('ls -la')
+    expect(describeToolAction('shell', { cmd: 'git status' })).toBe('git status')
+    expect(describeToolAction('write_stdin', { session_id: 1 })).toBe('终端会话')
     expect(describeToolAction('file_read', { path: 'a.md' })).toBe('file_read')
   })
 })

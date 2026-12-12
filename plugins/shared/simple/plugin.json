@@ -34,18 +34,11 @@
                 "L1",
                 "L0"
               ],
-              "description": "skeleton=骨架, L1=压缩块, L0=原始记录"
+              "description": "skeleton=骨架（patch 流+错误锚点）；L1=摘要（压缩块，无则轮次摘要）；L0=原始记录"
             },
             "iteration": {
               "type": "integer",
-              "description": "目标轮次"
-            },
-            "fields": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              },
-              "description": "L0层专用字段过滤"
+              "description": "L1/L0：只看第 N 个对话轮次（1-based）；skeleton 不用"
             }
           },
           "required": [
@@ -73,15 +66,6 @@
             "trace_count": {
               "type": "integer"
             },
-            "message_lines": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "message_count": {
-              "type": "integer"
-            },
             "hint": {
               "type": "string"
             },
@@ -106,6 +90,13 @@
             },
             "records": {
               "type": "array"
+            },
+            "error_anchors": {
+              "type": "array",
+              "description": "skeleton：错误锚点（每项 seq/iteration/plugin/raw_error）",
+              "items": {
+                "type": "object"
+              }
             }
           }
         }

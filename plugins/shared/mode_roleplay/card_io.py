@@ -37,10 +37,12 @@ import zlib
 from pathlib import Path
 
 from _root_api import atomic_write_text
-from PIL import Image
-from PIL.PngImagePlugin import PngInfo
 
 logger = logging.getLogger(__name__)
+
+# Pillow 惰性导入契约：JSON 面与手写 chunk PNG 面（write_png_card，零第三方
+# 依赖）不需要 Pillow；仅 save_card_png / _load_from_png 首调时才导入。
+# 缺依赖时在首调 PNG 读写处抛 ImportError（原模块级导入同一报错，时点后移）。
 
 __all__ = [
     "DICT_FIELDS",
@@ -160,6 +162,9 @@ def save_card_png(card: dict, out_path: str | Path, cover_png_bytes: bytes | Non
         ValueError: cover 字节不是 Pillow 可读图像
         OSError: 写盘失败（调用方定语义）
     """
+    from PIL import Image  # noqa: PLC0415 — 惰性：Pillow 写面首调才导入
+    from PIL.PngImagePlugin import PngInfo  # noqa: PLC0415 — 同上
+
     meta = PngInfo()
     meta.add_text(_card_keyword(card), _card_chunk_payload(card))
     if cover_png_bytes is None:
@@ -267,6 +272,8 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
 
 def _load_from_png(raw: bytes) -> dict:
     """PNG 字节 → 卡字典：读 tEXt/iTXt 文本 chunk，ccv3 优先、chara 兜底。"""
+    from PIL import Image  # noqa: PLC0415 — 惰性：Pillow 读面首调才导入
+
     try:
         with Image.open(io.BytesIO(raw)) as img:
             img.load()

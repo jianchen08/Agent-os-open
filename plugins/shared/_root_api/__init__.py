@@ -23,9 +23,9 @@ from typing import Any
 _EXPORTS: dict[str, str] = {
     # —— tenant_data：租户数据根解析
     "DEFAULT_TENANT": "tenant_data",
-    # —— db_read：内核库只读查询面
-    "DbReadQueryError": "db_read",
-    "db_read_query": "db_read",
+    # —— db_read：内核库只读查询面（T6d 真源上收 SDK，出口直指单一真源）
+    "DbReadQueryError": "agentos_plugin_sdk.db_read",
+    "db_read_query": "agentos_plugin_sdk.db_read",
     # —— hlc_clock：混合逻辑时钟
     "HlcTimestamp": "hlc_clock",
     "HybridLogicalClock": "hlc_clock",
@@ -78,6 +78,8 @@ _EXPORTS: dict[str, str] = {
     # —— mode_keys：模式键两级解析
     "is_planning_executor_key": "mode_keys",
     "is_skill_name": "mode_keys",
+    # —— mode_keys：包内技能清单聚合（约定目录即注册；mode.list 载荷 skills 取数）
+    "list_package_skills": "mode_keys",
     # —— ulid_keys：ULID 生成与校验
     "is_valid_ulid": "ulid_keys",
     # —— _llm_streaming：流式协议翻译真源（llm 兼容 shim 经出口消费）
@@ -137,6 +139,7 @@ _EXPORTS: dict[str, str] = {
 
 # 模块绑定名单（attr 式消费：消费方拿模块对象按属性访问，名字自映射）
 _MODULE_EXPORTS: dict[str, str] = {
+    "_llm_wire_stack": "_llm_wire_stack",  # LLM 线材机器共享件（llm/llm_core 共用单一真源，㉛批2）
     "multimodal_patterns": "multimodal_patterns",  # 多模态正则词汇单源
     "repo_anchor": "repo_anchor",  # 仓库锚定读写裁决
     "state_fields": "state_fields",  # state 字段两形态容忍单点
@@ -158,6 +161,7 @@ __all__ = [
     "SyncStore",
     "TaskBirthError",
     "WORKSPACE_PREPARE_PHASE",
+    "_llm_wire_stack",
     "append_audit_rows",
     "as_dict",
     "atomic_write_text",
@@ -184,6 +188,7 @@ __all__ = [
     "kill_process_tree",
     "last_assistant_seq",
     "legacy_config_users_base",
+    "list_package_skills",
     "make_capability_caller",
     "multimodal_patterns",
     "new_ulid",

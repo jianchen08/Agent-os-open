@@ -6,11 +6,13 @@ ADR 2026-11-25-precommit-incremental-neighborhood 改为「提交时增量、CI 
 本地检查——文档提交触发文档检查，kernel 提交触发 kernel 快检；构建产物 / 超限
 大文件**爆红不让提交**（阻断式，非事后 CI 才发现）。分层（提交快、合并严）：
 
-- 本钩子（pre-commit，阻断式）：产物红闸（每次提交必跑，只看暂存 blob）+ 提交通道
-  快检——**只检查检查集**：本次提交涉及的文件 ∪ 文档双链图 / 代码依赖图各扩 N 跳
+- 本钩子（pre-commit，阻断式）：产物红闸 + 索引一致性闸（每次提交必跑，只看暂存面）
+  + 提交通道快检——**只检查检查集**：本次提交涉及的文件 ∪ 文档双链图 / 代码依赖图各扩 N 跳
   （双向，默认 1，``AGENTOS_GATE_HOPS`` / ``--hops`` 可配）；
 - 必须全量件不占提交时间：索引新鲜度、全景图聚合、基线棘轮族、kernel-clippy、
-  frontend-lint 由 CI 车道 + nightly 全量承载，一条不删；本地一键 ``--full``；
+  frontend-lint-type 由 CI 车道 + nightly 全量承载，一条不删；本地一键 ``--full``；
+  frontend-lint 回归提交通道（快车道检查集零容忍，
+  ADR 2026-11-30-frontend-lint-two-tier-fast-lane）；
 - 打包链链首：run_gates --mode ci 全量（check_ci_gate --local）；
 - 推远端：远端 Actions（push 触发，车道判定 changes job）。
 
@@ -26,13 +28,18 @@ ADR 2026-11-25-precommit-incremental-neighborhood 改为「提交时增量、CI 
   plugins/sdk/                  → sdk-lint
   scripts/                      → scripts-lint
   config/                       → config-static
-  frontend/                     →（必须全量：frontend-lint）
+  frontend/                     → frontend-lint（快车道：检查集零容忍）
+                                  （必须全量：frontend-lint-type）
 
 产物红闸单源 = check_no_build_artifacts（ADR 2026-10-29-build-artifact-
 commit-guard 的 PATH_DENY_PATTERNS + MAX_TRACKED_BYTES），扫描对象从 HEAD
 树换成**暂存区 blob**——入库前一刻拦，比 CI 事后发现早一步。
 
-退出码：0 = 放行；1 = 产物红闸或车道快检红；2 = 环境不可判。
+索引一致性闸单源 = check_index_coherence（ADR 2026-12-11-index-coherence-commit-gate）：
+暂存条目与工作树的存在性矛盾（过期删除 / 幽灵条目）在入库前拦——多会话共用工作树时，
+别的会话的脏条目会混进整索引提交。
+
+退出码：0 = 放行；1 = 产物红闸、索引一致性闸或车道快检红；2 = 环境不可判。
 绕过：`git commit --no-verify`（真例外专用，绕过即自留无证记录）。
 
 用法：
@@ -54,6 +61,7 @@ _scripts = str(ROOT / "scripts")
 if _scripts not in sys.path:
     sys.path.insert(0, _scripts)
 
+import check_index_coherence as coherence  # noqa: E402
 import check_no_build_artifacts as guard  # noqa: E402
 import gate_neighborhood as gn  # noqa: E402 —— 车道映射 / 检查集 / 分流真源（单一来源）
 
@@ -174,15 +182,38 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     print(f"[pre-commit] 产物红闸 PASS（{len(paths)} 个暂存路径）")
 
-    # ② 车道快检：提交通道 = 车道映射 − 必须全量件；检查集 = 暂存 ∪ 邻域
+    # ② 索引一致性闸（每次提交必跑，阻断式）：暂存条目与工作树的存在性矛盾
+    # （过期删除 / 幽灵条目）= 别的会话的脏条目混进了本次提交面
+    try:
+        stale = coherence.incoherent_entries(repo)
+    except RuntimeError as exc:
+        print(f"[pre-commit] FAIL 环境不可判：{exc}")
+        return 2
+    if stale:
+        print(f"[pre-commit] ❌ 暂存区有 {len(stale)} 个与工作树矛盾的条目（爆红）：")
+        for s in stale:
+            print(f"  - {s}")
+        print(f"[pre-commit] {coherence.REMEDY}")
+        return 1
+    print("[pre-commit] 索引一致性闸 PASS")
+
+    # ③ 车道快检：提交通道 = 车道映射 − 必须全量件；检查集 = 暂存 ∪ 邻域
     lanes = classify_lanes(paths)["gates"]
+    moved: tuple[str, ...]
     if ns.full:
         gates, moved = list(lanes), ()
         check_set: set[str] | None = None
     else:
         moved = tuple(g for g in lanes if g in FULL_ONLY_GATES)
         gates = [g for g in lanes if g not in FULL_ONLY_GATES]
-        check_set = gn.neighborhood(repo, paths, hops=ns.hops)
+        # 纯文档提交不做邻域扩展：文档检查器（frontmatter / 路径 / @feature / 索引）
+        # 均为单文件独立判定，改 a.md 不影响 b.md 的检查结论；文档间引用完整性
+        # 由 graph-check 全量车道承载（本就不在提交时跑）。邻域扩展的意义在代码
+        # import 依赖，而 build_doc_link_graph 要读全仓 1660 份 md 全文（挂载盘 7s+）。
+        if all(p.endswith(".md") for p in paths):
+            check_set = set(paths)
+        else:
+            check_set = gn.neighborhood(repo, paths, hops=ns.hops)
     if moved:
         print(f"[pre-commit] 必须全量件不占提交时间（CI 车道 / --full / nightly 承载）: {','.join(moved)}")
     if ns.dry_run:

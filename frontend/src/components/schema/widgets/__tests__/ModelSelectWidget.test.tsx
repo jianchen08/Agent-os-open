@@ -35,8 +35,12 @@ vi.mock('@/hooks/queries/useLlmQueries', () => ({
 vi.mock('@/hooks/useActiveExecutionContext', () => ({
   useActiveTabPipelineId: () => seed.pipelineId,
 }))
+// FE-10：数据源改单管道点拉（llm_model 不进常驻索引）——mock 面随组件导入面
+// 更新（用例与断言零改动；seed.states 仍按 pipeline_id 索引行供给）
 vi.mock('@/hooks/queries/usePipelineRunsQuery', () => ({
-  usePipelineStatesQuery: () => ({ data: seed.states }),
+  usePipelineStateDetailQuery: (pipelineId?: string) => ({
+    data: pipelineId ? seed.states?.[pipelineId] : undefined,
+  }),
 }))
 
 /** 管道 state 行（只带本组件消费的 llm_model 真值） */

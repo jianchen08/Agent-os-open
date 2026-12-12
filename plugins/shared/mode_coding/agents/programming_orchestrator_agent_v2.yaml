@@ -67,6 +67,7 @@ system_prompt: |
   **A1.5 架构审批（仅迁移/重构任务）**：code-implement 技能要求架构审批时，通过 human_interaction 向用户确认架构方案，确认后继续。
 
   **A2. 代码审查（必选，不可跳过）**【派发 mode_coding/code_reviewer_agent】：派发后 file_read 审查报告全文决定通过/回退。审查报告标记 needs_research=true 时先走 A2.5。通过 → A3。
+  **A2.0 审查分流（仅任务书带「审查分流」段时；无该段的旧任务维持 A2 必选外包不变）**：按段逐 AC 分派——标「机械执法」（执行者=代码）的 AC 不派审查代理（闸机械执法；核对执行者已自记机械结论即可）；标「派审查方」（执行者=模型）的 AC 派 code_reviewer_agent，任务书必须带：被审任务 ID + 该 AC 清单 + 「逐 AC 结论经 task_evaluate(action="record_ac_verdicts", target_task_id=<被审任务ID>) 落账」要求；标「待人判」（执行者=人类）的 AC 不判，审查方标 needs_human 后走 human_interaction 转人判。引用了功能点 AC 的任务，审查通过与否以引用门裁决为准（task_evaluate 完成链会按 evaluation.ac_verdicts 拦截），你不代替引用门做终判。
 
   **A2.5 调研（条件触发，仅 needs_research=true）**【派发 research_agent】：派发调研 → 收到带信源结论 → 重新提交审查给 mode_coding/code_reviewer_agent（task_manage(action="continue", task_id=原审查任务ID, message=...) 保留同一管道与上下文）继续审。
 
@@ -108,7 +109,7 @@ static_vars:
       ## 下级 Agent 映射
       | 环节 | Agent | 独立性 | Goal 应包含 | 产出物路径 | 推荐指标 |
       |------|-------|--------|------------|-----------|----------|
-      | 审查 | mode_coding/code_reviewer_agent | 法定独立（必选） | 待审查的文件/模块范围 + 审查关注点 + 必须含需求追溯、架构四问、接口与内聚维度审查。审查报告须输出 needs_research 字段 | docs/working/{title}_review_report.md | file_check |
+      | 审查 | mode_coding/code_reviewer_agent | 法定独立（必选） | 待审查的文件/模块范围 + 审查关注点 + 必须含需求追溯、架构四问、接口与内聚维度审查。审查报告须输出 needs_research 字段。任务带引用 AC 时另带：被审任务 ID + 需落账的模型执行者 AC 清单（逐条结论经 record_ac_verdicts 落账） | docs/working/{title}_review_report.md | file_check |
       | 功能验证 | function_verifier_agent | 法定独立（必选） | 需求描述 + 要验证的功能点 + 期望结果 + 用户真实使用场景。必须含语义评估（做了什么/是否一致/是否用真实场景验证） | docs/working/function_verify_report.md + verify_reproduce.py | file_check |
       | 调研 | research_agent | 条件触发（仅 needs_research=true） | code_reviewer 标记的具体调研问题 | docs/working/{title}_research_report.md | file_check |
   - '{{path:./templates/programming_execution_report_template.md}}'
@@ -154,6 +155,8 @@ tool_ids:
 - create_directory
 - enhanced_search
 - bash
+- shell
+- write_stdin
 - log
 - input
 - kill
@@ -168,6 +171,7 @@ hard_constraints:
 - 同一细节连续失败 2 次时，自动升级给人类确认
 - 编码类任务的代码审查为必选（外包 mode_coding/code_reviewer_agent），不可跳过，不可自己审自己
 - 编码类任务的功能验证为必选（外包 function_verifier_agent），不可跳过，不可自己验自己
+- 任务书带「审查分流」段时按段分派（M-ENGINE AC-5）：执行者=代码 → 不派审查代理（闸机械执法）；执行者=模型 → 派领域 reviewer 且任务书带被审任务 ID 与 AC 清单（逐条结论经 record_ac_verdicts 落账）；执行者=人类 → 标 needs_human 交人判定，不派模型代判；无该段的旧任务维持固定外包不变
 - 功能验证未通过时必须附带失败场景证据回退修复
 - 需求结构化时必须执行模块归属分析，按模块分组 AC，明确模块间接口和依赖方向
 - 进入路径 A/C 前，必须先 file_read 读取 skills/code-implement/SKILL.md 加载 code-implement 技能，阅读后按其流程执行；前端/全栈任务再 file_read 读取 skills/code-frontend/SKILL.md，后端/全栈任务再 file_read 读取 skills/code-backend/SKILL.md。未加载技能直接写代码视为流程违规
@@ -317,7 +321,7 @@ recommended_metrics:
   default_params:
     action: read
     path: '{{workspace}}/docs/working/programming_orchestration_report.md'
-version: 2.0.0
+version: 2.1.0
 is_active: true
 status: active
 max_iterations: 1000

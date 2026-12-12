@@ -55,8 +55,11 @@ def _load_plugin_module():
     return mod
 
 
-plugin_mod = _load_plugin_module()
+# 平铺 `from adapter import LLMResponse` 在 plugin.py 执行期解析：同会话其他
+# 测试的失败绑定会把 llm 版 adapter.py 缓存进 sys.modules（模块 import 成功、
+# 名字绑定失败即缓存），pop 必须先于加载（加载后的 pop 来不及）。
 sys.modules.pop("adapter", None)
+plugin_mod = _load_plugin_module()
 LLMCore = plugin_mod.LLMCore
 
 

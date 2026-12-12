@@ -21,8 +21,9 @@
  *   按钮切换文案、批注区可关闭（annotation=false）、无制品 → 空态。
  */
 import { QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, configure, fireEvent, render, screen } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { PageRenderer } from '@/components/schema/PageRenderer'
 import { SchemaFullscreenHost } from '@/components/schema/SchemaFullscreenHost'
 import {
@@ -39,6 +40,17 @@ import { widgetRegistry } from '@/services/schema/WidgetRegistry'
 import { slotRegistry } from '@/services/slots/slotRegistry'
 import { loadSchemaIntoRegistries } from '@/test/schemaLoader'
 import type { PageDeclaration, WidgetDeclaration } from '@/services/schema/ContributionRegistry'
+
+// PageRenderer 的 SchemaDriver 表单引擎已改懒加载：首例触发动态 import 时
+// vitest 要现场转换 @rjsf/antd 的 antd 模块图（每 worker 一次，约 6–15s），
+// 默认 1s 异步窗与 10s 测试窗都盖不住——两窗同步抬高（断言语义不变）
+configure({ asyncUtilTimeout: 30000 })
+vi.setConfig({ testTimeout: 60000, hookTimeout: 60000 })
+// 懒加载的 RjsfForm 链首载要在测试环境现场转换 antd 模块图（每 worker 一次）：
+// beforeAll 预热进模块缓存，测试体内的 findBy/交互不再承担这笔成本
+beforeAll(async () => {
+  await import('@/services/schema/RjsfForm')
+})
 // ── SchemaFullscreenHost 依赖面 mock（与既有测试同构） ──
 const handlers = new Map<string, (raw: Record<string, unknown>) => void>()
 const sendInteractionResponseMock = vi.fn()
@@ -88,7 +100,11 @@ function fire(event: string, payload: Record<string, unknown>) {
 /** 包 QueryClientProvider：宿主挂 usePipelineStatesQuery（P4）需 query client 上下文
  *  （应用单例 client，与 readPipelineStates() 生产同源）。 */
 function renderHost(ui: Parameters<typeof render>[0]) {
-  return render(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>)
+  return render(
+    <MemoryRouter>
+      <QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>
+    </MemoryRouter>,
+  )
 }
 
 describe('SchemaFullscreenHost 队列导航与 conversation 提交', () => {
@@ -162,7 +178,7 @@ describe('SchemaFullscreenHost 队列导航与 conversation 提交', () => {
     warnSpy.mockRestore()
   })
 
-  it('review 模式：点「批准」→ 提交 approve_once 语义选项 id（与拒绝成对）', () => {
+  it('review 模式：点声明 label「同意」→ 提交对应选项 id（文案不硬编码批准）', () => {
     renderHost(<SchemaFullscreenHost declarations={[approvalDecl]} />)
 
     fire('approval.created', {
@@ -175,7 +191,7 @@ describe('SchemaFullscreenHost 队列导航与 conversation 提交', () => {
       ],
     })
 
-    const approveBtn = screen.getByRole('button', { name: '批准' })
+    const approveBtn = screen.getByRole('button', { name: '同意' })
     expect(approveBtn).not.toBeDisabled()
     act(() => approveBtn.click())
 
@@ -338,10 +354,10 @@ describe('PageRenderer 渲染来源与降级标记', () => {
     })
     render(<PageRenderer pages={[page]} />)
 
-    fireEvent.change(screen.getByLabelText('名称'), { target: { value: '新名字' } })
-    fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }))
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: '新名字' } })
+    fireEvent.click(await screen.findByRole('button', { name: /保\s*存/ }))
 
-    await vi.waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1))
+    await vi.waitFor(() => expect(putSpy).toHaveBeenCalledTimes(1), { timeout: 30000 })
     expect(putSpy).toHaveBeenCalledWith('/api/v1/config/demo', { name: '新名字' })
   })
 
@@ -357,7 +373,7 @@ describe('PageRenderer 渲染来源与降级标记', () => {
     })
     render(<PageRenderer pages={[page]} />)
 
-    fireEvent.click(screen.getByRole('button', { name: /保\s*存/ }))
+    fireEvent.click(await screen.findByRole('button', { name: /保\s*存/ }))
     // 给潜在异步提交一个落地窗口
     await act(async () => {
       await Promise.resolve()

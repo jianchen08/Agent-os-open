@@ -7,11 +7,19 @@
  * 停止原因/失败归因行（failureAttribution.test.tsx 同款断言形态）。
  */
 
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { PipelineTree } from '../PipelineManagerTreeParts'
 import type { PipelineTreeNode } from '../PipelineManagerTreeParts'
 import type { PipelineViewEntry } from '@/types/pipeline'
+
+// 详情展开会挂单管道状态详情查询（FE-10 点拉）：传输层桩成永不返回，测试只
+// 断言挂起归因行（来自 entry 自身），不触真实网络。
+vi.mock('@/services/api/client', () => {
+  const client = Object.assign(vi.fn(), { get: vi.fn(() => new Promise(() => {})) })
+  return { default: client, apiClient: client }
+})
 
 function suspendedNode(suspendedReason?: string): PipelineTreeNode {
   const entry = {
@@ -30,17 +38,20 @@ function suspendedNode(suspendedReason?: string): PipelineTreeNode {
 }
 
 function renderTree(node: PipelineTreeNode): void {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   render(
-    <PipelineTree
-      tree={[node]}
-      nowMs={Date.parse('2026-11-04T00:01:00Z')}
-      treeOpenKeys={new Set()}
-      detailOpenKeys={new Set([node.key])}
-      onTreeToggle={() => {}}
-      onToggleDetail={() => {}}
-      onEntryClick={() => {}}
-      onAction={() => {}}
-    />,
+    <QueryClientProvider client={qc}>
+      <PipelineTree
+        tree={[node]}
+        nowMs={Date.parse('2026-11-04T00:01:00Z')}
+        treeOpenKeys={new Set()}
+        detailOpenKeys={new Set([node.key])}
+        onTreeToggle={() => {}}
+        onToggleDetail={() => {}}
+        onEntryClick={() => {}}
+        onAction={() => {}}
+      />
+    </QueryClientProvider>,
   )
 }
 

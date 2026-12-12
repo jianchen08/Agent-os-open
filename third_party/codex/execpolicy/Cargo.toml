@@ -1,0 +1,28 @@
+[package]
+name = "codex-execpolicy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Codex exec policy: prefix-based Starlark rules for command decisions."
+
+[lib]
+name = "codex_execpolicy"
+path = "src/lib.rs"
+doctest = false
+
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+codex-execpolicy-rules = { workspace = true }
+codex-utils-absolute-path = { workspace = true }
+multimap = { workspace = true }
+serde_json = { workspace = true }
+shlex = { workspace = true }
+starlark = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }

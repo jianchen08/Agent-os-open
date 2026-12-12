@@ -1,0 +1,7 @@
+# D16 cli-contract 基线棘轮（只减不增）——scripts/check_cli_contract.py 消费
+# 首扫冻结 2026-12-11（P5 切片A 随刀接线：FAMILY 扩至 P0 十件 + P5 切片A 五件）。
+# 存量 0：族内 17 成员零外部依赖、CLI 契约四判据全过。
+non_stdlib_imports: 0
+family_missing: 0
+missing_cli_flags: 0
+missing_mains: 0

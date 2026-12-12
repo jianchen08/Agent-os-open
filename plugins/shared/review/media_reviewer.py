@@ -4,8 +4,9 @@
 包括格式验证、尺寸/时长检查、EXIF/元数据提取及关键帧提取。
 
 所有方法均为同步方法，在 IO 密集场景下由调用方决定异步包装。
-重依赖（Pillow/PyAV）经 pyproject 声明进插件 venv；两者任一缺失时
-模块导入不崩（置 None），审阅时降级返回 invalid 结果。
+重依赖（Pillow/PyAV）经 pyproject 声明进插件 venv；模块装载不导入它们，
+首次审阅调用时经 :func:`_resolve_image` / :func:`_resolve_av` 惰性导入并
+回填模块槽位；任一缺失时槽位保持 None，审阅调用降级返回 invalid 结果。
 媒体审阅为确定性规则校验，无 LLM 依赖。
 """
 
@@ -14,16 +15,11 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import cast
+from types import ModuleType
+from typing import TYPE_CHECKING, cast
 
-try:
-    import av  # PyAV — 可选依赖，仅视频审阅功能需要
-except ImportError:
-    av = None  # type: ignore[assignment]
-try:
-    from PIL import Image
-except ImportError:
-    Image = None  # type: ignore[assignment]
+if TYPE_CHECKING:
+    from PIL.Image import Image as _PILImage
 
 from models import (
     ImageReviewResult,
@@ -32,6 +28,35 @@ from models import (
 )
 
 logger = logging.getLogger(__name__)
+
+# 重依赖惰性槽位：装载期为 None（缺失哨兵），首用时导入并回填。
+# 槽位同时是替身注入面（测试经模块属性替换取用结果）。
+av: ModuleType | None = None
+Image: ModuleType | None = None
+
+
+def _resolve_av() -> ModuleType | None:
+    """PyAV 首用导入并回填槽位；缺失返回 None（审阅降级为 invalid 结果）。"""
+    global av
+    if av is None:
+        try:
+            import av as av_module  # noqa: PLC0415 — 惰性：仅视频审阅首调时导入
+        except ImportError:
+            return None
+        av = av_module
+    return av
+
+
+def _resolve_image() -> ModuleType | None:
+    """PIL.Image 首用导入并回填槽位；缺失返回 None（审阅降级为 invalid 结果）。"""
+    global Image
+    if Image is None:
+        try:
+            from PIL import Image as ImageModule  # noqa: PLC0415 — 惰性：仅图片审阅首调时导入
+        except ImportError:
+            return None
+        Image = ImageModule
+    return Image
 
 # 格式映射：文件扩展名 → 标准格式名称
 _EXTENSION_TO_FORMAT: dict[str, str] = {
@@ -91,9 +116,12 @@ class ImageReviewer:
         errors: list[str] = []
         warnings: list[str] = []
 
-        # 尝试打开图片
+        # 尝试打开图片（Pillow 首用时惰性导入；缺失时降级 invalid）
         try:
-            img = Image.open(file_path)
+            image_module = _resolve_image()
+            if image_module is None:
+                raise ImportError("Pillow 未安装，无法审阅图片")
+            img = image_module.open(file_path)
             img.load()  # 确保完整加载
         except Exception as exc:
             logger.warning("[ImageReviewer] 无法打开图片 | path=%s | error=%s", file_path, exc)
@@ -186,7 +214,7 @@ class ImageReviewer:
         return errors, warnings
 
     @staticmethod
-    def _extract_exif(img: Image.Image) -> dict[str, str | float | int]:  # type: ignore[misc]
+    def _extract_exif(img: _PILImage) -> dict[str, str | float | int]:
         """提取图片 EXIF 元数据。
 
         提取字段包括：相机厂商、型号、GPS 坐标、方向、拍摄时间、焦距、ISO 等。
@@ -356,7 +384,10 @@ class VideoReviewer:
 
         container = None
         try:
-            container = av.open(file_path)
+            av_module = _resolve_av()
+            if av_module is None:
+                raise ImportError("PyAV 未安装，无法提取关键帧")
+            container = av_module.open(file_path)
             stream = container.streams.video[0]
 
             # 使用 stream.time_base 进行时间换算
@@ -491,7 +522,10 @@ class VideoReviewer:
             元数据字典，解析失败返回 None
         """
         try:
-            container = av.open(file_path)
+            av_module = _resolve_av()
+            if av_module is None:
+                raise ImportError("PyAV 未安装，无法解析视频")
+            container = av_module.open(file_path)
         except Exception as exc:
             logger.warning("[VideoReviewer] 无法打开视频 | path=%s | error=%s", file_path, exc)
             return None
@@ -509,7 +543,7 @@ class VideoReviewer:
             # 时长（秒）
             duration = 0.0
             if container.duration is not None:
-                duration = float(container.duration) / av.time_base
+                duration = float(container.duration) / av_module.time_base
             elif stream.duration is not None and stream.time_base is not None:
                 duration = float(stream.duration * stream.time_base)
 

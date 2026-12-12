@@ -2891,21 +2891,8 @@ async fn inject_dispatch_events_reach_user_connection_via_pipeline_coordinate() 
     }
 
     let (mut state, _invoker, store, _sqlite, _user_space_guard) = make_engine_state();
-    // 租户解析按真值走（K8 修订 ADR 2026-10-10）：派发用户先在库。
-    store
-        .create_user(&agentos_core::types::UserRecord {
-            user_id: "u1".to_string(),
-            username: "u-1".to_string(),
-            password: String::new(),
-            email: None,
-            role: "user".to_string(),
-            tenant_id: "default".to_string(),
-            created_at: "2026-10-10T00:00:00Z".to_string(),
-            last_login_at: None,
-            must_change_password: false,
-        })
-        .await
-        .unwrap();
+    // 派发用户先在库（租户解析按真值，K8 修订 ADR 2026-10-10）。
+    seed_dispatch_user(store.as_ref()).await;
 
     let coord = Arc::new(agentos_session::SessionCoordinator::new());
     state = state.enable_session_with(coord.clone());
@@ -2955,10 +2942,10 @@ async fn inject_dispatch_events_reach_user_connection_via_pipeline_coordinate() 
 
 /// dispatch_user_input 在链空闲时消费：消息落表后立即激活执行，
 /// 消费即删行（队列清空），等待窗口不存在（空闲管道行为与旧 dispatch 一致）。
-#[tokio::test]
-async fn test_pending_input_idle_consumed_immediately() {
-    let (state, _invoker, store, _sqlite, _user_space_guard) = make_engine_state();
-    // 租户解析按真值走（K8 修订 ADR 2026-10-10）：派发用户先在库。
+/// 派发前置（CD-K 测试去重 2026-12-10）：建派发用户——租户解析按真值走
+/// （K8 修订 ADR 2026-10-10：派发用户必须先在库），固定 u1/u-1 与 created_at
+/// 供确定性断言。
+async fn seed_dispatch_user(store: &dyn agentos_core::traits::StorageBackend) {
     store
         .create_user(&agentos_core::types::UserRecord {
             user_id: "u1".to_string(),
@@ -2973,6 +2960,13 @@ async fn test_pending_input_idle_consumed_immediately() {
         })
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_pending_input_idle_consumed_immediately() {
+    let (state, _invoker, store, _sqlite, _user_space_guard) = make_engine_state();
+    // 派发用户先在库（租户解析按真值，K8 修订 ADR 2026-10-10）。
+    seed_dispatch_user(store.as_ref()).await;
 
     // 管道出生即登记归属会话（chat.send_message 创建分支同款），派发坐标校验依赖它
     store
@@ -3019,21 +3013,8 @@ async fn test_pending_input_idle_consumed_immediately() {
 #[tokio::test]
 async fn test_pending_input_dispatch_leaves_no_residue() {
     let (state, _invoker, store, _sqlite, _user_space_guard) = make_engine_state();
-    // 租户解析按真值走（K8 修订 ADR 2026-10-10）：派发用户先在库。
-    store
-        .create_user(&agentos_core::types::UserRecord {
-            user_id: "u1".to_string(),
-            username: "u-1".to_string(),
-            password: String::new(),
-            email: None,
-            role: "user".to_string(),
-            tenant_id: "default".to_string(),
-            created_at: "2026-10-10T00:00:00Z".to_string(),
-            last_login_at: None,
-            must_change_password: false,
-        })
-        .await
-        .unwrap();
+    // 派发用户先在库（租户解析按真值，K8 修订 ADR 2026-10-10）。
+    seed_dispatch_user(store.as_ref()).await;
 
     // 管道出生即登记归属会话（chat.send_message 创建分支同款），派发坐标校验依赖它
     store
@@ -5135,5 +5116,7 @@ mod cors_auth_middleware_tests;
 // 断行为契约，存储走真实 SqliteStore，故障注入用探针 store（非全 mock）。
 // ═══════════════════════════════════════════════════════════════════════
 
+#[cfg(test)]
+mod boot_gate_tests;
 #[cfg(test)]
 mod server_gap_tests;

@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::LoaderError;
 use crate::native_loader::NativePluginLoader;
@@ -187,6 +187,14 @@ pub struct PluginLoaderImpl {
     /// 编辑器/写入路径不会出现）。竞态窗口：指纹采集先于内容读取，二者
     /// 之间发生写入最坏造成一次多余重载，绝不缓存"指纹新于内容"的快照。
     config_cache: RwLock<Option<ConfigSnapshot>>,
+    /// 本轮 discover 已通过校验的候选计数（scan_root 逐个自增；discover 收口
+    /// 读清，供每趟一条的发现汇总行）。
+    validated_candidates: std::sync::atomic::AtomicUsize,
+    /// 已打过逐条对账日志的同 id 裁决签名 {id: "losers|winner"}：裁决结果
+    /// （落选集与胜者版本）与上一趟相同就不再逐条打——稳态每趟约 118 行的
+    /// Same-id 日志收敛为「结果变化时一条 WARN」，趟级汇总行的 duplicates
+    /// 计数常驻（可诊断性：新出现/增删/换胜者仍逐条可见）。
+    emitted_conflict_signatures: RwLock<HashMap<String, String>>,
 }
 
 /// [`PluginLoaderImpl::config_cache`] 的缓存条目。
@@ -194,7 +202,10 @@ struct ConfigSnapshot {
     /// 缓存键：排序后的文件指纹集。空集 = "不可指纹化"（用户覆盖层读取
     /// 失败的降级装载），不与任何现场指纹匹配，迫使每次重载直到装载干净。
     stamps: Vec<agentos_core::config_scan::YamlFileStamp>,
-    config: serde_json::Value,
+    /// 解析树共享句柄（KE-4）：命中路径 [`PluginLoader::load_config_shared`]
+    /// 直传 Arc，零拷贝；Owned 语义（[`PluginLoader::load_config`]）由解引用
+    /// 克隆承载。
+    config: std::sync::Arc<serde_json::Value>,
 }
 
 /// 同 id 多候选记录：id → 全部候选 manifest version（按发现序，胜者除外）。
@@ -245,6 +256,8 @@ impl PluginLoaderImpl {
             loaded: RwLock::new(HashMap::new()),
             manifest_stamps: RwLock::new(HashMap::new()),
             config_cache: RwLock::new(None),
+            validated_candidates: std::sync::atomic::AtomicUsize::new(0),
+            emitted_conflict_signatures: RwLock::new(HashMap::new()),
         }
     }
 
@@ -587,6 +600,8 @@ impl PluginLoaderImpl {
                 );
                 continue;
             }
+            self.validated_candidates
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
             results.push((manifest, manifest_path));
         }
@@ -776,7 +791,10 @@ impl PluginLoaderImpl {
         // endpoint 引用即可被发现使用，无需手写声明（2026-09-03 用户裁定）──
         auto_generate_env_declarations(manifest);
 
-        info!(
+        // 逐清单校验留痕降为 debug（KE-2 降噪）：每趟 discover 全量重校验时
+        // 423 条/趟的 INFO 曾占内核日志约 91%；校验失败仍走上方 warn 逐条
+        // 保留，成功清单的趟级计数见 [`PluginLoaderImpl::discover`] 的汇总行。
+        debug!(
             "Manifest validated: id={} type={:?} host={:?} path={}",
             manifest.id,
             manifest.plugin_type,
@@ -1009,13 +1027,29 @@ impl PluginLoader for PluginLoaderImpl {
     /// 扫描指定根目录，发现所有 plugin.json manifest。
     ///
     /// 双根扫描：先扫内置根，再扫用户根。用户根的插件优先级高于内置根（同 ID 覆盖）。
+    /// 趟级汇总行（KE-2 降噪收口）：每趟一条 INFO 带 validated / duplicates /
+    /// plugins / elapsed_ms——逐清单校验与同 id 裁决的逐条日志已降级
+    /// （成功校验 = debug；裁决只在结果变化时 WARN），可诊断性由失败路径
+    /// 逐条 warn 与本汇总行承接。
     async fn discover(
         &self,
         root_paths: &[&str],
     ) -> Result<Vec<PluginManifest>, agentos_core::types::PluginError> {
         self.sync_external_mcp_plugins();
+        let started = std::time::Instant::now();
         let candidates = self.gather_candidates_live(root_paths);
-        let (manifests, _) = self.finalize_discovery(candidates)?;
+        let (manifests, _, duplicates) = self.finalize_discovery(candidates)?;
+        let validated = self
+            .validated_candidates
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        info!(
+            target: "plugin-loader",
+            validated,
+            duplicates,
+            plugins = manifests.len(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Plugin discovery pass finished"
+        );
         Ok(manifests)
     }
     /// 验证 manifest 是否符合 Schema。
@@ -1160,14 +1194,24 @@ impl PluginLoader for PluginLoaderImpl {
     /// 收到全系统配置，存在跨插件信息泄漏风险。upgrade: 当插件数量超过 20 个或
     /// 出现需要配置隔离的安全需求时，改为 load_config(manifest_id) 按插件过滤。
     async fn load_config(&self) -> Result<serde_json::Value, agentos_core::types::PluginError> {
+        let arc = self.load_config_shared().await?;
+        Ok((*arc).clone())
+    }
+
+    /// KE-4：共享装载形态（[`PluginLoader::load_config_shared`] 覆盖实现）——
+    /// stamps 指纹门控的解析缓存命中返回缓存 Arc（零拷贝）；未命中扫描+解析
+    /// +入缓存。新鲜度语义同前：指纹先行，绝不缓存"指纹新于内容"的快照。
+    async fn load_config_shared(
+        &self,
+    ) -> Result<std::sync::Arc<serde_json::Value>, agentos_core::types::PluginError> {
         let config_root = match &self.config_root {
             Some(root) => root,
-            None => return Ok(serde_json::json!({})),
+            None => return Ok(std::sync::Arc::new(serde_json::json!({}))),
         };
 
         if !config_root.exists() {
             warn!("Config root does not exist: {}", config_root.display());
-            return Ok(serde_json::json!({}));
+            return Ok(std::sync::Arc::new(serde_json::json!({})));
         }
 
         // 指纹先行（免读内容）：factory 根失败传播（与下方扫描的 IO 语义
@@ -1188,7 +1232,7 @@ impl PluginLoader for PluginLoaderImpl {
 
         if let Some(snapshot) = self.config_cache.read().as_ref() {
             if snapshot.stamps == stamps {
-                return Ok(snapshot.config.clone());
+                return Ok(std::sync::Arc::clone(&snapshot.config));
             }
         }
 
@@ -1261,17 +1305,18 @@ impl PluginLoader for PluginLoaderImpl {
             }
         };
 
-        let value = serde_json::Value::Object(config_map);
+        let value = std::sync::Arc::new(serde_json::Value::Object(config_map));
         *self.config_cache.write() = Some(ConfigSnapshot {
             stamps: if fingerprint_clean {
                 stamps
             } else {
                 Vec::new()
             },
-            config: value.clone(),
+            config: std::sync::Arc::clone(&value),
         });
 
         let config_keys: Vec<String> = value
+            .as_ref()
             .as_object()
             .map(|o| o.keys().cloned().collect())
             .unwrap_or_default();
@@ -1389,14 +1434,16 @@ impl PluginLoaderImpl {
 
     /// 发现收口（live 与缓存路径共用）：同 id admit 裁决 → 冲突对账日志 →
     /// 装机盲区告警 → 前端危险能力剥权 → invoke_entry 聚合校验 → 路径/服务
-    /// 声明缓存重建。返回 (manifests, 缓存已验证胜者 id 集)——后者由候选流
-    /// 的 from_cache 标记按胜者归属推导，live 路径恒空集。
+    /// 声明缓存重建。返回 (manifests, 缓存已验证胜者 id 集, 同 id 冲突数)——
+    /// 后者由候选流的 from_cache 标记按胜者归属推导，live 路径恒空集；
+    /// 冲突数进趟级汇总行（KE-2 降噪：逐条对账只在裁决结果变化时打）。
     ///
     /// candidates 元组第三位 = 候选是否出自预烤发现缓存（digest 对账已验证）。
     fn finalize_discovery(
         &self,
         candidates: Vec<DiscoverCandidate>,
-    ) -> Result<(Vec<PluginManifest>, HashSet<String>), agentos_core::types::PluginError> {
+    ) -> Result<(Vec<PluginManifest>, HashSet<String>, usize), agentos_core::types::PluginError>
+    {
         let mut all_manifests = HashMap::new();
         let mut winner_verified: HashMap<PathBuf, bool> = HashMap::new();
         for (_manifest, path, from_cache) in &candidates {
@@ -1418,8 +1465,11 @@ impl PluginLoaderImpl {
             .collect();
 
         // 同 id 多候选对账日志（排障留痕）：分级单副本模型下该形态 = 同根
-        // 畸形布局或守卫未及的热发现窗口，逐 id 如实打出落选版本与胜者版本
-        // （version-max 归约）。id 排序保证日志行序确定。
+        // 畸形布局或守卫未及的热发现窗口。裁决签名（落选集 + 胜者版本）与
+        // 上一趟相同 → 不再逐条打（装机稳态 118 行/趟 × 1368 趟/天的噪声
+        // 源，KE-2 降噪）；新出现 / 落选集变化 / 胜者变化 → 逐条 WARN 如实
+        // 打出（id 排序保证行序确定）。趟级汇总行的 duplicates 计数常驻，
+        // 稳态可观测性不丢。
         let mut conflict_ids: Vec<String> = conflicts.keys().cloned().collect();
         conflict_ids.sort();
         for id in &conflict_ids {
@@ -1427,12 +1477,20 @@ impl PluginLoaderImpl {
             let Some((winner, _)) = all_manifests.get(id) else {
                 continue;
             };
-            info!(
+            let signature = format!("{}|{}", candidates.join(","), winner.version);
+            let known = self.emitted_conflict_signatures.read().get(id).cloned();
+            if known.as_deref() == Some(signature.as_str()) {
+                continue;
+            }
+            warn!(
                 "Same-id duplicate candidates resolved by max version: id={} losers=[{}] winner={}",
                 id,
                 candidates.join(", "),
                 winner.version
             );
+            self.emitted_conflict_signatures
+                .write()
+                .insert(id.clone(), signature);
         }
 
         // ── 准入分级（2026-09-25；2026-10-23 剥权时机修正）──
@@ -1504,6 +1562,7 @@ impl PluginLoaderImpl {
         Ok((
             all_manifests.into_values().map(|(m, _)| m).collect(),
             cache_verified_winner_ids,
+            conflicts.len(),
         ))
     }
 }
@@ -1596,6 +1655,9 @@ impl PluginLoaderImpl {
 /// （api/src/mode_view.rs，ADR 2026-10-15-mode-registry-retirement）共用的
 /// 同一份发现面真相；此前 kernel bin / invoker / watcher 三处各持一份拷贝，
 /// 收敛于此（复制必漂移）。
+///
+/// `.venv` / `__pycache__` 不下钻：两者都不承载插件（虚拟环境与字节码缓存），
+/// 却贡献装机面走查目录的绝大多数（实测 3,091 个目录里 2,967 个是 `.venv`）。
 pub fn collect_plugin_dirs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
     collect_plugin_dirs_into(dir, &mut dirs);
@@ -1610,6 +1672,12 @@ fn collect_plugin_dirs_into(dir: &std::path::Path, dirs: &mut Vec<std::path::Pat
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
+            if matches!(
+                path.file_name().and_then(|n| n.to_str()),
+                Some(".venv") | Some("__pycache__")
+            ) {
+                continue;
+            }
             // 直接含 manifest 的目录即插件目录（不再下钻）；否则继续递归
             if path.join("plugin.json").exists() || path.join("plugin.yaml").exists() {
                 dirs.push(path);

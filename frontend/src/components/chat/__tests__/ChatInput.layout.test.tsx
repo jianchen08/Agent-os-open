@@ -14,24 +14,6 @@
 
 import { fireEvent, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-const getModelsMock = vi.fn()
-vi.mock('@/services/api/config', () => ({
-  getModels: (...args: unknown[]) => getModelsMock(...args),
-}))
-// 本文件用例只走 staticModel 展示路径：模型注册表/states 两个数据源保持挂起，
-// 避免测试结束后异步 resolve 触发 act() 告警噪声
-getModelsMock.mockImplementation(() => new Promise(() => {}))
-const fetchStatesMock = vi.fn()
-// 待发送队列对账拉取（PendingInputQueueBar 挂载即 GET）：缺省回空列表
-const fetchPendingMock = vi.fn().mockResolvedValue([])
-vi.mock('@/services/api/pipelines', async (importOriginal) => ({
-  ...(await importOriginal<typeof pipelinesApi>()),
-  fetchPipelineStates: (...args: unknown[]) => fetchStatesMock(...args),
-  fetchPendingInputs: (...args: unknown[]) => fetchPendingMock(...args),
-}))
-// 本文件用例只走 staticModel 展示路径：states 查询保持挂起，避免测试结束后
-// 异步 resolve 触发 act() 告警噪声
-fetchStatesMock.mockImplementation(() => new Promise(() => {}))
 import { contributionRegistry } from '@/services/schema/ContributionRegistry'
 import { widgetRegistry } from '@/services/schema/WidgetRegistry'
 import { useChatInputStore } from '@/stores/chatInputStore'
@@ -41,32 +23,27 @@ import { ChatInput } from '../ChatInput'
 import { PendingInputQueueBar } from '../PendingInputQueueBar'
 import type * as pipelinesApi from '@/services/api/pipelines'
 
-vi.mock('@/hooks/useModelCapabilities', () => ({
-  useModelCapabilities: () => ({
-    inputCapabilities: {
-      canDragDrop: true,
-      canPasteImage: true,
-      showAttachmentButton: true,
-    },
-    capabilities: { supportsAudio: false },
-  }),
-}))
+// 待发送队列对账拉取（PendingInputQueueBar 挂载即 GET）：缺省回空列表
+const fetchPendingMock = vi.fn().mockResolvedValue([])
 
-vi.mock('@/hooks/useVoiceInput', () => ({
-  useVoiceInput: () => ({
-    isSupported: false,
-    isRecording: false,
-    state: 'idle',
-    error: null,
-    recordingDuration: 0,
-    startRecording: vi.fn(),
-    stopRecording: vi.fn(),
-  }),
-}))
-
-vi.mock('../VoiceInputButton', () => ({
-  VoiceInputButton: () => <div data-testid="mock-voice-button" />,
-}))
+vi.mock('@/services/api/config', async () =>
+  (await import('./helpers/chatInputTestMocks')).configApiMock(),
+)
+vi.mock('@/services/api/pipelines', async (importOriginal) => {
+  const helper = await import('./helpers/chatInputTestMocks')
+  return helper.pipelinesApiMock(await importOriginal<typeof pipelinesApi>(), {
+    fetchPendingInputs: (...args: unknown[]) => fetchPendingMock(...args),
+  })
+})
+vi.mock('@/hooks/useModelCapabilities', async () =>
+  (await import('./helpers/chatInputTestMocks')).modelCapabilitiesMock(),
+)
+vi.mock('@/hooks/useVoiceInput', async () =>
+  (await import('./helpers/chatInputTestMocks')).voiceInputMock(),
+)
+vi.mock('../VoiceInputButton', async () =>
+  (await import('./helpers/chatInputTestMocks')).voiceInputButtonMock(),
+)
 
 // 思考强度槽位 stub：等价 llm_core 的 ui_schema 声明（chat-input 空间
 // thinking_strength 槽位），stub 组件接收宿主 overrideProps 注入的受控值/回调

@@ -105,7 +105,7 @@ def render_markdown(index: dict[str, list[str]]) -> str:
     lines = [
         "---",
         "doc_id: 20261130-req-reverse-index",
-        "type: report",
+        "type: record",
         "status: active",
         "---",
         "",

@@ -26,12 +26,16 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _LLM_CORE_DIR = _REPO_ROOT / "plugins" / "shared" / "llm_core"
 _SHARED_DIR = _REPO_ROOT / "plugins" / "shared"
 _LLM_DIR = _REPO_ROOT / "plugins" / "shared" / "llm"
-# 去重插入到 [0]：车道共跑时其他插件目录（如 channel_feishu）可能残留于
-# sys.path 前部，幂等跳过会让 plugin.py 的 `from adapter import` 命中他插件。
-for _d in (_LLM_CORE_DIR, _SHARED_DIR, _LLM_DIR):
+# remove-then-insert：llm_core 目录必须压过 llm（两处均有 adapter.py，批 4 后
+# 仅 llm_core 版定义 LLMResponse——平铺 `from adapter import` 须命中 llm_core 版）；
+# llm 目录供 _config_models 解析。裸名 pop 在导入前执行：同会话其他测试的失败
+# 绑定会把 llm 版 adapter.py 缓存进 sys.modules（模块 import 成功、名字绑定失败
+# 即缓存），conftest 的 collect_file 逐出钩子全部先于模块导入发生救不了。
+for _d in (_LLM_DIR, _SHARED_DIR, _LLM_CORE_DIR):
     if str(_d) in sys.path:
         sys.path.remove(str(_d))
     sys.path.insert(0, str(_d))
+sys.modules.pop("adapter", None)
 
 import llm_core.plugin as plugin_mod  # noqa: E402
 from llm_core.plugin import LLMCore, resolve_thinking_params  # noqa: E402

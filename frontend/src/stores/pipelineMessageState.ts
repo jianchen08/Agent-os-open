@@ -7,6 +7,9 @@ import type { SegmentDetail, SegmentMeta } from '@/services/api/messageSegments'
 import type { MessagePart } from '@/types/messageParts'
 import type { Message } from '@/types/models'
 
+/** pipeline-messages 的持久化存储名（store persist 配置与按需分区读取共用同一常量） */
+export const PIPELINE_MESSAGES_STORAGE_NAME = 'pipeline-messages'
+
 /** 管道元数据 */
 export interface PipelineMeta {
   /** 管道唯一标识 */
@@ -107,6 +110,12 @@ export interface PipelineMessageState {
   /** 本地乐观段视图：pipelineId → ‹i/n› 切换当前查看的段（乐观换装标记；
    *  segment_activated 对账成功后清除 = 回归服务端权威启用序列） */
   segmentViewByPipeline: Record<string, { baseSeq: number; segmentId: string } | null>
+
+  /** 只存盘、不在堆的管道集合（FE-9 运行时态，不持久化）：启动收敛与 LRU 逐出
+   *  把未在用的管道消息从堆内退场（分区原文留在 IndexedDB），打开或收到事件时
+   *  经 ensurePipelineHydrated 按需读回。可选键：纯函数与旧测试夹具可省略，
+   *  读取侧一律 `?? {}` 兜底。 */
+  diskOnlyPids?: Record<string, boolean>
 
   /** 拉取段清单写入 spanIndex（打开会话时一次）。非核心面：失败降级为空清单
    *  + warn 留痕（切换器隐藏），不影响消息主链路，不上抛。 */
@@ -266,6 +275,7 @@ export const PIPELINE_MESSAGE_ACCOUNT_RESET = {
   reconciledByPipeline: {},
   spanIndex: {},
   segmentViewByPipeline: {},
+  diskOnlyPids: {},
 }
 
 /** 首载标记写面（fetchMessages await 窗口置位/落定清除，空 ≠ 加载 OBS-R258-1）。

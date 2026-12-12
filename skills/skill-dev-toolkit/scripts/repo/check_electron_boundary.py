@@ -47,9 +47,7 @@ _BLOCK_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 _LINE_COMMENT = re.compile(r"(?m)//[^\n]*")
 # type-only 语句（import type / export type ... from "x"）：构建期擦除，豁免。
 # 量词封顶 400 字符容忍多行 specifier 列表；超长语句按运行时导入处理（偏保守）。
-_TYPE_ONLY_FROM = re.compile(
-    r"\b(?:import|export)\s+type\b[\s\S]{0,400}?\bfrom\s*[\"']([^\"']+)[\"']"
-)
+_TYPE_ONLY_FROM = re.compile(r"\b(?:import|export)\s+type\b[\s\S]{0,400}?\bfrom\s*[\"']([^\"']+)[\"']")
 # 通用 from 形态：静态 import ... from / export ... from / export * from
 _FROM = re.compile(r"\bfrom\s*[\"']([^\"']+)[\"']")
 # require 形态（含 window.require 的参数面；window.require 本体另判）
@@ -151,17 +149,14 @@ def classify_file(root: Path, path: Path) -> tuple[list[str], int]:
                 f"R1 {file_rel}:{line} frontend 导入 electron 树（{spec}）——"
                 "主进程代码进渲染 bundle 会阻塞渲染线程；走 window.electronAPI"
             )
-        elif is_frontend and (
-            spec == "electron" or spec.startswith(ELECTRON_PACKAGE_SPECS)
-        ):
+        elif is_frontend and (spec == "electron" or spec.startswith(ELECTRON_PACKAGE_SPECS)):
             violations.append(
                 f"R2 {file_rel}:{line} 渲染侧运行时引用 electron 包（{spec}）——"
                 "仅 preload 可用；类型走 src/types/electron.d.ts（import type 豁免）"
             )
         elif is_preload and (spec.startswith("./") or spec.startswith("../")):
             violations.append(
-                f"R3 {file_rel}:{line} preload 导入本地模块（{spec}）——"
-                "预加载保持最小面，主进程能力经 ipcMain 通道下发"
+                f"R3 {file_rel}:{line} preload 导入本地模块（{spec}）——预加载保持最小面，主进程能力经 ipcMain 通道下发"
             )
     return violations, len(specs)
 

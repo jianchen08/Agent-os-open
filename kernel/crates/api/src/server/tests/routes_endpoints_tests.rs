@@ -581,9 +581,13 @@ async fn pipelines_state_merges_memory_db_enrichment_and_cold_fallback() {
         "authorization",
         seed_admin_token(&sqlite).await.parse().unwrap(),
     );
-    let resp = pipelines_state_handler(axum::extract::State(state), auth_hdrs)
-        .await
-        .unwrap();
+    let resp = pipelines_state_handler(
+        axum::extract::State(state),
+        auth_hdrs,
+        axum::extract::Query(crate::routes::PipelinesStateQuery::default()),
+    )
+    .await
+    .unwrap();
     let items = resp.0["items"].as_array().unwrap();
     let by_pid = |p: &str| {
         items

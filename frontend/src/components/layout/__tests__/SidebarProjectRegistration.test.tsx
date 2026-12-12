@@ -13,8 +13,8 @@
  * 在 store 层 mock（它们内部走真网络）；createProject 走 api 层 mock。
  */
 
-import { fireEvent, screen, waitFor } from '@testing-library/react'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { configure, fireEvent, screen, waitFor } from '@testing-library/react'
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Sidebar } from '@/components/layout/Sidebar'
 import { getThreadSchema } from '@/services/api/session'
 import { createProject } from '@/services/api/tasks'
@@ -24,6 +24,16 @@ import { createTestQueryClient, renderWithProviders } from '@/test/renderWithPro
 import type { ThreadField } from '@/services/api/session'
 import type * as sessionMod from '@/services/api/session'
 import type * as errorReportingMod from '@/services/errorReporting'
+
+// 新建会话弹窗里的 RjsfForm 表单引擎已改懒加载：首次触发动态 import 时
+// vitest 要现场转换 @rjsf/antd 的 antd 模块图（每 worker 一次，约 6–15s），
+// 默认 1s 异步窗与 10s 测试窗都盖不住——两窗同步抬高（断言语义不变）
+configure({ asyncUtilTimeout: 30000 })
+vi.setConfig({ testTimeout: 60000, hookTimeout: 90000 })
+// 首载成本由 beforeAll 预热承担，测试体内 findBy/交互不再等待转换
+beforeAll(async () => {
+  await import('@/services/schema/RjsfForm')
+})
 
 vi.mock('@/services/api/tasks', () => ({
   createProject: vi.fn(),
@@ -51,8 +61,6 @@ const workspaceField: ThreadField = {
   x_metadata_key: 'workspace',
   x_execution_path: 'workspace.source_path',
 }
-
-const createdSession = { id: 'thread-new-1', title: '演示项目' }
 
 function mockStore() {
   vi.spyOn(useSessionListStore.getState(), 'createSession').mockImplementation(async () => {

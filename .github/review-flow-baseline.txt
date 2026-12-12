@@ -1,0 +1,6 @@
+# D18 review-flow 基线棘轮（只减不增）——scripts/check_review_flow.py 消费
+# 首扫冻结 2026-12-11（P5 切片A，统一判断体系 D 表 D18；AC 真值 = FP-JUDGMENT AC-9）。
+# 存量 0：结论 schema 单源在位（verdict.py）、覆盖判断者两符号在位、任务域外无自判旁路引用。
+verdict_schema_duplicates: 0
+coverage_judge_absents: 0
+self_judging_bypasses: 0

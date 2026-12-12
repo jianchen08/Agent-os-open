@@ -1,0 +1,9 @@
+# 由 scripts/vendor_codex_stack.py 生成：垫片 crate 的清单。
+[package]
+name = "codex-rollout"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[lib]
+doctest = false

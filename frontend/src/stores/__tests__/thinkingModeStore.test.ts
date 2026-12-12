@@ -10,7 +10,7 @@
  */
 
 import { renderHook } from '@testing-library/react'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAgentTabStore } from '@/stores/agentTabStore'
 import {
   useThinkingModeStore,
@@ -76,5 +76,31 @@ describe('thinkingModeStore — 标签级思考选择', () => {
     useAgentTabStore.setState({ activeTabId: 'sub-new' })
     rerender()
     expect(result.current).toBeNull()
+  })
+
+  it('getStrength：内存缺失时惰性读 localStorage 并回填内存（跨刷新恢复）', () => {
+    useThinkingModeStore.getState().setStrength('tab-a', HIGH)
+    useThinkingModeStore.setState({ strengthByTabId: {} })
+
+    expect(useThinkingModeStore.getState().getStrength('tab-a')).toBe(HIGH)
+    // 回填内存：后续读取不再依赖 storage
+    expect(useThinkingModeStore.getState().strengthByTabId['tab-a']).toBe(HIGH)
+  })
+
+  it('localStorage 不可用（访问即抛错）→ 回退空串（隐私模式不炸）', () => {
+    vi.stubGlobal('localStorage', {
+      getItem: () => {
+        throw new Error('storage disabled')
+      },
+      setItem: () => {},
+      removeItem: () => {},
+      clear: () => {},
+    })
+    try {
+      useThinkingModeStore.setState({ strengthByTabId: {} })
+      expect(useThinkingModeStore.getState().getStrength('tab-x')).toBe('')
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

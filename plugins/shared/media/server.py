@@ -108,13 +108,11 @@ def _get_tool(name: str) -> Any:
     schema={
         "type": "object",
         "properties": {
-            "prompt": {"type": "string"},
-            "size": {"type": "string"},
-            "n": {"type": "integer", "default": 1},
+            "prompt": {"type": "string", "description": "画面描述"},
         },
         "required": ["prompt"],
     },
-    description="图片生成",
+    description="按 prompt 生成图片，返回落盘路径 file_path",
 )
 async def image_generate(**kwargs: dict[str, Any]) -> dict[str, Any]:
     result = await _get_tool("image_generate").execute(kwargs)
@@ -127,10 +125,10 @@ async def image_generate(**kwargs: dict[str, Any]) -> dict[str, Any]:
     name="music_generate",
     schema={
         "type": "object",
-        "properties": {"prompt": {"type": "string"}, "duration": {"type": "integer", "default": 30}},
+        "properties": {"prompt": {"type": "string", "description": "音乐描述"}},
         "required": ["prompt"],
     },
-    description="音乐生成",
+    description="按 prompt 生成音乐，返回落盘路径 file_path",
 )
 async def music_generate(**kwargs: dict[str, Any]) -> dict[str, Any]:
     result = await _get_tool("music_generate").execute(kwargs)
@@ -142,19 +140,19 @@ async def music_generate(**kwargs: dict[str, Any]) -> dict[str, Any]:
     schema={
         "type": "object",
         "properties": {
-            "prompt": {"type": "string", "description": "视频内容描述，用于指导视频生成（必填）"},
-            "duration": {"type": "number", "description": "视频时长（秒），默认由 Provider 决定"},
-            "fps": {"type": "integer", "description": "帧率（fps），默认由 Provider 决定"},
-            "resolution": {"type": "string", "description": "视频分辨率（如 '1920x1080'），默认由 Provider 决定"},
+            "prompt": {"type": "string", "description": "视频内容描述"},
+            "duration": {"type": "number", "description": "时长（秒）"},
+            "fps": {"type": "integer", "description": "帧率"},
+            "resolution": {"type": "string", "description": "分辨率（如 1920x1080）"},
             "style": {
                 "type": "string",
-                "description": "视频风格（如 'realistic', 'anime', 'cartoon'），默认由 Provider 决定",
+                "description": "风格（如 realistic/anime/cartoon）",
             },
-            "provider": {"type": "string", "description": "指定使用的视频生成 Provider（不填则自动选择）"},
+            "provider": {"type": "string", "description": "指定后端 provider（缺省自动选）"},
         },
         "required": ["prompt"],
     },
-    description="视频生成",
+    description="按 prompt 生成视频，返回落盘路径 file_path；duration/fps/resolution/style 缺省由后端定",
 )
 async def video_generate(**kwargs: dict[str, Any]) -> dict[str, Any]:
     result = await _get_tool("video_generate").execute(kwargs)
@@ -166,19 +164,18 @@ async def video_generate(**kwargs: dict[str, Any]) -> dict[str, Any]:
     schema={
         "type": "object",
         "properties": {
-            "text": {"type": "string", "description": "要合成的文本内容"},
-            "voice": {"type": "string", "description": "语音名称（如 alloy, echo, fable 等）", "default": "alloy"},
+            "text": {"type": "string", "description": "要合成的文本"},
+            "voice": {"type": "string", "description": "音色名（如 alloy/echo/fable）", "default": "alloy"},
             "format": {
                 "type": "string",
-                "description": "输出音频格式（mp3, wav, ogg）",
                 "default": "mp3",
                 "enum": ["mp3", "wav", "ogg"],
             },
-            "speed": {"type": "number", "description": "语速倍率（0.5 ~ 2.0）", "default": 1.0},
+            "speed": {"type": "number", "description": "语速倍率 0.5~2.0（越界即报错）", "default": 1.0},
         },
         "required": ["text"],
     },
-    description="文本转语音",
+    description="文本转语音，返回落盘路径 file_path",
 )
 async def tts_generate(**kwargs: dict[str, Any]) -> dict[str, Any]:
     result = await _get_tool("tts_generate").execute(kwargs)

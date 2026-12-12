@@ -31,12 +31,18 @@ production:
     description: 库 schema 不兼容时自动清零重建；默认拒启，=1 显式选择高危自动重建。
   AGENTOS_DB_PATH:
     description: SQLite 库文件路径覆盖（storage.yaml 的 env 覆盖位）。
+  AGENTOS_DB_POOL_THREADS:
+    description: DB 专用池长命工作线程数（⑬ 线程/池裁定，负载大可调大），默认 4；调大不增 SQLite 并行度（单写连接 Mutex 后串行），只增并行派发与抗阻塞能力，每线程一份堆底座内存代价；0/非法回落默认；env 只在启动读，重启生效。
+  AGENTOS_DB_READ_POOL_SIZE:
+    description: SQLite 读连接池容量（读写分离读并行度上限，⑬ 线程/池裁定，负载大可调大），默认 4；0/非法回落默认；env 只在启动读（建池时），重启生效。
   AGENTOS_DEVICE_TIER:
     description: 设备档位钉档；=cloud 显式硬件无关档。
   AGENTOS_DISABLE_SELF_EXIT:
     description: 内核自退出（drain_and_exit 面）开关；=1 关闭只记日志（调试逃生门）。
   AGENTOS_DISABLE_SIDECAR_WARMUP:
     description: =1 关闭 sidecar boot 预热（预热集合 boot 定型只增）。
+  AGENTOS_DISABLE_VERIFY_LEDGER:
+    description: =1 关闭 G2 boot 复验内容指纹账本（plugin_verify_ledger，K1）——每次启动全量 spawn 复验，排障用。
   AGENTOS_DISCOVERY_CACHE:
     description: 插件发现缓存工件路径覆盖（loader/cache.rs SHA-256 种子面）。
   AGENTOS_EVENT_BUS_BURST:
@@ -97,6 +103,8 @@ production:
     description: commit 相对保留闸排水线倍率（ADR 2026-11-16），默认 1.8（用户裁定 2026-12-04：优化目标 1.1~1.2、>1.5 由 AGENTOS_MEM_COMMIT_RATIO_WARN 告警、越线连续 3 拍 purge 无效排空重启）；0/负/非法=禁用闸。
   AGENTOS_MEM_COMMIT_RATIO_WARN:
     description: commit/RSS 比 WARN 阈值（KPI 契约②，与执法键 AGENTOS_MEM_COMMIT_RATIO 同族），默认 1.5；未设/非法/非正值 fail-soft 回落默认；超阈值由内存维护循环 WARN（≥1.8 保底红线的自动重启执法属后续 ADR）；env 只在启动读，重启生效。
+  AGENTOS_MEM_DRAIN_QUIET_SECS:
+    description: 排水活跃度门控静默窗（秒，KE-5 修法 b4）：保留闸达排水判据时在飞 run>0 或最近一次插件调用距今不足本窗 → 排水缓期延到空闲拍（自愈重启不打断活跃任务）；默认 300；显式 0 = 门控关闭（回 b4 前到达判据即排水）；非法值回落默认；env 只在启动读，重启生效。
   AGENTOS_MEM_HARD_LIMIT_MB:
     description: 内存硬上限 MB（超限处置面）。
   AGENTOS_MEM_RETENTION_FLOOR_MB:
@@ -104,7 +112,7 @@ production:
   AGENTOS_MEM_WATERMARK_MB:
     description: 水位重启阈值 MB；正值才启用水位监控（打断业务，不得默认触发）。
   AGENTOS_MEM_WATERMARK_MIN:
-    description: 水位监控参与的最小总内存 MB。
+    description: 水位突破判定的持续分钟数（连续 N 分钟超阈值才自愈；2026-12-10 订正，旧描述「最小总内存 MB」与 resolve_watermark_config 实现相悖），默认 10；非正值回落默认。
   AGENTOS_PLUGINS_DIR:
     description: 内置插件根目录覆盖。
   AGENTOS_PLUGIN_IDLE_TIMEOUT_SECS:

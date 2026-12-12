@@ -438,4 +438,3 @@ function FallbackItem({
   return <Component {...(props ?? {})} />
 }
 
-export default DeclaredWidgetLayer

@@ -197,7 +197,7 @@ def test_list_filter_and_limit(tmp_path: Path) -> None:
     assert len(result.output["entries"]) == 3
     result = _run(
         tool.execute(
-            {"action": "list", "filter_status": "已回复", "ledger_path": str(path)}
+            {"action": "list", "status": "已回复", "ledger_path": str(path)}
         )
     )
     assert result.output["total"] == 1

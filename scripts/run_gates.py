@@ -154,11 +154,14 @@ def _shell_join_pytest(args: list[str]) -> str:
 GATES: list[Gate] = [
     # ── 内核（Rust，kernel/）──────────────────────────────────────────
     Gate(
+        # 提交通道只判暂存面（ADR 2026-12-10-commit-channel-staged-scope）：检查集内的
+        # .rs 逐个取暂存 blob 喂 rustfmt，不扫整个工作区；CI / 手动 / 全量档仍是
+        # cargo fmt --all -- --check（分流在 gate_kernel_fmt.py）。
         id="kernel-fmt",
         label="cargo fmt --check",
         domain="kernel",
         cwd="kernel",
-        command=("cargo", "fmt", "--all", "--", "--check"),
+        command=(sys.executable, "../scripts/gate_kernel_fmt.py"),
         est_seconds=5,
         fast=True,
         paths=("kernel/",),
@@ -392,11 +395,14 @@ GATES: list[Gate] = [
     ),
     # ── 插件 SDK（plugins/sdk，独立包）────────────────────────────────
     Gate(
+        # 提交通道只判暂存面（ADR 2026-12-10-commit-channel-staged-scope）：检查集内的
+        # .py 逐个按暂存内容过 ruff，不扫整个工作区；CI / 手动 / 全量档仍是
+        # ruff check .（分流在 gate_sdk_lint.py）。
         id="sdk-lint",
         label="SDK ruff",
         domain="plugins",
         cwd="plugins/sdk",
-        command=("ruff", "check", "."),
+        command=(sys.executable, "../../scripts/gate_sdk_lint.py"),
         est_seconds=3,
         fast=True,
         paths=("plugins/sdk/",),
@@ -608,6 +614,29 @@ GATES: list[Gate] = [
         fast=True,
     ),
     Gate(
+        # 插件清单未知字段机械闸（元任务 2026-12-10，事故 96bed734c：
+        # tasks/plugin.json 顶层 stop_reasons 被 PluginManifest
+        # deny_unknown_fields 拒收 → engine/plugin-loader 装载红）。
+        # 字段集不镜像——运行时解析 core::traits::manifest 两个
+        # deny_unknown_fields 结构体（Rust 加字段自动放行）；rename/alias/
+        # flatten/属性缺失/最小字段集不变式失败一律 fail-closed exit 2。
+        # 不进 fast 档（提交通道不做全量清单扫描，归全量件 taxonomy）；挂
+        # python-lint 车道：kernel/ 真源与 plugins/ 清单任一变更都点亮
+        # python_full（FULL_PREFIXES 含 kernel/），无盲区。--scan-root 供
+        # 红样本演练（红样本禁短存于 plugins/shared/，dev 内核 watcher 会
+        # 真装载）。
+        id="manifest-schema",
+        label="插件清单未知字段守卫（deny_unknown_fields 真源镜像，fail-closed）",
+        domain="plugins",
+        command=(sys.executable, "scripts/check_manifest_schema.py"),
+        est_seconds=2,
+        paths=(
+            "plugins/shared/",
+            "kernel/crates/core/src/traits/manifest.rs",
+            "scripts/check_manifest_schema.py",
+        ),
+    ),
+    Gate(
         # 内核库直连机械闸（审查总册 20261014 C2 建闸，2026-10-15 刀3 收紧
         # 终态口径）：插件禁止自开 sqlite3 连接读内核库——唯一合法入口 =
         # 内核 db-read 契约服务（HTTP POST /api/v1/db/read 或 capability 面，
@@ -777,6 +806,29 @@ GATES: list[Gate] = [
         ),
         env=_PLUGINS_ENV,
     ),
+    Gate(
+        # 性能基准脚手架 CI 闸（gate-change ADR
+        # docs/decisions/2026-12-12-perf-harness-ci-gate.md）：确定性子集进 CI——
+        # bench 测试族（8 文件行为测试）+ 五场景开环计划干跑（bench_load --dry-run
+        # 离线校验发车计划，零进程零内核零环境变量）。环境内存实测（真实
+        # stub/sampler/load 15 分钟级、Windows CIM、读数噪声）不进 per-push，
+        # 走发布前 perf 车道（scripts/perf_baseline/README.md）；判定器与阈值 =
+        # scripts/perf_baseline/bench_gate.py + baseline.json。
+        id="perf-harness",
+        label="性能基准脚手架（bench 测试族 + 五场景计划干跑）",
+        domain="cross",
+        shell=(
+            "pytest -q tests/test_bench_*.py && "
+            "D=.zctmp/gates/$AGENTOS_GATE_RUN_ID; mkdir -p $D; "
+            "T=$(mktemp $D/perf_dryrun.XXXXXXXXXX); "
+            'for s in S0 S1 S2 S3 S4; do '
+            'python scripts/perf_baseline/bench_load.py --dry-run --scenario "$s" --out "$T" || exit 1; '
+            "done"
+        ),
+        fast=True,
+        est_seconds=30,
+        paths=("scripts/perf_baseline/", "tests/"),
+    ),
     # ── 前端（frontend/）──────────────────────────────────────────────
     Gate(
         id="frontend-typecheck",
@@ -910,6 +962,11 @@ GATES: list[Gate] = [
         # .github/knip-jscpd-baseline.txt 只减不增。调用口径 = npm exec
         # （node_modules/.bin 直调；工具链为 Windows 侧 pnpm 安装，
         # WSL native binding 不匹配不可用，与 vite 同口径）。
+        # knip 2026-12-10 转正式执法（元任务）：本地 Windows 口径实测 6 条
+        # duplicate exports（CD-F 未做项，有意保留）< 基线 98；观察态步骤
+        # （2026-09-24 起 continue-on-error）完成过渡使命，接线 ci.yml
+        # frontend-test 车道执法。基线 98→收紧属基线维护轮（--init 收紧
+        # commit 留归因），本刀不动基线。
         id="frontend-knip-baseline",
         label="knip 未用导出/依赖基线棘轮（只减不增）",
         domain="frontend",
@@ -918,8 +975,6 @@ GATES: list[Gate] = [
             'D=.zctmp/gates/$AGENTOS_GATE_RUN_ID; mkdir -p $D; T=$(mktemp $D/gate_tmp.XXXXXXXXXX); ( npm exec -- knip --no-progress 2>&1 || true ) | tee "$T"; '
             'python ../scripts/check_knip_jscpd_baseline.py --knip-file "$T"'
         ),
-        wiring="local",
-        wiring_reason="批次0-1 过渡：Linux/Windows 计数一致性验证后接 ci.yml（执行方案 09-24）",
     ),
     Gate(
         id="frontend-jscpd-baseline",
@@ -1082,6 +1137,16 @@ GATES: list[Gate] = [
         command=(sys.executable, "scripts/check_shared_root_imports.py"),
         est_seconds=3,
         fast=True,
+    ),
+    Gate(
+        # LLM wire 栈物理单源闸（FP-LLM-STACK-SINGLE-SOURCE AC-1，ADR
+        # 2026-12-11-llm-stack-single-source-gate-and-ratchet-tightening）：
+        # 两插件的线材机器只剩共享件一份——复制件路径回潮、或插件里再定义
+        # 共享件同名 def / class 即红。不进 fast 档（fast 估时预算已满），恒跑车道承载。
+        id="llm-stack-single-source",
+        label="LLM wire 栈物理单源（复制件退役 + 无同名分叉）",
+        domain="plugins",
+        command=(sys.executable, "scripts/check_llm_stack_single_source.py"),
     ),
     Gate(
         # 工具契约静态闸（2026-10-16 工具调用形态修复 ADR 执法面）：自由
@@ -1270,10 +1335,10 @@ GATES: list[Gate] = [
         est_seconds=2,
     ),
     Gate(
-        # 元门禁（批次 M，执行方案 09-24）：门禁体系的门禁 V1–V8。自举：
+        # 元门禁（批次 M，执行方案 09-24）：门禁体系的门禁 V1–V9。自举：
         # 本 gate wiring=ci，未接线时 V1 红在自己身上。
         id="gate-wiring",
-        label="元门禁：接线/契约/力度/账本/基线覆盖 八项校验",
+        label="元门禁：接线/契约/力度/账本/基线覆盖/提交面 九项校验",
         domain="cross",
         command=(sys.executable, "scripts/check_gate_wiring.py"),
         est_seconds=3,
@@ -1306,6 +1371,192 @@ GATES: list[Gate] = [
         est_seconds=1,
         fast=True,
         paths=("docs/",),
+    ),
+    Gate(
+        # AC 判定条件完整性闸（FP-JUDGMENT AC-2；gate-change ADR
+        # docs/decisions/2026-12-09-ac-judgment-coverage-gate.md）。行为测试在
+        # tests/gates/test_check_ac_completeness.py。不入 fast 档：fast 预算
+        # 满额 144/144（async-blocking 先例），CI 由 traceability-gate 恒跑
+        # job 承载。
+        id="ac-completeness",
+        label="AC 判定条件完整性（每条 AC 说清怎么验）",
+        domain="docs",
+        command=(sys.executable, "scripts/check_ac_completeness.py"),
+        est_seconds=2,
+        paths=("docs/req/", "docs/PROJECT/"),
+    ),
+    Gate(
+        # 载体真实存在闸（FP-JUDGMENT AC-3，接线口径同 ac-completeness）。
+        id="carrier-exists",
+        label="AC 载体真实存在（写了测试路径，测试就得真在）",
+        domain="docs",
+        command=(sys.executable, "scripts/check_carrier_exists.py"),
+        est_seconds=3,
+        paths=("docs/req/", "docs/PROJECT/"),
+    ),
+    Gate(
+          # AC-8 签发闸常态取证（FP-JUDGMENT AC-8「签发留痕/状态可查」）。
+          # 执法面（--task-file）按任务派发时调用；门禁内跑 --audit 全量
+          # 签发清单（恒绿取证 + 文档签发状态可见性）。carrier-exists 的
+          # gate_script_paths 识别面以此引用为准。
+          id="ac-signed-audit",
+          label="AC 签发留痕审计（全量功能点签发状态清单）",
+          domain="docs",
+          command=(sys.executable, "scripts/check_ac_signed_before_dispatch.py", "--audit"),
+          est_seconds=3,
+          paths=("docs/req/", "docs/PROJECT/"),
+      ),
+      Gate(
+          # 判定结论单写面闸（FP-JUDGMENT AC-10「单一写面」+ M-ENGINE AC-6
+          # 「单一读面」）：键位旁路扫描，白名单外出现即红。
+          id="single-write-surface",
+          label="判定结论单写面（evaluation.ac_verdicts 键位旁路扫描）",
+          domain="plugins",
+          command=(sys.executable, "scripts/check_single_write_surface.py"),
+          est_seconds=3,
+      ),
+      Gate(
+          # AC-11 一致率统计/AC-12 降层提议的执法脚本取证面：统计与降层为
+          # 只读面（数据源 = 判定记录快照，运行时按需调用），门禁内跑
+          # --init-baseline 取证（脚本进入 gate_script_paths 识别面）。
+          id="judgment-readonly-surfaces",
+          label="判定只读面取证（一致率统计/降层提议脚本在位）",
+          domain="docs",
+          command=(
+              sys.executable, "scripts/check_agreement_stats.py", "--init-baseline",
+          ),
+          est_seconds=2,
+      ),
+      Gate(
+          id="demotion-proposal-baseline",
+          label="降层提议脚本取证（--init-baseline）",
+          domain="docs",
+          command=(
+              sys.executable, "scripts/check_demotion_proposal.py", "--init-baseline",
+          ),
+          est_seconds=2,
+      ),
+      Gate(
+          # D21 模块分层闸（M-ENGINE design.md §二 边界形态：判定面不 import
+          # 状态机内部实现、管理面不 import 判定面；三插件合并后服务分层执法）。
+          id="module-boundaries",
+          label="任务域模块分层（判定面/管理面服务边界）",
+          domain="plugins",
+          command=(sys.executable, "scripts/check_module_boundaries.py"),
+          est_seconds=3,
+      ),
+      Gate(
+          # 功能点依赖闸（FP-JUDGMENT AC-7，接线口径同 ac-completeness）。
+          id="ac-dependencies",
+        label="功能点 AC 依赖可解析/无环/有向",
+        domain="docs",
+        command=(sys.executable, "scripts/check_ac_dependencies.py"),
+        est_seconds=3,
+        paths=("docs/req/", "docs/PROJECT/"),
+    ),
+    Gate(
+        # AC 判断点覆盖 + 测试质量闸（gate-change ADR
+        # docs/decisions/2026-12-09-ac-judgment-coverage-gate.md）：测试覆盖度
+        # 判据从行覆盖升级到判定条件粒度的机械可判部分——判断点→测试绑定
+        # （函数/标记/名称/gate 载体四形态）+ 质量四维（断言存在/边界证据/
+        # 参数化证据/mock 掉被测逻辑本体），全 warn 棘轮只减不增（基线
+        # .github/ac-judgment-coverage-baseline.txt 冻结首扫值）。判不了的
+        # （断言语义正确性/mock 泛化形态/真语义对应）留模型/人类审查，
+        # 不硬写成代码判据。行覆盖门禁（三车道 diff-coverage）不动——本闸
+        # 是增量判据不是替代。不入 fast 档（预算满额），CI 由 traceability-gate
+        # 恒跑 job 承载（docs/req 改动不点亮 tests 车道，恒跑是 docs 面无盲区
+        # 落点，同 graph-check 先例）；tests/ 在 paths——测试文件改动本地
+        # --changed-files 语境同样触发重验。
+        id="ac-judgment-coverage",
+        label="AC 判断点覆盖 + 测试质量机械判据（判定条件粒度）",
+        domain="docs",
+        command=(sys.executable, "scripts/check_ac_judgment_coverage.py"),
+        est_seconds=4,
+        paths=("docs/req/", "docs/PROJECT/", "tests/"),
+    ),
+    Gate(
+        # D9 AC 追溯闸（M-ENGINE AC-2「引用可解析」+ FP-JUDGMENT AC-3「双向
+        # 可解析」，P5 切片A）：代码 @ac 标记前向可解析（引用的 AC 在功能点
+        # 全集真实存在，零容忍硬阻断）+ 功能点代码载体带标记却无一指向本行
+        # AC 的错绑棘轮（基线 .github/ac-traceability-baseline.txt）。行为
+        # 测试 tests/gates/test_check_ac_traceability.py。不入 fast 档（预算
+        # 满额），ci.yml 恒跑 filter 接线待调度并笔（wiring=local 过渡态）。
+        id="ac-traceability",
+        label="AC 追溯（代码 @ac 标记双向可解析）",
+        domain="docs",
+        command=(sys.executable, "scripts/check_ac_traceability.py"),
+        est_seconds=3,
+        wiring="local",
+        wiring_reason="P5 切片A 五闸（D9/D11/D18/D19/D20）：ci.yml 恒跑 filter 接线待调度并笔（执行会话禁改 ci.yml）",
+    ),
+    Gate(
+        # D11 任务完成写面单权威闸（M-ENGINE AC-4「完成写面单源」，P5 切片A）：
+        # 写 completed 的路径只有判定侧（任务域插件内）；任务域 completion
+        # 方法调用与 task.status 键位写形态出白名单即红（grep 类扫描 + 白名单
+        # + 基线豁免）。行为测试 tests/gates/test_check_single_completion_authority.py。
+        id="single-completion-authority",
+        label="任务完成写面单权威（completed 写面出任务域即红）",
+        domain="plugins",
+        command=(sys.executable, "scripts/check_single_completion_authority.py"),
+        est_seconds=3,
+        wiring="local",
+        wiring_reason="P5 切片A 五闸（D9/D11/D18/D19/D20）：ci.yml 恒跑 filter 接线待调度并笔（执行会话禁改 ci.yml）",
+    ),
+    Gate(
+        # D18 审查流程统一闸（FP-JUDGMENT AC-9 结论面机械子集，P5 切片A）：
+        # 结论 schema 单源（verdict.py 旁路定义即红）+ 覆盖判断者在位
+        # （gate_completion/missing_items）+ 任务域外自判完成旁路即红；
+        # 环②③⑤接线缺口如实上报 extra.pending_wiring 不执法（P5 C 项在飞）。
+        # 行为测试 tests/gates/test_check_review_flow.py。
+        id="review-flow",
+        label="审查流程统一（结论面单源 + 判断者在位 + 无自判旁路）",
+        domain="plugins",
+        command=(sys.executable, "scripts/check_review_flow.py"),
+        est_seconds=3,
+        wiring="local",
+        wiring_reason="P5 切片A 五闸（D9/D11/D18/D19/D20）：ci.yml 恒跑 filter 接线待调度并笔（执行会话禁改 ci.yml）",
+    ),
+    Gate(
+        # D19 步骤数据量可观测闸（M-ENGINE AC-3「数据量可观测」，P5 切片A）：
+        # 观测机制面 fail-closed 锚点执法——每步 trace 窗口 / trace 内记录数
+        # 字节数记账（_trace_digest count+chars）/ 字节记账原语 / 字节预算
+        # 阈值与超阈执法 / 步骤命中原语，锚点被改名移除即红；design §三
+        # 待建的显式字段落库如实上报 extra.pending_surface 不执法。行为测试
+        # tests/gates/test_check_step_data_volume.py。
+        id="step-data-volume",
+        label="步骤数据量可观测（trace 记账 + 字节预算阈值锚点在位）",
+        domain="kernel",
+        command=(sys.executable, "scripts/check_step_data_volume.py"),
+        est_seconds=2,
+        wiring="local",
+        wiring_reason="P5 切片A 五闸（D9/D11/D18/D19/D20）：ci.yml 恒跑 filter 接线待调度并笔（执行会话禁改 ci.yml）",
+    ),
+    Gate(
+        # D20 冗余取用可辨闸（M-ENGINE AC-3「无冗余取用」，P5 切片A）：点查/
+        # 缓存命中可辨机制面 fail-closed 锚点执法——切片回退可辨（share_keys）
+        # / 点键切片 / 任务域点查读面 / 工具结果缓存面；同轮多次全量取用的
+        # 调用点级行为执法由 pipeline-step-io 承载（相邻闸分工）。行为测试
+        # tests/gates/test_check_redundant_fetch.py。
+        id="redundant-fetch",
+        label="冗余取用可辨（切片/点查/缓存命中机制锚点在位）",
+        domain="kernel",
+        command=(sys.executable, "scripts/check_redundant_fetch.py"),
+        est_seconds=2,
+        wiring="local",
+        wiring_reason="P5 切片A 五闸（D9/D11/D18/D19/D20）：ci.yml 恒跑 filter 接线待调度并笔（执行会话禁改 ci.yml）",
+    ),
+    Gate(
+        # D16 检查器 CLI 契约统一审计（FP-DOCS AC-9 元检查器，P5 切片A 随刀
+        # 接线）：FAMILY 17 成员（P0 十件 + P5 切片A 五件 + 共享底座 + 自身）
+        # 的零外部依赖 / --json / --init-baseline 接线 / main 退出码守卫静态
+        # 审计。此前该审计器从未进车道（休眠），随本批扩员一并接线。
+        id="cli-contract",
+        label="检查器 CLI 契约统一（零依赖 / --json / --init-baseline / main 守卫）",
+        domain="docs",
+        command=(sys.executable, "scripts/check_cli_contract.py"),
+        est_seconds=2,
+        wiring="local",
+        wiring_reason="P5 切片A 五闸随刀接线：ci.yml 恒跑 filter 接线待调度并笔（执行会话禁改 ci.yml）",
     ),
     Gate(
         # 引用闭包门禁（任务 55ce96a6bacb，gate-change ADR

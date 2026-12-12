@@ -24,6 +24,19 @@ export interface InteractionOption {
   description?: string
 }
 
+/**
+ * 判断卡产物项（FP-INTERACT AC-4/AC-7）：产物本身即入口，点击直点打开。
+ * kind：file/code（查看器或文件 Tab）/link/page（浏览器或内嵌）/app（运行实例）
+ * /screenshot（降级档——reason 必带，呈现「跑不起来」的原因，AC-7）。
+ */
+export interface JudgmentArtifact {
+  kind: 'file' | 'code' | 'link' | 'page' | 'app' | 'screenshot'
+  label?: string
+  target: string
+  /** AC-7：产物跑不起来时写明原因（缺依赖/构建失败等），判断依据之一 */
+  reason?: string
+}
+
 /** 待处理交互 */
 export interface PendingInteraction {
   requestId: string
@@ -61,6 +74,10 @@ export interface PendingInteraction {
   reviewRequestId?: string
   /** 关联制品 ID 列表（仅审批场景有值） */
   artifactIds?: string[]
+  /** 判断卡产物项（FP-INTERACT AC-4/AC-7，直点入口） */
+  artifacts?: JudgmentArtifact[]
+  /** 判定条件原文（判断页第二区，FP-INTERACT AC-2/AC-3） */
+  judgmentCriteria?: string
   /** 所属会话 ID */
   sessionId?: string
 }
@@ -79,8 +96,14 @@ interface InteractionState {
   markResponded: (requestId: string) => void
   /** 标记已跳转到子标签 */
   markNavigated: (requestId: string) => void
-  /** 取消/忽略 */
+  /** 取消/忽略（物理移除——回复后清理链用；用户关闭未决卡走 hideInteraction） */
   dismissInteraction: (requestId: string) => void
+  /** 折叠未决交互卡（FP-INTERACT AC-5 未决策可重看）：置 dismissed 留在列表，
+   *  产物入口与需求文案不丢，可随时重开；回复后才从列表取消 */
+  hideInteraction: (requestId: string) => void
+  /** 重开已折叠的未决交互（FP-INTERACT AC-5 未决策可重看）：dismissed 未决条目
+   *  恢复 pending 展示形态——产物入口与需求文案与首次呈现一致 */
+  reopenInteraction: (requestId: string) => void
   /** 标记用户已进入对话（管道挂起等待用户输入） */
   markEntered: (requestId: string) => void
   /** 标记后端超时前提醒已送达（interaction_timeout_reminder，P-20）：卡片切提醒态 */
@@ -158,6 +181,37 @@ export const useInteractionStore = create<InteractionState>()((set, get) => ({
       return {
         pendingInteractions: state.pendingInteractions.filter(
           (i) => i.requestId !== requestId,
+        ),
+      }
+    })
+  },
+
+  /** 折叠未决交互卡（AC-5）：仅 pending 态可折——已回复/已跳转条目由清理链
+   *  物理移除，不在此重复置态。dismissed 未决条目保留在列表中，重新打开
+   *  （重看入口）即恢复 pending 展示形态。 */
+  hideInteraction: (requestId) => {
+    set((state) => {
+      const existing = state.pendingInteractions.find((i) => i.requestId === requestId)
+      if (!existing || existing.status !== 'pending') return state
+
+      return {
+        pendingInteractions: state.pendingInteractions.map((i) =>
+          i.requestId === requestId ? { ...i, status: 'dismissed' as const } : i,
+        ),
+      }
+    })
+  },
+
+  /** 重开已折叠的未决交互（AC-5）：仅 dismissed 态可重开（幂等）——状态回
+   *  pending，材料（需求文案/产物入口/选项）原样保留，与首次呈现一致。 */
+  reopenInteraction: (requestId) => {
+    set((state) => {
+      const existing = state.pendingInteractions.find((i) => i.requestId === requestId)
+      if (!existing || existing.status !== 'dismissed') return state
+
+      return {
+        pendingInteractions: state.pendingInteractions.map((i) =>
+          i.requestId === requestId ? { ...i, status: 'pending' as const } : i,
         ),
       }
     })

@@ -33,9 +33,7 @@ bwrap 给不了 cgroup 级内存/CPU 限额；能给的域是 pid namespace（�
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import os
 import shutil
 import subprocess
 import sys
@@ -44,7 +42,7 @@ from pathlib import Path
 from typing import Any
 
 from providers import env_metadata
-from providers.base import IsolationProvider
+from providers._native_common import NativeProviderBase
 
 from agentos_plugin_sdk.isolation_types import (
     EnvironmentStatus,
@@ -70,7 +68,7 @@ logger = logging.getLogger(__name__)
 _META_TASK_TYPE = TaskType.ATOMIC
 
 
-class LinuxNativeProvider(IsolationProvider):
+class LinuxNativeProvider(NativeProviderBase):
     """Linux 原生隔离提供者。
 
     config 键：
@@ -78,6 +76,9 @@ class LinuxNativeProvider(IsolationProvider):
     - bwrap_path: bwrap 可执行文件（默认 "bwrap"；测试可注入替身）
     - state_dir: metadata 档目录（默认 <仓库根>/.ai_workspaces/linux_native_envs）
     - bridge_url: AGENTOS_BRIDGE_URL 注入值（缺省读环境变量，与 docker 同源）
+
+    等价面（level/status/操作分派/文件操作/bridge env/解码）单源在
+    NativeProviderBase；本类只持 bwrap 机制面（沙箱模板/探测/收养/映射）。
     """
 
     def __init__(self, config: dict[str, Any] | None = None) -> None:
@@ -114,9 +115,6 @@ class LinuxNativeProvider(IsolationProvider):
         }
 
     # ── IsolationProvider 接口 ──────────────────────────────────
-
-    def get_level(self) -> IsolationLevel:
-        return IsolationLevel.CONTAINER
 
     async def is_available(self) -> tuple[bool, str | None]:
         """检查 bwrap 后端可用性：二进制在位 → 真实沙箱自检（spawn true）。
@@ -251,35 +249,6 @@ class LinuxNativeProvider(IsolationProvider):
         context.workspace = str(workspace)
         return self._build_env(name, context, now)
 
-    async def execute_in_environment(
-        self,
-        env_id: str,
-        operation: dict[str, Any],
-    ) -> ExecutionResult:
-        """在环境中执行操作（一次性 bwrap 沙箱进程，无常驻环境可寻址）。"""
-        env = self._environments.get(env_id)
-        if not env:
-            return ExecutionResult(success=False, output=None, error=f"环境不存在: {env_id}")
-        if env.status == EnvironmentStatus.ERROR.value:
-            return ExecutionResult(
-                success=False,
-                output=None,
-                error=str(env.provider_info.get("error", "环境处于错误状态")),
-            )
-
-        op_type = operation.get("type")
-        if op_type == "command":
-            return await self._exec(operation)
-        if op_type == "file_operation":
-            return await self._file_op(operation)
-        return ExecutionResult(success=False, output=None, error=f"不支持的操作类型: {op_type}")
-
-    async def get_environment_status(self, env_id: str) -> EnvironmentStatus:
-        """环境状态：沙箱环境无运行态（随用随起），登记即 READY。"""
-        if env_id in self._environments:
-            return EnvironmentStatus.READY
-        return EnvironmentStatus.STOPPED
-
     # ── 执行内部 ────────────────────────────────────────────────
 
     async def _exec(self, operation: dict[str, Any]) -> ExecutionResult:
@@ -313,62 +282,10 @@ class LinuxNativeProvider(IsolationProvider):
             error=None if success else (stderr_text or stdout_text or f"exit code {rc}"),
         )
 
-    async def _file_op(self, operation: dict[str, Any]) -> ExecutionResult:
-        """文件操作：read/write/exists 语义与 DockerProvider/wsl_native 对齐。
 
-        走沙箱 exec（而非宿主直读直写）：写域（仅 workspace rw）由 bwrap
-        挂载模板强制，宿主侧不重抄边界逻辑（防两套边界漂移）。
-        """
-        op = operation.get("operation")
-        # /workspace 约定路径在沙箱内由 --bind 建立，映射即缺省补挂载点
-        path = self._map_working_dir(str(operation.get("path", "")))
-        try:
-            if op == "read":
-                rc, stdout, stderr = await self._popen_run(
-                    [*self._sandbox_prefix(), "--", "cat", path], timeout=10
-                )
-                if rc != 0:
-                    return ExecutionResult(
-                        success=False, output=None, error=f"读取失败: {self._decode(stderr)}"
-                    )
-                return ExecutionResult(success=True, output=self._decode(stdout))
-
-            if op == "write":
-                content = str(operation.get("content", ""))
-                dir_path = path.rsplit("/", 1)[0] if "/" in path else "."
-                encoded = json.dumps(content)
-                rc, _, stderr = await self._popen_run(
-                    [
-                        *self._sandbox_prefix(),
-                        "--",
-                        "sh",
-                        "-c",
-                        "mkdir -p \"$1\" && python3 -c "
-                        "'import json,sys; open(sys.argv[1],\"w\").write(json.loads(sys.argv[2]))' "
-                        "\"$2\" \"$3\"",
-                        "--",
-                        dir_path,
-                        path,
-                        encoded,
-                    ],
-                    timeout=10,
-                )
-                if rc != 0:
-                    return ExecutionResult(
-                        success=False, output=None, error=f"写入失败: {self._decode(stderr)}"
-                    )
-                return ExecutionResult(success=True, output=None)
-
-            if op == "exists":
-                result = await self._exec(
-                    {"command": f"test -e {path} && echo yes || echo no"}
-                )
-                stdout = (result.output or {}).get("stdout", "")
-                return ExecutionResult(success=True, output={"exists": "yes" in stdout})
-
-            return ExecutionResult(success=False, output=None, error=f"不支持的文件操作: {op}")
-        except Exception as e:
-            return ExecutionResult(success=False, output=None, error=f"文件操作失败: {e}")
+    def _sandbox_argv_tail(self, tail: list[str]) -> list[str]:
+        """文件操作 argv 尾段包上沙箱模板（隔离模板在前，命令经 -- 续接）。"""
+        return [*self._sandbox_prefix(), "--", *tail]
 
     # ── argv 构建 ───────────────────────────────────────────────
 
@@ -449,17 +366,6 @@ class LinuxNativeProvider(IsolationProvider):
             return normalized
         return workspace
 
-    def _bridge_env(self) -> dict[str, str]:
-        """bridge 通路环境变量（与 DockerProvider._bridge_url_for_container 同源）。"""
-        env: dict[str, str] = {}
-        url = self._bridge_url or os.environ.get("AGENTOS_BRIDGE_URL") or ""
-        if url:
-            env["AGENTOS_BRIDGE_URL"] = url
-        token = os.environ.get("AGENTOS_BRIDGE_TOKEN", "")
-        if token:
-            env["AGENTOS_BRIDGE_TOKEN"] = token
-        return env
-
     def _runtime_env_pairs(self) -> dict[str, str]:
         """任务运行时 env：工具链缓存副作用约束进 workspace（与 wsl_native 同语义）。
 
@@ -508,10 +414,6 @@ class LinuxNativeProvider(IsolationProvider):
 
         loop = asyncio.get_event_loop()
         return await loop.run_in_executor(None, _sync)
-
-    @staticmethod
-    def _decode(data: bytes | None) -> str:
-        return (data or b"").decode("utf-8", errors="replace").strip()
 
     # ── 环境构造 ────────────────────────────────────────────────
 

@@ -1,0 +1,810 @@
+# WP-K 上游最小入口 patch（hindsight-api-slim==0.9.1，FP-EMB 记忆向量模型按需化）
+# 应用：从 hindsight 辅助 venv 的 site-packages 目录执行  patch -p1 --dry-run < 本文件
+#       （或用同目录 apply_upstream_patch.py 做幂等标记法应用，免 patch.exe 依赖）
+# 内容：模型级 load/unload 钩子（含并发单飞+空闲卸载看门狗）/ 写入跳过向量化模式
+#       （embedding IS NULL 增量账本）/ embedding_backfill 补嵌执行（复用
+#       async_operations 持久队列）/ 4 个管理端点（status/backfill/load/unload，
+#       API 契约面只增不改）/ 4 个 env 开关（默认值=上游现状行为零变化）
+# 升版随行：hindsight-api-slim 升版时本 patch 与 apply_upstream_patch.py 需随行维护
+#           （requirements.txt 锁版本，升级本就随行验证；FP-EMB design.md §五）
+diff --git a/hindsight_api/config.py b/hindsight_api/config.py
+index 71c713240..9f3c7f305 100644
+--- a/hindsight_api/config.py
++++ b/hindsight_api/config.py
+@@ -392,6 +392,10 @@ ENV_EMBEDDINGS_ONNX_NORMALIZE = "HINDSIGHT_API_EMBEDDINGS_ONNX_NORMALIZE"
+ ENV_EMBEDDINGS_ONNX_QUERY_PREFIX = "HINDSIGHT_API_EMBEDDINGS_ONNX_QUERY_PREFIX"
+ ENV_EMBEDDINGS_ONNX_PASSAGE_PREFIX = "HINDSIGHT_API_EMBEDDINGS_ONNX_PASSAGE_PREFIX"
+ ENV_EMBEDDINGS_ONNX_OUTPUT_NAME = "HINDSIGHT_API_EMBEDDINGS_ONNX_OUTPUT_NAME"
++ENV_EMBEDDINGS_LAZY_LOAD = "HINDSIGHT_API_EMBEDDINGS_LAZY_LOAD"
++ENV_EMBEDDINGS_IDLE_UNLOAD_SECS = "HINDSIGHT_API_EMBEDDINGS_IDLE_UNLOAD_SECS"
++ENV_EMBEDDINGS_WRITE_DEFERRED = "HINDSIGHT_API_EMBEDDINGS_WRITE_DEFERRED"
++ENV_EMBEDDINGS_BACKFILL_BATCH_SIZE = "HINDSIGHT_API_EMBEDDINGS_BACKFILL_BATCH_SIZE"
+ ENV_EMBEDDINGS_TEI_URL = "HINDSIGHT_API_EMBEDDINGS_TEI_URL"
+ ENV_EMBEDDINGS_OPENAI_API_KEY = "HINDSIGHT_API_EMBEDDINGS_OPENAI_API_KEY"
+ ENV_EMBEDDINGS_OPENAI_MODEL = "HINDSIGHT_API_EMBEDDINGS_OPENAI_MODEL"
+@@ -971,6 +975,14 @@ DEFAULT_EMBEDDINGS_GEMINI_OUTPUT_DIMENSIONALITY = 768
+ DEFAULT_EMBEDDINGS_GEMINI_FORCE_IPV4 = False
+ DEFAULT_EMBEDDING_DIMENSION = 384
+ 
++# On-demand embedding model residency (WP-K minimal entry hooks, applied by the
++# AgentOS hindsight_memory plugin). Defaults preserve the stock behavior exactly:
++# eager model load at startup, no idle unload, synchronous write-time embedding.
++DEFAULT_EMBEDDINGS_LAZY_LOAD = False  # Skip eager embedding model load at startup (loads on first use)
++DEFAULT_EMBEDDINGS_IDLE_UNLOAD_SECS = 0  # Unload the embedding model session after this idle window; 0 = never
++DEFAULT_EMBEDDINGS_WRITE_DEFERRED = False  # Defer write-time embedding: rows are written with embedding NULL
++DEFAULT_EMBEDDINGS_BACKFILL_BATCH_SIZE = 64  # Rows per backfill fetch/encode/commit cycle
++
+ DEFAULT_RERANKER_PROVIDER = "local"
+ DEFAULT_RERANKER_SEND_BANK_AS_HEADER = False
+ DEFAULT_RERANKER_LOCAL_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+@@ -2259,6 +2271,10 @@ class HindsightConfig:
+ 
+     # Embeddings
+     embeddings_provider: str
++    embeddings_lazy_load: bool
++    embeddings_idle_unload_secs: int
++    embeddings_write_deferred: bool
++    embeddings_backfill_batch_size: int
+     # Provider-agnostic per-input token cap; None disables truncation.
+     embeddings_max_input_tokens: int | None
+     embeddings_local_model: str
+@@ -3255,6 +3271,20 @@ class HindsightConfig:
+             consolidation_llm_strategy=_parse_llm_strategy(os.getenv(ENV_CONSOLIDATION_LLM_STRATEGY)),
+             # Embeddings
+             embeddings_provider=os.getenv(ENV_EMBEDDINGS_PROVIDER, DEFAULT_EMBEDDINGS_PROVIDER),
++            embeddings_lazy_load=_parse_boolean_env(ENV_EMBEDDINGS_LAZY_LOAD, DEFAULT_EMBEDDINGS_LAZY_LOAD),
++            embeddings_idle_unload_secs=_parse_non_negative_int(
++                ENV_EMBEDDINGS_IDLE_UNLOAD_SECS,
++                os.getenv(ENV_EMBEDDINGS_IDLE_UNLOAD_SECS),
++                DEFAULT_EMBEDDINGS_IDLE_UNLOAD_SECS,
++            ),
++            embeddings_write_deferred=_parse_boolean_env(
++                ENV_EMBEDDINGS_WRITE_DEFERRED, DEFAULT_EMBEDDINGS_WRITE_DEFERRED
++            ),
++            embeddings_backfill_batch_size=_parse_positive_int(
++                ENV_EMBEDDINGS_BACKFILL_BATCH_SIZE,
++                os.getenv(ENV_EMBEDDINGS_BACKFILL_BATCH_SIZE),
++                DEFAULT_EMBEDDINGS_BACKFILL_BATCH_SIZE,
++            ),
+             # Generic name, falling back to the deprecated LiteLLM-SDK-specific alias.
+             embeddings_max_input_tokens=int(v)
+             if (
+diff --git a/hindsight_api/api/http.py b/hindsight_api/api/http.py
+index 4469220e2..08fcc2777 100644
+--- a/hindsight_api/api/http.py
++++ b/hindsight_api/api/http.py
+@@ -4199,6 +4199,64 @@ def _register_routes(app: FastAPI):
+         metrics_data = generate_latest()
+         return Response(content=metrics_data, media_type=CONTENT_TYPE_LATEST)
+ 
++    # ── On-demand embedding residency endpoints (WP-K minimal entry; additive only) ──
++
++    @app.get(
++        "/v1/default/embeddings/status",
++        summary="Embedding model residency and pending-ledger status",
++        description="Reports whether the embedding model session is loaded (on-demand "
++        "residency), its load/encode counters, and the depth of the `embedding IS NULL` "
++        "incremental ledger (whole instance, or per bank via bank_id).",
++        operation_id="get_embeddings_status",
++        tags=["Embeddings"],
++    )
++    async def embeddings_status_endpoint(
++        bank_id: str | None = Query(default=None),
++        request_context: RequestContext = Depends(get_request_context),
++    ):
++        return await app.state.memory.embeddings_status(bank_id)
++
++    @app.post(
++        "/v1/default/embeddings/backfill",
++        summary="Trigger an embedding backfill run",
++        description="Enqueues one persistent backfill operation per bank that currently "
++        "holds `embedding IS NULL` rows; concurrent triggers coalesce onto the existing "
++        "operation (deduplicated flag). Execution happens on the in-process worker queue.",
++        operation_id="trigger_embeddings_backfill",
++        tags=["Embeddings"],
++    )
++    async def embeddings_backfill_endpoint(
++        request_context: RequestContext = Depends(get_request_context),
++    ):
++        return await app.state.memory.trigger_embedding_backfill()
++
++    @app.post(
++        "/v1/default/embeddings/load",
++        summary="Load the embedding model session now",
++        description="On-demand residency hook: loads the local embedding model session "
++        "(single-flight — concurrent calls wait on one load). No-op when already loaded.",
++        operation_id="load_embeddings",
++        tags=["Embeddings"],
++    )
++    async def embeddings_load_endpoint(
++        request_context: RequestContext = Depends(get_request_context),
++    ):
++        return await app.state.memory.load_embeddings()
++
++    @app.post(
++        "/v1/default/embeddings/unload",
++        summary="Unload the embedding model session now",
++        description="On-demand residency hook: releases the local embedding model session "
++        "(≈1.49 GB commit reclaimed for bge-m3); the dimension stays configured and the "
++        "model reloads lazily on next use. No-op when unsupported or already unloaded.",
++        operation_id="unload_embeddings",
++        tags=["Embeddings"],
++    )
++    async def embeddings_unload_endpoint(
++        request_context: RequestContext = Depends(get_request_context),
++    ):
++        return await app.state.memory.unload_embeddings()
++
+     @app.get(
+         "/v1/default/banks/{bank_id}/graph",
+         response_model=GraphDataResponse,
+diff --git a/hindsight_api/engine/embeddings.py b/hindsight_api/engine/embeddings.py
+index ddc8a38f6..8ef4a11bd 100644
+--- a/hindsight_api/engine/embeddings.py
++++ b/hindsight_api/engine/embeddings.py
+@@ -9,10 +9,14 @@ The database schema is automatically adjusted to match the model's dimension.
+ Configuration via environment variables - see hindsight_api.config for all env var names.
+ """
+ 
++import asyncio
+ import base64
++import gc
+ import logging
+ import os
+ import struct
++import threading
++import time
+ import warnings
+ from abc import ABC, abstractmethod
+ from typing import Literal, cast
+@@ -58,6 +62,59 @@ from .tei_retry import tei_retry_delay
+ logger = logging.getLogger(__name__)
+ 
+ 
++def process_commit_bytes() -> int | None:
++    """Self-reported process commit charge (WP-K residency metric).
++
++    Cross-process reads of another process's memory counters can be masked in
++    hardened/sandboxed environments, so the API process reports its own commit:
++    Windows `GetProcessMemoryInfo.PrivateUsage` (commit charge, task-manager
++    "commit size" semantics); Linux `/proc/self/statm` resident as a proxy.
++    Returns None when the platform exposes neither.
++    """
++    try:
++        import sys
++
++        if sys.platform == "win32":
++            import ctypes
++            import ctypes.wintypes
++
++            class _PMCEX(ctypes.Structure):
++                _fields_ = [
++                    ("cb", ctypes.wintypes.DWORD),
++                    ("PageFaultCount", ctypes.wintypes.DWORD),
++                    ("PeakWorkingSetSize", ctypes.c_size_t),
++                    ("WorkingSetSize", ctypes.c_size_t),
++                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
++                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
++                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
++                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
++                    ("PagefileUsage", ctypes.c_size_t),
++                    ("PeakPagefileUsage", ctypes.c_size_t),
++                    ("PrivateUsage", ctypes.c_size_t),
++                ]
++
++            kernel32 = ctypes.windll.kernel32
++            psapi = ctypes.windll.psapi
++            handle = kernel32.OpenProcess(0x1000, False, kernel32.GetCurrentProcessId())  # QUERY_LIMITED
++            if not handle:
++                return None
++            try:
++                counters = _PMCEX()
++                counters.cb = ctypes.sizeof(_PMCEX)
++                if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
++                    return None
++                return int(counters.PrivateUsage)
++            finally:
++                kernel32.CloseHandle(handle)
++        with open("/proc/self/statm") as f:
++            resident_pages = int(f.read().split()[1])
++        import os as _os
++
++        return resident_pages * _os.sysconf("SC_PAGE_SIZE")
++    except Exception:  # noqa: BLE001 — best-effort metric, never break the caller
++        return None
++
++
+ ZeroEntropyInputType = Literal["document", "query"]
+ ZeroEntropyLatency = Literal["fast", "slow"]
+ ZeroEntropyEncodingFormat = Literal["float", "base64"]
+@@ -331,6 +388,16 @@ class OnnxEmbeddings(Embeddings):
+         self._session = None
+         self._tokenizer = None
+         self._dimension: int | None = dimensions
++        # On-demand residency hooks (WP-K minimal entry): single-flight lazy
++        # load + explicit unload + observability counters. The lock serializes
++        # concurrent first-use loads (N callers wait on one load); encode()
++        # always runs in executor threads (never the event loop thread), so the
++        # blocking load inside the lock is safe.
++        self._load_lock = threading.Lock()
++        self._load_count = 0
++        self._encode_calls = 0
++        self._encode_texts_total = 0
++        self._last_used: float | None = None
+ 
+     @property
+     def provider_name(self) -> str:
+@@ -387,6 +454,7 @@ class OnnxEmbeddings(Embeddings):
+         )
+         self._tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name_or_path)
+         self._session = ort.InferenceSession(model_path, providers=["CPUExecutionProvider"])
++        self._load_count += 1
+ 
+         detected = len(self.encode(["test"])[0])
+         if self.configured_dimensions is not None and detected != self.configured_dimensions:
+@@ -396,6 +464,50 @@ class OnnxEmbeddings(Embeddings):
+         self._dimension = detected
+         logger.info("Embeddings: ONNX provider initialized (dim: %s)", self._dimension)
+ 
++    def is_loaded(self) -> bool:
++        """Whether the model session (ONNX session + tokenizer) is currently held."""
++        return self._session is not None and self._tokenizer is not None
++
++    def load_stats(self) -> dict:
++        """Observability for the on-demand residency surface (WP-K status endpoint)."""
++        return {
++            "loaded": self.is_loaded(),
++            "load_count": self._load_count,
++            "encode_calls": self._encode_calls,
++            "encode_texts_total": self._encode_texts_total,
++            "idle_secs": (time.monotonic() - self._last_used) if self._last_used is not None else None,
++            "process_commit_bytes": process_commit_bytes(),
++        }
++
++    def unload(self) -> bool:
++        """Release the model session (keep the detected dimension); return True if released.
++
++        Memory-level unload measured at ≈1.49 GB commit reclaimed (WP-K §4.2);
++        re-load via ensure_loaded()/initialize() costs 3.5–4.0 s warm cache.
++        Idempotent: unloading an already-unloaded session is a no-op returning False.
++        """
++        with self._load_lock:
++            if not self.is_loaded():
++                return False
++            self._session = None
++            self._tokenizer = None
++        gc.collect()
++        logger.info("Embeddings: ONNX session unloaded (dim retained: %s)", self._dimension)
++        return True
++
++    def ensure_loaded(self) -> None:
++        """Blocking single-flight lazy load: first caller loads, concurrent callers wait.
++
++        Must be called from a worker thread (encode() always is); running the
++        async initialize() via asyncio.run() is safe there.
++        """
++        if self.is_loaded():
++            return
++        with self._load_lock:
++            if not self.is_loaded():
++                logger.info("Embeddings: on-demand lazy load starting (model %s)", self.model_id)
++                asyncio.run(self.initialize())
++
+     def _encode_prefixed(self, texts: list[str], prefix: str) -> list[list[float]]:
+         if prefix:
+             return self.encode([f"{prefix}{text}" for text in texts])
+@@ -408,8 +520,8 @@ class OnnxEmbeddings(Embeddings):
+         return self._encode_prefixed(texts, self.passage_prefix)
+ 
+     def encode(self, texts: list[str]) -> list[list[float]]:
+-        if self._session is None or self._tokenizer is None:
+-            raise RuntimeError("Embeddings not initialized. Call initialize() first.")
++        if not self.is_loaded():
++            self.ensure_loaded()
+         if not texts:
+             return []
+ 
+@@ -449,6 +561,9 @@ class OnnxEmbeddings(Embeddings):
+             norms[norms == 0] = 1
+             embeddings = embeddings / norms
+ 
++        self._encode_calls += 1
++        self._encode_texts_total += len(texts)
++        self._last_used = time.monotonic()
+         return embeddings.astype(float).tolist()
+ 
+ 
+diff --git a/hindsight_api/engine/memory_engine.py b/hindsight_api/engine/memory_engine.py
+index bdcb69070..5bccc5c33 100644
+--- a/hindsight_api/engine/memory_engine.py
++++ b/hindsight_api/engine/memory_engine.py
+@@ -1842,6 +1842,8 @@ class MemoryEngine(MemoryEngineInterface):
+         from .maintenance import MaintenanceLoop
+ 
+         self._maintenance_loop: MaintenanceLoop | None = None
++        # On-demand embedding residency (WP-K): background idle-unload watchdog.
++        self._embedding_idle_unload_task: asyncio.Task[None] | None = None
+ 
+         # Backpressure mechanism: limit concurrent searches to prevent overwhelming the database
+         # Configurable via HINDSIGHT_API_RECALL_MAX_CONCURRENT (default: 50)
+@@ -2658,6 +2660,8 @@ class MemoryEngine(MemoryEngineInterface):
+                     await self._handle_graph_maintenance(task_dict)
+                 elif task_type == "refresh_mental_model":
+                     await self._handle_refresh_mental_model(task_dict)
++                elif task_type == "embedding_backfill":
++                    await self._handle_embedding_backfill(task_dict)
+                 elif task_type == "webhook_delivery":
+                     await self._handle_webhook_delivery(task_dict)
+                 else:
+@@ -3667,9 +3671,20 @@ class MemoryEngine(MemoryEngineInterface):
+         # eagerly here (single-threaded, before any request is served) so that
+         # the per-request ensure_initialized() guard always short-circuits and
+         # concurrent cold-start recalls can never double-load the model.
++        # Lazy embeddings (on-demand residency, WP-K): skip the eager model load
++        # when the schema dimension is resolvable from config. Without an
++        # explicit dimension the migration path could not run model-free, so we
++        # fail open to the stock eager load (behavior unchanged) with a warning.
++        lazy_embeddings = get_config().embeddings_lazy_load and self._embedding_dimension_resolvable()
++        if get_config().embeddings_lazy_load and not lazy_embeddings:
++            logger.warning(
++                "Embeddings: lazy load requested but the embedding dimension is not "
++                "resolvable without loading the model (set "
++                "HINDSIGHT_API_EMBEDDINGS_ONNX_DIMENSIONS for onnx) — falling back to eager load"
++            )
+         init_tasks = [
+             start_pg0(),
+-            init_embeddings(),
++            *([] if lazy_embeddings else [init_embeddings()]),
+             init_query_analyzer(),
+             init_cross_encoder(),
+             init_memories(),
+@@ -3718,6 +3733,11 @@ class MemoryEngine(MemoryEngineInterface):
+             )
+             torch_mod.set_default_dtype(torch_mod.float32)
+ 
++        # Arm the on-demand idle-unload watchdog (WP-K AC-1) after startup work
++        # is done — needs the pool, and must not race the init gather.
++        if get_config().embeddings_idle_unload_secs > 0:
++            self._start_embedding_idle_unload_watchdog()
++
+         # Run database migrations if enabled
+         if self._run_migrations:
+             if not self.db_url:
+@@ -4059,6 +4079,15 @@ class MemoryEngine(MemoryEngineInterface):
+         """Close the connection pool and shutdown background workers."""
+         logger.info("close() started")
+ 
++        # Stop the on-demand idle-unload watchdog first (it touches the pool).
++        if self._embedding_idle_unload_task is not None:
++            self._embedding_idle_unload_task.cancel()
++            try:
++                await self._embedding_idle_unload_task
++            except asyncio.CancelledError:
++                pass
++            self._embedding_idle_unload_task = None
++
+         # Stop the background maintenance loop (retention sweeps + reconcile)
+         if self._maintenance_loop is not None:
+             await self._maintenance_loop.stop()
+@@ -8377,6 +8406,183 @@ class MemoryEngine(MemoryEngineInterface):
+         embeddings = await embedding_processing.generate_embeddings_batch(self.embeddings, augmented)
+         return str(embeddings[0]) if embeddings else None
+ 
++    # ── On-demand embedding residency (WP-K minimal entry hooks) ────────────
++
++    async def _handle_embedding_backfill(self, task_dict: dict[str, Any]) -> dict[str, Any]:
++        """Worker task: drain one bank's `embedding IS NULL` ledger."""
++        from .embedding_backfill import run_backfill_for_bank
++
++        bank_id = str(task_dict.get("bank_id") or "")
++        batch_size = get_config().embeddings_backfill_batch_size
++        return await run_backfill_for_bank(self, bank_id, batch_size)
++
++    async def enqueue_embedding_backfill(self, bank_id: str) -> dict[str, Any]:
++        """Enqueue (or coalesce onto) the persistent per-bank backfill operation.
++
++        Dedup includes 'processing': the job drains its own bank's ledger to
++        empty before finishing, so a running op covers everything queued behind
++        it (same contract the graph-maintenance submit relies on).
++        """
++        return await self._submit_async_operation(
++            bank_id=bank_id,
++            operation_type="embedding_backfill",
++            task_type="embedding_backfill",
++            task_payload={},
++            dedupe_by_bank=True,
++            dedupe_by_bank_includes_processing=True,
++        )
++
++    async def trigger_embedding_backfill(self) -> dict[str, Any]:
++        """Enqueue backfills for every bank that currently holds pending units."""
++        from .db_utils import acquire_with_retry
++        from .embedding_backfill import count_pending_units, pending_banks
++
++        backend = await self._get_backend()
++        async with acquire_with_retry(backend) as conn:
++            banks = await pending_banks(conn)
++            pending = await count_pending_units(conn)
++        operations = []
++        for bank_id in banks:
++            try:
++                submitted = await self.enqueue_embedding_backfill(bank_id)
++                operations.append(
++                    {
++                        "bank_id": bank_id,
++                        "operation_id": submitted.get("operation_id"),
++                        "deduplicated": bool(submitted.get("deduplicated")),
++                    }
++                )
++            except Exception as e:  # noqa: BLE001 — one bank's failure must not block the rest
++                logger.warning("Embedding backfill enqueue failed for bank %s: %s", bank_id, e)
++        return {"banks": banks, "operations": operations, "pending": pending}
++
++    async def embeddings_status(self, bank_id: str | None = None) -> dict[str, Any]:
++        """On-demand residency snapshot: model session state + ledger depth."""
++        from .db_utils import acquire_with_retry
++        from .embedding_backfill import backfill_stats, count_pending_units
++
++        backend = await self._get_backend()
++        async with acquire_with_retry(backend) as conn:
++            pending = await count_pending_units(conn, bank_id)
++        stats: dict[str, Any] = {}
++        loader = getattr(self.embeddings, "load_stats", None)
++        if callable(loader):
++            stats = dict(loader())
++        config = get_config()
++        return {
++            "provider": self.embeddings.provider_name,
++            "loaded": stats.get("loaded", False),
++            "load_count": stats.get("load_count", 0),
++            "encode_calls": stats.get("encode_calls", 0),
++            "encode_texts_total": stats.get("encode_texts_total", 0),
++            "idle_secs": stats.get("idle_secs"),
++            "process_commit_bytes": stats.get("process_commit_bytes"),
++            "pending": pending,
++            "backfill_embedded_total": backfill_stats()["backfill_embedded_total"],
++            "lazy_load": config.embeddings_lazy_load,
++            "write_deferred": config.embeddings_write_deferred,
++            "idle_unload_secs": config.embeddings_idle_unload_secs,
++            "backfill_batch_size": config.embeddings_backfill_batch_size,
++        }
++
++    async def load_embeddings(self) -> dict[str, Any]:
++        """Explicit model-session load (single-flight inside the provider)."""
++        await self._ensure_embeddings_loaded()
++        loaded = bool(getattr(self.embeddings, "is_loaded", lambda: True)())
++        return {"loaded": loaded}
++
++    async def unload_embeddings(self) -> dict[str, Any]:
++        """Explicit model-session unload (no-op returning False when unsupported/idle)."""
++        unload = getattr(self.embeddings, "unload", None)
++        if not callable(unload):
++            return {"unloaded": False, "reason": "provider does not support unload"}
++        return {"unloaded": bool(unload())}
++
++    async def _ensure_embeddings_loaded(self) -> None:
++        """Load the embedding model on demand (off-loop for local providers)."""
++        if bool(getattr(self.embeddings, "is_loaded", lambda: True)()):
++            return
++        loop = asyncio.get_event_loop()
++        if self.embeddings.provider_name == "local":
++            await loop.run_in_executor(None, lambda: asyncio.run(self.embeddings.initialize()))
++        else:
++            ensure = getattr(self.embeddings, "ensure_loaded", None)
++            if callable(ensure):
++                await loop.run_in_executor(None, ensure)
++            else:
++                await self.embeddings.initialize()
++
++    def _embedding_dimension_resolvable(self) -> bool:
++        """Whether `embeddings.dimension` works without loading the model.
++
++        Lazy startup needs the schema dimension from config (ONNX
++        `configured_dimensions`); without it the migration path would raise.
++        """
++        probe = getattr(self.embeddings, "_dimension", None)
++        if probe is not None:
++            return True
++        try:
++            _ = self.embeddings.dimension
++            return True
++        except RuntimeError:
++            return False
++
++    def _start_embedding_idle_unload_watchdog(self) -> None:
++        """Unload the embedding model session after the configured idle window.
++
++        Contract (FP-EMB AC-1): unload only when the session has been unused for
++        `embeddings_idle_unload_secs` AND the incremental ledger is empty — with
++        pending work the next backfill would immediately reload the model.
++        """
++        window = get_config().embeddings_idle_unload_secs
++        if window <= 0:
++            return
++        unload = getattr(self.embeddings, "unload", None)
++        loaded = getattr(self.embeddings, "is_loaded", None)
++        if not callable(unload) or not callable(loaded):
++            return
++
++        check_interval = max(1.0, min(window / 2.0, 60.0))
++
++        async def _watchdog() -> None:
++            while True:
++                await asyncio.sleep(check_interval)
++                try:
++                    if not loaded():
++                        continue
++                    stats = getattr(self.embeddings, "load_stats", lambda: {})()
++                    idle = stats.get("idle_secs")
++                    if idle is None or idle < window:
++                        continue
++                    from .db_utils import acquire_with_retry
++                    from .embedding_backfill import count_pending_units
++
++                    backend = await self._get_backend()
++                    async with acquire_with_retry(backend) as conn:
++                        pending = await count_pending_units(conn)
++                    if pending > 0:
++                        logger.debug("Embeddings idle but %d units pending — keeping model loaded", pending)
++                        continue
++                    if unload():
++                        logger.info(
++                            "Embeddings: idle for %.0fs (window %ds) and no pending units — model session unloaded",
++                            idle,
++                            window,
++                        )
++                except asyncio.CancelledError:
++                    raise
++                except Exception as e:  # noqa: BLE001 — watchdog must survive transient DB errors
++                    logger.warning("Embedding idle-unload watchdog cycle failed: %s", e)
++
++        self._embedding_idle_unload_task = asyncio.get_running_loop().create_task(
++            _watchdog(), name="embedding-idle-unload-watchdog"
++        )
++        logger.info(
++            "Embeddings: idle-unload watchdog armed (window=%ds, check every %.0fs)",
++            window,
++            check_interval,
++        )
++
+     @_bind_bank_id()
+     async def update_memory_unit(
+         self,
+diff --git a/hindsight_api/engine/retain/types.py b/hindsight_api/engine/retain/types.py
+index 1ec29ae6c..9f01d5e88 100644
+--- a/hindsight_api/engine/retain/types.py
++++ b/hindsight_api/engine/retain/types.py
+@@ -147,7 +147,10 @@ class ProcessedFact:
+     # Core fact data
+     fact_text: str
+     fact_type: str
+-    embedding: list[float]
++    # None when deferred write mode (HINDSIGHT_API_EMBEDDINGS_WRITE_DEFERRED) queued
++    # the fact onto the `embedding IS NULL` incremental ledger (WP-K); the backfill
++    # pass fills it in later via set_memory_embedding.
++    embedding: list[float] | None
+ 
+     # Temporal data
+     occurred_start: datetime | None
+@@ -224,7 +227,7 @@ class ProcessedFact:
+ 
+     @staticmethod
+     def from_extracted_fact(
+-        extracted_fact: "ExtractedFact", embedding: list[float], chunk_id: str | None = None
++        extracted_fact: "ExtractedFact", embedding: list[float] | None, chunk_id: str | None = None
+     ) -> "ProcessedFact | None":
+         """
+         Create ProcessedFact from ExtractedFact.
+diff --git a/hindsight_api/engine/retain/orchestrator.py b/hindsight_api/engine/retain/orchestrator.py
+index 5a24a0f9c..9f63f5552 100644
+--- a/hindsight_api/engine/retain/orchestrator.py
++++ b/hindsight_api/engine/retain/orchestrator.py
+@@ -410,6 +410,10 @@ async def _pre_resolve_phase1(
+     # but entity resolution and ANN search only need them as grouping keys.
+     placeholder_unit_ids = [str(i) for i in range(len(processed_facts))]
+     embeddings = [fact.embedding for fact in processed_facts]
++    # Deferred facts carry embedding=None: no ANN probe is possible for them —
++    # the backfill pass fills embeddings later but does not backfill the
++    # write-time semantic ANN links (documented WP-K limitation).
++    has_all_embeddings = all(e is not None for e in embeddings)
+ 
+     async with acquire_with_retry(pool) as resolve_conn:
+         entity_resolution = await entity_processing.resolve_entities(
+@@ -427,7 +431,7 @@ async def _pre_resolve_phase1(
+         # Skipped in streaming mode — deferred to Phase 3 to avoid O(bank_size)
+         # scaling bottleneck that makes later streaming batches progressively slower.
+         semantic_ann_links = []
+-        if not skip_semantic_ann:
++        if not skip_semantic_ann and has_all_embeddings:
+             fact_types = [fact.fact_type for fact in processed_facts]
+             semantic_ann_links = await compute_semantic_links_ann(
+                 resolve_conn,
+@@ -545,9 +549,13 @@ async def _insert_facts_and_links(
+         log_buffer.append(f"  Temporal links: {temporal_link_count} links in {time.time() - step_start:.3f}s")
+ 
+         # Create semantic links (within-batch + pre-computed ANN from Phase 1)
++        has_all_embeddings = all(fact.embedding is not None for fact in processed_facts)
+         if skip_semantic_links:
+             log_buffer.append("  Semantic links: skipped (deferred to final ANN pass)")
+             semantic_link_count = 0
++        elif not has_all_embeddings:
++            log_buffer.append("  Semantic links: skipped (deferred write mode — embeddings fill later)")
++            semantic_link_count = 0
+         else:
+             step_start = time.time()
+             embeddings_for_links = [fact.embedding for fact in processed_facts]
+@@ -984,7 +992,15 @@ async def _extract_and_embed(
+ 
+     step_start = time.time()
+     augmented_texts = embedding_processing.augment_texts_with_dates(extracted_facts, format_date_fn)
+-    embeddings = await embedding_processing.generate_embeddings_batch(embeddings_model, augmented_texts)
++    if getattr(config, "embeddings_write_deferred", False):
++        # Deferred write mode (WP-K on-demand residency): skip the write-time
++        # encode entirely — rows land with embedding NULL and join the
++        # `embedding IS NULL` incremental ledger; the backfill pass fills them
++        # in a batched run (no model load on the write path).
++        embeddings = [None] * len(augmented_texts)
++        log_buffer.append(f"  Deferred embeddings: {len(embeddings)} facts queued (embedding IS NULL ledger)")
++    else:
++        embeddings = await embedding_processing.generate_embeddings_batch(embeddings_model, augmented_texts)
+     log_buffer.append(f"  Generate embeddings: {len(embeddings)} embeddings in {time.time() - step_start:.3f}s")
+ 
+     fact_batch = _process_extracted_facts(extracted_facts, embeddings)
+diff --git a/hindsight_api/engine/memories/pg/writes.py b/hindsight_api/engine/memories/pg/writes.py
+index 67e742d07..839b988d9 100644
+--- a/hindsight_api/engine/memories/pg/writes.py
++++ b/hindsight_api/engine/memories/pg/writes.py
+@@ -73,8 +73,10 @@ async def insert_facts(
+ 
+     for fact in facts:
+         fact_texts.append(_sanitize_text(fact.fact_text))
+-        # Convert embedding to string for asyncpg vector type
+-        embeddings.append(str(fact.embedding))
++        # Convert embedding to string for asyncpg vector type; None (deferred
++        # write mode — WP-K on-demand residency) binds as SQL NULL, which is the
++        # `embedding IS NULL` incremental-ledger key the backfill pass consumes.
++        embeddings.append(str(fact.embedding) if fact.embedding is not None else None)
+         # event_date: Use occurred_start if available, otherwise use mentioned_at
+         # This maintains backward compatibility while handling None occurred_start
+         event_dates.append(fact.occurred_start if fact.occurred_start is not None else fact.mentioned_at)
+diff --git a/hindsight_api/engine/embedding_backfill.py b/hindsight_api/engine/embedding_backfill.py
+new file mode 100644
+index 000000000..2de258990
+--- /dev/null
++++ b/hindsight_api/engine/embedding_backfill.py
+@@ -0,0 +1,135 @@
++"""Embedding backfill: drain the ``embedding IS NULL`` incremental ledger (WP-K).
++
++Deferred write mode (``HINDSIGHT_API_EMBEDDINGS_WRITE_DEFERRED``) stores retained
++facts with ``embedding NULL`` instead of encoding at write time — the NULL set
++*is* the persistent incremental ledger: it survives restarts by construction,
++completed rows leave it (no re-embedding), interrupted runs simply resume from
++whatever is still NULL.
++
++The backfill runs as an ``embedding_backfill`` async operation (persistent
++``async_operations`` queue, one per bank, enqueue-level deduped), fetches NULL
++rows in batches, augments each text the same way the retain pipeline does
++(date + entity names via :func:`retain.embedding_processing.augment_texts_with_dates`),
++encodes through the embeddings backend (lazy single-flight load applies), and
++commits per batch so a crash loses at most one batch of work — never duplicates.
++
++Known limitation (documented in the WP-K delivery notes): write-time semantic
++ANN links are not backfilled for deferred rows; the vector recall arm and BM25
++arm are fully restored once the embedding lands.
++"""
++
++import logging
++import time
++from typing import Any
++
++from .schema import fq_table as _fq_table
++
++logger = logging.getLogger(__name__)
++
++# Cumulative rows embedded by backfill runs in this process. Deliberately scoped
++# to the backfill (not the global encode counters, which also cover query
++# encodes, init probes and mental-model refreshes) so the incremental-ledger
++# contract "only pending rows are vectorized" is observable in isolation.
++_BACKFILL_EMBEDDED_TOTAL = 0
++
++
++def backfill_stats() -> dict[str, int]:
++    return {"backfill_embedded_total": _BACKFILL_EMBEDDED_TOTAL}
++
++
++async def count_pending_units(conn, bank_id: str | None = None) -> int:
++    """Count live rows awaiting embedding (whole instance or one bank)."""
++    table = _fq_table("memory_units")
++    if bank_id is None:
++        return int(await conn.fetchval(f"SELECT count(*) FROM {table} WHERE embedding IS NULL"))
++    return int(await conn.fetchval(f"SELECT count(*) FROM {table} WHERE embedding IS NULL AND bank_id = $1", bank_id))
++
++
++async def pending_banks(conn, limit: int = 100) -> list[str]:
++    """Bank ids that currently hold at least one pending unit."""
++    table = _fq_table("memory_units")
++    rows = await conn.fetch(
++        f"SELECT DISTINCT bank_id FROM {table} WHERE embedding IS NULL LIMIT $1",
++        limit,
++    )
++    return [str(row["bank_id"]) for row in rows]
++
++
++async def run_backfill_for_bank(memory: Any, bank_id: str, batch_size: int = 64) -> dict[str, Any]:
++    """Embed every NULL row of one bank, batch by batch, until the ledger drains.
++
++    Each cycle: fetch (id, text, dates) → augment (retain-parity) → encode →
++    UPDATE per unit. Per-batch commit means an interrupted run resumes exactly
++    where it stopped; rows already embedded are never re-fetched, so completed
++    work is never recomputed.
++    """
++    global _BACKFILL_EMBEDDED_TOTAL
++
++    from .db_utils import acquire_with_retry
++    from .memories import get_memories
++    from .retain import embedding_processing
++    from .retain.types import ExtractedFact
++
++    table = _fq_table("memory_units")
++    backend = await memory._get_backend()
++    store = get_memories()
++    embedded_total = 0
++    started = time.time()
++
++    while True:
++        async with acquire_with_retry(backend) as conn:
++            rows = await conn.fetch(
++                f"""
++                SELECT id, text, occurred_start, occurred_end, mentioned_at
++                FROM {table}
++                WHERE embedding IS NULL AND bank_id = $1
++                ORDER BY created_at
++                LIMIT $2
++                """,
++                bank_id,
++                batch_size,
++            )
++            if not rows:
++                break
++
++            unit_ids = [str(row["id"]) for row in rows]
++            entity_map = await store.entity_map_for_units(
++                conn=conn, fq_table=_fq_table, bank_id=bank_id, unit_ids=unit_ids
++            )
++            shims = [
++                ExtractedFact(
++                    fact_text=str(row["text"]),
++                    fact_type="world",
++                    entities=[e["canonical_name"] for e in entity_map.get(str(row["id"]), [])],
++                    occurred_start=row["occurred_start"],
++                    occurred_end=row["occurred_end"],
++                    mentioned_at=row["mentioned_at"],
++                )
++                for row in rows
++            ]
++            # Same augmentation the retain pipeline embeds (date + entity names),
++            # so a backfilled row's vector matches its sync-mode twin.
++            augmented = embedding_processing.augment_texts_with_dates(shims, memory._format_readable_date)
++            embeddings = await embedding_processing.generate_embeddings_batch(memory.embeddings, augmented)
++
++            async with conn.transaction():
++                for row, embedding in zip(rows, embeddings, strict=True):
++                    await conn.execute(
++                        f"UPDATE {table} SET embedding = $3::vector WHERE id = $1 AND bank_id = $2",
++                        row["id"],
++                        bank_id,
++                        str(embedding),
++                    )
++            embedded_total += len(rows)
++            _BACKFILL_EMBEDDED_TOTAL += len(rows)
++            logger.info(
++                "Embedding backfill[%s]: embedded %d units (total %d, elapsed %.1fs)",
++                bank_id,
++                len(rows),
++                embedded_total,
++                time.time() - started,
++            )
++
++    async with acquire_with_retry(backend) as conn:
++        remaining = await count_pending_units(conn, bank_id)
++    return {"bank_id": bank_id, "embedded": embedded_total, "remaining": remaining}

@@ -219,6 +219,24 @@ pub trait StorageBackend: Send + Sync {
         Ok(out)
     }
 
+    /// 租户级键集集合式读取（FP-PSLIST `fields` 投影读面）：一条
+    /// `WHERE tenant_id=? AND field_key IN (…)` 走 `idx_state_key_value` 现有
+    /// 索引，一次拉回本租户全部管道的白名单键行——替代逐管道点查的 N+1。
+    /// 键集语义与 [`Self::load_pipeline_state_keys`] 一致（尾点前缀 / 精确 /
+    /// 裸 "." 忽略），返回 pipeline_id → (键 → 值)，键集 ⊆ 请求键集，缺键不造。
+    /// 默认实现返回空 map（mock/null store 零改动）；SQLite 实现覆盖为单条
+    /// 集合式 SQL。
+    async fn load_tenant_pipeline_state_keys(
+        &self,
+        _tenant_id: &str,
+        _keys: &[String],
+    ) -> Result<
+        std::collections::HashMap<String, std::collections::HashMap<String, serde_json::Value>>,
+        StorageError,
+    > {
+        Ok(std::collections::HashMap::new())
+    }
+
     /// 批量真删 pipeline_state 行（update 的 delete_keys 落点）。
     ///
     /// 与 upsert_state_fields 对称的批量接口：SqliteStore 覆盖为逐键
@@ -240,6 +258,17 @@ pub trait StorageBackend: Send + Sync {
     /// `state.volatile_keys` 声明收集并集后注入，与恢复合并侧消费同一并集。
     /// 缺省空集（不剥任何声明键）；后写覆盖（manifest 热重载后随下一次派发刷新）。
     fn set_declared_volatile_keys(&self, _keys: &[String]) {}
+
+    /// 管道级最新更新时间锚（增量读面）：tenant 内全部有表行管道的
+    /// `MAX(updated_at)` 分组（RFC3339 写面，字典序 = 时序）。缺键管道
+    /// （无表行）不在返回集——调用方按保守方向处理（增量过滤恒包含）。
+    /// 默认实现返回空 map（无更新锚语义）；SQLite 实现覆盖为单条分组 SQL。
+    async fn pipeline_state_updated_at(
+        &self,
+        _tenant_id: &str,
+    ) -> Result<std::collections::HashMap<String, String>, StorageError> {
+        Ok(std::collections::HashMap::new())
+    }
 
     /// 保存 checkpoint（每 N 步留档，回退/分支专用存档）。
     ///

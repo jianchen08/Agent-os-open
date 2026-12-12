@@ -336,18 +336,22 @@ impl KernelCapabilityRouter {
     /// event-bus.emit：发事件/通知，流式 chunk 推送的核心出口。
     /// sidecar（如 llm_core）每生成一个 chunk 就 notify 一次 event-bus.emit，
     /// 内核收到后调 session.emit_event 把 chunk 推到前端 WS。
+    // dispatch_* 族（WP-C #7）：params 收独占 Value，命中臂零克隆移动进 handler；
+    // 未命中方法原样 Err(params) 交还调用方走 unhandled（保 _plugin_id 归因）。
+    // event-bus.emit 是每 chunk 一调的热路径，旧 params.clone() = 每 chunk 一次
+    // 深拷，此处省去。
     async fn dispatch_event_bus(
         &self,
         method: &str,
-        params: &Value,
-    ) -> Option<Result<Value, McpError>> {
+        params: Value,
+    ) -> Result<Result<Value, McpError>, Value> {
         match method {
-            "emit" => Some(self.handle_event_bus_emit(params.clone()).await),
+            "emit" => Ok(self.handle_event_bus_emit(params).await),
             // 域事件发射（ADR 2026-08-28 事件下沉底座）：插件向域事件总线发
             // 事件（观察总线 + domain_event 订阅插件点对点）。G6 信封闸（granted
             // 含 "event-bus"）由 handle() 单点覆盖。
-            "emit_domain" => Some(self.handle_event_bus_emit_domain(params.clone()).await),
-            _ => None,
+            "emit_domain" => Ok(self.handle_event_bus_emit_domain(params).await),
+            _ => Err(params),
         }
     }
 
@@ -356,13 +360,13 @@ impl KernelCapabilityRouter {
     async fn dispatch_pipeline_state(
         &self,
         method: &str,
-        params: &Value,
-    ) -> Option<Result<Value, McpError>> {
+        params: Value,
+    ) -> Result<Result<Value, McpError>, Value> {
         match method {
-            "list" => Some(self.handle_pipeline_state_list().await),
-            "get" => Some(self.handle_pipeline_state_get(params.clone()).await),
-            "update" => Some(self.handle_pipeline_state_update(params.clone()).await),
-            _ => None,
+            "list" => Ok(self.handle_pipeline_state_list().await),
+            "get" => Ok(self.handle_pipeline_state_get(params).await),
+            "update" => Ok(self.handle_pipeline_state_update(params).await),
+            _ => Err(params),
         }
     }
 
@@ -372,14 +376,14 @@ impl KernelCapabilityRouter {
     async fn dispatch_transient(
         &self,
         method: &str,
-        params: &Value,
-    ) -> Option<Result<Value, McpError>> {
+        params: Value,
+    ) -> Result<Result<Value, McpError>, Value> {
         match method {
-            "set" => Some(self.handle_transient_set(params.clone()).await),
-            "get" => Some(self.handle_transient_get(params.clone()).await),
-            "list" => Some(self.handle_transient_list(params.clone()).await),
-            "clear" => Some(self.handle_transient_clear(params.clone()).await),
-            _ => None,
+            "set" => Ok(self.handle_transient_set(params).await),
+            "get" => Ok(self.handle_transient_get(params).await),
+            "list" => Ok(self.handle_transient_list(params).await),
+            "clear" => Ok(self.handle_transient_clear(params).await),
+            _ => Err(params),
         }
     }
 
@@ -580,18 +584,18 @@ impl CapabilityRouter for KernelCapabilityRouter {
         // 内置能力分派：按 namespace 归组（多臂域抽 dispatch_*，见各函数）；
         // 未列出的组合仍落兜底臂（unhandled）。
         match (capability, method) {
-            ("pipeline-executor", m) => self
-                .dispatch_pipeline_executor(m, &params)
-                .await
-                .unwrap_or_else(|| self.unhandled(capability, method, &params)),
+            ("pipeline-executor", m) => match self.dispatch_pipeline_executor(m, params).await {
+                Ok(res) => res,
+                Err(params) => self.unhandled(capability, method, &params),
+            },
             // ── session.create：sidecar 兜底新建承载管道（日程触发器挂载，
             // ADR 2026-11-03-pim-trigger-anchor）。身份 = 执行上下文注入，
             // 无注入 fail-fast（同 resume_pipeline 刀3 契约）。
             ("session", "create") => self.handle_session_create(&params).await,
-            ("event-bus", m) => self
-                .dispatch_event_bus(m, &params)
-                .await
-                .unwrap_or_else(|| self.unhandled(capability, method, &params)),
+            ("event-bus", m) => match self.dispatch_event_bus(m, params).await {
+                Ok(res) => res,
+                Err(params) => self.unhandled(capability, method, &params),
+            },
 
             // ── frontend.emit：插件 → 内核 → 前端一次性事件出口（ADR §3.5）。
             // 承载低频观测/进度事件（cost_update/tool_progress）；
@@ -639,15 +643,15 @@ impl CapabilityRouter for KernelCapabilityRouter {
                 handler.call(m, params).await
             }
 
-            ("pipeline-state", m) => self
-                .dispatch_pipeline_state(m, &params)
-                .await
-                .unwrap_or_else(|| self.unhandled(capability, method, &params)),
+            ("pipeline-state", m) => match self.dispatch_pipeline_state(m, params).await {
+                Ok(res) => res,
+                Err(params) => self.unhandled(capability, method, &params),
+            },
 
-            ("transient", m) => self
-                .dispatch_transient(m, &params)
-                .await
-                .unwrap_or_else(|| self.unhandled(capability, method, &params)),
+            ("transient", m) => match self.dispatch_transient(m, params).await {
+                Ok(res) => res,
+                Err(params) => self.unhandled(capability, method, &params),
+            },
 
             // ── tenant-context：多租户上下文查询（F-TENANT-B-KERNEL）──
             // Python 侧 `plugins/shared/tenant_data.py` 经此能力取当前租户决定数据根；

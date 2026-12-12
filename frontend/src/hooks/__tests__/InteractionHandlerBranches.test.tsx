@@ -12,11 +12,25 @@
  * - 音频通知失败兜底（choice 模式补文字通知）
  * - 恢复防抖（1s 内 reconnected 不重拉）与恢复失败容忍
  * - respondChoice/respondConversation/navigateToTab 的路由键 fail-closed 与正常链
+ * - 审批回复收尾闸：目标任务 completed/failed 时 respondChoice/respondConversation
+ *   不出站（卡保持 pending + 引导通知），navigateToTab 不受影响
  */
 import { act, renderHook, waitFor } from '@testing-library/react'
 import React from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { useInteractionHandler } from '@/hooks/useInteractionHandler'
+import { queryClient } from '@/services/query/queryClient'
+import { queryKeys } from '@/services/query/queryKeys'
+import { getFileEditorData } from '@/stores/fileEditorRegistry'
+import { useInteractionStore, type PendingInteraction } from '@/stores/interactionStore'
+import { useLayoutModeStore } from '@/stores/layoutModeStore'
+import { useNotificationStore } from '@/stores/notificationStore'
+import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
+import { useUIStore } from '@/stores/uiStore'
+import { playNotificationSound } from '@/utils/audioNotification'
+import { showSystemNotification } from '@/utils/systemNotification'
+import type { PipelineRunInfo } from '@/types/pipeline'
 
 Element.prototype.scrollIntoView = () => {}
 
@@ -58,19 +72,13 @@ vi.mock('@/utils/systemNotification', () => ({
   showSystemNotification: vi.fn(async () => true),
 }))
 const mockNavigateToPipeline = vi.hoisted(() => vi.fn().mockResolvedValue(undefined))
-vi.mock('@/services/pipelineNavigator', () => ({ navigateToPipeline: mockNavigateToPipeline }))
+vi.mock('@/services/pipelineNavigator', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>()
+  return { ...actual, navigateToPipeline: mockNavigateToPipeline }
+})
 const mockAgents = vi.hoisted(() => ({ list: [] as Array<{ id: string; configId?: string; name: string }> }))
 vi.mock('@/hooks/queries/useAgentsQuery', () => ({ readAgents: () => mockAgents.list }))
 
-import { useInteractionHandler } from '@/hooks/useInteractionHandler'
-import { getFileEditorData } from '@/stores/fileEditorRegistry'
-import { useInteractionStore, type PendingInteraction } from '@/stores/interactionStore'
-import { useLayoutModeStore } from '@/stores/layoutModeStore'
-import { useNotificationStore } from '@/stores/notificationStore'
-import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
-import { useUIStore } from '@/stores/uiStore'
-import { playNotificationSound } from '@/utils/audioNotification'
-import { showSystemNotification } from '@/utils/systemNotification'
 
 const Wrapper = ({ children }: { children: React.ReactNode }) =>
   React.createElement(MemoryRouter, null, children)
@@ -932,6 +940,93 @@ describe('approval.taken 他端结算对账（ADR 2026-10-01 多前端连接决�
     expect(
       useInteractionStore.getState().pendingInteractions.map((i) => i.requestId),
     ).toEqual(['req-safe'])
+    view.unmount()
+  })
+})
+
+describe('审批回复收尾闸（目标任务 completed/failed：不出站、卡保持 pending、引导走上级）', () => {
+  /** runs 快照经应用单例 queryClient 播种（hook 内 readPipelineRuns() 读同一张缓存） */
+  function seedRunStatus(pipelineId: string, status: PipelineRunInfo['status']) {
+    queryClient.setQueryData<Record<string, PipelineRunInfo>>(queryKeys.pipelineRuns, {
+      [pipelineId]: {
+        run_id: `run-${pipelineId}`,
+        pipeline_id: pipelineId,
+        status,
+        started_at: '2026-12-09T03:24:32Z',
+      },
+    })
+  }
+
+  beforeEach(() => queryClient.clear())
+  afterEach(() => queryClient.clear())
+
+  it.each([
+    { status: 'completed', reply: 'choice', hint: '任务已完成' },
+    { status: 'failed', reply: 'text', hint: '任务已失败' },
+  ] as const)('目标任务 $status → $reply 回复不出站、卡保持 pending、弹引导通知', async ({ status, reply, hint }) => {
+    const view = await mountHandler()
+    useInteractionStore.setState({
+      pendingInteractions: [
+        makeParsed({ requestId: 'req-fin', sessionId: 'sess-f', status: 'pending' }) as PendingInteraction,
+      ],
+    })
+    seedRunStatus('p-1', status)
+
+    await act(async () => {
+      if (reply === 'choice') await view.result.current.respondChoice('req-fin', '批准', '可以上')
+      else await view.result.current.respondConversation('req-fin', '补充说明')
+    })
+
+    expect(ws.sendInteractionResponse).not.toHaveBeenCalled()
+    expect(useInteractionStore.getState().pendingInteractions[0].status).toBe('pending')
+    const notif = useNotificationStore.getState().notifications.find((n) => n.title === '审批回复未发送')
+    expect(notif?.message).toContain(hint)
+    expect(notif?.message).toContain('会话主标签')
+    view.unmount()
+  })
+
+  it('目标任务 run 在跑 → 照常出站并标记 responded', async () => {
+    const view = await mountHandler()
+    useInteractionStore.setState({
+      pendingInteractions: [
+        makeParsed({ requestId: 'req-live', sessionId: 'sess-l', status: 'pending' }) as PendingInteraction,
+      ],
+    })
+    seedRunStatus('p-1', 'running')
+
+    await act(async () => {
+      await view.result.current.respondChoice('req-live', '批准')
+    })
+
+    expect(ws.sendInteractionResponse).toHaveBeenCalledWith('sess-l', 'req-live', {
+      response_type: 'answered',
+      selected_option: '批准',
+      feedback: undefined,
+    })
+    expect(useInteractionStore.getState().pendingInteractions[0].status).toBe('responded')
+    view.unmount()
+  })
+
+  it('navigateToTab（进入对话）不受闸影响：approved 照常出站（该形态不投递消息，收尾任务的对话页自有禁发引导）', async () => {
+    const view = await mountHandler()
+    useInteractionStore.setState({
+      pendingInteractions: [
+        makeParsed({ requestId: 'req-nav-fin', sessionId: 'sess-nf', status: 'pending' }) as PendingInteraction,
+      ],
+    })
+    seedRunStatus('p-1', 'completed')
+
+    await act(async () => {
+      await view.result.current.navigateToTab('req-nav-fin', 'p-1')
+    })
+
+    expect(ws.sendInteractionResponse).toHaveBeenCalledWith('sess-nf', 'req-nav-fin', {
+      response_type: 'approved',
+      feedback: '用户已进入对话标签页',
+    })
+    expect(
+      useNotificationStore.getState().notifications.find((n) => n.title === '审批回复未发送'),
+    ).toBeUndefined()
     view.unmount()
   })
 })

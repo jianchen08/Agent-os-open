@@ -6,6 +6,11 @@
 
 set -e
 
+# 解释器：优先 python3；起不来（如 Windows 商店占位别名 python3，退出码非 0）
+# 则回落 python——解释器选错会让六检查器全灭，任何提交都被拦。
+PY=python3
+"$PY" -c 'import sys' >/dev/null 2>&1 || PY=python
+
 echo "[judgment] 文档体系检查（暂存面）..."
 fail=0
 for checker in \
@@ -16,12 +21,12 @@ for checker in \
     check_working_ttl.py \
     gen_doc_index.py; do
     if [ -f "scripts/$checker" ]; then
-        python3 "scripts/$checker" --staged || fail=1
+        "$PY" "scripts/$checker" --staged || fail=1
     fi
 done
 
 if [ "$fail" -ne 0 ]; then
-    echo "[judgment] 检查未通过——暂存面违例须修复；索引过期跑 python3 scripts/gen_doc_index.py --write 后重新暂存。"
+    echo "[judgment] 检查未通过——暂存面违例须修复；索引过期跑 $PY scripts/gen_doc_index.py --write 后重新暂存。"
     exit 1
 fi
 echo "[judgment] 通过。"

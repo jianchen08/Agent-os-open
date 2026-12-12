@@ -34,7 +34,7 @@ sys.path.insert(0, str(_SYSTEM_LLM_DIR))
 sys.path.insert(0, str(_LLM_CORE_DIR))
 
 import llm_dialects  # noqa: E402
-import llm_wire  # noqa: E402
+from _llm_wire_stack import wire as wire_mod  # noqa: E402
 
 
 def _fake_dialect(key: str, type_keys: tuple[str, ...] = ()) -> llm_dialects.Dialect:
@@ -42,9 +42,9 @@ def _fake_dialect(key: str, type_keys: tuple[str, ...] = ()) -> llm_dialects.Dia
     return llm_dialects.Dialect(
         key=key,
         type_keys=type_keys,
-        build_payload=llm_wire.build_body,
-        stream=llm_wire.stream_chat,
-        post=llm_wire.post_chat,
+        build_payload=wire_mod.build_body,
+        stream=wire_mod.stream_chat,
+        post=wire_mod.post_chat,
     )
 
 
@@ -152,5 +152,5 @@ def test_openai_dialect_payload_build_matches_wire_builder() -> None:
     ]
     extra = {"temperature": 0.2, "reasoning_effort": "high"}
     assert dialect.build_payload("up-model", messages, tools=None, stream=True, extra=extra) == (
-        llm_wire.build_body("up-model", messages, tools=None, stream=True, extra=extra)
+        wire_mod.build_body("up-model", messages, tools=None, stream=True, extra=extra)
     )

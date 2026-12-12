@@ -112,13 +112,19 @@ pub fn install(log_dir: &Path) {
     }));
 }
 
+/// 全局 panic hook 安装面与「依赖 panic 展开语义」的测试互斥锁（测试专用）。
+///
+/// hook 安装窗口内其他线程的 panic 会先走安装的 hook（backtrace 捕获 +
+/// tracing 派发）；插桩构建（cargo llvm-cov）下该路径显著变慢，且可能与
+/// 订阅器锁互等——僵尸/毒化族的 panic 任务因此无法在预算内完成自清理
+/// （2026-12-11 覆盖率车道实证：跳过 panic_log 测试后同套件全绿）。
+/// 安装 hook 的测试与主动 panic 的 run_chain 测试共持本锁，串行化两个窗口。
+#[cfg(test)]
+pub(crate) static PANIC_HOOK_TESTS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// hook 是进程级全局：本模块 hook 类测试互斥串行，防并行测试互相换 hook。
-    static HOOK_TESTS_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn append_creates_missing_dirs_and_appends() {
@@ -167,7 +173,7 @@ mod tests {
 
     #[test]
     fn install_writes_trace_and_chains_previous_hook() {
-        let _guard = HOOK_TESTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PANIC_HOOK_TESTS_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().unwrap();
         let default_hook = panic::take_hook();
         // 前置 hook 用标记文件留痕，链式调用必须触发它（stderr 面不倒退的等价断言）
@@ -206,7 +212,7 @@ mod tests {
 
     #[test]
     fn install_two_panics_land_in_order() {
-        let _guard = HOOK_TESTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = PANIC_HOOK_TESTS_LOCK.blocking_lock();
         let tmp = tempfile::tempdir().unwrap();
         let previous = panic::take_hook();
         install(tmp.path());

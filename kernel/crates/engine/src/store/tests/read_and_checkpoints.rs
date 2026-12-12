@@ -598,3 +598,118 @@ async fn key_pruning_enforces_dot_prefix_boundary_case_and_rejects_bare_dot() {
         "裸 \".\" 不得匹配全量 state"
     );
 }
+
+/// 管道级最新更新时间锚（FP-PSLIST 增量读面）：tenant 内 MAX(updated_at) 分组、
+/// 租户隔离、无表行管道不出现、空租户空 map。写面 stamping 语义他处承载，
+/// 此处显式置值测查询语义。
+#[tokio::test]
+async fn pipeline_state_updated_at_maps_tenant_max() {
+    let store = SqliteStore::open_memory().unwrap();
+    for (pid, tenant) in [("a", "t1"), ("b", "t1"), ("a", "t2")] {
+        store
+            .upsert_state_field(pid, tenant, "run_status", &serde_json::json!("completed"))
+            .unwrap();
+    }
+    let set_ts = |store: &SqliteStore, pid: &str, tenant: &str, ts: &str| {
+        store
+            .conn
+            .lock()
+            .execute(
+                "UPDATE pipeline_state SET updated_at = ?1 \
+             WHERE pipeline_id = ?2 AND tenant_id = ?3",
+                rusqlite::params![ts, pid, tenant],
+            )
+            .unwrap();
+    };
+    set_ts(&store, "a", "t1", "2026-01-01T00:00:00Z");
+    set_ts(&store, "b", "t1", "2026-01-02T00:00:00Z");
+    set_ts(&store, "a", "t2", "2026-01-03T00:00:00Z");
+
+    let map = store.pipeline_state_updated_at("t1").unwrap();
+    assert_eq!(map.len(), 2, "t1 恰两管道");
+    assert_eq!(map.get("a").unwrap(), "2026-01-01T00:00:00Z");
+    assert_eq!(map.get("b").unwrap(), "2026-01-02T00:00:00Z");
+    assert!(
+        store
+            .pipeline_state_updated_at("t2")
+            .unwrap()
+            .contains_key("a"),
+        "t2 同名管道独立成锚（租户隔离）"
+    );
+    assert!(
+        store
+            .pipeline_state_updated_at("t_none")
+            .unwrap()
+            .is_empty(),
+        "空租户 = 空 map"
+    );
+}
+
+// ── 集合式租户级键裁剪读（FP-PSLIST fields 投影读面）──────────────────
+
+/// load_tenant_pipeline_state_keys：一条 `WHERE tenant_id=? AND field_key IN (…)`
+/// 拉回本租户全部管道的白名单键行（走 idx_state_key_value 现有索引）。
+/// 性质：每管道返回键集 ⊆ 请求键集；实际读取键行数 = 命中行数（白名单键数 ×
+/// 管道数），白名单外键不跨出存储层；租户隔离；空键集零查询直返空。
+#[tokio::test]
+async fn load_tenant_pipeline_state_keys_set_read_only_requested_keys() {
+    let store = SqliteStore::open_memory().unwrap();
+    // 两管道 × 4 键（2 白名单内 + 2 白名单外）
+    for pid in ["p_tk1", "p_tk2"] {
+        store
+            .upsert_state_field(pid, "t1", "run_status", &json!("running"))
+            .unwrap();
+        store
+            .upsert_state_field(pid, "t1", "task.status", &json!("completed"))
+            .unwrap();
+        store
+            .upsert_state_field(pid, "t1", "task.goal", &json!("大字段全文"))
+            .unwrap();
+        store
+            .upsert_state_field(pid, "t1", "raw_result", &json!("x".repeat(4096)))
+            .unwrap();
+    }
+    // 他租户同键行：租户隔离
+    store
+        .upsert_state_field("p_tk3", "t_other", "run_status", &json!("running"))
+        .unwrap();
+
+    let got = store
+        .load_tenant_pipeline_state_keys(
+            "t1",
+            &["run_status".to_string(), "task.status".to_string()],
+        )
+        .unwrap();
+    assert_eq!(got.len(), 2, "两管道各回一组键行");
+    let total: usize = got.values().map(|m| m.len()).sum();
+    assert_eq!(
+        total, 4,
+        "实际读取键行数 = 白名单键数 × 管道数（2×2），不经全量组装"
+    );
+    for (pid, m) in &got {
+        assert_eq!(m.len(), 2, "管道 {pid} 只含白名单键");
+        assert_eq!(m.get("run_status"), Some(&json!("running")));
+        assert_eq!(m.get("task.status"), Some(&json!("completed")));
+        assert!(!m.contains_key("task.goal"), "白名单外已声明键不跨出存储层");
+        assert!(!m.contains_key("raw_result"), "白名单外键不跨出存储层");
+    }
+
+    // 租户隔离：他租户只见自己的管道
+    let other = store
+        .load_tenant_pipeline_state_keys("t_other", &["run_status".to_string()])
+        .unwrap();
+    assert_eq!(other.len(), 1);
+    assert!(other.contains_key("p_tk3"));
+
+    // 缺键不造：请求不存在键 → 空组不出现
+    let none = store
+        .load_tenant_pipeline_state_keys("t1", &["no.such.key".to_string()])
+        .unwrap();
+    assert!(none.is_empty(), "全缺键 = 空 map（无空组行）");
+
+    // 空键集：零查询直返空
+    assert!(store
+        .load_tenant_pipeline_state_keys("t1", &[])
+        .unwrap()
+        .is_empty());
+}

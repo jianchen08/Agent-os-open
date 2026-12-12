@@ -15,6 +15,17 @@
 //! 低于下限的分配/释放一次比较即返回。调用点只在 Windows 采集（本映像内返回地址
 //! 相对模块基址的 RVA，需同构建 PDB 离线解析）；非 Windows 平台块照常记账，归
 //! 「无调用点」。
+//!
+//! ## 站点表钉顶与 orphan 可见性（2026-12-11 诊断补强，WP-C #11 / KE-5 a3）
+//!
+//! 站点表满后不再永久放弃归因：新站入表时钉住在途字节最大的 [`PINNED_SITES`]
+//! 个站，从其余站里挤在途字节最小的一个让位——被挤站的在途块逐块改归「无调用
+//! 点」并平移计量（总量与尺寸桶不变）。修前的行为是表满即弃（`overflow_sites`
+//! 只增不减，装机 2026-12-09 读数 33 万+），此后一切大块永远查无站点；修后新站
+//! 持续获得归因，且在途字节的大头（钉顶站）永不让位。
+//! 「无调用点」桶同步进 `site_summary` 榜单（`frames=orphan` 行）——修前它不进
+//! 站点展示，桶里有字节而榜单无行，最大的活块反而查无归属（装机 2026-12-09/10
+//! 实测 64MB/61MB 两块即此形态）。
 
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -30,6 +41,9 @@ const SITE_SLOTS: usize = 64;
 const MAX_FRAMES: usize = 10;
 /// 归因日志展示的在途字节数最高的调用点个数。
 const TOP_SITES: usize = 6;
+/// 站点表钉位数：表满挤出时，在途字节最大的前 N 站不让位。取值 ≥ [`TOP_SITES`]
+/// ——展示榜单（Top 6）里的站不会被挤出，读数窗口内归因稳定。
+const PINNED_SITES: usize = 8;
 const BUCKETS: usize = 12;
 /// 尺寸桶标签：下标 i 覆盖 [64KiB·2^i, 64KiB·2^(i+1))，末桶不封顶。
 const BUCKET_LABELS: [&str; BUCKETS] = [
@@ -150,7 +164,8 @@ impl Census {
         }
     }
 
-    /// 调用点指纹入表：已有即复用，空槽即占用，表满回落「无调用点」并计数。
+    /// 调用点指纹入表：已有即复用，空槽即占用；表满挤出一个可让位站（钉住
+    /// 最大 N 站，被挤站在途块改归 0 号），挤不出才回落「无调用点」并计数。
     fn intern(&mut self, frames: &[u32]) -> usize {
         let known = self.sites[1..].iter().position(|site| {
             site.frame_len == frames.len() && site.frames[..frames.len()] == *frames
@@ -159,17 +174,67 @@ impl Census {
             return i + 1;
         }
         let free = self.sites[1..].iter().position(|site| site.frame_len == 0);
-        match free {
-            Some(i) => {
-                let site = &mut self.sites[i + 1];
+        if let Some(i) = free {
+            let site = &mut self.sites[i + 1];
+            site.frames[..frames.len()].copy_from_slice(frames);
+            site.frame_len = frames.len();
+            return i + 1;
+        }
+        match self.evictable_site() {
+            Some(victim) => {
+                self.orphan_site_blocks(victim);
+                let site = &mut self.sites[victim];
                 site.frames[..frames.len()].copy_from_slice(frames);
                 site.frame_len = frames.len();
-                i + 1
+                site.live_bytes = 0;
+                site.live_blocks = 0;
+                site.allocs = 0;
+                victim
             }
             None => {
                 self.overflow_sites += 1;
                 0
             }
+        }
+    }
+
+    /// 可让位站（表满时的新站落点）：按在途字节降序钉住前 [`PINNED_SITES`] 站，
+    /// 取其余站在途字节最小者（等量按表内下标升序稳定，输出确定）。恒有解
+    /// （表容量 [`SITE_SLOTS`] > 钉位数）；`None` 仅为常量误配防御。
+    ///
+    /// 零分配契约：栈上定长数组排序，禁止堆分配（分配器路径锁内禁再入分配）。
+    fn evictable_site(&self) -> Option<usize> {
+        if SITE_SLOTS <= PINNED_SITES {
+            return None;
+        }
+        let mut order = core::array::from_fn::<usize, SITE_SLOTS, _>(|i| i + 1);
+        order.sort_by(|&a, &b| {
+            self.sites[b]
+                .live_bytes
+                .cmp(&self.sites[a].live_bytes)
+                .then(a.cmp(&b))
+        });
+        order.last().copied()
+    }
+
+    /// 把被挤站的全部在途块改归 0 号（无调用点）：逐块改写登记元数据的站点域，
+    /// 字节/块数从被挤站平移到 0 号站，总量与尺寸桶不变。
+    fn orphan_site_blocks(&mut self, victim: usize) {
+        for slot in self.slots.iter_mut() {
+            if slot.tag == 0 {
+                continue;
+            }
+            let (size, site, zeroed) = unpack(slot.meta);
+            if site != victim {
+                continue;
+            }
+            slot.meta = pack(size, 0, zeroed);
+            let size = size as u64;
+            let victim_site = &mut self.sites[victim];
+            victim_site.live_bytes = victim_site.live_bytes.saturating_sub(size);
+            victim_site.live_blocks = victim_site.live_blocks.saturating_sub(1);
+            self.sites[0].live_bytes += size;
+            self.sites[0].live_blocks += 1;
         }
     }
 
@@ -212,7 +277,7 @@ impl Census {
             untracked_allocs: self.untracked_allocs,
             overflow_sites: self.overflow_sites,
             bucket_summary: format_buckets(&self.bucket_bytes, &self.bucket_blocks),
-            site_summary: format_sites(&self.sites[1..]),
+            site_summary: format_sites(&self.sites),
         }
     }
 }
@@ -228,23 +293,34 @@ fn format_buckets(bucket_bytes: &[u64; BUCKETS], bucket_blocks: &[u64; BUCKETS])
         .join(",")
 }
 
-/// 在途字节降序；等量按帧指纹升序（输出确定性）。
+/// 在途字节降序；等量按帧指纹升序（输出确定性）。入参含 0 号站（无调用点桶），
+/// 其以 `frames=orphan` 形态进榜——桶里的在途字节必须能被看见（修前榜单无行，
+/// 最大的活块查无归属），与实名站点同序竞争 Top 榜。
 fn format_sites(sites: &[Site]) -> String {
-    let mut ranked: Vec<&Site> = sites.iter().filter(|site| site.live_bytes > 0).collect();
-    ranked.sort_by(|a, b| {
+    let mut ranked: Vec<(usize, &Site)> = sites
+        .iter()
+        .enumerate()
+        .filter(|(_, site)| site.live_bytes > 0)
+        .collect();
+    ranked.sort_by(|(ia, a), (ib, b)| {
         b.live_bytes
             .cmp(&a.live_bytes)
             .then_with(|| a.frames.cmp(&b.frames))
+            .then_with(|| ia.cmp(ib))
     });
     ranked
         .iter()
         .take(TOP_SITES)
-        .map(|site| {
-            let frames = site.frames[..site.frame_len]
-                .iter()
-                .map(|rva| format!("0x{rva:x}"))
-                .collect::<Vec<_>>()
-                .join("+");
+        .map(|(idx, site)| {
+            let frames = if *idx == 0 {
+                "orphan".to_string()
+            } else {
+                site.frames[..site.frame_len]
+                    .iter()
+                    .map(|rva| format!("0x{rva:x}"))
+                    .collect::<Vec<_>>()
+                    .join("+")
+            };
             format!(
                 "live={}MB blocks={} allocs={} frames={frames}",
                 mib(site.live_bytes),
@@ -336,7 +412,7 @@ impl RawSnapshot {
             untracked_allocs: self.untracked_allocs,
             overflow_sites: self.overflow_sites,
             bucket_summary: format_buckets(&self.bucket_bytes, &self.bucket_blocks),
-            site_summary: format_sites(&self.sites[1..]),
+            site_summary: format_sites(&self.sites),
         }
     }
 }
@@ -587,9 +663,9 @@ mod tests {
     }
 
     #[test]
-    fn site_table_overflow_falls_back_to_no_site() {
+    fn site_table_full_evicts_smallest_non_pinned_site() {
         let mut census = Census::new();
-        for seq in 1..=(SITE_SLOTS as u32 + 2) {
+        for seq in 1..=(SITE_SLOTS as u32) {
             census.on_alloc(
                 0x1000_0000 + seq as usize * 0x10_0000,
                 MIB,
@@ -597,14 +673,110 @@ mod tests {
                 Some(site(seq)),
             );
         }
+        // 表满后新站仍获得归因：挤出最小在途非钉住站（等量字节取表内下标序
+        // 稳定 → 末位槽），其块改归无站点，总量守恒。
+        census.on_alloc(0x9000_0000, MIB, false, Some(site(101)));
         let live = census.snapshot();
-        assert_eq!(live.overflow_sites, 2);
+        assert_eq!(live.overflow_sites, 0, "有可让位站时不再放弃归因");
+        assert_eq!(
+            census.sites[0].live_bytes, MIB as u64,
+            "被挤站的在途块改归无调用点"
+        );
+        assert_eq!(
+            live.live_bytes,
+            ((SITE_SLOTS + 1) * MIB) as u64,
+            "总量守恒：被挤块字节平移仍在途，总量变化仅来自新块"
+        );
+        assert_eq!(census.sites[SITE_SLOTS].allocs, 1, "新站落在被挤出的槽位");
+        // 被挤站原指纹不再命中；新站指纹复用既有槽（不另占）。
+        census.on_alloc(0xA000_0000, MIB, false, Some(site(101)));
+        assert_eq!(census.snapshot().overflow_sites, 0);
+    }
+
+    #[test]
+    fn pinned_top_sites_survive_intern_pressure() {
+        let mut census = Census::new();
+        // 大站先入表并持有巨块，其余站以小额占满余下槽位。
+        census.on_alloc(0xB000_0000, 64 * MIB, false, Some(site(1)));
+        for seq in 2..=(SITE_SLOTS as u32) {
+            census.on_alloc(
+                0x1000_0000 + seq as usize * 0x10_0000,
+                64 * KIB,
+                false,
+                Some(site(seq)),
+            );
+        }
+        // 持续灌入 20 个新站：钉住的大站不让位，归因与计量保持不变。
+        for seq in (SITE_SLOTS as u32 + 1)..=(SITE_SLOTS as u32 + 20) {
+            census.on_alloc(
+                0xD000_0000 + seq as usize * 0x10_0000,
+                128 * KIB,
+                false,
+                Some(site(seq)),
+            );
+        }
+        let live = census.snapshot();
+        let pinned = census
+            .sites
+            .iter()
+            .find(|s| s.frame_len == 2 && s.frames[0] == 1 && s.frames[1] == 0xF000_0000)
+            .expect("钉住的大站仍在表中");
+        assert_eq!(
+            pinned.live_bytes,
+            (64 * MIB) as u64,
+            "钉住站的在途计量不被挤出平移"
+        );
+        assert_eq!(pinned.live_blocks, 1);
         assert_eq!(
             census.sites[0].live_bytes,
-            (2 * MIB) as u64,
-            "表满后的块归无调用点"
+            (20 * 64 * KIB) as u64,
+            "被挤小额站的在途块全部改归无调用点"
         );
-        assert_eq!(live.live_bytes, ((SITE_SLOTS + 2) * MIB) as u64);
+        assert_eq!(
+            live.live_blocks,
+            1 + (SITE_SLOTS as u64 - 1) + 20,
+            "块数守恒：大站 1 + 小额站 63（被挤 20 块改归无站点仍在途）+ 新站 20"
+        );
+    }
+
+    #[test]
+    fn orphan_site_ranks_in_site_summary() {
+        let mut census = Census::new();
+        census.on_alloc(0xC000_0000, 32 * MIB, false, None);
+        census.on_alloc(0xD000_0000, MIB, false, Some(site(7)));
+        let summary = census.snapshot().site_summary;
+        let first = summary.split(" | ").next().unwrap();
+        assert!(
+            first.starts_with("live=32.0MB") && first.ends_with("frames=orphan"),
+            "无站点桶按在途字节进榜且标注 orphan: {summary}"
+        );
+    }
+
+    #[test]
+    fn eviction_moves_only_the_site_dimension() {
+        let mut census = Census::new();
+        for seq in 1..=(SITE_SLOTS as u32) {
+            let size = 64 * KIB * (seq as usize % 3 + 1);
+            census.on_alloc(
+                0x1000_0000 + seq as usize * 0x10_0000,
+                size,
+                false,
+                Some(site(seq)),
+            );
+        }
+        let before = census.snapshot();
+        census.on_alloc(0x9000_0000, MIB, false, Some(site(201)));
+        let after = census.snapshot();
+        assert_eq!(
+            after.live_bytes,
+            before.live_bytes + MIB as u64,
+            "挤出只平移站点归属：总量变化仅来自新块"
+        );
+        assert_eq!(after.live_blocks, before.live_blocks + 1);
+        // 被挤站 = 最小在途字节组的表内末位（seq=63，64KiB×1），
+        // 其字节精确落到无站点桶。
+        assert_eq!(census.sites[0].live_bytes, (64 * KIB) as u64);
+        assert_eq!(census.sites[0].live_blocks, 1);
     }
 
     #[test]

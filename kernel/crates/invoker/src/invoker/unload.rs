@@ -521,6 +521,8 @@ impl PluginInvokerImpl {
         // 清除 spawn 成员集快照（与 mcp_clients 条目同生命周期，见字段注释）
         self.spawned_members.write().remove(host_key);
         self.pending_rejoin_members.write().remove(host_key);
+        // 补齐冷却表随进程生命周期清理（新进程的成员可装载性需重新探测）
+        self.member_retry_cooldown.write().remove(host_key);
         // 清除 in-flight 计数条目（与 mcp_clients 同生命周期；在飞 guard 持有
         // Arc 克隆，减数不依赖条目存活，见 inflight_calls 字段注释）
         self.inflight_calls.write().remove(host_key);

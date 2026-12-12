@@ -18,12 +18,12 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePath, PurePosixPath  # noqa: F401
 from typing import Any, cast
 
-from decider import IsolationDecider, IsolationUnrecoverableError
 from providers.base import IsolationProvider
 from providers.docker_provider import DockerProvider
 from providers.external_docker_provider import PROVIDER_TYPE as EXTERNAL_PROVIDER_TYPE
 from providers.external_docker_provider import ExternalDockerProvider
 from providers.host_provider import HostProvider
+from providers.sandbox_service_provider import SandboxServiceProvider
 from providers.linux_native_provider import LinuxNativeProvider
 from providers.mxc_native_provider import MxcNativeProvider
 from providers.wsl_native_provider import WslNativeProvider
@@ -36,6 +36,16 @@ from agentos_plugin_sdk.isolation_types import (
     OperationType,
     TaskType,
 )
+
+# 共享根（_libs 单源件所在）显式入 sys.path：本插件不经 bootstrap_plugin 引导
+# （server.py 只注入插件目录），实现模块自持解析（同 providers/host_provider 先例）。
+# 派生走 os.path 不走 pathlib：pathlib.Path 按当下 os.name 分派，manager 在
+# 平台门测试里于 os.name=posix 假象下装载，模块级 Path() 会炸成 PosixPath。
+_SHARED_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _SHARED_ROOT not in sys.path:
+    sys.path.insert(0, _SHARED_ROOT)
+
+from _libs.isolation_decider import IsolationDecider, IsolationUnrecoverableError  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +115,7 @@ def extract_providers_config(full_config: dict[str, Any]) -> dict[str, Any]:
 def _create_providers_from_config(
     providers_config: dict[str, Any],
     profile: dict[str, Any] | None = None,
+    sandbox_service_caller: Any | None = None,
 ) -> dict[IsolationLevel, IsolationProvider]:
     """根据配置创建提供者实例。
 
@@ -143,6 +154,17 @@ def _create_providers_from_config(
         logger.info(
             "[IsolationManager] mxc_native 已启用但平台非 Windows，不参与 CONTAINER 槽位竞争"
         )
+
+    # sandbox_service 提供者：Codex 执行器沙箱（FP-EXEC B2），显式 opt-in。
+    # 槽位顺序在 wsl_native 之前：启用即优先于平台缺省原生后端；未启用时
+    # 行为与现状完全一致。命令插件凭 provider_info.exec_backend 的 endpoint
+    # 经执行器协议执行。
+    sandbox_service_config = providers_config.get("sandbox_service", {})
+    if bool(sandbox_service_config.get("enabled", False)):
+        providers[IsolationLevel.CONTAINER] = SandboxServiceProvider(
+            sandbox_service_caller
+        )
+        logger.info("[IsolationManager] 创建 SandboxServiceProvider（Codex 执行器沙箱）")
 
     # wsl_native 提供者：启用时占据 CONTAINER 槽位（与 docker/linux_native 互斥）。
     # 隔离级别语义不变（仍 IsolationLevel.CONTAINER="isolated"），decider/policy/
@@ -310,6 +332,7 @@ class IsolationManager:
         config_path: str | None = None,
         task_repository=None,
         providers_config_override: dict[str, Any] | None = None,
+        sandbox_service_caller: Any | None = None,
     ):
         """初始化管理器
 
@@ -366,7 +389,11 @@ class IsolationManager:
             else:
                 # 无注入 = 显式默认集（缺省后端语义见 wsl_native 分支注释）。
                 providers_config = {}
-            self._providers = _create_providers_from_config(providers_config, profile=self._resource_profile)
+            self._providers = _create_providers_from_config(
+            providers_config,
+            profile=self._resource_profile,
+            sandbox_service_caller=sandbox_service_caller,
+        )
 
         self._decider = decider or IsolationDecider()  # 内部自动创建 IsolationPolicyLoader
         self._task_repository = task_repository
@@ -375,6 +402,10 @@ class IsolationManager:
         # _resolve_workspace_key 据此解析任务工作空间（原 task_repository
         # 注入面全仓零调用且 TaskRecord.metadata 无生产者，已死）。
         self._state_rows_provider: Any = None
+        # 点查读面（server.py on_load 注入，pipeline-state.get）：按管道 id 取
+        # 指定键的单行读取器。只需个别管道行的坐标解析走这里——不读全租户
+        # 聚合，不被聚合的按租户单飞合并排队。None = 未注入（回落聚合）。
+        self._state_point_provider: Any = None
 
         self._environments: dict[str, IsolationEnvironment] = {}
         self._reuse_map: dict[str, str] = {}
@@ -961,6 +992,15 @@ class IsolationManager:
         """
         self._state_rows_provider = provider
         logger.debug("[IsolationManager] state_rows_provider 已注入，销毁面走 state 坐标")
+
+    def set_state_point_provider(self, provider: Any) -> None:
+        """注入 pipeline_state 点查读面（``async (ids, keys) -> list[dict]``）。
+
+        约定：按管道 id 取指定键的单行读取器（内核 pipeline-state.get）。
+        未注入时 ``_resolve_workspace_key`` 回落聚合 provider，行为与修前一致。
+        """
+        self._state_point_provider = provider
+        logger.debug("[IsolationManager] state_point_provider 已注入，坐标解析走点查")
 
     # ── 外部容器绑定（Terminal-Bench 参赛通道） ─────────────────
 
@@ -1677,12 +1717,24 @@ class IsolationManager:
         ``lineage.parent_pipeline_id`` 向上查找带坐标的祖先行（子任务共享
         父工作空间）。
 
+        读面：点查 provider 已注入（pipeline-state.get）→ 按 id 逐跳取本行
+        ``task.ws_meta`` 与父血缘键，只读解析链上的行；点查面缺席/故障 →
+        回落聚合 provider（原全量行 + by_pid 逻辑不变）。
+
         Args:
             task_id: 任务 ID（= 任务管道 pipeline_id）
 
         Returns:
             workspace 标识（如 container_036fa__wt_726def4a），无信息返回 None
         """
+        if self._state_point_provider is not None:
+            try:
+                return await self._resolve_workspace_key_point(task_id)
+            except Exception as e:  # noqa: BLE001 — 点查面降级，回落聚合读面
+                logger.warning(
+                    f"[IsolationManager] 解析任务 {task_id} 的 workspace 点查失败"
+                    f"（回落聚合读面）: {e}"
+                )
         if self._state_rows_provider is None:
             return None
         try:
@@ -1709,6 +1761,35 @@ class IsolationManager:
                 current_id = str(row.get("lineage.parent_pipeline_id") or "")
         except Exception as e:
             logger.warning(f"[IsolationManager] 解析任务 {task_id} 的 workspace 失败: {e}")
+        return None
+
+    async def _resolve_workspace_key_point(self, task_id: str) -> str | None:
+        """点查版坐标解析：逐跳按 id 取 ``task.ws_meta`` + 父血缘键。"""
+        current_id = task_id
+        visited: set[str] = set()
+        while current_id and current_id not in visited:
+            visited.add(current_id)
+            rows = await self._state_point_provider(
+                [current_id], ["task.ws_meta", "lineage.parent_pipeline_id"]
+            )
+            if not isinstance(rows, list):
+                return None
+            row = next(
+                (
+                    r
+                    for r in rows
+                    if isinstance(r, dict)
+                    and str(r.get("pipeline_id") or "") == current_id
+                ),
+                None,
+            )
+            if row is None:
+                break
+            ws_meta = self._coerce_ws_meta(row.get("task.ws_meta"))
+            workspace = str(ws_meta.get("path") or "")
+            if workspace:
+                return _ws_basename(workspace) or None
+            current_id = str(row.get("lineage.parent_pipeline_id") or "")
         return None
 
     async def _destroy_container_by_name(self, ws_key: str) -> None:

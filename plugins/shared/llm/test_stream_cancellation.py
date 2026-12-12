@@ -45,6 +45,12 @@ _s = str(_PLUGIN_DIR)
 while _s in sys.path:
     sys.path.remove(_s)
 sys.path.insert(0, _s)
+# 共享根（_root_api 出口 / _llm_wire_stack 共享件可达）
+_SHARED_ROOT = _PLUGIN_DIR.parent
+if str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
+
+from _root_api import _llm_wire_stack  # noqa: E402  线材机器共享件（批 4 单源）
 
 
 def _load_server() -> Any:
@@ -182,9 +188,7 @@ def _make_adapter(
     生产实现；adapter 模块函数内导入（与被测 server.py 同批解析，类对象
     同一实例——见文件头共跑范式注）。
     """
-    import adapter as adapter_mod
-
-    class _StubDoCompletionAdapter(adapter_mod._BaseLLMAdapter):
+    class _StubDoCompletionAdapter(_llm_wire_stack.WireStreamAdapter):
         def __init__(self, stream: _FakeUpstreamStream) -> None:
             self._stream = stream
 
@@ -392,7 +396,6 @@ class TestKeyPoolAbortForwarding:
 
     def test_keypool_establish_forwards_abort_event(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """覆写签名必须把 abort_event 原样透传基类（漏传 = 生产路径盲区B 仍在）。"""
-        import adapter as adapter_mod
         import router_factory as _rf_mod
 
         captured: dict[str, Any] = {}
@@ -409,7 +412,7 @@ class TestKeyPoolAbortForwarding:
             captured["abort_event"] = abort_event
             return SimpleNamespace(), SimpleNamespace()
 
-        monkeypatch.setattr(adapter_mod._BaseLLMAdapter, "_establish_first_chunk", _spy_establish)
+        monkeypatch.setattr(_llm_wire_stack.WireStreamAdapter, "_establish_first_chunk", _spy_establish)
 
         def _no_route(_model_id: str) -> None:
             return None
@@ -423,6 +426,8 @@ class TestKeyPoolAbortForwarding:
         monkeypatch.setattr(_rf_mod, "get_provider_for_model", _no_route)
         monkeypatch.setattr(_rf_mod, "get_key_pool", _no_pool)
         monkeypatch.setattr(_rf_mod, "get_fallback_models", _no_fallbacks)
+
+        import adapter as adapter_mod
 
         pool_adapter = adapter_mod.KeyPoolAdapter(router=SimpleNamespace())
         ev = asyncio.Event()
@@ -438,8 +443,6 @@ class TestAbortOuterCancelGuard:
     def test_abort_path_propagates_outer_task_cancel(self) -> None:
         """停止信号胜出的收尾窗口内，外层任务级取消在飞 → CancelledError 原样
         透传（不被收尾 suppress 吞掉换发业务返回）。"""
-        import adapter as adapter_mod
-
         async def _scenario() -> None:
             ev = asyncio.Event()
             ev.set()  # 停止信号先置位：abort 通道必然胜出
@@ -461,7 +464,7 @@ class TestAbortOuterCancelGuard:
 
             canceler = asyncio.ensure_future(_cancel_main_soon())
             try:
-                await adapter_mod._await_with_escape(
+                await _llm_wire_stack.stream._await_with_escape(  # noqa: SLF001
                     _body(), 10.0, what="outer-cancel-guard", abort_event=ev
                 )
             finally:

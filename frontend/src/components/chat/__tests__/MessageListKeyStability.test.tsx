@@ -11,6 +11,7 @@
 import { render, cleanup } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { MessageList } from '../MessageList'
+import { withVirtuosoMock } from './helpers/virtuosoTest'
 import type { Message } from '@/types/models'
 
 vi.mock('../MessageItem', () => ({
@@ -59,14 +60,12 @@ afterEach(() => {
 describe('MessageList key 稳定性：权威 sequence 落地不重挂气泡', () => {
   it('sequence 从挂空到权威值：DOM 节点保持同一（不卸载重挂）', () => {
     const { container, rerender } = render(
-      <MessageList {...baseProps} messages={[makeMessage({ sequence: undefined })]} />,
+      withVirtuosoMock(<MessageList {...baseProps} messages={[makeMessage({ sequence: undefined })]} />),
     )
     const before = container.querySelector('[data-msg-id="msg-key-stability-001"]')
     expect(before).not.toBeNull()
 
-    rerender(
-      <MessageList {...baseProps} messages={[makeMessage({ sequence: 5 })]} />,
-    )
+    rerender(withVirtuosoMock(<MessageList {...baseProps} messages={[makeMessage({ sequence: 5 })]} />))
 
     const after = container.querySelector('[data-msg-id="msg-key-stability-001"]')
     expect(after).toBe(before)
@@ -74,22 +73,26 @@ describe('MessageList key 稳定性：权威 sequence 落地不重挂气泡', ()
 
   it('新消息追加导致既有消息 index 变化：既有气泡节点不重建', () => {
     const { container, rerender } = render(
-      <MessageList
-        {...baseProps}
-        messages={[makeMessage({ id: 'msg-a', sequence: undefined })]}
-      />,
+      withVirtuosoMock(
+        <MessageList
+          {...baseProps}
+          messages={[makeMessage({ id: 'msg-a', sequence: undefined })]}
+        />,
+      ),
     )
     const before = container.querySelector('[data-msg-id="msg-a"]')
     expect(before).not.toBeNull()
 
     rerender(
-      <MessageList
-        {...baseProps}
-        messages={[
-          makeMessage({ id: 'msg-a', sequence: 1 }),
-          makeMessage({ id: 'msg-b', role: 'user', content: '新消息', sequence: 2 }),
-        ]}
-      />,
+      withVirtuosoMock(
+        <MessageList
+          {...baseProps}
+          messages={[
+            makeMessage({ id: 'msg-a', sequence: 1 }),
+            makeMessage({ id: 'msg-b', role: 'user', content: '新消息', sequence: 2 }),
+          ]}
+        />,
+      ),
     )
 
     expect(container.querySelector('[data-msg-id="msg-a"]')).toBe(before)

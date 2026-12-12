@@ -1,3 +1,4 @@
+// @feature: FP-0.2.一 插件 invoker(保活池/成员级热换) | @ci: rust-test
 //! 宿主获取链：宿主键路由与装箱、per-host spawn 锁 single-flight、复用判定
 //! （fast path / double-check）、传输三路分流构造、connect+initialize 握手与
 //! 缓存登记。
@@ -23,11 +24,51 @@ use std::path::Path;
 
 use super::inflight_gc::StartingPluginsGuard;
 use super::venv::{
-    find_user_space_venv_interpreter, find_venv_interpreter, is_plain_python_command,
-    resolve_venv_direct_interpreter_for_spawn,
+    is_plain_python_command, resolve_spawn_venv_interpreter,
+    resolve_venv_direct_interpreter_for_spawn, VenvSource,
 };
 
 use super::*;
+
+/// 成员补齐失败冷却窗（WP-M `[OPT] D`）：同一成员失败后 30 s 内不再探测。
+///
+/// 取值口径：远大于一次 `load_member` 往返（毫秒级）——去抖只需挡住同一批调用/
+/// 同一轮漂移检测的重复探测；又远小于「用户改完插件想立刻生效」的容忍度（窗口
+/// 只是不主动探测，改码后 watcher 触发的重载/驱逐不走本表）。宿主进程重启即整表
+/// 失效（表随进程生命周期）。
+const MEMBER_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// 冷却窗内的成员筛选（纯函数，供 `sync_host_member_set` 与单测共用）。
+///
+/// `next_retry` 是成员 → 下次允许重试时刻的映射（缺失 = 无冷却）；返回仍在
+/// 冷却窗内的成员（`next_retry > now`）。窗口边界取「到期即放行」：恰好在
+/// `now` 到期视为可重试，避免边界秒被永久跳过。
+fn members_in_cooldown(
+    next_retry: Option<&std::collections::HashMap<String, Instant>>,
+    missing: &[String],
+    now: Instant,
+) -> Vec<String> {
+    let Some(next_retry) = next_retry else {
+        return Vec::new();
+    };
+    missing
+        .iter()
+        .filter(|m| next_retry.get(*m).is_some_and(|deadline| *deadline > now))
+        .cloned()
+        .collect()
+}
+
+/// Python 宿主子进程的 stdio 编码 env：父进程未设置 `PYTHONIOENCODING`（或为
+/// 空串）时注入 utf-8，已显式设置则不覆盖（子进程继承原值）。
+///
+/// Windows 非 tty 管道上 Python 按 ANSI 代码页（GBK）写 stderr，而内核逐行按
+/// UTF-8 解码转发宿主日志——不注入则插件日志中文全部有损。
+pub(super) fn python_stdio_env() -> Vec<(String, String)> {
+    match std::env::var("PYTHONIOENCODING") {
+        Ok(v) if !v.is_empty() => Vec::new(),
+        _ => vec![("PYTHONIOENCODING".to_string(), "utf-8".to_string())],
+    }
+}
 
 impl PluginInvokerImpl {
     /// 获取或创建 MCP 客户端（按需加载，宿主键粒度——合宿进程模型 §4.2）。
@@ -77,6 +118,7 @@ impl PluginInvokerImpl {
             Some(_) => self.host_members(&host_key),
             None => vec![manifest.id.clone()],
         };
+        let starting_member_count = starting_members.len();
         {
             let mut starting = self.starting_plugins.write();
             for member in &starting_members {
@@ -147,6 +189,18 @@ impl PluginInvokerImpl {
         // 构造新客户端（持有 spawn 锁保证串行）：传输三路分流由 manifest.mcp
         // 决定（HTTP 远程 / 外部 stdio 命令 / 项目自带 sidecar），见 build_mcp_client。
         // 成败都记账：成功清账；失败连击（跨线熔断 warn 一次，通知面见卡3）。
+        //
+        // spawn 发起留痕（启动时间线数据缺口②，WP-M §8）：此前内核侧只有失败
+        // 告警、无"发起"时刻，启动分析只能靠成员首次调用反推。事件级（每宿主
+        // 每次 spawn 一条，懒启动/重载才产生），不构成请求级噪声。
+        info!(
+            target: "invoker-spawn",
+            host = %host_key,
+            plugin = %manifest.id,
+            members = starting_member_count,
+            transport = ?manifest.mcp.as_ref().map(|m| &m.transport),
+            "宿主 spawn 发起（connect + initialize 开始）"
+        );
         let outcome = async {
             let client = self.build_mcp_client(&host_key, manifest)?;
             self.connect_initialize_and_cache(client, &host_key, manifest)
@@ -724,6 +778,8 @@ impl PluginInvokerImpl {
                 }
             }
         }
+        // Python 子进程 stdio 恒 UTF-8（宿主日志中文不随系统代码页有损）。
+        extra_env.extend(python_stdio_env());
         // venv 直达解析的 venv 身份锚（__PYVENV_LAUNCHER__）走同一 env 注入通道。
         if let Some(pair) = venv_direct_env {
             extra_env.push(pair);
@@ -954,6 +1010,7 @@ impl PluginInvokerImpl {
     ) -> Result<(String, Vec<String>), PluginError> {
         let (mut command, args) = self.parse_entry(&manifest.entry)?;
         if !is_plain_python_command(&command) {
+            command = self.resolve_binary_entry(manifest, command)?;
             return Ok((command, args));
         }
 
@@ -984,57 +1041,110 @@ impl PluginInvokerImpl {
                 source: Some("plugin-invoker".to_string()),
             });
         }
-        // 解析序：①插件目录 .venv（dev 现行为，恒优先）→ ②用户空间登记处
-        // （装机态兜底：打包排除 .venv 且插件目录只读，venv 本体由 uv_provision
-        // 插件落登记处 active 位 `<USER_ROOT>/plugin-venvs/<键>/.venv`，
-        // ADR 2026-09-28 + 2026-12-08 落位迁移）→ 均无则
-        // fail-closed（uv 单轨，无 PATH python 回退轨）。
-        let (interpreter, from_user_space) = match find_venv_interpreter(plugin_path) {
-            Some(interp) => (interp, false),
-            None => match find_user_space_venv_interpreter(&manifest.id) {
-                Some(interp) => (interp, true),
-                None => {
-                    return Err(PluginError {
-                        message: format!(
-                            "插件 {} 的 {}（插件目录 {} 的 \
-                             .venv/Scripts/python.exe 与 .venv/bin/python \
-                             均不存在，用户空间登记处 plugin-venvs/{}/.venv \
-                             （active 位）与 plugin-venvs/{}（预烤形态）亦无）\
-                             ——Python sidecar 不回退 PATH 裸 python。\
-                             修复：dev 在插件目录下 `uv venv --python 3.12 && \
-                             uv pip install -e <repo>/plugins/sdk + 确认清单依赖`，\
-                             或 `uv sync --project <插件目录>`；\
-                             装机态由 uv_provision 插件重建到用户空间 active 位\
-                             （缺失态经插件状态 awaiting_provision 上报，\
-                             供给完成后复验自动转正）",
-                            manifest.id,
-                            crate::VENV_INTERPRETER_MISSING_MSG_MARKER,
-                            plugin_path.display(),
-                            manifest.id,
-                            manifest.id
-                        ),
-                        code: Some(crate::VENV_INTERPRETER_MISSING_CODE.to_string()),
-                        source: Some("plugin-invoker".to_string()),
-                    })
-                }
-            },
+        // 解析序见 [`resolve_spawn_venv_interpreter`]：托管 venv（登记处 +
+        // 供给指纹命中当前 pyproject.toml+uv.lock）优先，其次插件目录 `.venv`
+        // （dev 手工构建形态），最后登记处兜底；均无则 fail-closed（uv 单轨，
+        // 无 PATH python 回退轨）。
+        let Some((interpreter, source)) = resolve_spawn_venv_interpreter(plugin_path, &manifest.id)
+        else {
+            return Err(PluginError {
+                message: format!(
+                    "插件 {} 的 {}（插件目录 {} 的 \
+                     .venv/Scripts/python.exe 与 .venv/bin/python \
+                     均不存在，用户空间登记处 plugin-venvs/{}/.venv \
+                     （active 位）与 plugin-venvs/{}（预烤形态）亦无）\
+                     ——Python sidecar 不回退 PATH 裸 python。\
+                     修复：dev 在插件目录下 `uv venv --python 3.12 && \
+                     uv pip install -e <repo>/plugins/sdk + 确认清单依赖`，\
+                     或 `uv sync --project <插件目录>`；\
+                     装机态由 uv_provision 插件重建到用户空间 active 位\
+                     （缺失态经插件状态 awaiting_provision 上报，\
+                     供给完成后复验自动转正）",
+                    manifest.id,
+                    crate::VENV_INTERPRETER_MISSING_MSG_MARKER,
+                    plugin_path.display(),
+                    manifest.id,
+                    manifest.id
+                ),
+                code: Some(crate::VENV_INTERPRETER_MISSING_CODE.to_string()),
+                source: Some("plugin-invoker".to_string()),
+            });
         };
-        if from_user_space {
-            info!(
+        match source {
+            VenvSource::ManagedRegistry => info!(
+                "[invoker] 插件 {} 走托管 venv 解释器（登记处供给指纹与当前依赖契约一致）| interpreter={}",
+                manifest.id,
+                interpreter.display()
+            ),
+            VenvSource::DirVenv => info!(
+                "[invoker] 插件 {} 走 venv 解释器（uv 单轨）| interpreter={}",
+                manifest.id,
+                interpreter.display()
+            ),
+            VenvSource::RegistryFallback => info!(
                 "[invoker] 插件 {} 插件目录 .venv 缺席，\
                  走用户空间 venv 登记处解释器（装机态兜底）| interpreter={}",
                 manifest.id,
                 interpreter.display()
-            );
-        } else {
-            info!(
-                "[invoker] 插件 {} 走 venv 解释器（uv 单轨）| interpreter={}",
-                manifest.id,
-                interpreter.display()
-            );
+            ),
         }
         command = interpreter.to_string_lossy().into_owned();
         Ok((command, args))
+    }
+
+    /// 二进制边车入口按插件目录解析成绝对路径（FP-EXEC AC-7）。
+    ///
+    /// 规则：
+    /// - 绝对路径（含盘符/UNC/`/` 开头）→ 原样（刻意选择）；
+    /// - 相对路径（`bin/shell_tool`、`./x`）或裸文件名 → 先按插件目录
+    ///   `join` 解析，文件存在即用绝对路径；
+    /// - 相对路径在插件目录解析不到 → fail-closed（不落到 PATH 同名程序，
+    ///   AC-7「不读 PATH」）；
+    /// - 裸命令（`node`）且插件目录无同名文件 → 原样（保持既有
+    ///   第三方解释器/PATH 语义）。
+    fn resolve_binary_entry(
+        &self,
+        manifest: &PluginManifest,
+        command: String,
+    ) -> Result<String, PluginError> {
+        let path = std::path::Path::new(&command);
+        // rooted 判定（盘符/UNC/`/` 开头均含）：Windows 上 `/usr/bin/python3` 这类
+        // 无盘符 rooted 路径不算 is_absolute，漏放行会误入相对分支 fail-closed；
+        // Unix 上 has_root 恒等 is_absolute，行为零变化。
+        if path.has_root() {
+            return Ok(command);
+        }
+        let has_separator = command.contains('/') || command.contains('\\');
+        let Some(dir) = self.loader.get_plugin_dir(&manifest.id) else {
+            if has_separator {
+                return Err(PluginError {
+                    message: format!(
+                        "插件 {} 的二进制入口 `{}` 是相对路径，但 loader 无法定位其插件目录，\
+                         无法按插件目录解析为绝对路径（不回落 PATH 同名程序）",
+                        manifest.id, command
+                    ),
+                    code: Some("PLUGIN_DIR_NOT_FOUND".to_string()),
+                    source: Some("plugin-invoker".to_string()),
+                });
+            }
+            return Ok(command);
+        };
+        let candidate = std::path::Path::new(&dir).join(&command);
+        if candidate.is_file() {
+            return Ok(candidate.to_string_lossy().into_owned());
+        }
+        if has_separator {
+            return Err(PluginError {
+                message: format!(
+                    "插件 {} 的二进制入口 `{}` 在插件目录 {} 下不存在——\
+                     二进制边车只从随包位置解析，不回落 PATH 同名程序",
+                    manifest.id, command, dir
+                ),
+                code: Some("SIDECAR_BINARY_NOT_FOUND".to_string()),
+                source: Some("plugin-invoker".to_string()),
+            });
+        }
+        Ok(command)
     }
 
     // ── 宿主键路由（合宿进程模型 §4.2/§4.5）────────────────────────────
@@ -1055,7 +1165,8 @@ impl PluginInvokerImpl {
     /// 合宿成员装箱分配宿主键（粘性 + 未满宿主优先 + 溢出开新宿主）。
     ///
     /// 装箱域与槽容量按设备档位取值（P2 运行时接线）：手机档全组折入 light
-    /// 单域 + 全成员装入（1-2 宿主）；桌面/云档按声明组分域 + 收敛槽容量 20。
+    /// 单域 + 全成员装入（1-2 宿主）；桌面/云档按声明组分域 + 收敛槽容量 32
+    /// （2026-12-10 内存轮裁定，见 [`light_host_max_members`]）。
     fn assign_light_host(&self, manifest: &PluginManifest) -> String {
         let tier = agentos_core::device_profile::detect_device_tier();
         let group = manifest.host_group.as_deref().unwrap_or(DEFAULT_HOST_GROUP);
@@ -1216,11 +1327,19 @@ impl PluginInvokerImpl {
     /// 补齐回灌）+ 调用者自己缺席时（软卸载成员被调用：旧语义是整组 respawn
     /// 把全部暂离成员一次带回，这里只带回它一个，其余暂离成员继续暂离）。
     ///
-    /// 返回 true = 成员集已与权威一致（无需补齐，或补齐成功）。返回 false 的
-    /// 情形由调用方回退整组 kill 重建，与旧行为完全一致：
+    /// 返回 true = 本次调用有服务面可用（无需补齐，或补齐成功，或只有非调用方
+    /// 成员补齐失败——成员级容错，宿主带病继续服务）。返回 false 的情形由调用方
+    /// 回退整组 kill 重建：
     /// - 非组宿主（无进程内成员面）；
     /// - 记账缺失（进程实有未知，BUG-44 fail-closed）；
-    /// - 任一成员补齐失败（旧宿主不认该方法 / 协议错 / 超时）。
+    /// - **调用方自己**补齐失败（本次调用无服务面可落，换宿主重建是唯一出路）；
+    /// - 应答未见记账（宿主在补齐窗口内被并发驱逐，fail-closed 同上）。
+    ///
+    /// 非调用方成员补齐失败**不再连坐整组**：缺位成员留在进程外（`spawned_members`
+    /// 镜像无它 = 离线），其余成员与宿主继续服务；它下次被调用时再走本函数重试
+    /// （失败后 [`MEMBER_RETRY_COOLDOWN`] 窗内不重复探测，避免每轮漂移检测都付
+    /// 一次失败往返），仍失败才由「调用方缺席」路径触发整组重建（真实坏插件的
+    /// 收敛点）。
     pub(super) async fn sync_host_member_set(&self, host_key: &str, caller_id: &str) -> bool {
         if parse_group_slot(host_key).is_none() {
             return false;
@@ -1246,17 +1365,63 @@ impl PluginInvokerImpl {
         if missing.is_empty() {
             return true;
         }
-        for pid in &missing {
-            if let Err(e) = self.ensure_group_member_present(pid).await {
-                warn!(
-                    target: "invoker-hotswap",
-                    host = %host_key,
-                    plugin_id = %pid,
-                    error = %e.message,
-                    "成员集补齐失败，回退整组驱逐重建"
-                );
-                return false;
+        // 去抖：冷却窗内的成员本轮不探测（上一轮已证实载不进，重复探测只多付
+        // 一次失败往返 + 一条同文 warn）。
+        let now = Instant::now();
+        let cooling = {
+            let guard = self.member_retry_cooldown.read();
+            members_in_cooldown(guard.get(host_key), &missing, now)
+        };
+        let attempts: Vec<String> = missing
+            .iter()
+            .filter(|m| !cooling.contains(*m))
+            .cloned()
+            .collect();
+        let mut failed: Vec<String> = Vec::new();
+        for pid in &attempts {
+            match self.ensure_group_member_present(pid).await {
+                Ok(()) => {
+                    if let Some(map) = self
+                        .member_retry_cooldown
+                        .write()
+                        .get_mut(host_key)
+                        .filter(|map| map.contains_key(pid))
+                    {
+                        map.remove(pid);
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        target: "invoker-hotswap",
+                        host = %host_key,
+                        plugin_id = %pid,
+                        error = %e.message,
+                        "成员补齐失败，该成员保持离线（其余成员与宿主进程不动；\
+                         冷却 30s 内不再探测）"
+                    );
+                    failed.push(pid.clone());
+                    self.member_retry_cooldown
+                        .write()
+                        .entry(host_key.to_string())
+                        .or_default()
+                        .insert(pid.clone(), Instant::now() + MEMBER_RETRY_COOLDOWN);
+                }
             }
+        }
+        if failed.iter().any(|m| m == caller_id) || cooling.iter().any(|m| m == caller_id) {
+            warn!(
+                target: "invoker-hotswap",
+                host = %host_key,
+                plugin_id = %caller_id,
+                "调用方成员补齐失败/冷却中，回退整组驱逐重建"
+            );
+            return false;
+        }
+        if !failed.is_empty() || !cooling.is_empty() {
+            // 部分成员缺位：不刷新指纹基线（进程内容 ≠ 权威），缺位成员冷却到期
+            // 后重试；基线保持旧值只会让 pull 路径按 diff 再试一次热换，不会误杀
+            // 整个宿主。
+            return true;
         }
         // 记账由 `ensure_group_member_present` 的应答分支更新（镜像并入 +
         // 暂离标记撤销），此处不重复写；只补一次指纹基线——进程内容此刻等于
@@ -1362,40 +1527,35 @@ impl PluginInvokerImpl {
                 code: Some("HOST_DIR_NOT_FOUND".to_string()),
                 source: Some("plugin-invoker".to_string()),
             })?;
-        // 共享 venv 解释器（fail-closed，与 resolve_sidecar_command 的 uv 单轨
-        // 同轨；解析序同源：宿主目录 .venv 优先，缺席回退用户空间登记处
-        // `plugin-venvs/_host/.venv`（active 位，2026-12-08 落位迁移）——装机态
-        // 宿主 venv 由 uv_provision 插件按 shared-host 契约供给，ADR
-        // 2026-09-28-venv-user-space-provisioning）。
-        let (interpreter, from_user_space) = match find_venv_interpreter(&host_dir) {
-            Some(interp) => (interp, false),
-            None => match find_user_space_venv_interpreter(GROUP_HOST_DIR) {
-                Some(interp) => (interp, true),
-                None => {
-                    return Err(PluginError {
-                        message: format!(
-                            "light 合宿宿主 {} 的共享 venv 解释器缺失\
-                             （探测 {}/.venv/Scripts/python.exe 与 \
-                             .venv/bin/python 均不存在，用户空间登记处 \
-                             plugin-venvs/{GROUP_HOST_DIR}/.venv（active 位）\
-                             与 plugin-venvs/{GROUP_HOST_DIR}（预烤形态）亦无）——\
-                             共享 venv dev 由宿主侧任务构建，\
-                             装机态由 uv_provision 插件重建到用户空间 active 位",
-                            host_dir.display(),
-                            GROUP_HOST_DIR
-                        ),
-                        code: Some("HOST_VENV_MISSING".to_string()),
-                        source: Some("plugin-invoker".to_string()),
-                    })
-                }
-            },
-        };
-        if from_user_space {
+        // 共享 venv 解释器（fail-closed，与 resolve_sidecar_command 同轨；解析
+        // 序同源 [`resolve_spawn_venv_interpreter`]：登记处托管 venv 且供给指纹
+        // 命中当前 `_host/pyproject.toml`+`uv.lock` 时优先，其次宿主目录
+        // `.venv`，最后登记处兜底——装机包内 `_host/.venv` 是打包期快照，锁
+        // 变动后不再更新，恒优先会遮蔽 uv_provision 已供给的共享环境，
+        // ADR 2026-09-28 + 2026-12-08 落位迁移）。
+        let (interpreter, source) = resolve_spawn_venv_interpreter(&host_dir, GROUP_HOST_DIR)
+            .ok_or_else(|| PluginError {
+                message: format!(
+                    "light 合宿宿主 {} 的共享 venv 解释器缺失\
+                     （探测 {}/.venv/Scripts/python.exe 与 \
+                     .venv/bin/python 均不存在，用户空间登记处 \
+                     plugin-venvs/{GROUP_HOST_DIR}/.venv（active 位）\
+                     与 plugin-venvs/{GROUP_HOST_DIR}（预烤形态）亦无）——\
+                     共享 venv dev 由宿主侧任务构建，\
+                     装机态由 uv_provision 插件重建到用户空间 active 位",
+                    host_dir.display(),
+                    GROUP_HOST_DIR
+                ),
+                code: Some("HOST_VENV_MISSING".to_string()),
+                source: Some("plugin-invoker".to_string()),
+            })?;
+        if source != VenvSource::DirVenv {
             info!(
                 target: "sidecar",
                 host_dir = %host_dir.display(),
                 interpreter = %interpreter.display(),
-                "合宿宿主 .venv 缺席，走用户空间 venv 登记处共享解释器（装机态兜底）"
+                managed = source == VenvSource::ManagedRegistry,
+                "合宿宿主共享解释器取自用户空间 venv 登记处（非宿主目录 .venv）"
             );
         }
         let mut sorted_members = members.to_vec();
@@ -1519,5 +1679,42 @@ impl PluginInvokerImpl {
                 stale
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod cooldown_tests {
+    use super::*;
+
+    fn deadline_map(entries: &[(&str, Instant)]) -> std::collections::HashMap<String, Instant> {
+        entries.iter().map(|(k, v)| (k.to_string(), *v)).collect()
+    }
+
+    /// 冷却窗判定：窗内拦、到期即放行、无表/无该成员放行——三组区分度输入。
+    #[test]
+    fn members_in_cooldown_filters_only_unexpired_entries() {
+        let now = Instant::now();
+        let map = deadline_map(&[
+            ("inside", now + Duration::from_secs(10)),
+            ("expired", now - Duration::from_secs(1)),
+            ("boundary", now),
+        ]);
+        let missing = vec![
+            "inside".to_string(),
+            "expired".to_string(),
+            "boundary".to_string(),
+            "unknown".to_string(),
+        ];
+
+        let cooling = members_in_cooldown(Some(&map), &missing, now);
+        assert_eq!(
+            cooling,
+            vec!["inside".to_string()],
+            "只有窗内的成员被拦（到期/边界/未登记均放行重试）"
+        );
+        assert!(
+            members_in_cooldown(None, &missing, now).is_empty(),
+            "无冷却表时不得拦截任何成员"
+        );
     }
 }

@@ -136,6 +136,18 @@ def test_cli_contract_env_error_exit_2(tmp_path):
     assert proc.returncode == 2, f"基线缺位应退出 2：{proc.stdout}{proc.stderr}"
 
 
+def _bare_python() -> str:
+    """裸解释器：PATH 上的 python3；起不来（Windows 商店占位别名，退出码非 0）则回落
+    venv 的基座解释器（等价系统 python3，不挂 venv site-packages）。"""
+    for exe in (shutil.which("python3"), getattr(sys, "_base_executable", None)):
+        if not exe:
+            continue
+        probe = subprocess.run([exe, "-c", "import sys"], capture_output=True, check=False)
+        if probe.returncode == 0:
+            return exe
+    return sys.executable
+
+
 @pytest.mark.parametrize("script", CHECKER_SCRIPTS)
 def test_bare_shell_no_venv(shell_repo, script):
     """AC-10 裸 shell 可跑：洗掉 venv/PYTHONPATH 环境后直接执行，零 ImportError。"""
@@ -144,9 +156,8 @@ def test_bare_shell_no_venv(shell_repo, script):
         for k, v in os.environ.items()
         if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "PYTHONSTARTUP")
     }
-    exe = shutil.which("python3") or sys.executable
     proc = subprocess.run(
-        [exe, str(CHECKERS_DIR / script)],
+        [_bare_python(), str(CHECKERS_DIR / script)],
         cwd=str(shell_repo), env=env,
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
     )

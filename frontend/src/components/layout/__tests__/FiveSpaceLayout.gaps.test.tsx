@@ -21,19 +21,12 @@
  *   早退、querySelector 缺省宽度、移动端关最后一个 Tab）。
  */
 
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { MemoryRouter } from 'react-router-dom'
+import { act, fireEvent, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-vi.mock('@/services/pipelineNavigator', () => ({
-  navigateToPipeline: vi.fn().mockResolvedValue(undefined),
-}))
 import { navigateToPipeline } from '@/services/pipelineNavigator'
-import { widgetRegistry } from '@/services/schema/WidgetRegistry'
 import { openDeclaredPluginPage } from '@/services/workspacePanelOpener'
 import {
   getFileEditorData,
-  registerFileEditor,
-  removeFileEditorData,
   subscribeFileChange,
   unsubscribeFileChange,
 } from '@/stores/fileEditorRegistry'
@@ -41,56 +34,30 @@ import { useLayoutModeStore } from '@/stores/layoutModeStore'
 import { useNotificationStore } from '@/stores/notificationStore'
 import { useSessionStore } from '@/stores/sessionStore'
 import { useUIStore } from '@/stores/uiStore'
-import { FiveSpaceLayout } from '../FiveSpaceLayout'
-import type * as costControlMod from '@/services/api/costControl'
+import {
+  ResizeObserverStub,
+  setViewportWidth,
+  renderLayout,
+  resetStores,
+  seedTab,
+  registerTestWidget,
+  cleanupRegisteredWidgets,
+  registerEditorData,
+  cleanupRegisteredEditorData,
+  trackEditorTabId,
+} from './helpers/fiveSpaceLayoutTestHarness'
+import { layoutApiClientDouble as apiMock } from './helpers/fiveSpaceLayoutTestMocks'
 import type * as workspacePanelOpenerMod from '@/services/workspacePanelOpener'
-import type { WorkspaceTab } from '@/types/layout'
-import type { ReactNode } from 'react'
 
-// CodeEditor 依赖链含 @lobehub/ui（vitest 不解析），mock 为带保存按钮的替身：
-// 点击后调用 onSave 并展示布尔结果（外部依赖契约模拟，onSave 契约为 (content) => Promise<boolean>）
-vi.mock('@/components/workspace/CodeEditor', async () => {
-  const { useState } = await import('react')
-  return {
-    CodeEditor: ({
-      onSave,
-      content,
-      filePath,
-    }: {
-      onSave: (c: string) => Promise<boolean>
-      content: string
-      filePath: string
-    }) => {
-      const [result, setResult] = useState('')
-      return (
-        <div data-testid="mock-code-editor" data-file={filePath}>
-          <button
-            data-testid="mock-save-btn"
-            onClick={async () => setResult((await onSave(content)) ? 'save-ok' : 'save-fail')}
-          >
-            mock-save
-          </button>
-          {result && <span data-testid="mock-save-result">{result}</span>}
-        </div>
-      )
-    },
-  }
-})
-vi.mock('@/components/workspace/FilePreview', () => ({
-  FilePreview: (props: { filePath?: string }) => (
-    <div data-testid="mock-file-preview" data-file={props.filePath ?? ''} />
-  ),
-}))
-vi.mock('@/components/schema/widgets/HtmlPreviewWidget', () => ({
-  HtmlPreviewWidget: (props: { filePath?: string }) => (
-    <div data-testid="mock-html-preview" data-file={props.filePath ?? ''} />
-  ),
-}))
+// CodeEditor / FilePreview / 预算告警源 / apiClient / 管道导航替身共用
+// fiveSpaceLayoutTestMocks；本文件独有替身：HtmlPreviewWidget、跳转 spy
+vi.mock('@/services/pipelineNavigator', async () =>
+  (await import('./helpers/fiveSpaceLayoutTestMocks')).pipelineNavigatorMock(undefined),
+)
 
-// budget 告警源（对齐既有布局测试手法）：默认无预算告警
-vi.mock('@/services/api/costControl', () => ({
-  getBudgetStatus: async () => null as costControlMod.BudgetStatusResponse | null,
-}))
+vi.mock('@/services/api/costControl', async () =>
+  (await import('./helpers/fiveSpaceLayoutTestMocks')).costControlNullMock(),
+)
 
 // 跳转动作 spy：仅替换 openDeclaredPluginPage
 vi.mock('@/services/workspacePanelOpener', async (importOriginal) => ({
@@ -98,69 +65,25 @@ vi.mock('@/services/workspacePanelOpener', async (importOriginal) => ({
   openDeclaredPluginPage: vi.fn(() => true),
 }))
 
-// apiClient 网络层打桩（外部依赖：HTTP）
-const apiMock = vi.hoisted(() => ({
-  get: vi.fn(),
-  put: vi.fn(),
-  post: vi.fn(),
+vi.mock('@/services/api/client', async () =>
+  (await import('./helpers/fiveSpaceLayoutTestMocks')).apiClientModuleMock(),
+)
+
+vi.mock('@/components/workspace/CodeEditor', async () =>
+  (await import('./helpers/fiveSpaceLayoutTestMocks')).codeEditorDoubleMock(),
+)
+
+vi.mock('@/components/workspace/FilePreview', async () =>
+  (await import('./helpers/fiveSpaceLayoutTestMocks')).filePreviewMock(),
+)
+
+vi.mock('@/components/schema/widgets/HtmlPreviewWidget', () => ({
+  HtmlPreviewWidget: (props: { filePath?: string }) => (
+    <div data-testid="mock-html-preview" data-file={props.filePath ?? ''} />
+  ),
 }))
-// fileOpener 以具名 apiClient 消费同一模块（文件点击已收敛走 openFile）——
-// mock 须同时供 default（本文件其余 apiClient 用点）与具名两面
-vi.mock('@/services/api/client', () => ({ default: apiMock, apiClient: apiMock }))
 
-// ────────────────────────── 公共基建 ──────────────────────────
-
-class ResizeObserverStub {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-
-function setViewportWidth(width: number) {
-  Object.defineProperty(window, 'innerWidth', { value: width, writable: true, configurable: true })
-}
-
-const chatContent = <div data-testid="chat-content">对话内容</div>
-const sidebarContent = <div data-testid="sidebar-content">侧栏导航</div>
-
-function renderLayout() {
-  return render(
-    <MemoryRouter>
-      <FiveSpaceLayout chatContent={chatContent} sidebarContent={sidebarContent} />
-    </MemoryRouter>,
-  )
-}
-
-function resetStores() {
-  useLayoutModeStore.setState({
-    workspaceTabs: [],
-    floatingWindows: [],
-    fullscreenActive: false,
-    fullscreenTitle: null,
-    fullscreenContent: null,
-    workspaceDataVersion: 0,
-    connectionStatus: {
-      state: 'connected',
-      latencyMs: 5,
-      reconnectAttempt: 0,
-      lastConnectedAt: null,
-      queuedMessages: 0,
-    },
-    pendingInteractions: [],
-  })
-  useUIStore.setState({
-    sidebarCollapsed: false,
-    workspaceCollapsed: false,
-    // 工作区全屏入 uiStore 后为跨用例全局态（原组件 useState 随卸载即逝）：
-    // 逐用例复位，防全屏钮用例的写入泄漏（后续用例宽度断言吃 ''）
-    workspaceFullscreen: false,
-    sidebarRatio: null,
-    workspacePanelRatio: null,
-  })
-  useNotificationStore.setState({ notifications: [] })
-  // 会话单例跨用例复位（工作区「只看当前会话」过滤依赖 activeSessionId）
-  useSessionStore.setState({ activeSessionId: null })
-}
+// ────────────────────────── 公共基建（共用 fiveSpaceLayoutTestHarness）──────────────────────────
 
 /** jsdom 无布局：给元素造非零 rect */
 function mockRect(el: Element, left: number, width: number) {
@@ -171,39 +94,8 @@ function mockRect(el: Element, left: number, width: number) {
     }) as DOMRect
 }
 
-/** 播种一个工作区 Tab（isActive 缺省 true） */
-function seedTab(tab: Partial<WorkspaceTab> & { id: string }) {
-  const full: WorkspaceTab = {
-    title: tab.id,
-    moduleId: '__dynamic__',
-    isActive: true,
-    isPinned: false,
-    ...tab,
-  }
-  useLayoutModeStore.setState({
-    workspaceTabs: [full],
-    visitedTabIds: [full.id],
-  })
-}
-
-// widget 注册表测试桩：记录已注册 type，测试后注销
-const registeredWidgetTypes: string[] = []
-function registerTestWidget(type: string, body: (props: Record<string, unknown>) => ReactNode) {
-  widgetRegistry.register(type, (props) => <>{body(props)}</>, {
-    supportedSpaces: ['workspace'],
-  })
-  registeredWidgetTypes.push(type)
-}
-
 // file_tree 测试桩捕获 onNodeClick，供用例触发
 let capturedOnNodeClick: ((node: Record<string, unknown>) => void) | undefined
-
-// fileEditorRegistry 注册过的 tabId（测试后清理，防跨用例泄漏）
-const registeredEditorTabIds: string[] = []
-function registerEditorData(tabId: string, data: Parameters<typeof registerFileEditor>[1]) {
-  registerFileEditor(tabId, data)
-  if (!registeredEditorTabIds.includes(tabId)) registeredEditorTabIds.push(tabId)
-}
 
 beforeEach(() => {
   globalThis.ResizeObserver = ResizeObserverStub as never
@@ -250,8 +142,8 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  registeredWidgetTypes.splice(0).forEach((t) => widgetRegistry.unregister(t))
-  registeredEditorTabIds.splice(0).forEach((id) => removeFileEditorData(id))
+  cleanupRegisteredWidgets()
+  cleanupRegisteredEditorData()
   vi.restoreAllMocks()
 })
 
@@ -646,7 +538,7 @@ describe('FiveSpaceLayout 文件树 Tab（file_tree widget 联动）', () => {
     })
     const tab = useLayoutModeStore.getState().workspaceTabs.find((t) => t.id === newTabId)
     expect(tab).toMatchObject({ title: 'readme.md', moduleId: '__file_editor__' })
-    registeredEditorTabIds.push(newTabId)
+    trackEditorTabId(newTabId)
   })
 
   it('文件点击开的编辑页签继承文件树页签的 ownerSessionId（会话派生链同域）', async () => {

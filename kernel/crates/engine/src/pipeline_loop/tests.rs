@@ -485,12 +485,40 @@ fn gated_body(steps: Vec<StepItem>) -> PipelineConfig {
     }
 }
 
+/// 探针 Invoker 样板收敛（CD-K 测试去重 2026-12-10）：invoke_tool /
+/// send_lifecycle_hook 在各探针上恒为空操作，由宏统一供给；宿主只需给出
+/// 自定义方法（invoke_pipeline_plugin，可附 plugin_declared_reads /
+/// ensure_hosts_ready 等覆盖）。
+macro_rules! probe_invoker_impl {
+    ($ty:ident, { $($custom:tt)* }) => {
+        #[async_trait]
+        impl PluginInvoker for $ty {
+            $($custom)*
+            async fn invoke_tool(
+                &self,
+                _p: &str,
+                _t: &str,
+                _i: &serde_json::Value,
+            ) -> Result<ToolExecutionResult, PluginError> {
+                Ok(ToolExecutionResult::success(serde_json::Value::Null))
+            }
+            async fn send_lifecycle_hook(
+                &self,
+                _p: &str,
+                _h: agentos_core::traits::LifecycleHook,
+                _c: &agentos_core::traits::HookContext,
+            ) -> Result<(), PluginError> {
+                Ok(())
+            }
+        }
+    };
+}
+
 struct LabelCapturingInvoker {
     seen: Mutex<Vec<(String, String)>>,
 }
 
-#[async_trait]
-impl PluginInvoker for LabelCapturingInvoker {
+probe_invoker_impl!(LabelCapturingInvoker, {
     async fn invoke_pipeline_plugin<'a>(
         &self,
         plugin_id: &str,
@@ -505,23 +533,30 @@ impl PluginInvoker for LabelCapturingInvoker {
             .push((plugin_id.to_string(), label));
         Ok(PluginResult::default())
     }
-    async fn invoke_tool(
-        &self,
-        _p: &str,
-        _t: &str,
-        _i: &serde_json::Value,
-    ) -> Result<ToolExecutionResult, PluginError> {
-        Ok(ToolExecutionResult::success(serde_json::Value::Null))
-    }
-    async fn send_lifecycle_hook(
-        &self,
-        _p: &str,
-        _h: agentos_core::traits::LifecycleHook,
-        _c: &agentos_core::traits::HookContext,
-    ) -> Result<(), PluginError> {
-        Ok(())
-    }
+});
+
+/// A5 探针：步骤执行瞬间读 core 在飞 run 表，记录 (pipeline_id, is_active)。
+struct RunActivityProbeInvoker {
+    seen: Mutex<Vec<(String, bool)>>,
 }
+
+probe_invoker_impl!(RunActivityProbeInvoker, {
+    async fn invoke_pipeline_plugin<'a>(
+        &self,
+        _plugin_id: &str,
+        ctx: &PluginContext<'a>,
+    ) -> Result<PluginResult, PluginError> {
+        let pipeline_id = ctx
+            .state
+            .get("pipeline_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let active = agentos_core::run_activity::global().is_active(&pipeline_id);
+        self.seen.lock().unwrap().push((pipeline_id, active));
+        Ok(PluginResult::default())
+    }
+});
 
 struct CountingInvoker {
     counter: Arc<AtomicUsize>,
@@ -530,9 +565,7 @@ struct CountingInvoker {
     /// 第 N 次调用后 set suspended=true（0=永不）。优先级低于 stop_after。
     set_suspended_after: usize,
 }
-
-#[async_trait]
-impl PluginInvoker for CountingInvoker {
+probe_invoker_impl!(CountingInvoker, {
     async fn invoke_pipeline_plugin<'a>(
         &self,
         _plugin_id: &str,
@@ -551,23 +584,7 @@ impl PluginInvoker for CountingInvoker {
             ..Default::default()
         })
     }
-    async fn invoke_tool(
-        &self,
-        _p: &str,
-        _t: &str,
-        _i: &serde_json::Value,
-    ) -> Result<ToolExecutionResult, PluginError> {
-        Ok(ToolExecutionResult::success(serde_json::Value::Null))
-    }
-    async fn send_lifecycle_hook(
-        &self,
-        _p: &str,
-        _h: agentos_core::traits::LifecycleHook,
-        _c: &agentos_core::traits::HookContext,
-    ) -> Result<(), PluginError> {
-        Ok(())
-    }
-}
+});
 
 fn make_executor(invoker: Arc<dyn PluginInvoker>, plugin_ids: &[&str]) -> PipelineExecutor {
     let store: Arc<dyn StorageBackend> = Arc::new(NullStorage::default());
@@ -586,8 +603,7 @@ struct SequenceInvoker {
     results: Vec<HashMap<String, serde_json::Value>>,
 }
 
-#[async_trait]
-impl PluginInvoker for SequenceInvoker {
+probe_invoker_impl!(SequenceInvoker, {
     async fn invoke_pipeline_plugin<'a>(
         &self,
         _plugin_id: &str,
@@ -600,23 +616,7 @@ impl PluginInvoker for SequenceInvoker {
             ..Default::default()
         })
     }
-    async fn invoke_tool(
-        &self,
-        _p: &str,
-        _t: &str,
-        _i: &serde_json::Value,
-    ) -> Result<ToolExecutionResult, PluginError> {
-        Ok(ToolExecutionResult::success(serde_json::Value::Null))
-    }
-    async fn send_lifecycle_hook(
-        &self,
-        _p: &str,
-        _h: agentos_core::traits::LifecycleHook,
-        _c: &agentos_core::traits::HookContext,
-    ) -> Result<(), PluginError> {
-        Ok(())
-    }
-}
+});
 
 fn routed_loop_body(steps: Vec<StepItem>) -> PipelineConfig {
     PipelineConfig {
@@ -886,8 +886,7 @@ impl ForeachInvoker {
     }
 }
 
-#[async_trait]
-impl PluginInvoker for ForeachInvoker {
+probe_invoker_impl!(ForeachInvoker, {
     fn plugin_declared_reads(&self, _plugin_id: &str) -> Option<Vec<String>> {
         let reads = self.declared_reads.lock().unwrap().clone();
         (!reads.is_empty()).then_some(reads)
@@ -936,23 +935,7 @@ impl PluginInvoker for ForeachInvoker {
             ..Default::default()
         })
     }
-    async fn invoke_tool(
-        &self,
-        _p: &str,
-        _t: &str,
-        _i: &serde_json::Value,
-    ) -> Result<ToolExecutionResult, PluginError> {
-        Ok(ToolExecutionResult::success(serde_json::Value::Null))
-    }
-    async fn send_lifecycle_hook(
-        &self,
-        _p: &str,
-        _h: agentos_core::traits::LifecycleHook,
-        _c: &agentos_core::traits::HookContext,
-    ) -> Result<(), PluginError> {
-        Ok(())
-    }
-}
+});
 
 fn foreach_loop_config(max_concurrency: i32) -> LoopConfig {
     LoopConfig {
@@ -1020,8 +1003,7 @@ struct CrossRoundInvoker {
     seen_submitted: Mutex<Vec<serde_json::Value>>,
 }
 
-#[async_trait]
-impl PluginInvoker for CrossRoundInvoker {
+probe_invoker_impl!(CrossRoundInvoker, {
     async fn invoke_pipeline_plugin<'a>(
         &self,
         plugin_id: &str,
@@ -1077,30 +1059,13 @@ impl PluginInvoker for CrossRoundInvoker {
             _ => Ok(PluginResult::default()),
         }
     }
-    async fn invoke_tool(
-        &self,
-        _p: &str,
-        _t: &str,
-        _i: &serde_json::Value,
-    ) -> Result<ToolExecutionResult, PluginError> {
-        Ok(ToolExecutionResult::success(serde_json::Value::Null))
-    }
-    async fn send_lifecycle_hook(
-        &self,
-        _p: &str,
-        _h: agentos_core::traits::LifecycleHook,
-        _c: &agentos_core::traits::HookContext,
-    ) -> Result<(), PluginError> {
-        Ok(())
-    }
-}
+});
 
 struct EnsureRecordingInvoker {
     events: Mutex<Vec<String>>,
 }
 
-#[async_trait]
-impl PluginInvoker for EnsureRecordingInvoker {
+probe_invoker_impl!(EnsureRecordingInvoker, {
     async fn invoke_pipeline_plugin<'a>(
         &self,
         plugin_id: &str,
@@ -1112,22 +1077,6 @@ impl PluginInvoker for EnsureRecordingInvoker {
             .push(format!("invoke:{plugin_id}"));
         Ok(PluginResult::default())
     }
-    async fn invoke_tool(
-        &self,
-        _p: &str,
-        _t: &str,
-        _i: &serde_json::Value,
-    ) -> Result<ToolExecutionResult, PluginError> {
-        Ok(ToolExecutionResult::success(serde_json::Value::Null))
-    }
-    async fn send_lifecycle_hook(
-        &self,
-        _p: &str,
-        _h: agentos_core::traits::LifecycleHook,
-        _c: &agentos_core::traits::HookContext,
-    ) -> Result<(), PluginError> {
-        Ok(())
-    }
     async fn ensure_hosts_ready(&self, plugin_ids: &[String]) {
         let mut ids = plugin_ids.to_vec();
         ids.sort();
@@ -1136,7 +1085,7 @@ impl PluginInvoker for EnsureRecordingInvoker {
             .unwrap()
             .push(format!("ensure:{}", ids.join(",")));
     }
-}
+});
 
 use crate::round_events::{RoundEnd, RoundEvents, RoundStart};
 
@@ -1156,8 +1105,7 @@ struct InjectScenarioInvoker {
     suspend_on_call: Vec<usize>,
 }
 
-#[async_trait]
-impl PluginInvoker for InjectScenarioInvoker {
+probe_invoker_impl!(InjectScenarioInvoker, {
     async fn invoke_pipeline_plugin<'a>(
         &self,
         _plugin_id: &str,
@@ -1201,23 +1149,7 @@ impl PluginInvoker for InjectScenarioInvoker {
             ..Default::default()
         })
     }
-    async fn invoke_tool(
-        &self,
-        _p: &str,
-        _t: &str,
-        _i: &serde_json::Value,
-    ) -> Result<ToolExecutionResult, PluginError> {
-        Ok(ToolExecutionResult::success(serde_json::Value::Null))
-    }
-    async fn send_lifecycle_hook(
-        &self,
-        _p: &str,
-        _h: agentos_core::traits::LifecycleHook,
-        _c: &agentos_core::traits::HookContext,
-    ) -> Result<(), PluginError> {
-        Ok(())
-    }
-}
+});
 
 fn pending_record(
     pipeline: &str,
@@ -1573,6 +1505,35 @@ fn llm_fail_loop_max_builder_zero_falls_back_to_default() {
     )
     .with_llm_fail_loop_max(0);
     assert_eq!(executor.llm_fail_loop_max, DEFAULT_LLM_FAIL_LOOP_MAX);
+}
+
+/// A5 边界锚：run 执行期间在飞表必须有本管道登记（invoker 空闲 GC 据此
+/// 延后卸载其用过的成员），run 返回后撤销（无活跃 run 时卸载时机不变）。
+#[tokio::test]
+async fn run_activity_registered_during_run_and_cleared_after() {
+    let invoker = Arc::new(RunActivityProbeInvoker {
+        seen: Mutex::new(Vec::new()),
+    });
+    let executor = make_executor(invoker.clone() as Arc<dyn PluginInvoker>, &["a"]);
+    let config = gated_body(vec![StepItem::Bare("a".into())]);
+    let compiled = compile_pipeline(&config, &StepLibrary::default(), &executor.plugin_ids)
+        .expect("compile should succeed");
+    let initial = json!({ "pipeline_id": "pipe-run-activity" });
+
+    executor
+        .run_compiled(&compiled, initial)
+        .await
+        .expect("run should succeed");
+
+    assert_eq!(
+        invoker.seen.lock().unwrap().as_slice(),
+        [("pipe-run-activity".to_string(), true)],
+        "步骤执行期间 run 必须在飞登记中"
+    );
+    assert!(
+        !agentos_core::run_activity::global().is_active("pipe-run-activity"),
+        "run 结束后登记必须撤销（guard drop）"
+    );
 }
 
 mod live_writes;

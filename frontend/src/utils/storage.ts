@@ -7,7 +7,6 @@ import { userScopedKey } from './userScopedStorage'
 import { STORAGE_KEYS } from '../constants/storage'
 
 export { STORAGE_KEYS }
-export type StorageKey = (typeof STORAGE_KEYS)[keyof typeof STORAGE_KEYS]
 
 /** 存储失败告警只发一次（对齐 tolerantStorage 约定）：配额满/禁用时每次 set/get
  *  都告警会刷屏，但完全静默会让「状态未持久化」不可察觉。 */

@@ -22,7 +22,7 @@ import pytest
 pytestmark = pytest.mark.unit
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "task_submit"
+_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"  # 三插件合并后提交面实现 = submit_tool.py
 
 for _s in (str(_TOOL_DIR), str(_REPO_ROOT / "plugins" / "shared"), str(_REPO_ROOT / "plugins" / "sdk" / "src")):
     if _s not in sys.path:
@@ -33,9 +33,9 @@ def _load_module() -> Any:
     mod_name = "task_submit_placeholder_gate_under_test"
     if mod_name in sys.modules:
         return sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, _TOOL_DIR / "tool.py")
-    assert spec is not None, "cannot load tool.py"
-    assert spec.loader is not None, "cannot load tool.py"
+    spec = importlib.util.spec_from_file_location(mod_name, _TOOL_DIR / "submit_tool.py")
+    assert spec is not None, "cannot load submit_tool.py"
+    assert spec.loader is not None, "cannot load submit_tool.py"
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
     spec.loader.exec_module(module)

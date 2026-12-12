@@ -150,16 +150,12 @@ plugins/shared/search/tool.py: 1
 # 2026-11-17 推送轮豁免归因：test_external_mcp_dynamic 0→2——外部 MCP
 # 描述文案与生成标记字符串提及 config/mcp.json 字面量，非运行时直读。
 plugins/shared/search/test_external_mcp_dynamic.py: 2
-plugins/shared/task_evaluate/_executor.py: 2
-plugins/shared/task_evaluate/test_metrics_path_layouts.py: 2
-plugins/shared/task_evaluate/server.py: 1
-plugins/shared/task_evaluate/tool.py: 1
-# e2ab643d1 拆分：task_submit 直读自 tool.py 迁 acceptance.py（评估指标配置读取，行为未变仅搬位置）
-plugins/shared/task_submit/acceptance.py: 2
-# T6b（2026-10-16）：worktree_merge 私有化迁入 task_evaluate，原
-# plugins/shared/worktree_merge.py: 2 条目随路径改名（命中串不变，仍为
-# _ensure_git_user 的 git config 命令字面量）。
-plugins/shared/task_evaluate/worktree_merge.py: 2
+# 2026-12-10 三插件合并落盘（P4 收尾）：task_evaluate/task_submit 并入 tasks，基线随路径搬迁；server.py / worktree_merge.py 直读已在合并面消除（随条目退役）
+plugins/shared/tasks/_executor.py: 2
+plugins/shared/tasks/acceptance.py: 2
+plugins/shared/tasks/test_metrics_path_layouts.py: 2
+plugins/shared/tasks/test_metrics_path_parity.py: 1
+plugins/shared/tasks/tool.py: 1
 #
 # 2026-10-11 推送轮归因（区间新增 7 处，均为字面量非运行时直读）：
 # - project_root.py 2 处 = docstring 指纹元组示例（("config","config/kernel")），
@@ -196,7 +192,6 @@ plugins/shared/_libs/mode_tests/test_roleplay_panel_v31.py: 1
 #   - security_check/test_default_rules_fallback.py 1 = 真实
 #     security_rules.yaml 回退语义核对路径构造（测试即真值核对器）。
 plugins/shared/_libs/evaluation_metrics_path.py: 2
-plugins/shared/task_evaluate/test_metrics_path_parity.py: 1
 plugins/shared/mode_evolution/ledger_db.py: 1
 plugins/shared/llm/test_direct_hosts_sso.py: 2
 plugins/shared/mode_roleplay/rp_cards.py: 1

@@ -33,6 +33,11 @@ for _m in ("adapter", "router_factory", "exceptions", "key_pool"):
 if str(_PLUGIN_DIR) in sys.path:
     sys.path.remove(str(_PLUGIN_DIR))
 sys.path.insert(0, str(_PLUGIN_DIR))
+# 共享根（_root_api 出口 / _llm_wire_stack 共享件可达）
+_SHARED_ROOT = _PLUGIN_DIR.parent
+if str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
+
 
 import adapter as llm_adapter  # noqa: E402  平铺 import，与生产代码一致
 import exceptions as _exceptions_mod  # noqa: E402
@@ -174,7 +179,9 @@ def test_route_call_real_key_reaches_router(monkeypatch: pytest.MonkeyPatch) -> 
             captured["model"] = body.get("model")
             return {"ok": True}
 
-        import wire_client as _wire  # noqa: PLC0415
+        from _root_api import (
+            _llm_wire_stack as _wire,  # noqa: PLC0415  出口别名：patch 点=包 __init__（生产 attr 消费面）
+        )
 
         monkeypatch.setattr(_wire, "post_chat", fake_post)
         _patch_factory_maps(monkeypatch, None)

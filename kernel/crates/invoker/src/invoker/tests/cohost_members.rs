@@ -2,24 +2,24 @@
 //! 合宿成员管理（member sync/idle_gc/pull_path/respawn/spawn_lock）。
 
 use super::*;
-#[tokio::test]
-async fn test_sync_member_set_refreshes_union_baseline_with_real_host() {
-    // 端到端（真 host.py）：宿主以 {a} 名册 spawn → 分配表扩到 {a,b} →
-    // sync_host_member_set 按权威补齐 b（load_member 应答）→ 并集基线必须
-    // 同窗刷新为 union({a,b})，后续复用不得整组驱逐。python/SDK 不可用时跳过。
-    let ok = std::process::Command::new(python_exe())
+
+/// python/SDK 可用性探针（真宿主端到端前置；不可用时用例打印跳过并早退）。
+fn python_sdk_available() -> bool {
+    std::process::Command::new(python_exe())
         .arg("-c")
         .arg("import agentos_plugin_sdk, mcp")
         .output()
         .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
-        eprintln!("python 或 agentos_plugin_sdk 不可用，跳过 sync 基线端到端");
-        return;
-    }
+        .unwrap_or(false)
+}
 
+/// 写入成员目录（plugin.json + probe server.py）并生成 light:1 合宿 driver
+/// 脚本文本（CD-K 测试去重 2026-12-10；真宿主端到端用例族共用佈置）。
+/// members：成员 id（目录名同 id）；driver_members：driver --members 名册。
+/// 返回 (临时目录，须随用例存活；driver 脚本文本)。
+fn write_members_driver(members: &[&str], driver_members: &str) -> (tempfile::TempDir, String) {
     let tmp = tempfile::tempdir().unwrap();
-    for pid in ["a_service", "b_service"] {
+    for pid in members {
         let member_dir = tmp.path().join("tools").join(pid);
         std::fs::create_dir_all(&member_dir).unwrap();
         std::fs::write(
@@ -31,11 +31,16 @@ async fn test_sync_member_set_refreshes_union_baseline_with_real_host() {
             member_dir.join("server.py"),
             format!(
                 concat!(
-                    "from agentos_plugin_sdk import AgentOSPlugin\n",
-                    "plugin = AgentOSPlugin(\"{pid}\")\n",
-                    "@plugin.tool(name='probe', schema={{'type': 'object'}})\n",
-                    "async def probe() -> dict:\n",
-                    "    return {{'value': 1}}\n",
+                    "from agentos_plugin_sdk import AgentOSPlugin
+",
+                    "plugin = AgentOSPlugin(\"{pid}\")
+",
+                    "@plugin.tool(name='probe', schema={{'type': 'object'}})
+",
+                    "async def probe() -> dict:
+",
+                    "    return {{'value': 1}}
+",
                 ),
                 pid = pid,
             ),
@@ -45,18 +50,58 @@ async fn test_sync_member_set_refreshes_union_baseline_with_real_host() {
     let host_py = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../plugins/shared/_host/host.py");
     let shared_root = tmp.path().to_string_lossy().replace('\\', "/");
-    // 名册只含 a_service：复现「宿主定型后新成员惰性装箱」真机时序
     let driver = format!(
         r#"
 import sys
 sys.path.insert(0, r"{host_py_dir}")
 import host
-sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service"],
+sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "{driver_members}"],
                    shared_root=__import__("pathlib").Path(r"{shared_root}")))
 "#,
         host_py_dir = host_py.parent().unwrap().display(),
         shared_root = shared_root,
     );
+    (tmp, driver)
+}
+
+/// spawn 真宿主（driver 脚本）→ 握手 → 注册进 invoker 记账（成员集快照取
+/// host_members 权威面）。返回 (host_key, 共享客户端句柄)。
+async fn spawn_and_register(
+    invoker: &PluginInvokerImpl,
+    driver: &str,
+) -> (String, Arc<tokio::sync::RwLock<McpClient>>) {
+    let mut client = McpClient::new_stdio(
+        python_exe().to_string(),
+        vec!["-c".to_string(), driver.to_string()],
+    );
+    client.connect().await.expect("真宿主 spawn 应成功");
+    client
+        .initialize(&serde_json::json!({}))
+        .await
+        .expect("握手应成功");
+    let host_key = "group:light:1".to_string();
+    let shared = Arc::new(tokio::sync::RwLock::new(client));
+    invoker
+        .mcp_clients
+        .write()
+        .insert(host_key.clone(), Arc::clone(&shared));
+    invoker
+        .spawned_members
+        .write()
+        .insert(host_key.clone(), invoker.host_members(&host_key));
+    (host_key, shared)
+}
+#[tokio::test]
+async fn test_sync_member_set_refreshes_union_baseline_with_real_host() {
+    // 端到端（真 host.py）：宿主以 {a} 名册 spawn → 分配表扩到 {a,b} →
+    // sync_host_member_set 按权威补齐 b（load_member 应答）→ 并集基线必须
+    // 同窗刷新为 union({a,b})，后续复用不得整组驱逐。python/SDK 不可用时跳过。
+    if !python_sdk_available() {
+        eprintln!("python 或 agentos_plugin_sdk 不可用，跳过 sync 基线端到端");
+        return;
+    }
+
+    let (_tmp, driver) = write_members_driver(&["a_service", "b_service"], "a_service");
 
     let loader = Arc::new(MockLoader::new());
     loader.add_manifest(make_light_manifest("a_service", "python server.py"));
@@ -135,70 +180,22 @@ sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service"]
     invoker.shutdown_all().await;
 }
 #[tokio::test]
-async fn test_idle_gc_member_level_unload_with_real_host() {
-    // 大幅回拨环境前置（见 uptime_supports_backdate）：开机不足 40_000s 跳过
-    if !uptime_supports_backdate(40_000) {
-        return;
-    }
-    // GC 成员路径端到端（真宿主）：双成员宿主中 a_service 空闲超阈值、
-    // b_service 活跃 → GC 只卸 a_service（进程内），宿主进程与其余成员
-    // 存活，服务面收缩且 b_service 照常可调——整组连坐消灭（ADR 2026-09-24）。
-    let ok = std::process::Command::new(python_exe())
-        .arg("-c")
-        .arg("import agentos_plugin_sdk, mcp")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
-        eprintln!("python 或 agentos_plugin_sdk 不可用，跳过 GC 成员端到端");
+async fn test_sync_member_set_member_failure_stays_member_local() {
+    // 单成员补齐失败不再连坐整组（2026-12-09 WP-M）：坏成员留进程外（离线），
+    // 其余成员与宿主继续服务；仅调用方自己载不进来才回退整组重建。
+    if !python_sdk_available() {
+        eprintln!("python 或 agentos_plugin_sdk 不可用，跳过成员级容错端到端");
         return;
     }
 
-    let tmp = tempfile::tempdir().unwrap();
-    for (dirname, pid) in [("a_service", "a_service"), ("b_service", "b_service")] {
-        let member_dir = tmp.path().join("tools").join(dirname);
-        std::fs::create_dir_all(&member_dir).unwrap();
-        std::fs::write(
-            member_dir.join("plugin.json"),
-            format!(r#"{{"id": "{pid}"}}"#),
-        )
-        .unwrap();
-        std::fs::write(
-            member_dir.join("server.py"),
-            format!(
-                concat!(
-                    "from agentos_plugin_sdk import AgentOSPlugin\n",
-                    "plugin = AgentOSPlugin(\"{pid}\")\n",
-                    "@plugin.tool(name='probe', schema={{'type': 'object'}})\n",
-                    "async def probe() -> dict:\n",
-                    "    return {{'value': 1}}\n",
-                ),
-                pid = pid,
-            ),
-        )
-        .unwrap();
-    }
-    let host_py = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../plugins/shared/_host/host.py");
-    let shared_root = tmp.path().to_string_lossy().replace('\\', "/");
-    let driver = format!(
-        r#"
-import sys
-sys.path.insert(0, r"{host_py_dir}")
-import host
-sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service,b_service"],
-                   shared_root=__import__("pathlib").Path(r"{shared_root}")))
-"#,
-        host_py_dir = host_py.parent().unwrap().display(),
-        shared_root = shared_root,
-    );
+    let (_tmp, driver) = write_members_driver(&["a_service", "b_service"], "a_service");
 
     let loader = Arc::new(MockLoader::new());
-    loader.add_manifest(make_light_manifest("a_service", "python server.py"));
-    loader.add_manifest(make_light_manifest("b_service", "python server.py"));
-    let invoker = PluginInvokerImpl::new(loader);
+    for pid in ["a_service", "b_service", "bad_service"] {
+        loader.add_manifest(make_light_manifest(pid, "python server.py"));
+    }
+    let invoker = Arc::new(PluginInvokerImpl::new(loader));
     invoker.assign_light_host_with("a_service", "light", 6);
-    invoker.assign_light_host_with("b_service", "light", 6);
 
     let mut client = McpClient::new_stdio(python_exe().to_string(), vec!["-c".to_string(), driver]);
     client.connect().await.expect("真宿主 spawn 应成功");
@@ -215,7 +212,167 @@ sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service,b
     invoker
         .spawned_members
         .write()
-        .insert(host_key.clone(), invoker.host_members(&host_key));
+        .insert(host_key.clone(), vec!["a_service".to_string()]);
+
+    // 新成员 b（可载）+ bad（载不进）惰性装箱 → 按权威补齐：调用方 b 成功即
+    // 返回 true，坏成员只留离线，宿主进程与其余成员不动
+    invoker.assign_light_host_with("b_service", "light", 6);
+    invoker.assign_light_host_with("bad_service", "light", 6);
+    assert!(
+        invoker.sync_host_member_set(&host_key, "b_service").await,
+        "非调用方成员补齐失败不得连坐整组（宿主仍需服务调用方）"
+    );
+    let members = invoker
+        .spawned_members
+        .read()
+        .get(&host_key)
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        members.iter().any(|m| m == "b_service"),
+        "补齐成员须并入镜像"
+    );
+    assert!(
+        !members.iter().any(|m| m == "bad_service"),
+        "载入失败的成员不得记账（离线）"
+    );
+    assert!(
+        invoker.mcp_clients.read().contains_key(&host_key),
+        "宿主不得被驱逐（成员级容错）"
+    );
+    assert!(shared.read().await.is_alive().await, "宿主进程必须存活");
+
+    // 坏成员自己被调用：本次调用无服务面可落 → 回退整组重建（返回 false）
+    assert!(
+        !invoker.sync_host_member_set(&host_key, "bad_service").await,
+        "调用方自身补齐失败必须回退整组重建"
+    );
+    invoker.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn test_sync_member_set_cooldown_debounces_repeat_probe() {
+    // 去抖（WP-M `[OPT] D`）：坏成员失败后冷却窗内不再探测——没有它，漂移检测
+    // 每轮都为它付一次 load_member 失败往返 + 一条同文 warn。探测次数用成员
+    // 导入落盘计数观测（真宿主路径，非 mock）。
+    if !python_sdk_available() {
+        eprintln!("python 或 agentos_plugin_sdk 不可用，跳过冷却去抖端到端");
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let attempts_log = tmp.path().join("attempts.txt");
+    for pid in ["a_service", "bad_service"] {
+        let member_dir = tmp.path().join("tools").join(pid);
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            member_dir.join("plugin.json"),
+            format!(r#"{{"id": "{pid}"}}"#),
+        )
+        .unwrap();
+        let server = if pid == "bad_service" {
+            format!(
+                concat!(
+                    "with open(r\"{log}\", \"a\", encoding=\"utf-8\") as f:\n",
+                    "    f.write(\"attempt\\n\")\n",
+                    "raise RuntimeError('boom: missing dependency')\n",
+                ),
+                log = attempts_log.to_string_lossy().replace('\\', "/"),
+            )
+        } else {
+            format!(
+                concat!(
+                    "from agentos_plugin_sdk import AgentOSPlugin\n",
+                    "plugin = AgentOSPlugin(\"{pid}\")\n",
+                    "@plugin.tool(name='probe', schema={{'type': 'object'}})\n",
+                    "async def probe() -> dict:\n",
+                    "    return {{'value': 1}}\n",
+                ),
+                pid = pid,
+            )
+        };
+        std::fs::write(member_dir.join("server.py"), server).unwrap();
+    }
+
+    let host_py = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../plugins/shared/_host/host.py");
+    let shared_root = tmp.path().to_string_lossy().replace('\\', "/");
+    let driver = format!(
+        r#"
+import sys
+sys.path.insert(0, r"{host_py_dir}")
+import host
+sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service"],
+                   shared_root=__import__("pathlib").Path(r"{shared_root}")))
+"#,
+        host_py_dir = host_py.parent().unwrap().display(),
+        shared_root = shared_root,
+    );
+
+    let loader = Arc::new(MockLoader::new());
+    for pid in ["a_service", "bad_service"] {
+        loader.add_manifest(make_light_manifest(pid, "python server.py"));
+    }
+    let invoker = Arc::new(PluginInvokerImpl::new(loader));
+    invoker.assign_light_host_with("a_service", "light", 6);
+    invoker.assign_light_host_with("bad_service", "light", 6);
+
+    let mut client = McpClient::new_stdio(python_exe().to_string(), vec!["-c".to_string(), driver]);
+    client.connect().await.expect("真宿主 spawn 应成功");
+    client
+        .initialize(&serde_json::json!({}))
+        .await
+        .expect("握手应成功");
+    let host_key = "group:light:1".to_string();
+    invoker
+        .mcp_clients
+        .write()
+        .insert(host_key.clone(), Arc::new(tokio::sync::RwLock::new(client)));
+    invoker
+        .spawned_members
+        .write()
+        .insert(host_key.clone(), vec!["a_service".to_string()]);
+
+    let attempts = || {
+        std::fs::read_to_string(&attempts_log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // 第一轮：真探测一次（失败 → 只摘该成员，宿主与调用方继续服务）
+    assert!(invoker.sync_host_member_set(&host_key, "a_service").await);
+    assert_eq!(attempts(), 1, "首轮必须真探测一次（冷却不得拦截首次尝试）");
+
+    // 第二轮：冷却窗内不再探测（探测计数不变、仍返回可用）
+    assert!(invoker.sync_host_member_set(&host_key, "a_service").await);
+    assert_eq!(attempts(), 1, "冷却窗内不得重复探测同一成员");
+    invoker.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn test_idle_gc_member_level_unload_with_real_host() {
+    // 大幅回拨环境前置（见 uptime_supports_backdate）：开机不足 40_000s 跳过
+    if !uptime_supports_backdate(40_000) {
+        return;
+    }
+    // GC 成员路径端到端（真宿主）：双成员宿主中 a_service 空闲超阈值、
+    // b_service 活跃 → GC 只卸 a_service（进程内），宿主进程与其余成员
+    // 存活，服务面收缩且 b_service 照常可调——整组连坐消灭（ADR 2026-09-24）。
+    if !python_sdk_available() {
+        eprintln!("python 或 agentos_plugin_sdk 不可用，跳过 GC 成员端到端");
+        return;
+    }
+
+    let (_tmp, driver) = write_members_driver(&["a_service", "b_service"], "a_service,b_service");
+
+    let loader = Arc::new(MockLoader::new());
+    loader.add_manifest(make_light_manifest("a_service", "python server.py"));
+    loader.add_manifest(make_light_manifest("b_service", "python server.py"));
+    let invoker = PluginInvokerImpl::new(loader);
+    invoker.assign_light_host_with("a_service", "light", 6);
+    invoker.assign_light_host_with("b_service", "light", 6);
+
+    let (host_key, shared) = spawn_and_register(&invoker, &driver).await;
     invoker.touch_member_last_used("a_service");
     invoker.touch_member_last_used("b_service");
     // a_service 空闲远超任何合理阈值（默认 300s；40_000s 对 env 覆盖也免疫）
@@ -279,55 +436,12 @@ async fn idle_soft_unload_keeps_host_serving_remaining_members() {
     // **其余成员**的调用必须复用存活宿主进程——暂离是「期望成员集未变、进程
     // 服务面暂时收缩」，不得被漂移检测误判成成员集变化而整组 reload（旧实现
     // 下软卸载后数秒内整组重启循环，monitoring 503 / hindsight 重 spawn 连坐）。
-    let ok = std::process::Command::new(python_exe())
-        .arg("-c")
-        .arg("import agentos_plugin_sdk, mcp")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+    if !python_sdk_available() {
         eprintln!("python 或 agentos_plugin_sdk 不可用，跳过软卸载隔离端到端");
         return;
     }
 
-    let tmp = tempfile::tempdir().unwrap();
-    for (dirname, pid) in [("a_service", "a_service"), ("b_service", "b_service")] {
-        let member_dir = tmp.path().join("tools").join(dirname);
-        std::fs::create_dir_all(&member_dir).unwrap();
-        std::fs::write(
-            member_dir.join("plugin.json"),
-            format!(r#"{{"id": "{pid}"}}"#),
-        )
-        .unwrap();
-        std::fs::write(
-            member_dir.join("server.py"),
-            format!(
-                concat!(
-                    "from agentos_plugin_sdk import AgentOSPlugin\n",
-                    "plugin = AgentOSPlugin(\"{pid}\")\n",
-                    "@plugin.tool(name='probe', schema={{'type': 'object'}})\n",
-                    "async def probe() -> dict:\n",
-                    "    return {{'value': 1}}\n",
-                ),
-                pid = pid,
-            ),
-        )
-        .unwrap();
-    }
-    let host_py = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../plugins/shared/_host/host.py");
-    let shared_root = tmp.path().to_string_lossy().replace('\\', "/");
-    let driver = format!(
-        r#"
-import sys
-sys.path.insert(0, r"{host_py_dir}")
-import host
-sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service,b_service"],
-                   shared_root=__import__("pathlib").Path(r"{shared_root}")))
-"#,
-        host_py_dir = host_py.parent().unwrap().display(),
-        shared_root = shared_root,
-    );
+    let (_tmp, driver) = write_members_driver(&["a_service", "b_service"], "a_service,b_service");
 
     let loader = Arc::new(MockLoader::new());
     let manifest_a = make_light_manifest("a_service", "python server.py");
@@ -338,22 +452,7 @@ sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service,b
     invoker.assign_light_host_with("a_service", "light", 6);
     invoker.assign_light_host_with("b_service", "light", 6);
 
-    let mut client = McpClient::new_stdio(python_exe().to_string(), vec!["-c".to_string(), driver]);
-    client.connect().await.expect("真宿主 spawn 应成功");
-    client
-        .initialize(&serde_json::json!({}))
-        .await
-        .expect("握手应成功");
-    let host_key = "group:light:1".to_string();
-    let shared = Arc::new(tokio::sync::RwLock::new(client));
-    invoker
-        .mcp_clients
-        .write()
-        .insert(host_key.clone(), Arc::clone(&shared));
-    invoker
-        .spawned_members
-        .write()
-        .insert(host_key.clone(), invoker.host_members(&host_key));
+    let (host_key, shared) = spawn_and_register(&invoker, &driver).await;
     invoker.touch_member_last_used("a_service");
     invoker.touch_member_last_used("b_service");
     backdate_idle(&invoker, "a_service", 40_000);
@@ -408,11 +507,13 @@ sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service,b
 }
 #[tokio::test]
 async fn pending_rejoin_absence_does_not_mask_new_member_drift() {
-    // 排除暂离成员不得弱化真实成员集变化检测：软卸载 guard_a（暂离记账）
-    // 之后新成员 guard_c 装箱进同一宿主 → 分配表出现「快照没有且非暂离」的
-    // 成员 → 漂移必须照常触发整组 respawn（进程成员集在 spawn 时定格，缺
-    // 新成员服务面）。与 test_lazy_member_boxed_into_live_host_triggers_respawn
-    // 互补：本例证明暂离排除只豁免暂离成员本身。
+    // 排除暂离成员不得弱化真实成员集变化检测（2026-12-10 随 9d3875cf3 新语义改写）：
+    // 软卸载 guard_a（暂离记账）后新成员 guard_c 装箱进同一宿主 → 分配表出现
+    // 「快照没有且非暂离」的成员，漂移照常被检测并尝试补齐（失败进 30s 冷却）；
+    // 但非调用方成员的失败不连坐整组：在位成员 guard_b 的调用复用存活宿主，
+    // 等 guard_c 自己被调用走「调用方缺席」路径才整组 respawn。与
+    // test_lazy_member_boxed_into_live_host_triggers_respawn 互补：本例证明暂离
+    // 排除只豁免暂离成员本身（guard_a 不进入补齐尝试/冷却）。
     let loader = Arc::new(MockLoader::new());
     let manifest_a = make_light_manifest("guard_a", "python server.py");
     let manifest_b = make_light_manifest("guard_b", "python server.py");
@@ -448,11 +549,51 @@ async fn pending_rejoin_absence_does_not_mask_new_member_drift() {
 
     // 新成员 guard_c 装箱进同一宿主（真实成员集变化）
     assert_eq!(invoker.resolve_host_key(&manifest_c), host_key);
+    // 指纹基线随分配表成员集同步：假宿主（ping）无法应答 load_member，补齐失败
+    // 走 30s 超时——与 PLUGIN_FINGERPRINT_TTL 同量级，TTL 过期后并集指纹会把
+    // 「成员集变化」误判代码过期 → 整组重建（本夹具无插件目录必败）。基线同步
+    // 后 stale 判定只反映进程内容，与用例语义（容错复用存活宿主）一致。
+    invoker.refresh_union_fingerprint_baseline(&host_key);
 
-    let result = invoker.get_or_create_mcp_client(&manifest_b).await;
-    let err = match result {
+    // 在位成员 b 的调用：非调用方成员（c）补齐失败不得连坐——复用存活宿主
+    let client = invoker
+        .get_or_create_mcp_client(&manifest_b)
+        .await
+        .expect("非调用方成员补齐失败不得连坐整组：在位调用方应复用存活宿主");
+    assert!(
+        client.read().await.is_alive().await,
+        "旧宿主进程不得被 kill"
+    );
+    assert!(
+        invoker.mcp_clients.read().get(&host_key).is_some(),
+        "宿主缓存必须保留"
+    );
+    {
+        let cooldown = invoker.member_retry_cooldown.read();
+        let map = cooldown.get(&host_key).cloned().unwrap_or_default();
+        assert!(
+            map.contains_key("guard_c"),
+            "新成员补齐失败须进入 30s 冷却（漂移未被掩盖）：{map:?}"
+        );
+        assert!(
+            !map.contains_key("guard_a"),
+            "暂离成员不参与补齐尝试：{map:?}"
+        );
+    }
+    assert!(
+        !invoker
+            .spawned_members
+            .read()
+            .get(&host_key)
+            .map(|m| m.contains(&"guard_c".to_string()))
+            .unwrap_or(false),
+        "补齐失败成员不得记入进程成员集"
+    );
+
+    // guard_c 自己被调用：调用方缺席 → 仍走整组 respawn（可观测终局与旧语义一致）
+    let err = match invoker.get_or_create_mcp_client(&manifest_c).await {
         Err(e) => e,
-        Ok(_) => panic!("新成员装箱必须触发整宿主 respawn，暂离排除不得掩盖真实漂移"),
+        Ok(_) => panic!("缺位成员被调用必须触发整宿主 respawn，不得复用旧进程"),
     };
     assert_eq!(
         err.code.as_deref(),
@@ -472,55 +613,12 @@ async fn soft_unloaded_member_call_loads_it_back_into_live_host() {
     // **自己**被调用 → 进程无其服务面 → 按权威（分配表）把它一个载回**同一
     // 进程**（agentos/load_member）：旧进程与其余成员不动、不整组 respawn；
     // 载回后调用恢复、待重加入标记撤销、镜像记账并入。
-    let ok = std::process::Command::new(python_exe())
-        .arg("-c")
-        .arg("import agentos_plugin_sdk, mcp")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+    if !python_sdk_available() {
         eprintln!("python 或 agentos_plugin_sdk 不可用，跳过按需载回端到端");
         return;
     }
 
-    let tmp = tempfile::tempdir().unwrap();
-    for (dirname, pid) in [("a_service", "a_service"), ("b_service", "b_service")] {
-        let member_dir = tmp.path().join("tools").join(dirname);
-        std::fs::create_dir_all(&member_dir).unwrap();
-        std::fs::write(
-            member_dir.join("plugin.json"),
-            format!(r#"{{"id": "{pid}"}}"#),
-        )
-        .unwrap();
-        std::fs::write(
-            member_dir.join("server.py"),
-            format!(
-                concat!(
-                    "from agentos_plugin_sdk import AgentOSPlugin\n",
-                    "plugin = AgentOSPlugin(\"{pid}\")\n",
-                    "@plugin.tool(name='probe', schema={{'type': 'object'}})\n",
-                    "async def probe() -> dict:\n",
-                    "    return {{'value': 1}}\n",
-                ),
-                pid = pid,
-            ),
-        )
-        .unwrap();
-    }
-    let host_py = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../plugins/shared/_host/host.py");
-    let shared_root = tmp.path().to_string_lossy().replace('\\', "/");
-    let driver = format!(
-        r#"
-import sys
-sys.path.insert(0, r"{host_py_dir}")
-import host
-sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service,b_service"],
-                   shared_root=__import__("pathlib").Path(r"{shared_root}")))
-"#,
-        host_py_dir = host_py.parent().unwrap().display(),
-        shared_root = shared_root,
-    );
+    let (_tmp, driver) = write_members_driver(&["a_service", "b_service"], "a_service,b_service");
 
     let loader = Arc::new(MockLoader::new());
     let manifest_a = make_light_manifest("a_service", "python server.py");
@@ -531,25 +629,7 @@ sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service,b
     invoker.assign_light_host_with("a_service", "light", 6);
     invoker.assign_light_host_with("b_service", "light", 6);
 
-    let mut client = McpClient::new_stdio(
-        python_exe().to_string(),
-        vec!["-c".to_string(), driver.clone()],
-    );
-    client.connect().await.expect("真宿主 spawn 应成功");
-    client
-        .initialize(&serde_json::json!({}))
-        .await
-        .expect("握手应成功");
-    let host_key = "group:light:1".to_string();
-    let shared = Arc::new(tokio::sync::RwLock::new(client));
-    invoker
-        .mcp_clients
-        .write()
-        .insert(host_key.clone(), Arc::clone(&shared));
-    invoker
-        .spawned_members
-        .write()
-        .insert(host_key.clone(), invoker.host_members(&host_key));
+    let (host_key, shared) = spawn_and_register(&invoker, &driver).await;
     invoker.touch_member_last_used("a_service");
     invoker.touch_member_last_used("b_service");
     backdate_idle(&invoker, "a_service", 40_000);
@@ -606,55 +686,12 @@ async fn lazy_member_boxed_into_live_host_is_loaded_in_place() {
     // 惰性装箱（真宿主端到端，ADR 2026-10-29）：新成员装箱进已存活未满宿主后，
     // 首次调用按权威（分配表）把它载入**同一进程**（agentos/load_member），
     // 不再整组 respawn——宿主进程、其余成员与它们的在飞调用都不动。
-    let ok = std::process::Command::new(python_exe())
-        .arg("-c")
-        .arg("import agentos_plugin_sdk, mcp")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+    if !python_sdk_available() {
         eprintln!("python 或 agentos_plugin_sdk 不可用，跳过惰性装箱载入端到端");
         return;
     }
 
-    let tmp = tempfile::tempdir().unwrap();
-    for pid in ["a_service", "c_service"] {
-        let member_dir = tmp.path().join("tools").join(pid);
-        std::fs::create_dir_all(&member_dir).unwrap();
-        std::fs::write(
-            member_dir.join("plugin.json"),
-            format!(r#"{{"id": "{pid}"}}"#),
-        )
-        .unwrap();
-        std::fs::write(
-            member_dir.join("server.py"),
-            format!(
-                concat!(
-                    "from agentos_plugin_sdk import AgentOSPlugin\n",
-                    "plugin = AgentOSPlugin(\"{pid}\")\n",
-                    "@plugin.tool(name='probe', schema={{'type': 'object'}})\n",
-                    "async def probe() -> dict:\n",
-                    "    return {{'value': 1}}\n",
-                ),
-                pid = pid,
-            ),
-        )
-        .unwrap();
-    }
-    let host_py = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../plugins/shared/_host/host.py");
-    let shared_root = tmp.path().to_string_lossy().replace('\\', "/");
-    let driver = format!(
-        r#"
-import sys
-sys.path.insert(0, r"{host_py_dir}")
-import host
-sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service"],
-                   shared_root=__import__("pathlib").Path(r"{shared_root}")))
-"#,
-        host_py_dir = host_py.parent().unwrap().display(),
-        shared_root = shared_root,
-    );
+    let (_tmp, driver) = write_members_driver(&["a_service", "c_service"], "a_service");
 
     let loader = Arc::new(MockLoader::new());
     let manifest_a = make_light_manifest("a_service", "python server.py");
@@ -664,22 +701,7 @@ sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service"]
     let invoker = PluginInvokerImpl::new(loader);
     invoker.assign_light_host_with("a_service", "light", 6);
 
-    let mut client = McpClient::new_stdio(python_exe().to_string(), vec!["-c".to_string(), driver]);
-    client.connect().await.expect("真宿主 spawn 应成功");
-    client
-        .initialize(&serde_json::json!({}))
-        .await
-        .expect("握手应成功");
-    let host_key = "group:light:1".to_string();
-    let shared = Arc::new(tokio::sync::RwLock::new(client));
-    invoker
-        .mcp_clients
-        .write()
-        .insert(host_key.clone(), Arc::clone(&shared));
-    invoker
-        .spawned_members
-        .write()
-        .insert(host_key.clone(), invoker.host_members(&host_key));
+    let (host_key, shared) = spawn_and_register(&invoker, &driver).await;
     invoker.touch_member_last_used("a_service");
 
     // 新成员装箱进同一未满宿主（指纹仍在 TTL 新鲜窗口内 = 生产时序）
@@ -731,55 +753,12 @@ async fn test_idle_gc_skips_member_unload_while_host_serves_inflight_calls() {
     // 等待 67s 被响应，响应路由到重 spawn 后的新进程报「请求不存在」，等待死于
     // 300s 桥面界）。宿主排空后的下一轮 GC 必须照常软卸载（门是延后不是禁止）。
     // python/SDK 不可用时跳过（与端到端用例同款探针）。
-    let ok = std::process::Command::new(python_exe())
-        .arg("-c")
-        .arg("import agentos_plugin_sdk, mcp")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+    if !python_sdk_available() {
         eprintln!("python 或 agentos_plugin_sdk 不可用，跳过 GC 宿主在飞门端到端");
         return;
     }
 
-    let tmp = tempfile::tempdir().unwrap();
-    for (dirname, pid) in [("a_service", "a_service"), ("b_service", "b_service")] {
-        let member_dir = tmp.path().join("tools").join(dirname);
-        std::fs::create_dir_all(&member_dir).unwrap();
-        std::fs::write(
-            member_dir.join("plugin.json"),
-            format!(r#"{{"id": "{pid}"}}"#),
-        )
-        .unwrap();
-        std::fs::write(
-            member_dir.join("server.py"),
-            format!(
-                concat!(
-                    "from agentos_plugin_sdk import AgentOSPlugin\n",
-                    "plugin = AgentOSPlugin(\"{pid}\")\n",
-                    "@plugin.tool(name='probe', schema={{'type': 'object'}})\n",
-                    "async def probe() -> dict:\n",
-                    "    return {{'value': 1}}\n",
-                ),
-                pid = pid,
-            ),
-        )
-        .unwrap();
-    }
-    let host_py = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../plugins/shared/_host/host.py");
-    let shared_root = tmp.path().to_string_lossy().replace('\\', "/");
-    let driver = format!(
-        r#"
-import sys
-sys.path.insert(0, r"{host_py_dir}")
-import host
-sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service,b_service"],
-                   shared_root=__import__("pathlib").Path(r"{shared_root}")))
-"#,
-        host_py_dir = host_py.parent().unwrap().display(),
-        shared_root = shared_root,
-    );
+    let (_tmp, driver) = write_members_driver(&["a_service", "b_service"], "a_service,b_service");
 
     let loader = Arc::new(MockLoader::new());
     loader.add_manifest(make_light_manifest("a_service", "python server.py"));
@@ -788,22 +767,7 @@ sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service,b
     invoker.assign_light_host_with("a_service", "light", 6);
     invoker.assign_light_host_with("b_service", "light", 6);
 
-    let mut client = McpClient::new_stdio(python_exe().to_string(), vec!["-c".to_string(), driver]);
-    client.connect().await.expect("真宿主 spawn 应成功");
-    client
-        .initialize(&serde_json::json!({}))
-        .await
-        .expect("握手应成功");
-    let host_key = "group:light:1".to_string();
-    let shared = Arc::new(tokio::sync::RwLock::new(client));
-    invoker
-        .mcp_clients
-        .write()
-        .insert(host_key.clone(), Arc::clone(&shared));
-    invoker
-        .spawned_members
-        .write()
-        .insert(host_key.clone(), invoker.host_members(&host_key));
+    let (host_key, shared) = spawn_and_register(&invoker, &driver).await;
     invoker.touch_member_last_used("a_service");
     invoker.touch_member_last_used("b_service");
     // a_service 空闲远超任何合理阈值（默认 300s；40_000s 对 env 覆盖也免疫）；
@@ -865,13 +829,7 @@ async fn test_reload_member_failure_branches_keep_fingerprint_stale() {
     // 缺 reloaded=true → 判失败。两者都必须 Err（watcher 回退整组驱逐），且
     // **不刷新指纹记账**——失败即让 pull 路径按指纹差整组 respawn，语义安全。
     // python/SDK 不可用时跳过（与端到端用例同款探针）。
-    let ok = std::process::Command::new(python_exe())
-        .arg("-c")
-        .arg("import agentos_plugin_sdk, mcp")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+    if !python_sdk_available() {
         eprintln!("python 或 agentos_plugin_sdk 不可用，跳过 reload 失败分支");
         return;
     }
@@ -946,13 +904,7 @@ async fn test_reload_member_response_implies_member_on_load_completed() {
     // 后续每次 execute 都空等（实况：tool_schema 换入后工具面恒空，当日 6 次
     // 换入全部失接线直至整组重建）。本用例以真 host.py 端到端钉住：
     // 换入后调用成员工具，必须读到 on_load 写下的状态。
-    let ok = std::process::Command::new(python_exe())
-        .arg("-c")
-        .arg("import agentos_plugin_sdk, mcp")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+    if !python_sdk_available() {
         eprintln!("python 或 agentos_plugin_sdk 不可用，跳过 reload on_load 契约端到端");
         return;
     }
@@ -1047,13 +999,7 @@ async fn test_reload_member_budget_covers_slow_member_initialization() {
     // 放大器（一个成员慢初始化 → 全组陪葬 9s 冷启动）。预算须明显大于
     // 合理的慢初始化上界；真挂死宿主仍由本超时 fail-closed 兜底（Err →
     // watcher 回退整组驱逐）。
-    let ok = std::process::Command::new(python_exe())
-        .arg("-c")
-        .arg("import agentos_plugin_sdk, mcp")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+    if !python_sdk_available() {
         eprintln!("python 或 agentos_plugin_sdk 不可用，跳过 reload 预算用例");
         return;
     }
@@ -1369,14 +1315,16 @@ async fn test_member_set_change_triggers_full_host_respawn() {
 }
 #[tokio::test]
 async fn test_lazy_member_boxed_into_live_host_triggers_respawn() {
-    // 惰性装箱漂移（缺陷回归）：新 light 成员装箱进**已 spawn 的未满宿主**后，
-    // 宿主进程成员集必须重建——否则复用旧进程（成员集在 spawn 时定格）会
-    // 报 MCP [-32602] tool not found。
+    // 惰性装箱漂移（缺陷回归，2026-12-10 随 9d3875cf3 新语义改写）：新 light 成员
+    // 装箱进**已 spawn 的未满宿主**后，宿主进程成员集不得再被旧进程静默复用——
+    // 否则缺该成员服务面会报 MCP [-32602] tool not found。
     //
     // 与 test_member_set_change_triggers_full_host_respawn 的差异：该测试把
     // 指纹回写至 TTL 窗外绕过 TTL 门；本测试指纹保持**新鲜**（spawn 后立即装箱的
     // 真实时序）——缺陷正是 TTL 门（PLUGIN_FINGERPRINT_TTL）短路了成员集漂移检测，装箱调用本身
     // 落在 TTL 窗口内，fast path 直接复用旧进程。
+    // 新语义下分两段钉：①在位调用方 guard_a 的调用→非调用方成员 b 补齐失败不连坐，
+    // 复用存活宿主且 b 进入冷却；②b 自己被调用（调用方缺席）→整组 respawn。
     let loader = Arc::new(MockLoader::new());
     let manifest_a = make_light_manifest("guard_a", "python server.py");
     let manifest_b = make_light_manifest("guard_b", "python server.py");
@@ -1409,13 +1357,48 @@ async fn test_lazy_member_boxed_into_live_host_triggers_respawn() {
         host_key,
         "未满宿主优先塞入（缺陷场景：装箱复用已 spawn 宿主）"
     );
+    // 指纹基线随分配表成员集同步：假宿主（ping）无法应答 load_member，补齐失败
+    // 走 30s 超时——与 PLUGIN_FINGERPRINT_TTL 同量级，TTL 过期后并集指纹会把
+    // 「成员集变化」误判代码过期 → 整组重建（本夹具无插件目录必败）。基线同步
+    // 后 stale 判定只反映进程内容，与用例语义（容错复用存活宿主）一致。
+    invoker.refresh_union_fingerprint_baseline(&host_key);
 
-    let result = invoker.get_or_create_mcp_client(&manifest_a).await;
-    // respawn 必须被触发：host 命令解析先于 spawn 失败（_host 未落地，
-    // HOST_DIR_NOT_FOUND）——不得返回缓存实例（旧进程成员集无 b）
-    let err = match result {
+    // ① 在位调用方 a 的调用：b 的补齐失败不得连坐——复用存活宿主
+    let client = invoker
+        .get_or_create_mcp_client(&manifest_a)
+        .await
+        .expect("非调用方成员补齐失败不得连坐整组：在位调用方应复用存活宿主");
+    assert!(
+        client.read().await.is_alive().await,
+        "旧宿主进程不得被 kill"
+    );
+    assert!(
+        invoker.mcp_clients.read().get(&host_key).is_some(),
+        "宿主缓存必须保留"
+    );
+    {
+        let cooldown = invoker.member_retry_cooldown.read();
+        let map = cooldown.get(&host_key).cloned().unwrap_or_default();
+        assert!(
+            map.contains_key("guard_b"),
+            "新成员补齐失败须进入 30s 冷却：{map:?}"
+        );
+    }
+    assert!(
+        !invoker
+            .spawned_members
+            .read()
+            .get(&host_key)
+            .map(|m| m.contains(&"guard_b".to_string()))
+            .unwrap_or(false),
+        "补齐失败成员不得记入进程成员集"
+    );
+
+    // ② b 自己被调用：调用方缺席 → 整组 respawn（host 命令解析先于 spawn 失败，
+    // _host 未落地 → HOST_DIR_NOT_FOUND）——终局仍不得复用缺 b 服务面的旧进程
+    let err = match invoker.get_or_create_mcp_client(&manifest_b).await {
         Err(e) => e,
-        Ok(_) => panic!("装箱到已存活宿主后必须触发整宿主 respawn，不得复用旧进程"),
+        Ok(_) => panic!("缺位成员被调用必须触发整宿主 respawn，不得复用旧进程"),
     };
     assert_eq!(
         err.code.as_deref(),
@@ -1622,55 +1605,12 @@ async fn pull_path_member_swap_avoids_eviction_e2e() {
     // 代码变更 → fast path 判 stale → 成员级定位（每成员表 diff）→ 定向
     // reload_member 进程内换入 → 宿主进程/连接不动（同一客户端 Arc 复用），
     // 且 spawn 每成员指纹表同步刷新（否则 pull diff 永远误报该成员仍需热换）。
-    let ok = std::process::Command::new(python_exe())
-        .arg("-c")
-        .arg("import agentos_plugin_sdk, mcp")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+    if !python_sdk_available() {
         eprintln!("python 或 agentos_plugin_sdk 不可用，跳过 pull 成员级热换端到端");
         return;
     }
 
-    let tmp = tempfile::tempdir().unwrap();
-    for (dirname, pid) in [("a_service", "a_service"), ("b_service", "b_service")] {
-        let member_dir = tmp.path().join("tools").join(dirname);
-        std::fs::create_dir_all(&member_dir).unwrap();
-        std::fs::write(
-            member_dir.join("plugin.json"),
-            format!(r#"{{"id": "{pid}"}}"#),
-        )
-        .unwrap();
-        std::fs::write(
-            member_dir.join("server.py"),
-            format!(
-                concat!(
-                    "from agentos_plugin_sdk import AgentOSPlugin\n",
-                    "plugin = AgentOSPlugin(\"{pid}\")\n",
-                    "@plugin.tool(name='probe', schema={{'type': 'object'}})\n",
-                    "async def probe() -> dict:\n",
-                    "    return {{'value': 1}}\n",
-                ),
-                pid = pid
-            ),
-        )
-        .unwrap();
-    }
-    let host_py = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../plugins/shared/_host/host.py");
-    let shared_root = tmp.path().to_string_lossy().replace('\\', "/");
-    let driver = format!(
-        r#"
-import sys
-sys.path.insert(0, r"{host_py_dir}")
-import host
-sys.exit(host.main(["--group", "light", "--slot", "1", "--members", "a_service,b_service"],
-                   shared_root=__import__("pathlib").Path(r"{shared_root}")))
-"#,
-        host_py_dir = host_py.parent().unwrap().display(),
-        shared_root = shared_root,
-    );
+    let (tmp, driver) = write_members_driver(&["a_service", "b_service"], "a_service,b_service");
 
     let loader = Arc::new(MockLoader::new());
     let manifest_a = make_light_manifest("a_service", "python server.py");
@@ -1800,13 +1740,7 @@ async fn pull_path_member_swap_failure_falls_back_to_whole_rebuild_e2e() {
     // D2 两段式失败沿（真进程应答）：宿主未注册 reload_member 请求（旧宿主
     // 形态）→ 协议错误 → 必须回退既有整组驱逐重建，语义终点与现状一致
     // （旧进程被 kill、缓存逐出、下次调用走 respawn）。
-    let ok = std::process::Command::new(python_exe())
-        .arg("-c")
-        .arg("import agentos_plugin_sdk, mcp")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    if !ok {
+    if !python_sdk_available() {
         eprintln!("python 或 agentos_plugin_sdk 不可用，跳过 pull 热换失败回退端到端");
         return;
     }

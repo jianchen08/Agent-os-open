@@ -58,20 +58,30 @@ def _load_resource_merge_tool() -> Any:
                     "git_merge_abort", "cleanup",
                 ],
             },
-            "workspace": {"type": "string"},
-            "target_files": {"type": "array", "items": {"type": "string"}},
-            "target_dir": {"type": "string"},
-            "message": {"type": "string"},
-            "checkpoint_id": {"type": "string"},
+            "workspace": {"type": "string", "description": "工作空间目录（绝对路径或相对项目根）"},
+            "target_files": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "merge：限定合并范围的文件（相对 workspace）；缺省取全部变更",
+            },
+            "target_dir": {"type": "string", "description": "merge：合并目标目录；缺省项目根"},
+            "message": {"type": "string", "description": "git_commit：提交消息"},
+            "checkpoint_id": {"type": "string", "description": "merge（copy）的 diff 基线：只合并该 commit 到 HEAD 已提交的变更；缺省与 HEAD 比（含未提交改动）；rollback 不用"},
             "merge_strategy": {
                 "type": "string",
                 "enum": ["copy", "git_merge", "git_merge_no_ff"],
                 "default": "copy",
+                "description": "merge：copy=逐文件复制到 target_dir；git_merge/git_merge_no_ff=合进主仓库（需已 prepare，冲突自动中止并报冲突文件）",
             },
         },
         "required": ["action", "workspace"],
     },
-    description="基于 git worktree 的资源合并与回滚",
+    description=(
+        "worktree 工作空间：prepare 建分支工作区 / merge 合并回目标目录 / "
+        "rollback 丢弃未提交改动与未跟踪文件 / cleanup 移除 worktree 与分支；"
+        "git_status/git_diff/git_log 只读，git_commit 提交全部变更，git_merge_abort 中止主仓库 merge。"
+        "通常系统自动调用，手动主要用 git_diff、rollback。"
+    ),
 )
 async def resource_merge(**kwargs: dict[str, Any]) -> dict[str, Any]:
     """资源合并与回滚。"""

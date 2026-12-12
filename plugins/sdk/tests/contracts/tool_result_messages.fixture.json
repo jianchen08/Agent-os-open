@@ -266,5 +266,152 @@
         }
       ]
     }
+  ],
+  "v2_roundtrip_vectors": [
+    {
+      "name": "v2_key_passthrough",
+      "form": "key",
+      "content": "# 标题\n\n正文第二行，逐字保留。",
+      "msg": {
+        "role": "tool",
+        "tool_call_id": "call_k1",
+        "content": "# 标题\n\n正文第二行，逐字保留。",
+        "tool_result": {
+          "call_id": "call_k1",
+          "tool_name": "file_read",
+          "success": true,
+          "error": null,
+          "data": {
+            "file": "D:\\w\\a.md",
+            "lines": 2,
+            "content": "# 标题\n\n正文第二行，逐字保留。"
+          },
+          "metadata": null,
+          "duration_ms": 3.0
+        }
+      }
+    },
+    {
+      "name": "v2_error_form",
+      "form": "err",
+      "content": "Error: Agent level L1 not allowed to call: file_write",
+      "msg": {
+        "role": "tool",
+        "tool_call_id": "call_e1",
+        "content": "Error: Agent level L1 not allowed to call: file_write",
+        "tool_result": {
+          "call_id": "call_e1",
+          "tool_name": "file_write",
+          "success": false,
+          "error": "Agent level L1 not allowed to call: file_write",
+          "data": null,
+          "metadata": {
+            "decided_by": "level_guard"
+          },
+          "duration_ms": 0.0
+        }
+      }
+    },
+    {
+      "name": "v2_error_form_unknown_fallback",
+      "form": "err",
+      "content": "Error: unknown",
+      "msg": {
+        "role": "tool",
+        "tool_call_id": "call_e2",
+        "content": "Error: unknown",
+        "tool_result": {
+          "call_id": "call_e2",
+          "tool_name": "bash_execute",
+          "success": false,
+          "error": null,
+          "data": null,
+          "metadata": null,
+          "duration_ms": 0.0
+        }
+      }
+    },
+    {
+      "name": "v2_yaml_derived",
+      "form": "yaml",
+      "content": "output: done\nstatus: ok\n",
+      "msg": {
+        "role": "tool",
+        "tool_call_id": "call_y1",
+        "content": "output: done\nstatus: ok\n",
+        "tool_result": {
+          "call_id": "call_y1",
+          "tool_name": "bash_execute",
+          "success": true,
+          "error": null,
+          "data": {
+            "status": "ok",
+            "output": "done"
+          },
+          "metadata": null,
+          "duration_ms": 5.0
+        }
+      }
+    },
+    {
+      "name": "v2_yaml_derived_null_data_empty_content",
+      "form": "yaml",
+      "content": "",
+      "msg": {
+        "role": "tool",
+        "tool_call_id": "call_y2",
+        "content": "",
+        "tool_result": {
+          "call_id": "call_y2",
+          "tool_name": "noop",
+          "success": true,
+          "error": null,
+          "data": null,
+          "metadata": null,
+          "duration_ms": 0.0
+        }
+      }
+    },
+    {
+      "name": "v2_failsafe_truncation_note",
+      "form": "verbatim",
+      "content": "output: done\nstatus: ok\n\n\n\n⚠️ 本次输出因达到 max_tokens 被截断，结果可能基于不完整参数。",
+      "msg": {
+        "role": "tool",
+        "tool_call_id": "call_t1",
+        "content": "output: done\nstatus: ok\n\n\n\n⚠️ 本次输出因达到 max_tokens 被截断，结果可能基于不完整参数。",
+        "tool_result": {
+          "call_id": "call_t1",
+          "tool_name": "bash_execute",
+          "success": true,
+          "error": null,
+          "data": {
+            "status": "ok",
+            "output": "done"
+          },
+          "metadata": null,
+          "duration_ms": 5.0
+        }
+      }
+    },
+    {
+      "name": "v2_failsafe_synthetic_marker",
+      "form": "verbatim",
+      "content": "[系统合成] 工具调用 call_s1 未返回结果（插件退出，已合成终态）。",
+      "msg": {
+        "role": "tool",
+        "tool_call_id": "call_s1",
+        "content": "[系统合成] 工具调用 call_s1 未返回结果（插件退出，已合成终态）。",
+        "tool_result": {
+          "call_id": "call_s1",
+          "tool_name": "long_tool",
+          "success": false,
+          "error": "plugin exited without result",
+          "data": null,
+          "metadata": null,
+          "duration_ms": 120000.0
+        }
+      }
+    }
   ]
 }

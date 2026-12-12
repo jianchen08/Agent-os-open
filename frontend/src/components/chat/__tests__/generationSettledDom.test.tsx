@@ -53,6 +53,8 @@ vi.mock('@/hooks/queries/usePipelineRunsQuery', () => ({
   },
   readPipelineRuns: () => runs.record,
   readPipelineStates: () => ({}),
+  // 输入区小组件的单管道点拉（FE-10）：挂起态
+  usePipelineStateDetailQuery: () => ({ data: undefined }),
   invalidatePipelineRuns: () => {},
   invalidatePipelineStates: () => {},
 }))

@@ -6,10 +6,12 @@
 - home 相对 → CWD 依赖（getpath 按 cwd 解析，异 cwd 启动即 ``No Python at``）；
 - uv trampoline ``python.exe`` 另烘创建机基座路径（cfg 修复也不生效）。
 
-现役设计（与布局门禁 HOST_VENV_MISSING 载荷阶段豁免同源）：resources 不带
-venv，装后由内核 boot autoprovision（``AGENTOS_PLUGIN_VENV_AUTOPROVISION=1``，
-共享合宿宿主优先）按包内 prereqs/python + wheelhouse 在安装位原地自建——
-基座指针与 editable 天然指向安装树。
+现役设计（与布局门禁 HOST_VENV_MISSING info 级设计缺席同源）：resources 不带
+venv，装后由 uv_provision 插件批量供给（electron boot 屏障触发，ADR
+2026-11-28-plugin-uv-provision-decouple-kernel；内核 boot autoprovision 已退役）
+按包内 prereqs/python + wheelhouse 构建到用户空间登记处 active 位
+``<USER_ROOT>/plugin-venvs/<id>/.venv``（2026-12-08 落位迁移）——基座指针与
+editable 指向安装树、venv 本体随用户空间免升级删除税。
 
 做法：删除 plugins/shared 下全部 ``.venv`` 目录（_host 共享 venv 与平铺独立
 插件 venv；junction/symlink 形态摘点不穿透——rmtree 穿 junction 会误删目标树）。

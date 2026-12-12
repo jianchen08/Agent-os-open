@@ -163,6 +163,30 @@ def test_new_plugin_agent_known_ids_pass(tmp_path: Path) -> None:
     assert retired_tool_id_refs([agent_yaml]) == {}
 
 
+def test_manifest_vanishing_during_scan_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """运行态在列目录与读取之间重建 manifest（mcp_* 运行态产物）→ 跳过不崩。
+
+    内核按 config/mcp.json 再生成 plugins/shared/mcp_*（gitignore 前缀）；
+    os.walk 列出后 manifest 可被删除/重建，契约扫描按读取时刻仍在的件计。
+    """
+    import _libs.testing.tool_ids_contract as contract  # noqa: PLC0415
+
+    agent_yaml = _write_plugin_agent(tmp_path, "demo_mode", ["demo_tool"])
+    present = agent_yaml.parent.parent / "plugin.json"
+    vanished_dir = tmp_path / "plugins" / "shared" / "mcp_runtime"
+    vanished_dir.mkdir(parents=True)
+    vanished = vanished_dir / "plugin.json"  # 目录在、manifest 不在（读取窗口内消失）
+
+    monkeypatch.setattr(contract, "pruned_files", lambda base: [present, vanished])
+
+    registry = load_tool_registry(tmp_path / "plugins" / "shared")
+    plugin_ids = load_plugin_ids_with_tools(tmp_path / "plugins" / "shared")
+    assert registry == {"demo_tool": ["plugins/shared/demo_mode/plugin.json"]}
+    assert plugin_ids == {"demo_mode"}
+
+
 def test_load_agent_tool_ids_absent_and_malformed(tmp_path: Path) -> None:
     """未声明 tool_ids → None；声明为非列表 → ValueError（畸形配置不静默放行）。"""
     absent = tmp_path / "absent.yaml"

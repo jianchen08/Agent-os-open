@@ -182,6 +182,47 @@ impl PluginInvokerImpl {
             .unwrap_or(0)
     }
 
+    /// 全体成员最近一次调用距今秒数（取最小 elapsed = 最近使用的成员；无任何
+    /// 记账 = None）。排水活跃度门控（KE-5 b4）读面：只读 [`Self::touch_member_last_used`]
+    /// 写入的成员记账，零 spawn、零探测、不 touch（与 [`Self::host_inflight`] 同
+    /// 只读语义）。InProcess native 调用不进该记账——其执行期由在飞 run 登记
+    /// （`run_activity`）兜住，门控两条件是 OR。
+    pub(super) fn last_call_age_secs_impl(&self) -> Option<u64> {
+        self.member_last_used
+            .read()
+            .values()
+            .map(|t| t.elapsed().as_secs())
+            .min()
+    }
+
+    /// 记录成员被某管道的 run 使用过（A5 空闲 GC 门数据面；空 id 忽略）。
+    ///
+    /// 关联只在 GC 拍首按 core 在飞 run 表裁剪：run 结束后关联自然消失，
+    /// 卸载时机回到无活跃 run 的常态。
+    pub(super) fn note_member_used_by_pipeline(&self, plugin_id: &str, pipeline_id: &str) {
+        if pipeline_id.is_empty() {
+            return;
+        }
+        self.member_run_pipelines
+            .write()
+            .entry(plugin_id.to_string())
+            .or_default()
+            .insert(pipeline_id.to_string());
+    }
+
+    /// 成员是否被仍在飞的 run 使用过（A5 门）：关联管道集按在飞表裁剪后非空。
+    fn member_used_by_active_run(&self, plugin_id: &str) -> bool {
+        let active = agentos_core::run_activity::global();
+        let mut map = self.member_run_pipelines.write();
+        match map.get_mut(plugin_id) {
+            Some(pipelines) => {
+                pipelines.retain(|p| active.is_active(p));
+                !pipelines.is_empty()
+            }
+            None => false,
+        }
+    }
+
     /// 残留 pin 豁免上限（秒）：环境变量 AGENTOS_INFLIGHT_PIN_MAX_SECS 覆盖
     /// （0 = 关闭豁免，保守逃生口），缺省 [`DEFAULT_INFLIGHT_PIN_MAX_SECS`]。
     pub(super) fn inflight_pin_ceiling_secs(&self) -> u64 {
@@ -271,6 +312,15 @@ impl PluginInvokerImpl {
         // 调用零开销零行为变化；>0 时按 LRU 配额 + TTL 硬顶 + 轮换候选排除
         // 判定（见 host_pool 模块注释）。
         let pool_exempt = self.pool_exempt_hosts_for_pass().await;
+        // A5：在飞 run 关联裁剪——关联管道全部结束 → 摘除条目（映射有界，
+        // 不随历史调用无界增长）；仍活跃的关联保留到本拍判定。
+        {
+            let active = agentos_core::run_activity::global();
+            self.member_run_pipelines.write().retain(|_, pipelines| {
+                pipelines.retain(|p| active.is_active(p));
+                !pipelines.is_empty()
+            });
+        }
         // 快照当前所有"活跃"成员 id，避免长时间持锁
         let candidates: Vec<String> = {
             let mut keys: Vec<String> = self.member_last_used.read().keys().cloned().collect();
@@ -306,6 +356,21 @@ impl PluginInvokerImpl {
                 self.member_last_used.write().remove(&plugin_id);
                 continue;
             };
+            // A5 活跃 run 门（用户裁定 2026-12-09 A5）：成员被仍未结束的 run
+            // 使用过 → 本拍不卸载，延到 run 结束后的空闲拍。run 执行期成员
+            // 空闲计时跨过阈值不得触发冷换入（活跃任务内反复卸载/重载 =
+            // WP-I A5 的 0.5–3.6 s 工具调用尖峰源）；无活跃 run 时关联已空，
+            // 卸载时机与既有语义逐字一致。
+            if self.member_used_by_active_run(&plugin_id) {
+                info!(
+                    plugin = %plugin_id,
+                    host = %host_key,
+                    idle_secs = idle_secs,
+                    threshold = threshold,
+                    "Member idle-unload skipped: used by in-flight run"
+                );
+                continue;
+            }
             // 保活池免杀（宿主粒度，ADR 2026-10-19 D1）：配额内且 TTL 未顶且
             // 非轮换候选的宿主不回收——成员软卸载与整组 kill 都跳过，进程与
             // 服务面保持完整（下次调用 fast path 直接复用，冷启归零）。idle

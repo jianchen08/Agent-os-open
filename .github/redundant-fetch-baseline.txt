@@ -1,0 +1,4 @@
+# D20 redundant-fetch 基线棘轮（只减不增）——scripts/check_redundant_fetch.py 消费
+# 首扫冻结 2026-12-11（P5 切片A，统一判断体系 D 表 D20；AC 真值 = M-ENGINE AC-3「无冗余取用」）。
+# 存量 0：点查/缓存命中可辨机制面五锚点全在位（切片回退可辨/点键切片/任务域点查读面/工具结果缓存面）。
+fetch_distinction_missing: 0

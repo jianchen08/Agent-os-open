@@ -5,4 +5,4 @@
 # 2026-11-17 推送轮：ws_session.rs/store.rs/context_window_guard 三冻结件越顶增长（372 未推送提交期无全量闸面），
 # 移行 file-length-exemptions.txt 挂账（拆分/缩回后回基线），见豁免件归因。
 # 收紧：--generate（不回松不扩员）或手工删行；放宽：不允许。
-kernel/crates/mcp/src/client.rs 4913
+kernel/crates/mcp/src/client.rs 4587

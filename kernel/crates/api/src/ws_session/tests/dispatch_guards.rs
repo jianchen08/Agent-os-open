@@ -3,11 +3,11 @@ use super::*;
 
 use agentos_session::EventSink;
 
-use agentos_session::router::InboundRouter;
+use super::support::{seed_three_slot_history, CapturingSink};
 
-use super::support::{seed_three_slot_history, CapturingSink, ErrUserInputDispatcher};
+use super::segments::segment_dispatcher;
 
-use super::super::{emit_plugin_error_events, handle_inbound, SessionRoundEvents};
+use super::super::{emit_plugin_error_events, SessionRoundEvents};
 
 // ── thread 归属校验（M1）：映射注册/回放门禁 ──
 // thread_id 完全来自客户端帧；thread→user 映射是事件单播与断线回放的
@@ -592,373 +592,53 @@ async fn regenerate_edit_resend_old_user_text_restorable_via_segment() {
     );
 }
 
-/// 预置激活场景：u@0 + gen1 代（A/B，已冻结为段 seg_gen1）+ 当前代
-/// （新A/新B/新C，比 gen1 长）。run 簿记不落（无 running run，激活不设防）。
-async fn seed_activate_history(store: &Arc<dyn StorageBackend>, pid: &str) {
-    let a = json!({"role": "assistant", "content": "旧A"});
-    let b = json!({"role": "assistant", "content": "旧B"});
-    store
-        .apply_messages_ops_to_table(
-            pid,
-            "default",
-            &[
-                json!({"op": "set", "seq": 0, "msg": {"role": "user", "content": "问"}}),
-                json!({"op": "set", "seq": 1, "msg": a}),
-                json!({"op": "set", "seq": 2, "msg": b}),
-                json!({
-                    "op": "freeze_segment", "id": "seg_gen1",
-                    "base_seq": 1, "base_len": 2, "visible_to": "",
-                    "preview": "旧A", "members": [a, b],
-                }),
-            ],
-        )
-        .await
-        .unwrap();
-    // 当前代（3 条 > gen1 的 2 条）
-    store
-        .apply_messages_ops_to_table(
-            pid,
-            "default",
-            &[
-                json!({"op": "set", "seq": 1, "msg": {"role": "assistant", "content": "新A"}}),
-                json!({"op": "set", "seq": 2, "msg": {"role": "assistant", "content": "新B"}}),
-                json!({"op": "set", "seq": 3, "msg": {"role": "assistant", "content": "新C"}}),
-            ],
-        )
-        .await
-        .unwrap();
-    store
-        .create_session(&session_record(Some(pid)))
-        .await
-        .unwrap();
-    store
-        .link_pipeline_session(pid, "T1", "default")
-        .await
-        .unwrap();
-}
-
-/// 接线 dispatcher + 捕获 sink（segment_activate 测试共用：ack 事件直达断言）。
-fn segment_dispatcher(
-    store: &Arc<dyn StorageBackend>,
-    frames: &Arc<Mutex<Vec<String>>>,
-) -> EngineDispatcher {
-    let coordinator = Arc::new(agentos_session::SessionCoordinator::new());
-    coordinator.register_thread("T1", "u1");
-    coordinator.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
-    let mut state = crate::routes::AppState::new();
-    state.store = Some(store.clone());
-    state.session = Some(coordinator);
-    EngineDispatcher::new(state)
-}
-
-fn frames_of_type(frames: &[String], event_type: &str) -> Vec<serde_json::Value> {
-    frames
-        .iter()
-        .filter(|f| f.contains(&format!("\"{event_type}\"")))
-        .map(|f| serde_json::from_str(f).unwrap())
-        .collect()
-}
-
+/// 段激活族（4 用例）与管道身份解析族（5 用例）：用例体单源于
+/// `super::segments`（segments.rs 为正本，`case_*` 共享函数），此处为同名薄壳
+/// 委托——用例项与断言语义与单源前逐一相同。
 #[tokio::test]
 async fn segment_activate_freezes_suffix_writes_back_and_clears_extra_slots() {
-    // 后缀整段替换（§2.5）：当前 [base_seq..末尾]（3 条 > 目标 2 条）先冻结
-    // 为新段（无损，切换不变量），目标段成员逐槽写回，多余槽 set null。
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    seed_activate_history(&store, "act1").await;
-    seed_default_user(&*store, "u1").await;
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    let dispatcher = segment_dispatcher(&store, &frames);
-
-    dispatcher
-        .dispatch_segment_activate("u1", "T1", "act1", "seg_gen1")
-        .await
-        .unwrap();
-
-    // 启用序列写回：seq0 user 不动，seq1/2 回到 gen1，seq3（多余槽）清空
-    let rows = sqlite
-        .get_slot_messages_by_pipeline("act1", "default", MessageQueryOpts::default())
-        .unwrap();
-    let got: Vec<(u32, String)> = rows
-        .iter()
-        .map(|r| {
-            (
-                r.seq_in_branch,
-                r.content_preview.clone().unwrap_or_default(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        got,
-        vec![(0, "问".into()), (1, "旧A".into()), (2, "旧B".into())],
-        "目标段写回 + 多余槽清空"
-    );
-
-    // 当前后缀已先冻结为新段（旧代无损可切回）
-    let segments = store
-        .list_message_segments("act1", "default")
-        .await
-        .unwrap();
-    assert_eq!(segments.len(), 2, "gen1 段 + 新冻结后缀段");
-    let frozen = segments.iter().find(|s| s.id != "seg_gen1").expect("新段");
-    assert_eq!((frozen.base_seq, frozen.base_len), (1, 3));
-    assert_eq!(frozen.preview.as_deref(), Some("新A"), "preview 取首条");
-    let frozen_full = store
-        .get_message_segment(&frozen.id, "default")
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        frozen_full.members.unwrap()[2]["content"],
-        "新C",
-        "被换下后缀完整入段（切换无损）"
-    );
-
-    // trace 落痕：目标段行 + 全部 ops（含 freeze op）
-    let traces = store
-        .get_step_traces_by_thread("T1", "default")
-        .await
-        .unwrap();
-    let tr = traces
-        .iter()
-        .find(|t| t.patch_data.get("action") == Some(&json!("segment_activate")))
-        .expect("激活 trace 在场");
-    assert_eq!(tr.patch_data["activated_segment"]["id"], "seg_gen1");
-    let ops = tr.patch_data["messages"]["_ops"].as_array().unwrap();
-    assert_eq!(ops[0]["op"], "freeze_segment", "冻结先于覆写");
-
-    // ack 事件（多端对账）
-    let acks = frames_of_type(&frames.lock().unwrap(), "segment_activated");
-    assert_eq!(acks.len(), 1, "ack 恰好一次");
-    assert_eq!(acks[0]["data"]["pipeline_id"], "act1");
-    assert_eq!(acks[0]["data"]["segment_id"], "seg_gen1");
+    super::segments::case_segment_activate_freezes_suffix_writes_back_and_clears_extra_slots()
+        .await;
 }
 
 #[tokio::test]
 async fn segment_activate_target_longer_appends_new_slots() {
-    // 目标段比当前后缀长：不足槽位新增（写回按目标段内容）
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    let a = json!({"role": "assistant", "content": "A"});
-    let b = json!({"role": "assistant", "content": "B"});
-    let c = json!({"role": "assistant", "content": "C"});
-    store
-        .apply_messages_ops_to_table(
-            "act2",
-            "default",
-            &[
-                json!({"op": "set", "seq": 0, "msg": {"role": "user", "content": "问"}}),
-                json!({"op": "set", "seq": 1, "msg": a}),
-                json!({"op": "set", "seq": 2, "msg": b}),
-                json!({"op": "set", "seq": 3, "msg": c}),
-                json!({
-                    "op": "freeze_segment", "id": "seg3",
-                    "base_seq": 1, "base_len": 3, "visible_to": "",
-                    "preview": "A", "members": [a, b, c],
-                }),
-                // 当前代截短到 1 条（目标段长于当前后缀）
-                json!({"op": "set", "seq": 2, "msg": serde_json::Value::Null}),
-                json!({"op": "set", "seq": 3, "msg": serde_json::Value::Null}),
-            ],
-        )
-        .await
-        .unwrap();
-    store
-        .create_session(&session_record(Some("act2")))
-        .await
-        .unwrap();
-    store
-        .link_pipeline_session("act2", "T1", "default")
-        .await
-        .unwrap();
-    seed_default_user(&*store, "u1").await;
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    let dispatcher = segment_dispatcher(&store, &frames);
-
-    dispatcher
-        .dispatch_segment_activate("u1", "T1", "act2", "seg3")
-        .await
-        .unwrap();
-
-    let rows = sqlite
-        .get_slot_messages_by_pipeline("act2", "default", MessageQueryOpts::default())
-        .unwrap();
-    let got: Vec<(u32, String)> = rows
-        .iter()
-        .map(|r| {
-            (
-                r.seq_in_branch,
-                r.content_preview.clone().unwrap_or_default(),
-            )
-        })
-        .collect();
-    assert_eq!(
-        got,
-        vec![
-            (0, "问".into()),
-            (1, "A".into()),
-            (2, "B".into()),
-            (3, "C".into())
-        ],
-        "目标更长 → 缺失槽位逐槽补齐"
-    );
+    super::segments::case_segment_activate_target_longer_appends_new_slots().await;
 }
 
 #[tokio::test]
 async fn segment_activate_repeat_delivery_is_zero_change() {
-    // 幂等（§7.3-2）：已激活态重复投递 → 零变化（不建新段、不落 trace、
-    // 槽位不动），仅 ack 照发（多端对账）。
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    seed_activate_history(&store, "act3").await;
-    seed_default_user(&*store, "u1").await;
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    let dispatcher = segment_dispatcher(&store, &frames);
-
-    dispatcher
-        .dispatch_segment_activate("u1", "T1", "act3", "seg_gen1")
-        .await
-        .unwrap();
-    let segments_before = store
-        .list_message_segments("act3", "default")
-        .await
-        .unwrap();
-    let slots_before = sqlite
-        .get_slot_messages_by_pipeline("act3", "default", MessageQueryOpts::default())
-        .unwrap();
-    let traces_before = store
-        .get_step_traces_by_thread("T1", "default")
-        .await
-        .unwrap();
-    let acks_before = frames_of_type(&frames.lock().unwrap(), "segment_activated").len();
-
-    dispatcher
-        .dispatch_segment_activate("u1", "T1", "act3", "seg_gen1")
-        .await
-        .unwrap();
-
-    let segments_after = store
-        .list_message_segments("act3", "default")
-        .await
-        .unwrap();
-    let slots_after = sqlite
-        .get_slot_messages_by_pipeline("act3", "default", MessageQueryOpts::default())
-        .unwrap();
-    let traces_after = store
-        .get_step_traces_by_thread("T1", "default")
-        .await
-        .unwrap();
-    assert_eq!(
-        serde_json::to_string(&segments_before).unwrap(),
-        serde_json::to_string(&segments_after).unwrap(),
-        "重复投递不建新段"
-    );
-    assert_eq!(
-        serde_json::to_string(&slots_before).unwrap(),
-        serde_json::to_string(&slots_after).unwrap(),
-        "重复投递槽位零变化"
-    );
-    assert_eq!(
-        traces_before.len(),
-        traces_after.len(),
-        "重复投递不追加 trace"
-    );
-    assert_eq!(
-        acks_before + 1,
-        frames_of_type(&frames.lock().unwrap(), "segment_activated").len(),
-        "ack 每次投递照发（多端对账）"
-    );
+    super::segments::case_segment_activate_repeat_delivery_is_zero_change().await;
 }
 
 #[tokio::test]
 async fn segment_activate_rejected_while_run_running() {
-    // 运行态守卫（§7.3-1）：run 活跃期间拒绝激活（后缀替换会与引擎 append
-    // 竞争），段表与槽位原样。
-    let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
-    let store: Arc<dyn StorageBackend> = sqlite.clone();
-    seed_activate_history(&store, "act4").await;
-    seed_default_user(&*store, "u1").await;
-    store
-        .record_run_start(
-            "act4",
-            "default",
-            "run-act4",
-            "cfg",
-            "2026-10-15T00:00:00+00:00",
-        )
-        .await
-        .unwrap();
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    let dispatcher = segment_dispatcher(&store, &frames);
-
-    let err = dispatcher
-        .dispatch_segment_activate("u1", "T1", "act4", "seg_gen1")
-        .await
-        .unwrap_err();
-    assert!(err.contains("任务运行中"), "拒绝原因: {err}");
-    assert_eq!(
-        store
-            .list_message_segments("act4", "default")
-            .await
-            .unwrap()
-            .len(),
-        1,
-        "拒绝时不建新段"
-    );
-    let rows = sqlite
-        .get_slot_messages_by_pipeline("act4", "default", MessageQueryOpts::default())
-        .unwrap();
-    assert_eq!(rows.len(), 4, "拒绝时槽位原样");
-    assert!(
-        frames_of_type(&frames.lock().unwrap(), "segment_activated").is_empty(),
-        "拒绝时无 ack"
-    );
+    super::segments::case_segment_activate_rejected_while_run_running().await;
 }
 
 #[tokio::test]
 async fn list_error_returns_frontend_value_not_main_pipeline() {
-    // 存储故障（Err）与"前端值不属于该 thread"（校验失败）同属拒绝路径：
-    // 不回落 session.active_pipeline_id、不改写为主管道（2026-08-22 裁决，
-    // 写错桶 = 子管道消息记到主管道）。
-    let mock = ResolveMock::new(
-        Err(StorageError::NotFound("mock query failure".to_string())),
-        Some(session_record(Some("P-main"))),
-    );
-    assert_eq!(resolve(mock, "T1", "P-sub").await, "P-sub");
+    super::segments::case_list_error_returns_frontend_value_not_main_pipeline().await;
 }
 
 #[tokio::test]
 async fn frontend_not_member_rejected_not_snapped_to_main() {
-    // 前端值不属于该 thread（校验失败）→ 空串由调用方显式拒绝，
-    // 绝不静默换管道写进主管道（2026-08-30 管道身份裁定：拿别的管道当回退=写错桶）。
-    let mock = ResolveMock::new(
-        Ok(vec!["P-other".to_string()]),
-        Some(session_record(Some("P-main"))),
-    );
-    assert_eq!(resolve(mock, "T1", "P-sub").await, "");
+    super::segments::case_frontend_not_member_rejected_not_snapped_to_main().await;
 }
 
 #[tokio::test]
 async fn frontend_member_trusted() {
-    let mock = ResolveMock::new(
-        Ok(vec!["P-sub".to_string(), "P-main".to_string()]),
-        Some(session_record(Some("P-main"))),
-    );
-    assert_eq!(resolve(mock, "T1", "P-sub").await, "P-sub");
+    super::segments::case_frontend_member_trusted().await;
 }
 
 #[tokio::test]
 async fn empty_frontend_uses_main_pipeline() {
-    let mock = ResolveMock::new(Ok(vec![]), Some(session_record(Some("P-main"))));
-    assert_eq!(resolve(mock, "T1", "").await, "P-main");
+    super::segments::case_empty_frontend_uses_main_pipeline().await;
 }
 
 #[tokio::test]
 async fn no_session_yields_empty_not_thread_id() {
-    // 会话 id 是组织集合 id，绝不充当管道执行坐标回填（2026-08-30 管道身份裁定）。
-    // 解析不出真实管道 → 空串，由调用方显式报错/幂等跳过。
-    let mock = ResolveMock::new(Ok(vec![]), None);
-    assert_eq!(resolve(mock, "T1", "").await, "");
+    super::segments::case_no_session_yields_empty_not_thread_id().await;
 }
 
 // ── resolve_dispatch_agent：执行 agent 解析 ──
@@ -1203,7 +883,7 @@ async fn ws_sink_auth_reject_signal_reachable_and_keeps_queued_frames() {
         "鉴权类拒绝置 4001 族关闭信号（区别于踢旧 CLOSE_KICKED/背压）"
     );
     assert_eq!(
-        out_rx.try_recv().unwrap(),
+        out_rx.try_recv().unwrap().as_ref(),
         "user_input_ack",
         "关闭信号不清空帧队列（排空任务先发帧再 Close，序由构造保证）"
     );
@@ -2384,346 +2064,54 @@ async fn emit_pending_inputs_changed_carries_empty_items_on_list_failure() {
     );
 }
 
-// ── 补测：handle_inbound 入站帧处理（解析/归属/心跳/路由错误）─────────
-
-struct NoopDispatcher;
-
-#[async_trait]
-impl PipelineDispatcher for NoopDispatcher {
-    async fn dispatch_user_input(
-        &self,
-        _request: agentos_core::types::DispatchRequest,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    async fn dispatch_interaction_response(
-        &self,
-        _thread_id: &str,
-        _request_id: &str,
-        _response: &serde_json::Value,
-    ) -> Result<(), String> {
-        Ok(())
-    }
-    async fn dispatch_stop(&self, _thread_id: &str, _pipeline_id: &str) -> Result<(), String> {
-        Ok(())
-    }
-}
-
-async fn inbound_frames_after(
-    text: &str,
-    store: Option<&Arc<dyn StorageBackend>>,
-    last_sequence: Option<u64>,
-) -> Vec<(String, serde_json::Value)> {
-    let coord = agentos_session::SessionCoordinator::new();
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
-    let router = InboundRouter::new(Arc::new(NoopDispatcher));
-    handle_inbound(
-        text,
-        "u1",
-        &coord,
-        &router,
-        last_sequence,
-        &std::sync::atomic::AtomicBool::new(false),
-        store,
-    )
-    .await;
-    frame_types(&frames).await
-}
+// ── handle_inbound 入站帧处理（与 handle_inbound_tests 同款用例）────────
+// 用例体单源在 handle_inbound_tests.rs 的 case_* 共享函数（CD-K 测试去重
+// 2026-12-10）；本模块保留同名用例项（薄壳委托），断言只此一份、用例总数不变。
 
 #[tokio::test]
 async fn inbound_heartbeat_replies_ack_without_thread_registration() {
-    // 心跳必须回 ack（前端连续收不到 ack 判死断连）；无有效 thread_id 不注册
-    let frames = inbound_frames_after(
-        json!({"type": "heartbeat"}).to_string().as_str(),
-        None,
-        None,
-    )
-    .await;
-    let ack = frames
-        .iter()
-        .find(|(t, _)| t == "heartbeat_ack")
-        .map(|(_, v)| v.clone())
-        .expect("心跳必须回 heartbeat_ack");
-    assert!(
-        ack["data"]["timestamp"].as_str().is_some(),
-        "ack 携带时间戳: {ack}"
-    );
+    super::handle_inbound_tests::case_heartbeat_replies_ack_without_thread_registration().await;
 }
 
 #[tokio::test]
 async fn inbound_empty_thread_id_skips_registration_but_still_ack() {
-    // thread_id 空串不构成注册坐标（注册表不收空键），心跳语义照常
-    let coord = agentos_session::SessionCoordinator::new();
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
-    let router = InboundRouter::new(Arc::new(NoopDispatcher));
-    handle_inbound(
-        json!({"type": "heartbeat", "thread_id": ""})
-            .to_string()
-            .as_str(),
-        "u1",
-        &coord,
-        &router,
-        None,
-        &std::sync::atomic::AtomicBool::new(false),
-        None,
-    )
-    .await;
-    assert!(
-        coord.registry().get_user_for_thread("").is_none(),
-        "空 thread_id 不得进注册表"
-    );
-    let all = frame_types(&frames).await;
-    assert!(all.iter().any(|(t, _)| t == "heartbeat_ack"));
+    super::handle_inbound_tests::case_empty_thread_id_skips_registration_but_still_ack().await;
 }
 
 #[tokio::test]
 async fn inbound_malformed_json_is_dropped_silently() {
-    // 畸形帧丢弃（限频 warn 可观测）：不 panic、无出站帧、无注册
-    let coord = agentos_session::SessionCoordinator::new();
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
-    let router = InboundRouter::new(Arc::new(NoopDispatcher));
-    handle_inbound(
-        "not-json{{{",
-        "u1",
-        &coord,
-        &router,
-        None,
-        &std::sync::atomic::AtomicBool::new(false),
-        None,
-    )
-    .await;
-    assert!(frames.lock().unwrap().is_empty(), "畸形帧不得产生出站帧");
-    assert!(coord.registry().get_user_for_thread("T1").is_none());
+    super::handle_inbound_tests::case_malformed_json_is_dropped_silently().await;
 }
 
 #[tokio::test]
 async fn inbound_registers_owned_thread_and_replays_once_per_connection() {
-    // 归属校验放行 → 注册 thread→user；B3 回放每连接仅一次（首个带 thread_id
-    // 的入站消息触发，此后不再重放）。
-    let owned =
-        Arc::new(ResolveMock::new(Ok(vec!["P-1".to_string()]), None)) as Arc<dyn StorageBackend>;
-
-    let coord = agentos_session::SessionCoordinator::new();
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
-    let router = InboundRouter::new(Arc::new(NoopDispatcher));
-    let replayed = std::sync::atomic::AtomicBool::new(false);
-    let frame = json!({"type": "user_input", "thread_id": "T-owned", "content": "hi"});
-
-    // 首帧：注册 + （last_sequence>0 时）回放缺失误差
-    handle_inbound(
-        frame.to_string().as_str(),
-        "u1",
-        &coord,
-        &router,
-        Some(7),
-        &replayed,
-        Some(&owned),
-    )
-    .await;
-    assert_eq!(
-        coord.registry().get_user_for_thread("T-owned").as_deref(),
-        Some("u1"),
-        "本租户 thread 注册放行"
-    );
-
-    // 二帧：注册幂等，回放不二次触发（无重复帧、无 panic）
-    handle_inbound(
-        frame.to_string().as_str(),
-        "u1",
-        &coord,
-        &router,
-        Some(7),
-        &replayed,
-        Some(&owned),
-    )
-    .await;
-    assert_eq!(
-        coord.registry().get_user_for_thread("T-owned").as_deref(),
-        Some("u1")
-    );
+    super::handle_inbound_tests::case_registers_owned_thread_and_replays_once_per_connection()
+        .await;
 }
 
 #[tokio::test]
 async fn inbound_rejects_unowned_thread_registration() {
-    // 无管道关联的 thread：不注册（事件单播/回放路由不被外来 thread 劫持）
-    let foreign = Arc::new(ResolveMock::new(Ok(vec![]), None)) as Arc<dyn StorageBackend>;
-    let coord = agentos_session::SessionCoordinator::new();
-    let router = InboundRouter::new(Arc::new(NoopDispatcher));
-    handle_inbound(
-        json!({"type": "user_input", "thread_id": "T-foreign", "content": "hi"})
-            .to_string()
-            .as_str(),
-        "u1",
-        &coord,
-        &router,
-        None,
-        &std::sync::atomic::AtomicBool::new(false),
-        Some(&foreign),
-    )
-    .await;
-    assert!(
-        coord.registry().get_user_for_thread("T-foreign").is_none(),
-        "无关联 thread 必须拒绝注册"
-    );
+    super::handle_inbound_tests::case_rejects_unowned_thread_registration().await;
 }
 
 #[tokio::test]
 async fn inbound_route_error_replies_user_input_ack_failure_frame() {
-    // 路由错误（分发失败）必须对客户端可见：回 user_input_ack(ok:false) 错误
-    // 帧（带 client_message_id/thread_id/error 原文），warn 仅留痕不再静默吞。
-    // （2026-09-29 装机 R302 实证：旧实现只写 WARN，前端「思考中」8 分钟无声。）
-    let coord = agentos_session::SessionCoordinator::new();
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
-    let router = InboundRouter::new(Arc::new(ErrUserInputDispatcher));
-    handle_inbound(
-        json!({
-            "type": "user_input",
-            "thread_id": "T1",
-            "content": "hi",
-            "client_message_id": "cm-err-1",
-        })
-        .to_string()
-        .as_str(),
-        "u1",
-        &coord,
-        &router,
-        None,
-        &std::sync::atomic::AtomicBool::new(false),
-        None,
-    )
-    .await;
-    let all = frame_types(&frames).await;
-    let ack = all
-        .iter()
-        .find(|(t, _)| t == "user_input_ack")
-        .map(|(_, v)| v.clone())
-        .expect("派发失败必须回 user_input_ack(ok:false) 错误帧");
-    assert_eq!(ack["ok"], false, "失败回执 ok 必须 false: {ack}");
-    assert_eq!(ack["client_message_id"], "cm-err-1", "回执带幂等键: {ack}");
-    assert_eq!(ack["thread_id"], "T1", "回执带线程坐标: {ack}");
-    let err_text = ack["error"].as_str().unwrap_or_default();
-    assert!(
-        err_text.contains("injected dispatch failure"),
-        "error 携带失败原文: {ack}"
-    );
+    super::handle_inbound_tests::case_route_error_replies_user_input_ack_failure_frame().await;
 }
 
 #[tokio::test]
 async fn inbound_user_input_success_replies_ack_ok_frame() {
-    // 派发受理（含直跑/入队两态）即回 user_input_ack(ok:true)——前端恒挂
-    // 超时据此撤销；无回执则「已送达」不可知，与失败路径同为盲区。
-    let coord = agentos_session::SessionCoordinator::new();
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
-    let router = InboundRouter::new(Arc::new(NoopDispatcher));
-    handle_inbound(
-        json!({
-            "type": "user_input",
-            "thread_id": "T1",
-            "content": "hi",
-            "client_message_id": "cm-ok-1",
-        })
-        .to_string()
-        .as_str(),
-        "u1",
-        &coord,
-        &router,
-        None,
-        &std::sync::atomic::AtomicBool::new(false),
-        None,
-    )
-    .await;
-    let all = frame_types(&frames).await;
-    let ack = all
-        .iter()
-        .find(|(t, _)| t == "user_input_ack")
-        .map(|(_, v)| v.clone())
-        .expect("派发受理必须回 user_input_ack(ok:true)");
-    assert_eq!(ack["ok"], true, "成功回执 ok 必须 true: {ack}");
-    assert_eq!(ack["client_message_id"], "cm-ok-1", "回执带幂等键: {ack}");
-    assert_eq!(ack["thread_id"], "T1");
-    assert!(ack.get("error").is_none(), "成功回执不携带 error 键: {ack}");
+    super::handle_inbound_tests::case_user_input_success_replies_ack_ok_frame().await;
 }
 
 #[tokio::test]
 async fn inbound_ack_reads_client_message_id_from_data_envelope() {
-    // cmid 顶层优先、data 信封兜底（与 pipeline_id 同法，契约只增不删）
-    let coord = agentos_session::SessionCoordinator::new();
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
-    let router = InboundRouter::new(Arc::new(NoopDispatcher));
-    handle_inbound(
-        json!({
-            "type": "user_input",
-            "thread_id": "T1",
-            "data": {"content": "hi", "client_message_id": "cm-env-1"},
-        })
-        .to_string()
-        .as_str(),
-        "u1",
-        &coord,
-        &router,
-        None,
-        &std::sync::atomic::AtomicBool::new(false),
-        None,
-    )
-    .await;
-    let all = frame_types(&frames).await;
-    let ack = all
-        .iter()
-        .find(|(t, _)| t == "user_input_ack")
-        .map(|(_, v)| v.clone())
-        .expect("data 信封 cmid 同样回执");
-    assert_eq!(ack["client_message_id"], "cm-env-1", "信封兜底提取: {ack}");
+    super::handle_inbound_tests::case_ack_reads_client_message_id_from_data_envelope().await;
 }
 
 #[tokio::test]
 async fn inbound_non_user_input_route_error_replies_route_error_frame() {
-    // 非 user_input 帧的路由错误回 route_error 通用错误帧（message_type 标明
-    // 来源类型），不冒用 user_input_ack 语义；帧字段尽力提取（缺为空串）。
-    let coord = agentos_session::SessionCoordinator::new();
-    let frames = Arc::new(Mutex::new(Vec::<String>::new()));
-    coord.register("u1", Arc::new(CapturingSink::with_frames(frames.clone())));
-    let router = InboundRouter::new(Arc::new(NoopDispatcher));
-    handle_inbound(
-        // interaction_response 缺 thread_id → RouteOutcome::Error（不经 dispatcher）
-        json!({"type": "interaction_response", "data": {"request_id": "r-1"}})
-            .to_string()
-            .as_str(),
-        "u1",
-        &coord,
-        &router,
-        None,
-        &std::sync::atomic::AtomicBool::new(false),
-        None,
-    )
-    .await;
-    let all = frame_types(&frames).await;
-    let err_frame = all
-        .iter()
-        .find(|(t, _)| t == "route_error")
-        .map(|(_, v)| v.clone())
-        .expect("非 user_input 路由错误必须回 route_error 帧");
-    assert_eq!(
-        err_frame["data"]["message_type"], "interaction_response",
-        "标明来源消息类型: {err_frame}"
-    );
-    assert!(
-        err_frame["data"]["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("interaction_response 缺少 thread_id"),
-        "error 携带失败原文: {err_frame}"
-    );
-    assert!(
-        all.iter().all(|(t, _)| t != "user_input_ack"),
-        "非 user_input 错误不得冒用 user_input_ack"
-    );
+    super::handle_inbound_tests::case_non_user_input_route_error_replies_route_error_frame().await;
 }
 
 // ── 补测：轮边界注入消费事件（docs/working/待输入队列轮边界注入_方案_20261025.md）──

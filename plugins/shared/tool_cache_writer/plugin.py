@@ -179,6 +179,13 @@ class ToolCacheWriter(IOutputPlugin):
             # spill 定位符 → 回读存档还原全文（回读失败跳过该条：缓存宁可缺
             # 不可存截断版——缓存的价值就在全文重发）
             if isinstance(result, dict) and result.get(_SPILLED_MARKER):
+                # 定位符已记录存档字节数：超上限即跳过、不回读。上限按字节数判——
+                # 非 ASCII 内容的 UTF-8 字节数大于字符数，字符数未超而字节数已超的
+                # 存档同样不入缓存（重复调用重新执行）。
+                original_bytes = result.get("original_bytes")
+                if isinstance(original_bytes, int) and original_bytes > MAX_CACHE_ENTRY_BYTES:
+                    skipped_oversize += 1
+                    continue
                 resolved = _resolve_spilled(result)
                 if resolved is None:
                     skipped_spill_miss += 1

@@ -1,0 +1,196 @@
+{
+  "id": "shell_tool",
+  "name": "Shell Tool",
+  "description": "命令执行面两工具（shell / write_stdin）：Rust 二进制边车。前台等待上限内返回退出码与输出，超限返回 session_id 且进程不死；write_stdin 轮询输出、写入 stdin、发送中断。隔离决策由 isolation_guard 服务端注入，本插件只负责执行。",
+  "version": "0.1.0",
+  "plugin_type": "tool",
+  "language": "rust",
+  "host_type": "sidecar",
+  "entry": "bin/shell_tool",
+  "capabilities": {
+    "metrics_class": "tool",
+    "tools": [
+      {
+        "name": "shell",
+        "isolation_capable": true,
+        "timeout_ms": 660000,
+        "description": "执行一条命令。在 yield_time_ms 内结束返回 exit_code 与全部输出；到上限仍在运行返回 session_id 与已捕获输出，进程不死，用 write_stdin 轮询/写入/中断。",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "cmd": {
+              "type": "string",
+              "description": "要执行的命令原文"
+            },
+            "workdir": {
+              "type": "string",
+              "description": "工作目录；缺省为会话工作空间（容器内缺省 /workspace）"
+            },
+            "yield_time_ms": {
+              "type": "integer",
+              "description": "等待上限毫秒（缺省 10000，范围 250–30000；Windows 下限 10000）。到上限未结束返回 session_id，进程继续运行。",
+              "default": 10000,
+              "minimum": 250,
+              "maximum": 30000
+            },
+            "max_output_tokens": {
+              "type": "integer",
+              "description": "本次返回的输出 token 预算（缺省 10000）",
+              "default": 10000
+            },
+            "tty": {
+              "type": "boolean",
+              "description": "预留交互会话语义：tty=true 时 write_stdin 可写入 stdin（本版本未分配伪终端）",
+              "default": false
+            },
+            "login": {
+              "type": "boolean",
+              "description": "POSIX shell 是否以登录 shell 启动（bash/zsh/sh 生效）",
+              "default": false
+            },
+            "shell": {
+              "type": "string",
+              "description": "显式 shell 家族：bash|zsh|sh|pwsh|powershell|cmd；缺省由执行环境路由决定"
+            }
+          },
+          "required": [
+            "cmd"
+          ]
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "integer"
+            },
+            "output": {
+              "type": "string"
+            },
+            "exit_code": {
+              "type": "integer"
+            },
+            "original_token_count": {
+              "type": "integer"
+            },
+            "wall_time_ms": {
+              "type": "integer"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "running",
+                "completed"
+              ]
+            }
+          },
+          "required": [
+            "output",
+            "status"
+          ]
+        },
+        "category": "system",
+        "render": {
+          "card": "terminal"
+        }
+      },
+      {
+        "name": "write_stdin",
+        "isolation_capable": false,
+        "timeout_ms": 660000,
+        "description": "操作由 shell 启动的会话：chars 为空是轮询（等满 yield_time_ms，进程退出提前返回）；chars 非空是写入，tty 会话写入 stdin，非 tty 会话上 ETX 触发中断、其余输入报错。",
+        "input_schema": {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "integer",
+              "description": "shell 工具返回的会话标识"
+            },
+            "chars": {
+              "type": "string",
+              "description": "要写入的文本；空串 = 轮询",
+              "default": ""
+            },
+            "yield_time_ms": {
+              "type": "integer",
+              "description": "等待上限毫秒（空轮询缺省 5000、上限 300000；非空写入缺省 250、上限 30000）"
+            },
+            "max_output_tokens": {
+              "type": "integer",
+              "description": "本次返回的输出 token 预算（缺省 10000）",
+              "default": 10000
+            }
+          },
+          "required": [
+            "session_id"
+          ]
+        },
+        "output_schema": {
+          "type": "object",
+          "properties": {
+            "session_id": {
+              "type": "integer"
+            },
+            "output": {
+              "type": "string"
+            },
+            "exit_code": {
+              "type": "integer"
+            },
+            "original_token_count": {
+              "type": "integer"
+            },
+            "status": {
+              "type": "string",
+              "enum": [
+                "running",
+                "completed"
+              ]
+            }
+          },
+          "required": [
+            "output",
+            "status"
+          ]
+        },
+        "category": "system",
+        "render": {
+          "card": "terminal"
+        }
+      }
+    ],
+    "lifecycle_hooks": [
+      "on_load",
+      "on_unload"
+    ]
+  },
+  "permissions": {
+    "filesystem": {
+      "read_paths": [
+        "*"
+      ],
+      "write_paths": [
+        "*"
+      ]
+    },
+    "network": {
+      "allowed_hosts": [
+        "*"
+      ]
+    },
+    "env_vars": [
+      "*"
+    ],
+    "system_calls": [
+      "bash",
+      "sh",
+      "zsh",
+      "cmd",
+      "wsl",
+      "docker",
+      "powershell",
+      "pwsh",
+      "*"
+    ]
+  },
+  "priority": 20
+}

@@ -25,6 +25,7 @@ import {
   KERNEL_PORT,
   KERNEL_RESTART_DELAYS_MS,
   KERNEL_RESTART_STABLE_MS,
+  DEV_KERNEL_PORT,
   KernelMissingError,
   KernelPortBusyError,
   buildDevInstanceConfigYaml,
@@ -595,6 +596,19 @@ describe("resolveKernelPort（AGENTOS_KERNEL_PORT 错峰解析）", () => {
   it("默认端口 9101：与 dev 栈默认 9100 错峰，两套环境可并存（ADR 2026-09-20 用户裁决）", () => {
     expect(KERNEL_DEFAULT_PORT).toBe(9101);
     expect(KERNEL_DEFAULT_PORT).not.toBe(9100);
+  });
+
+  it("dev 栈回落端口 9100：显式 env 仍优先，缺省/非法值落 dev 端口（不串到装机 9101）", () => {
+    expect(DEV_KERNEL_PORT).toBe(9100);
+    expect(resolveKernelPort({}, DEV_KERNEL_PORT)).toBe(DEV_KERNEL_PORT);
+    for (const raw of ["", "abc", "0", "65536"]) {
+      expect(
+        resolveKernelPort({ AGENTOS_KERNEL_PORT: raw }, DEV_KERNEL_PORT),
+      ).toBe(DEV_KERNEL_PORT);
+    }
+    expect(
+      resolveKernelPort({ AGENTOS_KERNEL_PORT: "9200" }, DEV_KERNEL_PORT),
+    ).toBe(9200);
   });
 
   it("合法端口透传（边界 1/65535 与常规错峰值，两档以上区分输入）", () => {

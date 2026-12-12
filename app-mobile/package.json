@@ -1,6 +1,6 @@
 {
   "name": "lingxi-agentos-mobile-shell",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "private": true,
   "description": "AgentOS Capacitor Android shell (local-first: frontend dist bundled in APK, API base via ShellConfig)",
   "scripts": {

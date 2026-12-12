@@ -359,87 +359,56 @@ async def _dispatch_review_pipeline(
 
 # ── review_ops：复盘操作面（trigger / get_report 二合一） ────────────────
 # 原 trigger_review / review_get_report 两件按工具面审查 §十 合并计划收敛为一件
-# （工具面退役·任务 C）：action 必填枚举，oneOf 按 action 隔离参数集（两向参数集
-# 不相交）；实现体原地复用不复制（_trigger_review / _get_report）。
+# （工具面退役·任务 C）：action 必填枚举；两向参数集不相交由实现体教学错误兜底。
+# 2026-12-10 删 schema 里的 oneOf：tool_schema_validator 只认 type/properties/
+# required/items/enum 子集，oneOf 从不生效，却整段进 LLM 可见面耗 token。
+# 实现体原地复用不复制（_trigger_review / _get_report）。
 _REVIEW_OPS_SCHEMA = {
     "type": "object",
     "properties": {
         "action": {
             "type": "string",
             "enum": ["trigger", "get_report"],
-            "description": "复盘动作（必填枚举）：trigger=为已完成任务触发复盘并生成"
-                           "经验报告；get_report=按 review_id 取报告（真实完成才落 "
-                           "completed，可轮询）",
+            "description": "trigger=触发复盘并生成经验报告；get_report=按 review_id 取报告（可轮询）",
         },
         "task_id": {
             "type": "string",
-            "description": "仅 action='trigger'：被复盘任务 ID。缺省=当前任务（系统"
-                           "注入）；复盘其它任务时显式填",
+            "description": "trigger 用：被复盘任务 ID（缺省=当前任务）",
         },
         "summary": {
             "type": "string",
-            "description": "仅 action='trigger'（必填）：一句话说明本次任务做了什么",
+            "description": "trigger 必填：一句话说明本次任务做了什么",
         },
         "artifacts": {
             "type": "array",
             "items": {"type": "string"},
             "default": [],
-            "description": "仅 action='trigger'：产物路径清单（可选）",
+            "description": "trigger 用：产物路径清单（可选）",
         },
         "metrics": {
             "type": "object",
-            "additionalProperties": True,
             "default": {},
-            "description": "仅 action='trigger'：任务指标（可选，自由对象）",
+            "description": "trigger 用：任务指标（可选，自由对象）",
         },
         "pipeline_ids": {
             "type": "array",
             "items": {"type": "string"},
             "default": [],
-            "description": "仅 action='trigger'：多管道复盘的被复盘管道清单（与 "
-                           "task_id 去重合并登记；超预算拒绝）",
+            "description": "trigger 用：多管道复盘的管道清单（与 task_id 合并；超预算拒绝）",
         },
         "review_id": {
             "type": "string",
-            "description": "仅 action='get_report'（必填）：复盘报告 id（trigger 返回）",
+            "description": "get_report 必填：复盘报告 id（trigger 返回）",
         },
     },
     "required": ["action"],
-    "oneOf": [
-        {
-            "properties": {
-                "action": {"const": "trigger"},
-                "task_id": {},
-                "summary": {},
-                "artifacts": {},
-                "metrics": {},
-                "pipeline_ids": {},
-            },
-            "required": ["action", "summary"],
-            "additionalProperties": False,
-        },
-        {
-            "properties": {
-                "action": {"const": "get_report"},
-                "review_id": {},
-            },
-            "required": ["action", "review_id"],
-            "additionalProperties": False,
-        },
-    ],
 }
 
 _REVIEW_OPS_DESCRIPTION = (
-    "复盘操作面（二合一）。"
-    "action='trigger'：为已完成任务触发复盘并生成经验报告——深度复盘经 "
-    "chat.send_message 派发 review_agent 子管道（返回 status='running'）；"
-    "chat 缺席/派发失败降级本地基础报告（status='degraded'，不产空 lessons 假成功）；"
-    "被复盘集合超预算（max_pipelines_per_review，缺省 5）拒绝（status='rejected'，"
-    "应拆分）。最小示例：review_ops(action='trigger', summary='<一句话说明本次任务"
-    "做了什么>')（task_id 缺省=当前任务，复盘别的任务显式填）。"
-    "action='get_report'：按 review_id 取报告（轮询复盘管道 state 聚合行，真实完成"
-    "才落 completed；本体在被复盘任务 ws 文件面）。最小示例："
-    "review_ops(action='get_report', review_id='review_xxxxxxxx')。"
+    "复盘操作面。action='trigger'：为已完成任务触发复盘并生成经验报告（summary 必填，"
+    "task_id 缺省=当前任务）；返回 status=running（已派发复盘管道）/degraded（本地降级报告）/"
+    "rejected（被复盘管道超预算，应拆分）。action='get_report'：按 review_id 取报告，"
+    "轮询到复盘管道真实完成才落 completed。"
 )
 
 
@@ -1126,7 +1095,7 @@ async def _reviews_add_attachments(review_id: str, body: dict[str, Any]) -> dict
                     "type": "object",
                     "properties": {
                         "case_id": {"type": "string"},
-                        "task_status": {"type": "string"},
+                        "task_status": {"type": "string", "description": "任务状态（completed/done/success 视为成功，其余视为失败）"},
                         "criteria": {"type": "object",
                                      "description": "验收指标名 → 是否通过(bool)"},
                         "symptom_note": {"type": "string"},
@@ -1138,11 +1107,7 @@ async def _reviews_add_attachments(review_id: str, body: dict[str, Any]) -> dict
         },
         "required": ["cases"],
     },
-    description=(
-        "复盘改进建议：按分诊规则（config/plugins/review/triage_rules.yaml）"
-        "对失败面做机制前置检查、三向分诊与杠杆映射，产出结构化改进建议。"
-        "评估原则的数据化承载——改原则改 yaml，不改代码。"
-    ),
+    description="复盘改进建议：对失败用例做机制前置检查/四向分诊/杠杆映射，产出结构化建议",
 )
 async def review_improvement(cases: list[dict[str, Any]]) -> dict[str, Any]:
     import improvement

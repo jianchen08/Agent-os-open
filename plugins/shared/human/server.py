@@ -127,7 +127,8 @@ class _EventBusNotifier(IInteractionNotifier):
         }
         for key in ("options", "initial_message", "suggestions",
                     "file_paths", "progress", "priority", "timeout_seconds",
-                    "agent_level", "pipeline_id", "agent_id", "agent_name"):
+                    "agent_level", "pipeline_id", "agent_id", "agent_name",
+                    "artifacts", "judgment_criteria"):
             if msg.get(key) is not None:
                 payload[key] = msg[key]
         return await self._emit("interaction_request", payload, payload.get("thread_id", ""))
@@ -255,6 +256,25 @@ async def _on_load(params: dict[str, Any]) -> None:
 
         _service.set_ticket_deleter(_delete_ticket_state)
 
+        # 回传目标任务状态读面：pipeline-state.get 点查该管道的 task.id /
+        # task.status（按 id 取行，存储读取次数 ∝ 请求数，不走全量 list）。
+        # 非任务管道（无 task.id，如会话管道）与查无行一律 None；收尾判定归
+        # service（FINISHED_TASK_STATUSES）。
+        async def _read_task_status(pipeline_id: str) -> str | None:
+            # 句柄在读取点就地取（命名空间字面量随调用点可见）：pipeline-step-io
+            # 机械闸按管道 id 点查判定该读取（审批等待期非轮路径，豁免清单登记）。
+            pipeline_state_cap = plugin.get_capability("pipeline-state")
+            rows = await pipeline_state_cap.call(
+                "get",
+                {"pipeline_id": pipeline_id, "keys": ["task.id", "task.status"]},
+            )
+            for row in rows:
+                if str(row.get("task.id") or ""):
+                    return str(row.get("task.status") or "") or None
+            return None
+
+        _service.set_task_status_reader(_read_task_status)
+
         # 决定回传面（RQ-APV-01 SR-03）：非阻塞票决定落定后以一条消息发给该
         # 管道的 agent——chat.send_message 注入分支，与触发器/前端同一条派发
         # 路径（run 在飞时消息入持久队列等 run 边界，空闲时直接起新一轮）。
@@ -350,6 +370,44 @@ def _resolved_file_paths(kwargs: dict[str, Any]) -> list[str] | None:
             out.append(p)
     return out or None
 
+
+def _judgment_artifacts(raw: Any) -> list[dict[str, Any]] | None:
+    """judgment artifacts 归一化（FP-INTERACT E1 判断卡材料）。
+
+    LLM 传参容错：schema 声明 array of {kind,label,target,...}，畸形条目
+    （缺 kind/target、非对象元素）逐条丢弃，不整批作废；全空归一 None
+    （缺省语义，不落空列表污染）。reason（AC-7 跑不起来的原因）原样透传。
+    """
+    if not isinstance(raw, list) or not raw:
+        return None
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        target = item.get("target")
+        if not isinstance(kind, str) or not kind:
+            continue
+        if not isinstance(target, str) or not target:
+            continue
+        entry: dict[str, Any] = {"kind": kind, "target": target}
+        label = item.get("label")
+        if isinstance(label, str) and label:
+            entry["label"] = label
+        reason = item.get("reason")
+        if isinstance(reason, str) and reason:
+            entry["reason"] = reason
+        out.append(entry)
+    return out or None
+
+_HUMAN_INTERACTION_DESCRIPTION = (
+    "与用户交互（双态）：带 options=交互卡（点选/自由回复/可进入对话），不带=只通知不等待。"
+    "返回 status：sent=通知已送达；submitted=已入队，用户稍后在审批页决定（下一轮送达，别轮询）；"
+    "completed=已答复，看 selected_option/answers/feedback；user_arrived=用户进了对话页，等他下一条消息；"
+    "denied=被拒。一个回合至多调用一次，不要换措辞重发。"
+)
+
+
 @plugin.tool(
     name="human_interaction",
     schema={
@@ -376,17 +434,21 @@ def _resolved_file_paths(kwargs: dict[str, Any]) -> list[str] | None:
                             },
                         },
                     },
-                    'description': '选项列表。必须是 JSON 数组，例如 ["批准","拒绝"] 或 [{"id":"1","label":"批准"},{"id":"2","label":"拒绝"}]。禁止包一层对象（如 {"item":[...]})。有 options=交互卡（点选/自由回复/进入对话；阻塞性按 category 派生：permission 阻塞当场作答，decision/generic 提交即返回）；无 options=非阻塞通知',
+                    'description': (
+                        '候选答案，JSON 数组：["批准","拒绝"] 或 [{id,label}]，不要包成对象。'
+                        '有 options=交互卡（点选/自由回复/进入对话；阻塞性按 category 派生：'
+                        'permission 阻塞、其余提交即返回）；无 options=通知'
+                    ),
                 },
                 'timeout_seconds': {
                     'type': 'number',
                     'default': 86400,
-                    'description': '超时时间（秒）',
+                    'description': '阻塞等待的超时秒数（默认 86400）',
                 },
                 'mode': {
                     'type': 'string',
                     'enum': ['async'],
-                    'description': '兼容保留：mode="async" 显式强制非阻塞提交（status=submitted + ticket_id，用户稍后在审批页决定，决定内容下一轮经审批注入面送达）。缺省即按 category 派生（权限类阻塞、决策/generic 类非阻塞），通常无需传此参数',
+                    'description': '兼容保留，勿传（阻塞性按 category 派生）',
                 },
                 'priority': {
                     'type': 'string',
@@ -408,14 +470,43 @@ def _resolved_file_paths(kwargs: dict[str, Any]) -> list[str] | None:
                     'items': {
                         'type': 'string',
                     },
-                    'description': '需要展示给用户的文件路径列表。系统会自动读取文件内容并在交互面板中展示。以下两种情况都必须使用此参数：（1）主动展示——当你需要将文件内容、设计方案、代码变更等信息呈现给用户查看或审批时（如通知推送文件、选择卡展示文件变更）；（2）用户请求——当用户明确要求查看某个文件、某个结果，或要求省略/跳过某些内容并需要确认时。带 options 时展示于选择卡，不带 options 时必须改用带 options 的调用（通知不支持文件展示）。支持相对路径（基于工作空间）和绝对路径，单文件不超过10MB，最多10个文件。工作空间范围限制仅对子任务（L2+）生效；主 agent（L1）可展示项目内任意路径。',
+                    'description': (
+                        '展示给用户的文件路径列表（系统自动读取并展示在交互面板）。'
+                        '要呈现文件/方案/变更给用户看、或用户要求查看文件时必填；'
+                        '单文件≤10MB，最多 10 个；通知不支持文件展示（要展示文件就带 options）。'
+                    ),
+                },
+                'artifacts': {
+                    'type': 'array',
+                    'items': {
+                        'type': 'object',
+                        'properties': {
+                            'kind': {
+                                'type': 'string',
+                                'enum': ['file', 'code', 'link', 'page', 'app', 'screenshot'],
+                            },
+                            'label': {'type': 'string'},
+                            'target': {'type': 'string'},
+                            'reason': {'type': 'string'},
+                        },
+                        'required': ['kind', 'target'],
+                    },
+                    'description': (
+                        '产物入口（判断卡直点）：每项 {kind,label,target}，'
+                        'kind=file/code/link/page/app/screenshot；'
+                        '跑不起来时改用 kind=screenshot 并写 reason。'
+                    ),
+                },
+                'judgment_criteria': {
+                    'type': 'string',
+                    'description': '判定条件原文（可 markdown）；需求描述走 description，别重复',
                 },
             },
             'required': [
                 'title',
             ],
         },
-    description="与用户交互（双态，无需选模式）：带 options=交互卡（点选选项、输入框自由回复，或点「进入对话」转到对话页继续聊——此时返回 user_arrived，等待用户下一条消息），把要问的问题写进 title/description、候选答案写进 options；阻塞性按 category 派生——权限类（category=\"permission\"）阻塞等待当场作答，决策类（decision/缺省 generic）提交即返回不阻塞、用户稍后在审批页决定且决定下一轮经审批注入面送达；不带 options=非阻塞通知，一次性送达（返回 status: sent 即已送达）。一个回合至多调用一次，不要重复调用确认、不要换措辞重发",
+    description=_HUMAN_INTERACTION_DESCRIPTION,
 )
 async def human_interaction(**kwargs: Any) -> dict[str, Any]:
     """LLM 工具入口——进程内直接调 service，零跨进程中转。"""
@@ -613,6 +704,8 @@ async def _do_conversation(
         agent_id=pipeline_id,
         pipeline_id=pipeline_id,
         file_paths=_resolved_file_paths(kwargs),
+        artifacts=_judgment_artifacts(kwargs.get("artifacts")),
+        judgment_criteria=kwargs.get("judgment_criteria"),
         user_id=kwargs.get("user_id") or None,
         agent_level=_agent_level_from_kwargs(kwargs),
         category=kwargs.get("category"),
@@ -723,6 +816,24 @@ async def interaction_send_notification(
                 "default": "generic",
                 "description": "审批分类（decision=决策审批 / permission=权限审批 / generic=其余交互缺省；由发起方显式声明，不由后端按标题猜测，落 ticket 供审批收件箱分栏）",
             },
+            "artifacts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["file", "code", "link", "page", "app", "screenshot"]},
+                        "label": {"type": "string"},
+                        "target": {"type": "string"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["kind", "target"],
+                },
+                "description": "产物项列表（判断卡直点入口）：每项 {kind,label,target}；产物跑不起来时用 kind=screenshot 且带 reason（呈现降级链：能弹应用则弹应用，否则内嵌，否则截图）",
+            },
+            "judgment_criteria": {
+                "type": "string",
+                "description": "判定条件原文（判断页第二区展示，可 markdown）",
+            },
         },
         "required": ["session_id", "thread_id", "tab_id", "title"],
     },
@@ -734,6 +845,7 @@ async def interaction_create(
     timeout_seconds: int = 86400, priority: str = "normal", user_id: str = "",
     agent_id: str = "", agent_level: str = "", pipeline_id: str = "", agent_name: str = "",
     memory_key: str = "", category: str = "",
+    artifacts: list[dict[str, Any]] | None = None, judgment_criteria: str = "",
 ) -> dict[str, Any]:
     if _service is None:
         return {"error": "service not initialized"}
@@ -746,6 +858,8 @@ async def interaction_create(
         pipeline_id=pipeline_id or None, agent_name=agent_name or None,
         memory_key=memory_key or None,
         category=category or None,
+        artifacts=_judgment_artifacts(artifacts),
+        judgment_criteria=judgment_criteria or None,
     )
     return {"request_id": rid, "status": "pending"}
 

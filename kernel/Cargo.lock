@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agentos-api"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-config",
  "agentos-core",
@@ -22,6 +22,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "form_urlencoded",
  "futures-util",
@@ -51,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-config"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-core",
  "chrono",
@@ -70,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-core"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -91,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-db-admin"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-core",
  "agentos-engine",
@@ -110,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-engine"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-core",
  "agentos-hooks",
@@ -137,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-hooks"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-core",
  "async-trait",
@@ -150,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-http"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-core",
  "argon2",
@@ -171,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-integration-tests"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-api",
  "agentos-config",
@@ -202,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-invoker"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-core",
  "agentos-hooks",
@@ -228,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-mcp"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-core",
  "async-trait",
@@ -248,11 +249,11 @@ dependencies = [
 
 [[package]]
 name = "agentos-memory"
-version = "0.2.2"
+version = "0.3.0"
 
 [[package]]
 name = "agentos-native-sdk"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -260,7 +261,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-native-sdk-test-plugin"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-native-sdk",
  "serde_json",
@@ -268,7 +269,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-plugin-loader"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-core",
  "agentos-mcp",
@@ -291,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-session"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-core",
  "async-trait",
@@ -308,7 +309,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-tenant"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-core",
  "tokio",
@@ -316,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "agentos-user-admin"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "agentos-core",
  "agentos-engine",

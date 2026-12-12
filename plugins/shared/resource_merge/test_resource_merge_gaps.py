@@ -5,7 +5,7 @@
 - git_helpers.py:204（git_status 空行 continue）、215（XY 码双位均非
   A/M/D/R 与 M/D 的 else 兜底 → staged）；401/425（git_log 非 worktree
   守卫 / 空行 continue）、509-510（git_merge_abort 异常兜底）
-- tool.py:338（_merge_copy worktree 分支无 target_files 且带 base_commit
+- tool.py:338（_merge_copy worktree 分支无 target_files 且带 checkpoint_id
   → `git diff --name-status <base> HEAD`）、458（_git_merge 中 ensure_project_repo
   返回错误）、481（git add 非零 → GIT_ADD_FAILED）、501（workspace 有变更但
   commit 非零 → GIT_COMMIT_FAILED）、589-607（merge 失败但无冲突文件 →
@@ -275,31 +275,6 @@ class TestMergeCopyBaseCommit:
         assert (target / "second.txt").exists()
         assert not (target / "first.txt").exists()
         assert "first.txt" not in result.output["merged_files"]
-
-    def test_base_commit_key_alias_equivalent(self, repo: Path, tmp_path: Path) -> None:
-        """inputs["base_commit"] 与 checkpoint_id 同义（第二条有区分度输入）。"""
-        tool = _load_tool().ResourceMergeTool(base_path=str(repo))
-        ws = tmp_path / "ws"
-        assert _run(tool.execute({"action": "prepare", "workspace": str(ws)})).success
-        base_commit = _git(ws, "rev-parse", "HEAD").stdout.strip()
-        (ws / "later.txt").write_text("later", encoding="utf-8")
-        _git(ws, "add", "-A")
-        _git(ws, "commit", "-qm", "later")
-
-        target = tmp_path / "dst2"
-        target.mkdir()
-        result = _run(
-            tool.execute(
-                {
-                    "action": "merge",
-                    "workspace": str(ws),
-                    "target_dir": str(target),
-                    "base_commit": base_commit,
-                }
-            )
-        )
-        assert result.success
-        assert [f for f in result.output["merged_files"] if f.endswith(".txt")] == ["later.txt"]
 
 
 class TestGitMergeFailureChain:

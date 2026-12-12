@@ -1,3 +1,4 @@
+// @feature FP-T12 前端适配 | @ci: frontend-test
 /**
  * ArtifactPreviewWidget 渲染路由测试
  *
@@ -104,5 +105,10 @@ describe('ArtifactPreviewWidget — 复用渲染组件', () => {
       | { code?: string; language?: string }
       | undefined
     expect(callProps).toMatchObject({ code: '{"k":1}', language: 'json' })
+  })
+
+  it('AC-5: 无 artifact → 渲染「暂无可预览的制品」占位（空态不崩溃）', () => {
+    render(<ArtifactPreviewWidget />)
+    expect(screen.getByText('暂无可预览的制品')).toBeInTheDocument()
   })
 })

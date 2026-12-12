@@ -1244,7 +1244,11 @@ async fn run_end_checkpoint_keeps_keys_without_declaration() {
 /// 非法声明值即红。
 #[test]
 fn test_metrics_class_declaration_migration_integrity() {
-    // 期望值 = 表退役前各插件的类别（原表全集，非测试内重算）
+    // 期望值 = 表退役前各插件的类别（原表全集减退役项，非测试内重算）。
+    // 退役项（C4/P4 任务域三插件合并，2026-12-10）：`task_evaluate_tool` 与
+    // `task_submit_tool` 两插件目录已退役进 tasks（id task_service，无
+    // metrics_class 声明按 Other 计）——行随插件退役移除，非声明漂移；
+    // task_evaluate 工具 id 经 tasks 插件存活，agent tool_ids 引用不受影响。
     let expected: &[(&str, PluginMetricsClass)] = &[
         // LLM 调用面
         ("llm_service", PluginMetricsClass::Llm),
@@ -1264,9 +1268,7 @@ fn test_metrics_class_declaration_migration_integrity() {
         ("resource_merge_tool", PluginMetricsClass::Tool),
         ("resource_search_tool", PluginMetricsClass::Tool),
         ("simple_tools", PluginMetricsClass::Tool),
-        ("task_evaluate_tool", PluginMetricsClass::Tool),
         ("task_manage_tool", PluginMetricsClass::Tool),
-        ("task_submit_tool", PluginMetricsClass::Tool),
         ("trigger_setup_tool", PluginMetricsClass::Tool),
         ("web_operate_tool", PluginMetricsClass::Tool),
     ];

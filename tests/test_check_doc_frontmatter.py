@@ -22,7 +22,7 @@ sys.modules["check_doc_frontmatter"] = mod
 _spec.loader.exec_module(mod)  # type: ignore[union-attr]
 
 FULL_FM = (
-    "---\ndoc_id: 20261030-demo-doc\ntype: design\nstatus: draft\n---\n\n# 正文\n"
+    "---\ndoc_id: 20261030-demo-doc\ntype: record\nstatus: active\n---\n\n# 正文\n"
 )
 
 
@@ -63,7 +63,7 @@ def test_scope_boundaries() -> None:
     assert not mod.in_scope("docs/notes/rst.rst")
 
 
-ADR_FM = "---\ndoc_id: 20261114-demo-adr\ntype: adr\nstatus: active\n---\n\n## 背景\n"
+ADR_FM = "---\ndoc_id: 20261114-demo-adr\ntype: record\nstatus: active\n---\n\n## 背景\n"
 
 
 def test_new_adr_without_frontmatter_is_red(tmp_path: Path) -> None:
@@ -78,24 +78,24 @@ def test_new_adr_with_frontmatter_is_green(tmp_path: Path) -> None:
     assert mod.check(rel) is None
 
 
-def test_new_adr_must_declare_type_adr(tmp_path: Path) -> None:
-    """ADR 目录下 type 非 adr → 红（否则 supersede 链与 status 无从机械审计）。"""
+def test_new_adr_must_declare_type_record(tmp_path: Path) -> None:
+    """决策目录下 type 非 record → 红（否则 supersede 链与 status 无从机械审计）。"""
     rel = _doc(
         tmp_path, "docs/decisions/2026-11-14-wrong-type.md",
-        "---\ndoc_id: 20261114-wrong-type\ntype: design\nstatus: active\n---\n正文\n",
+        "---\ndoc_id: 20261114-wrong-type\ntype: feature\nstatus: active\n---\n正文\n",
     )
     err = mod.check(rel)
-    assert err and "type 必为 adr" in err
+    assert err and "type 必为 record" in err
 
 
-def test_template_file_exempt_from_adr_type_rule(tmp_path: Path) -> None:
-    """模板件不是实例：即便 type 非 adr 也不触发 type 归属执法。"""
+def test_template_file_exempt_from_record_type_rule(tmp_path: Path) -> None:
+    """模板件不是实例：即便 type 非 record 也不触发 type 归属执法。"""
     rel = _doc(
         tmp_path, "docs/decisions/_TEMPLATE.md",
-        "---\ndoc_id: 20261114-adr-template\ntype: design\nstatus: active\n---\n正文\n",
+        "---\ndoc_id: 20261114-adr-template\ntype: feature\nstatus: active\n---\n正文\n",
     )
     err = mod.check(rel)
-    assert not (err and "type 必为 adr" in err), err
+    assert not (err and "type 必为 record" in err), err
 
 
 def test_main_decision_paths(

@@ -46,6 +46,21 @@ pub async fn run_boot_stage_async<T>(
     out
 }
 
+/// 后台 boot 阶段包装：`op` 移入阻塞池执行，start/done 日志与
+/// [`run_boot_stage`] 同形，结果经 join 句柄交回调用方。
+///
+/// 用于与主启动序列**无数据依赖**的同步 boot 家政（当前唯一消费点 = state
+/// 真值面启动对账）：主序列继续装载插件/G2 校验，收口点由调用方在首个消费
+/// 该阶段结果的位置 await——阶段本身仍记录真实耗时，不因并发而失去归因。
+/// 与 [`run_boot_stage`] 的差异只在执行位置（阻塞池 vs 调用线程），不做任何
+/// 错误处理：错误/panic 分别以 `Ok(Err(_))`/`Err(JoinError)` 如实交回。
+pub fn spawn_boot_stage<T: Send + 'static>(
+    stage: &'static str,
+    op: impl FnOnce() -> T + Send + 'static,
+) -> tokio::task::JoinHandle<T> {
+    tokio::task::spawn_blocking(move || run_boot_stage(stage, op))
+}
+
 /// 管理员初始口令来源（D1）：
 /// - 环境变量 `AGENTOS_ADMIN_PASSWORD` 非空 → 显式指定；
 /// - 未设置 → 生成随机口令（128 bit uuid 对），仅在首次播种时打印一次到控制台。
@@ -432,6 +447,55 @@ pub fn resolve_retention_floor_mb() -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_RETENTION_FLOOR_MB)
+}
+
+/// 排水活跃度门控静默窗（秒，KE-5 修法 b4，2026-12-10 用户默认裁定排入）：
+/// 保留闸达到排水判据时，若在飞 run>0 或最近一次插件调用距今不足本窗，
+/// 排水缓期延到空闲拍（自愈重启不再打断活跃任务；装机两天 14 次打断全为
+/// 保留闸路径）。**默认 300**（与宿主空闲卸载 300s 同量级；采样间隔 60s，
+/// 静默窗 ≈ 5 个空闲拍）。显式 0 = 门控整体关闭（回到 b4 前到达判据即
+/// 排水，运行时可回退口）；非法值回落默认（与 [`resolve_retention_floor_mb`]
+/// 同型 fail-soft）。env 只在启动读，重启后生效。
+pub fn resolve_drain_quiet_secs() -> u64 {
+    const DEFAULT_DRAIN_QUIET_SECS: u64 = 300;
+    match std::env::var("AGENTOS_MEM_DRAIN_QUIET_SECS") {
+        Ok(v) => v.trim().parse::<u64>().unwrap_or(DEFAULT_DRAIN_QUIET_SECS),
+        Err(_) => DEFAULT_DRAIN_QUIET_SECS,
+    }
+}
+
+/// 排水活跃度门控判定（纯函数，KE-5 修法 b4）：返回 Some(原因) = 检测到
+/// 活跃，本拍缓期排水；None = 空闲拍，放行排水。两条件 OR：
+/// ① 在飞 run 非空（engine `run_compiled` RAII 登记的进程级在飞表，
+///    `agentos_core::run_activity`）；
+/// ② 最近一次插件调用距今 < `quiet_secs`（调用器成员记账读面
+///    `PluginInvoker::last_call_age_secs`；InProcess native 调用不进该记账，
+///    其执行期由条件①兜住）。
+/// busy 期间只缓期本拍、不清保留闸 streak（空闲拍重判；purge 照常）；
+/// `quiet_secs = 0` 时门控整体关闭（恒 None，到达判据即排水——b4 前行为）。
+pub fn drain_activity_busy(
+    inflight_pipelines: &[String],
+    last_call_age_secs: Option<u64>,
+    quiet_secs: u64,
+) -> Option<String> {
+    if quiet_secs == 0 {
+        return None;
+    }
+    if !inflight_pipelines.is_empty() {
+        return Some(format!(
+            "在飞 run ×{}（{}）",
+            inflight_pipelines.len(),
+            inflight_pipelines.join(",")
+        ));
+    }
+    if let Some(age) = last_call_age_secs {
+        if age < quiet_secs {
+            return Some(format!(
+                "最近一次插件调用距今 {age}s（< {quiet_secs}s 静默窗）"
+            ));
+        }
+    }
+    None
 }
 
 /// commit 保留闸连续命中动作（watch 循环消费）：前两次命中 purge 清扫，

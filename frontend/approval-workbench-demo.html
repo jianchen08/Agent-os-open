@@ -1,0 +1,2091 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<!-- dev-only 交互原型：不进默认 build，不连内核；演示数据只存在本页内存 -->
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>审批工作台 · 选项驱动原型</title>
+<style>
+  :root {
+    --bg: #0a0e14;
+    --panel: #0f141c;
+    --panel-2: #131a24;
+    --panel-3: #18212c;
+    --border: #232d3a;
+    --border-soft: #1a232e;
+    --text: #e8eef6;
+    --text-2: #b6c2d1;
+    --muted: #7e8b9c;
+    --accent: #5b8cff;
+    --accent-soft: rgba(91, 140, 255, 0.14);
+    --info: #5b8cff;
+    --warning: #e2a33c;
+    --warning-soft: rgba(226, 163, 60, 0.13);
+    --danger: #ef6b78;
+    --danger-soft: rgba(239, 107, 120, 0.13);
+    --success: #45b98a;
+    --success-soft: rgba(69, 185, 138, 0.13);
+    --radius: 10px;
+    --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  button { font: inherit; color: inherit; }
+  .icon { width: 16px; height: 16px; flex: 0 0 auto; }
+  .icon-sm { width: 13px; height: 13px; }
+  .muted { color: var(--muted); }
+  .mono { font-family: var(--mono); }
+  .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* ── 顶栏 ── */
+  .topbar {
+    position: relative; z-index: 30;
+    flex: 0 0 auto;
+    height: 52px;
+    padding: 0 18px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #101721, #0c1118);
+  }
+  .brand { display: flex; align-items: baseline; gap: 9px; font-size: 15px; font-weight: 650; letter-spacing: .2px; }
+  .demo-tag {
+    font-size: 10px; font-weight: 600; color: var(--warning);
+    background: var(--warning-soft); border: 1px solid rgba(226,163,60,.35);
+    padding: 2px 7px; border-radius: 999px; letter-spacing: .3px;
+  }
+  .topbar .spacer { flex: 1; }
+  .top-note { font-size: 12px; color: var(--muted); }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    height: 32px; padding: 0 12px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text-2);
+    cursor: pointer; transition: background .15s, border-color .15s, color .15s, opacity .15s;
+    white-space: nowrap;
+  }
+  .btn:hover { background: var(--panel-3); color: var(--text); border-color: #334154; }
+  .btn:disabled { opacity: .45; cursor: not-allowed; }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-primary:hover { background: #6e9bff; border-color: #6e9bff; color: #fff; }
+  .btn-danger { background: var(--danger-soft); border-color: rgba(239,107,120,.35); color: #ff9aa4; }
+  .btn-danger:hover { background: rgba(239,107,120,.22); color: #ffb3ba; }
+  .btn-warn { background: var(--warning-soft); border-color: rgba(226,163,60,.35); color: #f0bb62; }
+  .btn-warn:hover { background: rgba(226,163,60,.22); }
+  .btn-ghost { background: transparent; border-color: transparent; color: var(--muted); }
+  .btn-ghost:hover { background: var(--panel-3); color: var(--text); }
+  .btn-xs { height: 26px; padding: 0 8px; font-size: 12px; border-radius: 7px; }
+
+  .demo-controls { display: flex; align-items: center; gap: 4px; }
+  .demo-controls-label { font-size: 10px; color: var(--muted); margin-right: 2px; }
+
+  /* ── 浮窗演示：背景 + 外壳 ── */
+  .mock-context {
+    display: none; position: fixed; inset: 0; z-index: 0;
+    background: radial-gradient(900px 500px at 20% 10%, #111b28 0%, var(--bg) 60%);
+    padding: 78px 42px;
+  }
+  body.float-mode .mock-context { display: block; }
+  .mc-head { font-size: 11px; color: var(--muted); letter-spacing: .4px; margin-bottom: 14px; }
+  .mc-card {
+    max-width: 520px; border: 1px solid var(--border-soft); background: var(--panel);
+    border-radius: 12px; padding: 14px 16px; margin-bottom: 10px;
+  }
+  .mc-bubble { font-size: 12.5px; line-height: 1.6; padding: 8px 10px; border-radius: 8px; margin-bottom: 7px; }
+  .mc-bubble.user { background: var(--panel-3); color: var(--text-2); }
+  .mc-bubble.ai { background: var(--accent-soft); color: #b9cdff; }
+  .mc-task-title { font-size: 11px; color: var(--text-2); margin-bottom: 9px; }
+  .mc-line { height: 7px; border-radius: 4px; background: var(--panel-3); margin: 7px 0; }
+  .mc-line.w80 { width: 80%; } .mc-line.w70 { width: 70%; } .mc-line.w60 { width: 60%; }
+
+  .float-titlebar { display: none; flex: 0 0 auto; height: 38px; align-items: center; gap: 8px; padding: 0 10px; border-bottom: 1px solid var(--border); background: var(--panel-2); }
+  .float-titlebar .ft-title { font-size: 12px; font-weight: 650; }
+  .float-titlebar .spacer { flex: 1; }
+
+  body.float-mode .guide { display: none; }
+  body.float-mode .workbench {
+    position: fixed; right: 24px; bottom: 24px; z-index: 40;
+    width: min(820px, calc(100vw - 48px));
+    height: min(600px, calc(100vh - 104px));
+    flex: none; border: 1px solid var(--border); border-radius: 14px;
+    overflow: hidden; background: var(--panel);
+    box-shadow: 0 28px 80px rgba(0,0,0,.62), 0 2px 8px rgba(0,0,0,.35);
+  }
+  body.float-mode .float-titlebar { display: flex; }
+  body.float-mode .panes { grid-template-columns: 250px minmax(0, 1fr); }
+  body.float-mode .artifact-pane, body.float-mode .backdrop { display: none !important; }
+  body.float-mode .case-pane { border-right: 0; }
+  body.float-mode .summary { height: 38px; padding: 0 10px; font-size: 11px; gap: 10px; }
+  body.float-mode .summary-count { gap: 7px; }
+  body.float-mode .summary-count b { font-size: 12px; }
+  body.float-mode .list-scroll { padding-top: 4px; }
+  body.float-mode .case-head { padding: 11px 14px 9px; }
+  body.float-mode .case-body { padding: 12px 14px 22px; }
+  body.float-mode .actionbar { min-height: 54px; padding: 9px 12px; }
+  body.float-mode .actionbar .label .l2 { max-width: 34vw; }
+  body.float-mode .blocking-card { margin: 6px 6px 0; padding: 8px 9px; }
+  body.float-mode .blocking-card .bc-sub, body.float-mode .blocking-card .bc-actions .hint { display: none; }
+  body.float-minimized .workbench { display: none; }
+
+  .float-badge {
+    display: none; position: fixed; right: 24px; bottom: 24px; z-index: 60;
+    align-items: center; gap: 8px; height: 42px; padding: 0 14px;
+    border: 1px solid rgba(91,140,255,.5); border-radius: 999px;
+    background: #141e2c; color: var(--text); cursor: pointer;
+    box-shadow: 0 10px 30px rgba(0,0,0,.45);
+  }
+  .float-badge:hover { background: #182537; }
+  .float-badge .fb-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+  .float-badge .fb-warn { color: var(--warning); font-size: 11px; border-left: 1px solid var(--border); padding-left: 8px; }
+  body.float-mode.float-minimized .float-badge { display: inline-flex; }
+  body.in-chat .float-badge { top: 112px; bottom: auto; right: 16px; }
+  body.in-chat .float-blocking-mini { top: 164px; bottom: auto; right: 16px; }
+
+  .float-blocking-mini {
+    display: none; position: fixed; right: 24px; bottom: 78px; z-index: 60;
+    width: 300px; flex-direction: column; gap: 5px;
+    padding: 9px 11px; border: 1px solid rgba(226,163,60,.45); border-radius: 10px;
+    background: linear-gradient(180deg, #1b1710, #12100c);
+    box-shadow: 0 16px 40px rgba(0,0,0,.5);
+  }
+  body.float-mode.float-minimized.has-permission .float-blocking-mini { display: flex; }
+  .fbm-top { display: flex; align-items: center; gap: 5px; color: #f0bb62; font-size: 10.5px; }
+  .fbm-title { color: var(--text); font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .float-blocking-mini .btn { align-self: flex-start; margin-top: 3px; }
+
+  @media (max-width: 899px) {
+    .demo-controls-label { display: none; }
+    .demo-controls .btn { padding: 0 8px; }
+    body.float-mode .workbench {
+      right: 8px; bottom: 8px; width: calc(100vw - 16px);
+      height: calc(100vh - 72px); border-radius: 12px;
+    }
+    body.float-mode .summary { overflow-x: auto; }
+    .float-badge { right: 12px; bottom: 12px; }
+    .float-blocking-mini { right: 12px; left: 12px; width: auto; bottom: 66px; }
+  }
+
+  /* ── 导览条 ── */
+  .guide {
+    flex: 0 0 auto;
+    display: flex; align-items: center; gap: 18px;
+    padding: 8px 18px;
+    background: #0d1420;
+    border-bottom: 1px solid var(--border-soft);
+    font-size: 12px; color: var(--text-2);
+  }
+  .guide .step { display: flex; align-items: center; gap: 7px; }
+  .guide .num {
+    width: 17px; height: 17px; border-radius: 50%;
+    background: var(--accent-soft); color: #8fb0ff; border: 1px solid rgba(91,140,255,.35);
+    font-size: 10px; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .guide .spacer { flex: 1; }
+
+  /* ── 工作台 ── */
+  .workbench { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  .summary {
+    flex: 0 0 auto;
+    height: 44px;
+    display: flex; align-items: center; gap: 16px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    font-size: 12px;
+  }
+  .summary-count { display: flex; align-items: center; gap: 10px; color: var(--text-2); }
+  .summary-count b { color: var(--text); font-size: 13px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+  .dot-info { background: var(--info); }
+  .dot-warn { background: var(--warning); }
+  .dot-muted { background: var(--muted); }
+  .summary .spacer { flex: 1; }
+  .check { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); cursor: pointer; user-select: none; }
+  .check input { accent-color: var(--accent); }
+  .summary-actions { display: flex; align-items: center; gap: 4px; }
+
+  .panes {
+    flex: 1; min-height: 0;
+    display: grid;
+    grid-template-columns: 290px minmax(380px, 440px) minmax(0, 1fr);
+    position: relative;
+  }
+  .pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--panel); }
+  .list-pane { border-right: 1px solid var(--border); background: #0c1118; }
+  .case-pane { border-right: 1px solid var(--border); background: var(--panel); }
+  .artifact-pane { background: #0b1017; }
+
+  /* ── 列表 ── */
+  .list-scroll { flex: 1; min-height: 0; overflow: auto; padding: 6px 8px 16px; }
+  .list-empty { padding: 28px 14px; text-align: center; color: var(--muted); font-size: 12px; }
+  .group-head, .subgroup-head {
+    width: 100%; display: flex; align-items: center; gap: 6px;
+    background: transparent; border: 0; cursor: pointer;
+    padding: 6px 6px; border-radius: 7px; color: var(--text-2); text-align: left;
+  }
+  .group-head:hover, .subgroup-head:hover { background: var(--panel-3); color: var(--text); }
+  .group-head .name { font-size: 12px; font-weight: 650; color: var(--text); }
+  .subgroup-head .name { font-size: 12px; color: var(--text-2); }
+  .group-head .count, .subgroup-head .count {
+    margin-left: auto; font-size: 10px; color: var(--muted);
+    background: var(--panel-3); border: 1px solid var(--border-soft);
+    padding: 0 5px; border-radius: 999px; min-width: 18px; text-align: center;
+  }
+  .chev { transition: transform .15s; color: var(--muted); }
+  .chev.collapsed { transform: rotate(-90deg); }
+  .group-body { padding-left: 8px; }
+  .subgroup-body { padding-left: 8px; }
+
+  .ticket-row {
+    width: 100%; display: flex; flex-direction: column; gap: 2px;
+    padding: 7px 8px; margin: 1px 0;
+    border: 1px solid transparent; border-radius: 8px;
+    background: transparent; cursor: pointer; text-align: left;
+  }
+  .ticket-row:hover { background: var(--panel-3); }
+  .ticket-row.selected { background: var(--accent-soft); border-color: rgba(91,140,255,.35); }
+  .ticket-row .row1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .ticket-row .title { font-size: 12.5px; color: var(--text); flex: 1; min-width: 0; }
+  .ticket-row.selected .title { color: #dfe8ff; }
+  .ticket-row .row2 { display: flex; align-items: center; gap: 8px; padding-left: 1px; font-size: 10.5px; color: var(--muted); }
+  .ticket-row .row2 .warn { color: var(--warning); }
+  .badge {
+    display: inline-flex; align-items: center; gap: 3px;
+    height: 17px; padding: 0 5px; border-radius: 4px;
+    font-size: 10px; font-weight: 650; letter-spacing: .2px; flex: 0 0 auto;
+  }
+  .badge-info { color: #9cbbff; background: var(--accent-soft); border: 1px solid rgba(91,140,255,.28); }
+  .badge-warn { color: #f0bb62; background: var(--warning-soft); border: 1px solid rgba(226,163,60,.3); }
+  .badge-neutral { color: var(--muted); background: var(--panel-3); border: 1px solid var(--border-soft); }
+  .badge-success { color: #7ad9b3; background: var(--success-soft); border: 1px solid rgba(69,185,138,.3); }
+  .badge-danger { color: #ff9aa4; background: var(--danger-soft); border: 1px solid rgba(239,107,120,.3); }
+  .art-count { font-size: 10px; color: var(--muted); display: inline-flex; align-items: center; gap: 2px; }
+
+  .history { margin-top: 10px; border-top: 1px solid var(--border-soft); padding-top: 8px; }
+  .history-head {
+    width: 100%; display: flex; align-items: center; gap: 6px;
+    background: transparent; border: 0; color: var(--muted); cursor: pointer;
+    padding: 5px 6px; border-radius: 7px; font-size: 11px;
+  }
+  .history-head:hover { background: var(--panel-3); color: var(--text-2); }
+  .history-item {
+    width: 100%; display: flex; align-items: center; gap: 6px;
+    padding: 6px 8px; border: 0; border-radius: 7px; background: transparent;
+    color: var(--muted); cursor: pointer; text-align: left; font-size: 11.5px;
+  }
+  .history-item:hover { background: var(--panel-3); color: var(--text-2); }
+  .history-item.selected { background: var(--panel-3); color: var(--text-2); }
+  .history-item .t { flex: 1; min-width: 0; }
+
+  /* ── 案卷 ── */
+  .case-head { flex: 0 0 auto; padding: 14px 18px 12px; border-bottom: 1px solid var(--border); }
+  .case-title-row { display: flex; align-items: flex-start; gap: 8px; }
+  .case-title-row h1 { margin: 0; font-size: 17px; line-height: 1.35; font-weight: 650; letter-spacing: .1px; }
+  .case-meta { margin-top: 7px; display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 11.5px; color: var(--muted); }
+  .case-meta .sep { color: #334154; }
+  .case-rid { margin-top: 5px; font-size: 10.5px; color: #5e6d80; font-family: var(--mono); }
+  .case-body { flex: 1; min-height: 0; overflow: auto; padding: 16px 18px 28px; }
+  .section { margin-bottom: 20px; }
+  .section h3 {
+    margin: 0 0 8px; font-size: 11px; font-weight: 650; letter-spacing: .8px;
+    text-transform: uppercase; color: #77879b;
+  }
+  .section p { margin: 0; color: var(--text-2); font-size: 13px; line-height: 1.7; }
+  .criteria { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; }
+  .criteria li { display: flex; gap: 8px; color: var(--text-2); font-size: 12.5px; line-height: 1.6; }
+  .criteria .idx {
+    flex: 0 0 auto; width: 17px; height: 17px; margin-top: 1px; border-radius: 5px;
+    background: var(--panel-3); border: 1px solid var(--border-soft); color: var(--muted);
+    font-size: 10px; display: inline-flex; align-items: center; justify-content: center;
+  }
+  .intent-box { border: 1px solid var(--border); background: var(--panel-2); border-radius: var(--radius); overflow: hidden; }
+  .intent-row { display: flex; gap: 10px; padding: 8px 11px; border-bottom: 1px solid var(--border-soft); font-size: 12px; }
+  .intent-row:last-child { border-bottom: 0; }
+  .intent-row .k { width: 64px; flex: 0 0 auto; color: var(--muted); }
+  .intent-row .v { color: var(--text-2); min-width: 0; word-break: break-all; }
+  .intent-cmd { margin: 0; padding: 9px 11px; background: #0a0f16; color: #cfe0ff; font-family: var(--mono); font-size: 12px; overflow: auto; white-space: pre-wrap; word-break: break-all; }
+
+  .artifact-cards { display: flex; flex-direction: column; gap: 7px; }
+  .artifact-card {
+    display: flex; align-items: center; gap: 10px; width: 100%;
+    padding: 9px 10px; border: 1px solid var(--border); border-radius: 9px;
+    background: var(--panel-2); cursor: pointer; text-align: left;
+    transition: border-color .15s, background .15s;
+  }
+  .artifact-card:hover { border-color: #3a4a60; background: var(--panel-3); }
+  .artifact-card.selected { border-color: rgba(91,140,255,.55); background: var(--accent-soft); }
+  .artifact-card .a-icon {
+    width: 28px; height: 28px; border-radius: 7px; flex: 0 0 auto;
+    display: flex; align-items: center; justify-content: center;
+    background: var(--panel-3); color: #8fa9c9; border: 1px solid var(--border-soft);
+  }
+  .artifact-card.selected .a-icon { color: #9cbbff; border-color: rgba(91,140,255,.3); background: rgba(91,140,255,.1); }
+  .artifact-card .a-main { flex: 1; min-width: 0; }
+  .artifact-card .a-title { font-size: 12.5px; color: var(--text); }
+  .artifact-card .a-sub { margin-top: 2px; font-size: 10.5px; color: var(--muted); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .artifact-card .a-right { display: flex; align-items: center; gap: 6px; color: var(--muted); flex: 0 0 auto; }
+  .chip { display: inline-flex; align-items: center; gap: 3px; height: 17px; padding: 0 5px; border-radius: 4px; font-size: 10px; }
+  .chip-warn { color: #f0bb62; background: var(--warning-soft); }
+  .chip-danger { color: #ff9aa4; background: var(--danger-soft); }
+  .chip-muted { color: var(--muted); background: var(--panel-3); }
+
+  .empty-box {
+    border: 1px dashed #2b3746; border-radius: var(--radius);
+    padding: 22px 14px; text-align: center; color: var(--muted); font-size: 12px;
+    background: rgba(255,255,255,.012);
+  }
+  .empty-box .empty-title { color: var(--text-2); font-size: 12.5px; margin-bottom: 3px; }
+
+  .decided-banner {
+    display: flex; align-items: flex-start; gap: 9px;
+    margin: 12px 18px 0; padding: 10px 12px; border-radius: 9px;
+    font-size: 12px; line-height: 1.5;
+  }
+  .decided-banner.ok { color: #9fe6c8; background: var(--success-soft); border: 1px solid rgba(69,185,138,.3); }
+  .decided-banner.no { color: #ffb3ba; background: var(--danger-soft); border: 1px solid rgba(239,107,120,.3); }
+  .decided-banner.info { color: #a9c3ff; background: var(--accent-soft); border: 1px solid rgba(91,140,255,.3); }
+  .decided-banner .b-title { font-weight: 650; }
+  .decided-banner .b-sub { color: var(--muted); margin-top: 1px; }
+
+  /* ── 产物页 ── */
+  .artifact-head { flex: 0 0 auto; padding: 13px 18px 11px; border-bottom: 1px solid var(--border); background: #0c121a; }
+  .crumbs { display: flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--muted); min-width: 0; }
+  .crumb-btn { background: transparent; border: 0; padding: 0; color: var(--muted); cursor: pointer; font-size: 10.5px; }
+  .crumb-btn:hover { color: var(--text-2); }
+  .crumb-current { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .artifact-title-row { margin-top: 7px; display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .artifact-title-row h2 { margin: 0; font-size: 15px; font-weight: 650; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .artifact-sub { margin-top: 5px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; font-size: 10.5px; color: var(--muted); }
+  .artifact-sub .snap { font-family: var(--mono); color: #6f8095; }
+  .artifact-tools { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+  .pager { display: inline-flex; align-items: center; gap: 2px; margin-left: auto; }
+  .pager .num { font-size: 11px; color: var(--muted); min-width: 34px; text-align: center; font-variant-numeric: tabular-nums; }
+  .pager button { width: 24px; height: 24px; padding: 0; border-radius: 6px; border: 1px solid var(--border); background: var(--panel-2); color: var(--muted); cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+  .pager button:hover:not(:disabled) { color: var(--text); background: var(--panel-3); }
+  .pager button:disabled { opacity: .3; cursor: not-allowed; }
+  .artifact-body { flex: 1; min-height: 0; overflow: auto; padding: 14px 18px 30px; }
+  .artifact-empty { height: 100%; min-height: 240px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--muted); text-align: center; padding: 24px; }
+  .artifact-empty .big { width: 42px; height: 42px; border-radius: 12px; background: var(--panel-2); border: 1px solid var(--border); display: flex; align-items: center; justify-content: center; color: #5c6d82; }
+  .artifact-empty .t { color: var(--text-2); font-size: 13px; }
+  .artifact-empty .s { font-size: 11.5px; max-width: 300px; line-height: 1.6; }
+
+  .banner { display: flex; gap: 8px; align-items: flex-start; border-radius: 9px; padding: 9px 11px; margin-bottom: 12px; font-size: 11.5px; line-height: 1.55; }
+  .banner.warn { background: var(--warning-soft); border: 1px solid rgba(226,163,60,.3); color: #e7bd76; }
+  .banner.danger { background: var(--danger-soft); border: 1px solid rgba(239,107,120,.3); color: #ffa8b0; }
+  .banner .b { color: var(--text-2); }
+
+  .viewer-toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 11px; color: var(--muted); }
+  .viewer-toolbar .spacer { flex: 1; }
+  .diff-wrap { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: #0a0f16; }
+  .diff-head { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--border); background: var(--panel-2); font-size: 10.5px; color: var(--muted); }
+  .diff-head .file { color: var(--text-2); font-family: var(--mono); }
+  .diff-table { font-family: var(--mono); font-size: 11.5px; line-height: 1.6; overflow: auto; }
+  .diff-row { display: grid; grid-template-columns: 38px minmax(0,1fr) 38px minmax(0,1fr); min-width: 0; }
+  .diff-row.unified { grid-template-columns: 38px 38px 18px minmax(0,1fr); }
+  .diff-row > span { padding: 1px 6px; white-space: pre-wrap; word-break: break-word; min-width: 0; }
+  .diff-row .ln { color: #4f6178; text-align: right; background: rgba(255,255,255,.015); user-select: none; border-right: 1px solid var(--border-soft); }
+  .diff-row .code { color: #b9c8da; }
+  .diff-row .code.add { background: rgba(69,185,138,.14); color: #a8e6c9; }
+  .diff-row .code.del { background: rgba(239,107,120,.13); color: #ffb3ba; }
+  .diff-row .marker { color: var(--muted); text-align: center; user-select: none; }
+  .diff-row .marker.add { color: var(--success); background: rgba(69,185,138,.1); }
+  .diff-row .marker.del { color: var(--danger); background: rgba(239,107,120,.1); }
+  .diff-row.blank .code { background: rgba(255,255,255,.012); }
+
+  .code-block { border: 1px solid var(--border); border-radius: var(--radius); background: #0a0f16; overflow: auto; }
+  .code-block .code-head { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--border); background: var(--panel-2); font-size: 10.5px; color: var(--muted); }
+  .code-block pre { margin: 0; padding: 10px 12px; font-family: var(--mono); font-size: 11.5px; line-height: 1.65; color: #c6d5e6; white-space: pre-wrap; word-break: break-word; }
+  .code-line { display: flex; gap: 10px; }
+  .code-line .no { color: #4f6178; width: 24px; text-align: right; flex: 0 0 auto; user-select: none; }
+  .cmd-line { color: #cfe0ff; }
+  .cmd-prompt { color: var(--success); user-select: none; }
+
+  .markdown { color: var(--text-2); font-size: 13px; line-height: 1.75; }
+  .markdown h2 { margin: 0 0 8px; color: var(--text); font-size: 16px; }
+  .markdown h3 { margin: 16px 0 6px; color: var(--text); font-size: 13px; }
+  .markdown p { margin: 0 0 10px; }
+  .markdown ul { margin: 0 0 10px; padding-left: 18px; }
+  .markdown li { margin: 2px 0; }
+  .markdown code { font-family: var(--mono); font-size: 11.5px; background: var(--panel-3); border: 1px solid var(--border-soft); padding: 1px 4px; border-radius: 4px; color: #bfd1e6; }
+
+  .image-frame { border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; background: var(--panel-2); }
+  .image-frame svg { display: block; width: 100%; height: auto; }
+
+  .link-card { border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel-2); padding: 14px; display: flex; align-items: center; gap: 12px; }
+  .link-card .l-icon { width: 38px; height: 38px; border-radius: 10px; background: var(--accent-soft); border: 1px solid rgba(91,140,255,.3); color: #9cbbff; display: flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+  .link-card .l-main { flex: 1; min-width: 0; }
+  .link-card .l-title { font-size: 13px; color: var(--text); }
+  .link-card .l-url { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+
+  .annotations { margin-top: 18px; border-top: 1px solid var(--border-soft); padding-top: 13px; }
+  .ann-head { display: flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 650; letter-spacing: .6px; text-transform: uppercase; color: #77879b; margin-bottom: 8px; }
+  .ann-list { display: flex; flex-direction: column; gap: 7px; }
+  .ann-item { display: flex; gap: 8px; padding: 8px 10px; background: var(--panel-2); border: 1px solid var(--border-soft); border-radius: 8px; }
+  .ann-avatar { width: 22px; height: 22px; border-radius: 50%; background: var(--panel-3); border: 1px solid var(--border); color: #8fa9c9; font-size: 10px; display: flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+  .ann-main { flex: 1; min-width: 0; }
+  .ann-meta { font-size: 10px; color: var(--muted); }
+  .ann-text { font-size: 11.5px; color: var(--text-2); line-height: 1.55; margin-top: 1px; }
+  .ann-form { display: flex; gap: 6px; margin-top: 8px; }
+  .ann-form input {
+    flex: 1; min-width: 0; height: 32px; padding: 0 10px; border-radius: 8px;
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--text);
+    outline: none; font-size: 12px;
+  }
+  .ann-form input:focus { border-color: rgba(91,140,255,.55); }
+  .ann-form input::placeholder { color: #5f6e81; }
+  .ann-empty { color: var(--muted); font-size: 11.5px; padding: 6px 0 2px; }
+
+  /* ── 操作条 ── */
+  .actionbar {
+    flex: 0 0 auto;
+    min-height: 62px;
+    display: flex; align-items: center; gap: 14px;
+    padding: 10px 16px;
+    border-top: 1px solid var(--border);
+    background: linear-gradient(180deg, #101721, #0d131b);
+    box-shadow: 0 -8px 22px rgba(0,0,0,.18);
+  }
+  .actionbar .label { min-width: 0; }
+  .actionbar .label .l1 { font-size: 11px; color: var(--muted); }
+  .actionbar .label .l2 { font-size: 13px; color: var(--text); font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 42vw; }
+  .actionbar .opts { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+  .actionbar .hint { font-size: 10.5px; color: var(--muted); }
+  .actionbar .result { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 12px; }
+  .result-ok { color: #8fe0be; }
+  .result-no { color: #ff9aa4; }
+  .result-info { color: #a9c3ff; }
+
+  /* ── 阻塞卡 ── */
+  .blocking-card {
+    margin: 8px 8px 2px;
+    border: 1px solid rgba(226,163,60,.4); border-radius: 10px;
+    background: linear-gradient(180deg, #1b1710, #12100c);
+    padding: 9px 10px;
+  }
+  .blocking-card .bc-top { display: flex; align-items: center; gap: 6px; font-size: 10.5px; color: #f0bb62; }
+  .blocking-card .bc-title { margin-top: 6px; font-size: 12.5px; color: var(--text); font-weight: 600; }
+  .blocking-card .bc-sub { margin-top: 2px; font-size: 10px; color: var(--muted); line-height: 1.45; }
+  .blocking-card .bc-actions { display: flex; align-items: center; gap: 6px; margin-top: 7px; }
+
+  /* ── 进入对话：主页对话页（整页跳转，不是侧边抽屉） ── */
+  .opts-divider { width: 1px; height: 20px; background: var(--border); margin: 0 3px; flex: 0 0 auto; }
+  .chat-page { display: none; position: fixed; top: 52px; left: 0; right: 0; bottom: 0; z-index: 10; background: var(--bg); flex-direction: column; }
+  .chat-page.active { display: flex; }
+  .cp-head {
+    flex: 0 0 auto; height: 52px; display: flex; align-items: center; gap: 12px;
+    padding: 0 16px; border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #101721, #0c1118);
+  }
+  .cp-title { font-size: 14px; font-weight: 650; }
+  .cp-meta { font-size: 11px; color: var(--muted); }
+  .cp-rid { font-family: var(--mono); font-size: 10.5px; color: #5e6d80; }
+  .cp-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 260px minmax(0, 1fr); }
+  .cp-side { border-right: 1px solid var(--border); background: #0c1118; padding: 14px 10px; overflow: auto; }
+  .cp-brand { font-size: 12px; font-weight: 650; padding: 0 8px 12px; }
+  .cp-brand span { color: var(--muted); font-weight: 400; }
+  .cp-side-label { font-size: 10px; color: var(--muted); letter-spacing: .6px; padding: 0 8px 6px; text-transform: uppercase; }
+  .cp-session { display: block; width: 100%; text-align: left; padding: 7px 8px; border: 0; border-radius: 7px; background: transparent; color: var(--text-2); font-size: 12px; cursor: default; }
+  .cp-session.active { background: var(--accent-soft); color: #cfe0ff; }
+  .cp-pipeline { margin: 2px 0 2px 14px; padding: 5px 8px; border-left: 1px solid var(--border); color: var(--muted); font-size: 10.5px; }
+  .cp-pipeline.active { color: var(--text-2); border-left-color: var(--accent); }
+  .cp-main { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .cp-thread { flex: 1; min-height: 0; overflow: auto; padding: 20px 22px; display: flex; flex-direction: column; gap: 10px; }
+  .cp-msg { max-width: min(720px, 78%); padding: 9px 12px; border-radius: 11px; font-size: 12.5px; line-height: 1.6; white-space: pre-wrap; word-break: break-word; }
+  .cp-msg.agent { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--border-soft); color: var(--text-2); }
+  .cp-msg.user { align-self: flex-end; background: var(--accent-soft); border: 1px solid rgba(91,140,255,.3); color: #cfe0ff; }
+  .cp-compose { flex: 0 0 auto; display: flex; gap: 8px; padding: 12px 16px; border-top: 1px solid var(--border); background: var(--panel); }
+  .cp-compose textarea {
+    flex: 1; min-width: 0; min-height: 56px; resize: none;
+    border: 1px solid var(--border); border-radius: 9px;
+    background: #0b1118; color: var(--text); padding: 9px 11px;
+    font: inherit; font-size: 12.5px; line-height: 1.55; outline: none;
+  }
+  .cp-compose textarea:focus { border-color: rgba(91,140,255,.6); }
+  @media (max-width: 799px) {
+    .cp-body { grid-template-columns: 1fr; }
+    .cp-side { display: none; }
+    .cp-head { gap: 8px; padding: 0 10px; }
+    .cp-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cp-rid { display: none; }
+    .cp-thread { padding: 14px; }
+  }
+
+  /* ── toast ── */
+  .toasts { position: fixed; top: 62px; right: 16px; z-index: 140; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; pointer-events: none; }
+  .toast {
+    pointer-events: auto;
+    display: flex; align-items: center; gap: 10px;
+    min-width: 280px; max-width: min(680px, 90vw);
+    padding: 9px 11px; border-radius: 9px;
+    background: #1a2330; border: 1px solid #334154;
+    box-shadow: 0 12px 30px rgba(0,0,0,.4);
+    font-size: 12px; color: var(--text);
+    animation: toast-in .18s ease-out;
+  }
+  .toast .t-main { flex: 1; min-width: 0; }
+  .toast .t-sub { font-size: 10.5px; color: var(--muted); margin-top: 1px; }
+  .toast .t-act { flex: 0 0 auto; }
+  .toast .t-close { flex: 0 0 auto; color: var(--muted); background: transparent; border: 0; cursor: pointer; padding: 2px; }
+  .toast .t-close:hover { color: var(--text); }
+  @keyframes toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+
+  .actionbar.option-open { flex-direction: column; align-items: stretch; gap: 8px; padding: 12px 16px; }
+  .opt-input-hint {
+    margin-left: 5px; padding: 0 4px; border: 1px solid currentColor; border-radius: 4px;
+    font-size: 9px; opacity: .72; vertical-align: 1px;
+  }
+  .btn.active { box-shadow: 0 0 0 2px rgba(91,140,255,.18); outline: 1px solid rgba(91,140,255,.65); }
+  .option-input { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+  .option-input-head { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--text-2); }
+  .option-input-head .req { color: #ff9aa4; font-size: 10px; }
+  .option-input-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .option-input-actions .spacer { flex: 1; }
+
+  .actionbar-top { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+  .actionbar-top .opts { margin-left: auto; }
+  .compose-input {
+    width: 100%; min-height: 72px; resize: vertical;
+    border: 1px solid var(--border); border-radius: 9px;
+    background: #0b1118; color: var(--text); padding: 10px 12px;
+    font: inherit; line-height: 1.6; outline: none;
+  }
+  .compose-input:focus { border-color: rgba(91,140,255,.6); }
+  .compose-input::placeholder { color: #5f6e81; }
+  .meta-details { margin-top: 8px; padding-top: 9px; border-top: 1px solid var(--border-soft); font-size: 11px; color: var(--muted); }
+  .meta-details summary { cursor: pointer; color: #6f8095; list-style: none; user-select: none; }
+  .meta-details summary::-webkit-details-marker { display: none; }
+  .meta-details summary:hover { color: var(--text-2); }
+  .meta-details div { margin-top: 6px; font-family: var(--mono); font-size: 10.5px; word-break: break-all; }
+  .reply-quote {
+    margin-top: 7px; padding: 7px 9px; border-left: 2px solid rgba(91,140,255,.55);
+    background: rgba(91,140,255,.06); border-radius: 0 6px 6px 0;
+    color: var(--text-2); font-size: 12px; white-space: pre-wrap; word-break: break-word;
+  }
+
+  .backdrop { display: none; }
+  .mobile-back { display: none; }
+  .drawer-close { display: none; }
+
+  /* ── 响应式 ── */
+  @media (max-width: 1199px) {
+    .panes { grid-template-columns: 270px minmax(0, 1fr); }
+    .artifact-pane {
+      position: fixed; top: 0; right: 0; bottom: 0; width: min(760px, 94vw);
+      z-index: 60; border-left: 1px solid var(--border);
+      transform: translateX(102%); transition: transform .2s ease;
+      box-shadow: -18px 0 48px rgba(0,0,0,.48);
+    }
+    .artifact-pane.open { transform: none; }
+    .drawer-close { display: inline-flex; }
+    .backdrop {
+      display: block; position: fixed; inset: 0; z-index: 55;
+      background: rgba(4,8,13,.55); opacity: 0; pointer-events: none; transition: opacity .2s;
+    }
+    .backdrop.show { opacity: 1; pointer-events: auto; }
+  }
+  @media (max-width: 799px) {
+    .top-note { display: none; }
+    .guide { display: none; }
+    .panes { grid-template-columns: 1fr; }
+    .case-pane { display: none; }
+    body.detail-view .list-pane { display: none; }
+    body.detail-view .case-pane { display: flex; }
+    .mobile-back { display: inline-flex; }
+    .summary { gap: 10px; padding: 0 10px; overflow-x: auto; }
+    .case-head { padding: 12px 14px 10px; }
+    .case-body { padding: 14px 14px 24px; }
+    .actionbar { padding: 9px 12px; gap: 8px; flex-wrap: wrap; }
+    .actionbar .label .l2 { max-width: 70vw; }
+    .actionbar .opts { margin-left: 0; width: 100%; justify-content: stretch; }
+    .actionbar .opts .btn { flex: 1; }
+    .actionbar.option-open { flex-direction: column; }
+    .actionbar-top { width: 100%; }
+  }
+</style>
+</head>
+<body>
+  <div class="mock-context" id="mockContext" aria-hidden="true">
+    <div class="mc-head">聊天 / 任务上下文（演示背景）</div>
+    <div class="mc-card">
+      <div class="mc-bubble user">帮我看一下这批审批，有几个地方要判断。</div>
+      <div class="mc-bubble ai">已经收进审批浮窗。你可以边看上下文边处理，需要看全文时再展开工作台。</div>
+    </div>
+    <div class="mc-card mc-task">
+      <div class="mc-task-title">当前任务 · 发布 v0.2.0</div>
+      <div class="mc-line w80"></div><div class="mc-line w60"></div><div class="mc-line w70"></div>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">审批工作台 <span class="demo-tag">原型 · 演示数据</span></div>
+    <span class="top-note">不连内核，不提交任何决定</span>
+    <div class="spacer"></div>
+    <div class="demo-controls">
+      <span class="demo-controls-label">演示</span>
+      <button class="btn btn-xs" data-action="simulate-decision">+ 决策审批</button>
+      <button class="btn btn-xs" data-action="simulate-permission">+ 权限审批</button>
+      <button class="btn btn-xs" data-action="toggle-float">浮窗预览</button>
+    </div>
+    <button class="btn btn-ghost btn-xs" data-action="reset" title="恢复演示数据">重置演示</button>
+  </header>
+
+  <div class="guide" id="guide">
+    <div class="step"><span class="num">1</span> 点左侧票据，中间看案卷</div>
+    <div class="step"><span class="num">2</span> 点产物卡片，右侧看 diff / 文档</div>
+    <div class="step"><span class="num">3</span> 底部选处理方式；点「输入」写自己的，或进入对话</div>
+    <div class="spacer"></div>
+    <button class="btn btn-ghost btn-xs" data-action="dismiss-guide" aria-label="关闭导览">关闭导览</button>
+  </div>
+
+  <main class="workbench">
+    <div class="float-titlebar" id="floatTitlebar">
+      <span class="ft-title">审批浮窗</span>
+      <div class="spacer"></div>
+      <button class="btn btn-ghost btn-xs" data-action="minimize-float" aria-label="缩小" title="缩小">—</button>
+    </div>
+    <div class="summary" id="summary"></div>
+    <div class="panes" id="panes">
+      <aside class="pane list-pane">
+        <div id="blockingSlot"></div>
+        <div class="list-scroll" id="listScroll"></div>
+      </aside>
+      <section class="pane case-pane" id="casePane"></section>
+      <div class="backdrop" id="backdrop" data-action="close-artifact"></div>
+      <section class="pane artifact-pane" id="artifactPane"></section>
+    </div>
+    <footer class="actionbar" id="actionbar"></footer>
+  </main>
+
+  <section class="chat-page" id="chatPage" aria-hidden="true">
+    <header class="cp-head">
+      <div class="cp-title">对话</div>
+      <div class="cp-meta" id="cpMeta"></div>
+      <div class="spacer"></div>
+      <span class="cp-rid" id="cpRid"></span>
+    </header>
+    <div class="cp-body">
+      <aside class="cp-side">
+        <div class="cp-brand">灵汐 AgentOS <span>0.2</span></div>
+        <div class="cp-side-label">会话</div>
+        <div id="cpSessions"></div>
+      </aside>
+      <main class="cp-main">
+        <div class="cp-thread" id="cpThread"></div>
+        <div class="cp-compose">
+          <textarea id="cpInput" rows="2" placeholder="补充说明…（Enter 发送，Shift+Enter 换行）"></textarea>
+          <button class="btn btn-primary" data-action="send-chat">发送</button>
+        </div>
+      </main>
+    </div>
+  </section>
+
+  <button class="float-badge" id="floatBadge" data-action="restore-float" aria-label="展开审批浮窗"></button>
+  <div id="floatBlockingMini" class="float-blocking-mini"></div>
+
+  <div class="toasts" id="toasts"></div>
+
+<script>
+/*
+ * dev-only 交互原型：把审批/交互统一成「票据 + 处理选项」。
+ * - 不再区分模式：处理只有选项；「输入」是每张待处理票自动追加的默认选项，
+ *   agent 只声明其他选项。
+ * - 默认载体是现有审批浮窗（列表+案卷，仅一个缩小按钮）；工作台页是它的展开形态；
+ *   有审批时默认展开，新审批到达自动展开。
+ * - 进入对话：聊天主页在浮窗下面，审批浮窗收起为右上角徽标（顶部入口只做展开/收起）；
+ *   不出现「返回审批」按钮。正式实现复用现有会话/管道导航，不做侧边抽屉。
+ */
+(() => {
+  'use strict';
+
+  // ───────────────────────────── 图标 ─────────────────────────────
+  const P = {
+    file: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>',
+    code: '<polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/>',
+    diff: '<path d="M12 3v18"/><path d="M5 8h4"/><path d="M15 8h4"/><path d="M5 16h4"/><path d="M15 16h4"/>',
+    image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>',
+    link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+    shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+    clock: '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/>',
+    comment: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
+    down: '<polyline points="6 9 12 15 18 9"/>',
+    right: '<polyline points="9 18 15 12 9 6"/>',
+    left: '<polyline points="15 18 9 12 15 6"/>',
+    check: '<polyline points="20 6 9 17 4 12"/>',
+    x: '<line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>',
+    arrowLeft: '<line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/>',
+    inbox: '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
+    layers: '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+  };
+  function icon(name, cls = '') {
+    return '<svg class="icon ' + cls + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (P[name] || '') + '</svg>';
+  }
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  // ───────────────────────────── 演示数据 ─────────────────────────────
+  const SESSIONS = {
+    s1: '部署会话',
+    s2: '监控会话',
+  };
+  const PIPELINES = {
+    p1: '数据管道任务',
+    p2: '发布管道',
+    p3: '安全审批',
+  };
+  const KIND_LABEL = {
+    diff: '差异', code: '代码', file: '文档', text: '文本', image: '截图', link: '链接',
+  };
+  /** 默认输入选项：每张待处理票都自动带一个，不依赖 agent 声明 */
+  const DEFAULT_INPUT_OPTION = {
+    id: '__input__', label: '输入', type: 'input',
+    placeholder: '输入你的处理说明…', rows: 3,
+  };
+  const KIND_ICON = {
+    diff: 'diff', code: 'code', file: 'file', text: 'file', image: 'image', link: 'link',
+  };
+
+  function initialTickets() {
+    return [
+      {
+        id: 't1', status: 'pending', sessionId: 's1', pipelineId: 'p1',
+        title: '合并 12 个文件到 dev/0.2', category: 'decision', blocking: false,
+        requestId: 'req-7f3a21',
+        createdAt: '12-10 13:58', deadline: '12-11 13:58', deadlineShort: '23h',
+        description: '把 feature/approval-ui 分支的 12 个文件合并到 dev/0.2，包含审批工作台三栏布局、产物审阅页与列表联动。合并后需要跑一遍前端门禁。',
+        criteria: [
+          '列表只出现票据，不出现产物行',
+          '产物页提交的决定回写票级状态，不产生按件决定',
+          '已决票据从待办移除，历史记录可回看',
+        ],
+        options: [
+          { id: 'approve', label: '批准', semantics: 'approve_once' },
+          { id: 'deny', label: '拒绝', semantics: 'deny' },
+          { id: 'revise', label: '需要修改', semantics: 'select' },
+        ],
+        artifacts: [
+          {
+            id: 'a1', kind: 'diff', title: 'src/api/client.ts',
+            snapshot: '12-10 14:02 · 8f3c1a2', changed: true,
+            summary: '+8 −3 · 已变更',
+            diff: [
+              { t: 'ctx', o: 1, n: 1, text: "import { api } from './client'" },
+              { t: 'ctx', o: 2, n: 2, text: "import type { ApprovalTicket } from './types'" },
+              { t: 'ctx', o: 3, n: 3, text: '' },
+              { t: 'mod', o: 4, n: 4, old: "export async function fetchApprovals(pipelineId: string) {", new: "export async function fetchApprovals(params: { pipelineId?: string; status?: string }) {" },
+              { t: 'ctx', o: 5, n: 5, text: "  const query = new URLSearchParams()" },
+              { t: 'del', o: 6, n: null, text: "  query.set('pipeline_id', pipelineId)" },
+              { t: 'add', o: null, n: 6, text: "  if (params.pipelineId) query.set('pipeline_id', params.pipelineId)" },
+              { t: 'add', o: null, n: 7, text: "  if (params.status) query.set('status', params.status)" },
+              { t: 'ctx', o: 7, n: 8, text: '  const res = await api.get(`/ext/approval_service/approval/inbox?${query}`)' },
+              { t: 'del', o: 8, n: null, text: '  return res.data.pipelines as ApprovalTicket[]' },
+              { t: 'add', o: null, n: 9, text: '  return res.data.pipelines satisfies ApprovalTicket[]' },
+              { t: 'ctx', o: 9, n: 10, text: '}' },
+              { t: 'ctx', o: 10, n: 11, text: '' },
+              { t: 'del', o: 11, n: null, text: 'export function countPending(tickets: ApprovalTicket[]) {' },
+              { t: 'add', o: null, n: 12, text: 'export function countPending(tickets: ApprovalTicket[], category?: string) {' },
+              { t: 'del', o: 12, n: null, text: "  return tickets.filter((t) => t.status === 'pending').length" },
+              { t: 'add', o: null, n: 13, text: "  return tickets.filter((t) => t.status === 'pending' && (!category || t.category === category)).length" },
+              { t: 'ctx', o: 13, n: 14, text: '}' },
+            ],
+            annotations: [
+              { id: 'n1', author: 'reviewer', time: '14:03', text: '分页参数改名后，旧调用方会不会 400？' },
+            ],
+          },
+          {
+            id: 'a2', kind: 'code', title: 'src/utils/approvalGroups.ts',
+            snapshot: '12-10 14:02 · 2d90b71', summary: '排序与分组派生',
+            content: [
+              'export function compareTickets(a: ApprovalTicket, b: ApprovalTicket) {',
+              "  if (a.blocking !== b.blocking) return a.blocking ? -1 : 1",
+              "  if (a.status !== b.status) return a.status === 'pending' ? -1 : 1",
+              '  return (a.deadlineAt ?? Infinity) < (b.deadlineAt ?? Infinity) ? -1 : 1',
+              '}',
+              '',
+              'export function groupTickets(tickets: ApprovalTicket[]) {',
+              '  // 会话 → 管道 → 条目；纯函数，列表与浮窗共用',
+              '  return groupBy(tickets, (t) => t.sessionId, (t) => t.pipelineId)',
+              '}',
+            ].join('\n'),
+            annotations: [],
+          },
+          {
+            id: 'a3', kind: 'file', title: 'docs/plan.md',
+            snapshot: '12-10 14:02 · c14e8aa', summary: '方案文档 · 1.8 KB',
+            content: '# 审批工作台改造方案\n\n把审批面收敛为「列表 → 案卷 → 证据」三级关系，列表只列票，产物页只读证据。\n\n## 本次范围\n\n- 三栏工作台与单操作条\n- 产物页 diff / 文档 / 截图渲染\n- 已决只读与历史回看\n\n## 不在本次范围\n\n- 跨票共享产物\n- 批量批准\n',
+            annotations: [],
+          },
+        ],
+      },
+      {
+        id: 't2', status: 'pending', sessionId: 's1', pipelineId: 'p1',
+        title: '删除 build/ 目录', category: 'decision', blocking: false,
+        requestId: 'req-91c0d4',
+        createdAt: '12-10 12:20', deadline: '12-10 20:00', deadlineShort: '6h',
+        description: '清理构建产物目录 build/，释放约 1.8 GB。删除后本轮发布需要重新构建。',
+        criteria: [
+          '确认 build/ 不含唯一产物',
+          '删除后 npm run build 可重建',
+        ],
+        options: [
+          { id: 'deny', label: '拒绝', semantics: 'deny' },
+          { id: 'approve', label: '批准', semantics: 'approve_once' },
+        ],
+        artifacts: [],
+      },
+      {
+        id: 't3', status: 'pending', sessionId: 's1', pipelineId: 'p2',
+        title: '发布 v0.2.0 到预发环境', category: 'decision', blocking: false,
+        requestId: 'req-2ab8e0',
+        createdAt: '12-10 13:10', deadline: '12-10 19:30', deadlineShort: '5.5h',
+        description: '把 v0.2.0 预发布包推到预发环境，验证登录与审批工作台三栏布局。',
+        criteria: [
+          '登录可用，会话可创建',
+          '审批列表可打开，计数与票据一致',
+          '产物页 diff 可切换对比 / 统一视图',
+        ],
+        options: [
+          { id: 'deny', label: '拒绝', semantics: 'deny' },
+          { id: 'approve', label: '批准', semantics: 'approve_once' },
+        ],
+        artifacts: [
+          {
+            id: 'b1', kind: 'image', title: '预发首页截图',
+            snapshot: '12-10 13:12 · 77a0c31', summary: '1280 × 800 · PNG',
+            annotations: [],
+          },
+          {
+            id: 'b2', kind: 'link', title: '预发环境首页',
+            snapshot: '12-10 13:12', summary: '外部链接',
+            target: 'https://preview.agentos.local/0.2',
+            annotations: [],
+          },
+        ],
+      },
+      {
+        id: 't4', status: 'pending', sessionId: 's2', pipelineId: 'p3',
+        title: '安全审批: shell', category: 'permission', blocking: true,
+        requestId: 'req-sec-4d1f',
+        createdAt: '12-10 14:18', deadline: '12-10 14:48', deadlineShort: '30m',
+        description: '命令 git push --force origin dev/0.2 命中强制推送规则，需要人工确认后才能执行。',
+        criteria: [
+          '强制推送会改写远端历史，确认目标分支与提交范围',
+          '终审逐次人审，不随管道免审批豁免',
+        ],
+        intent: {
+          command: 'git push --force origin dev/0.2',
+          cwd: '/srv/agentos',
+          rule: 'security.force-push · must_ask（终审逐次人审）',
+        },
+        options: [
+          { id: 'once', label: '仅本次', semantics: 'approve_once' },
+          { id: 'pipeline', label: '本管道后续免审批', semantics: 'approve_pipeline' },
+          { id: 'whitelist', label: '加入永久白名单', semantics: 'approve_permanent' },
+          { id: 'deny', label: '拒绝', semantics: 'deny' },
+        ],
+        artifacts: [
+          {
+            id: 'c1', kind: 'code', title: '待执行命令',
+            snapshot: '12-10 14:18', summary: 'shell · /srv/agentos',
+            command: true,
+            content: 'git push --force origin dev/0.2',
+            annotations: [
+              { id: 'n2', author: 'security', time: '14:19', text: '确认只有本分支，且没有其他人的提交会被覆盖。' },
+            ],
+          },
+        ],
+      },
+      {
+        id: 't5', status: 'pending', sessionId: 's1', pipelineId: 'p2',
+        title: '选择回滚策略', category: 'decision', blocking: false,
+        requestId: 'req-5e81c7',
+        createdAt: '12-10 13:40', deadline: '12-10 18:00', deadlineShort: '3.5h',
+        description: '预发验证发现审批列表在筛选后计数不一致。需要判断回滚范围：整体回滚、仅回滚前端，或保留当前版本继续观察。',
+        criteria: [
+          '先确认计数不一致是否由前端筛选状态引起',
+          '选择回滚范围，或写下你认为更合适的处理方式',
+        ],
+        options: [
+          { id: 'rollback-all', label: '回滚到 v0.1.9（推荐）', semantics: 'select' },
+          { id: 'rollback-front', label: '仅回滚前端', semantics: 'select' },
+          { id: 'observe', label: '保留当前版本观察', semantics: 'select' },
+        ],
+        artifacts: [
+          {
+            id: 'd1', kind: 'text', title: '故障摘要',
+            snapshot: '12-10 13:42', summary: '计数不一致 · 2 条现象',
+            content: `现象 1：打开「只看待审批」后汇总条仍显示全部票据数。
+现象 2：在筛选状态下批准一条，列表移除但计数不回退。
+影响：用户无法判断还剩多少条要处理。`,
+            annotations: [],
+          },
+        ],
+      },
+      {
+        id: 't6', status: 'pending', sessionId: 's2', pipelineId: 'p3',
+        title: '补充强制推送说明', category: 'generic', blocking: false,
+        requestId: 'req-0c6b92',
+        createdAt: '12-10 14:22', deadline: '12-10 16:00', deadlineShort: '2h',
+        description: '终审要求补充说明：为什么必须强制推送，或给出替代方案。请直接回复说明，回复会作为决定记录回到管道。',
+        criteria: [
+          '说明必须强制推送的理由，或给出替代方案',
+          '回复会作为决定记录回到管道，不需要再点批准',
+        ],
+        options: [
+          { id: 'lease', label: '改用 --force-with-lease', semantics: 'select' },
+          { id: 'backup', label: '先备份远端分支再重推', semantics: 'select' },
+          { id: 'split', label: '拆成普通提交，不重写历史', semantics: 'select' },
+        ],
+        artifacts: [
+          {
+            id: 'e1', kind: 'text', title: '终审意见',
+            snapshot: '12-10 14:22', summary: '上一轮审批记录',
+            content: '强制推送会改写远端历史。请补充说明为什么必须这样做；如果只是为了让本地提交覆盖远端，建议改用 --force-with-lease 或先备份分支。',
+            annotations: [],
+          },
+        ],
+      },
+    ];
+  }
+
+  // ───────────────────────────── 状态 ─────────────────────────────
+  const state = {
+    tickets: [],
+    history: [],
+    selectedTicketId: null,
+    selectedArtifactId: null,
+    pendingOnly: false,
+    collapsed: new Set(),
+    historyOpen: true,
+    diffMode: 'side-by-side',
+    submitting: false,
+    submittingOptionId: null,
+    artifactOpen: false,
+    activeOptionId: null,
+    optionDrafts: {},
+    carrier: 'page',
+    floatMinimized: false,
+    inChat: false,
+    chatTicketId: null,
+    chatStore: {},
+  };
+  const clone = (v) => JSON.parse(JSON.stringify(v));
+  const $ = (id) => document.getElementById(id);
+
+  function resetState(keepSelection) {
+    state.tickets = clone(initialTickets());
+    state.history = [];
+    state.selectedTicketId = keepSelection ? state.selectedTicketId : 't1';
+    state.selectedArtifactId = keepSelection ? state.selectedArtifactId : 'a1';
+    state.pendingOnly = false;
+    state.collapsed = new Set();
+    state.historyOpen = true;
+    state.diffMode = 'side-by-side';
+    state.submitting = false;
+    state.submittingOptionId = null;
+    state.artifactOpen = false;
+    state.activeOptionId = null;
+    state.optionDrafts = {};
+    // 有审批默认展开：用现有审批浮窗作为默认载体，工作台页由「展开工作台」进入
+    state.carrier = 'float';
+    state.floatMinimized = false;
+    state.inChat = false;
+    state.chatTicketId = null;
+    state.chatStore = {};
+    document.body.classList.add('float-mode');
+    document.body.classList.remove('float-minimized', 'has-permission', 'in-chat');
+    const cp = $('chatPage');
+    if (cp) cp.classList.remove('active');
+    // 窄屏默认停在列表；选中票据时再由 selectTicket 进入案卷
+    document.body.classList.remove('detail-view');
+    if (!getTicket(state.selectedTicketId)) {
+      state.selectedTicketId = state.tickets[0] ? state.tickets[0].id : null;
+      state.selectedArtifactId = firstArtifactId(getTicket(state.selectedTicketId));
+    }
+  }
+
+  function getTicket(id) {
+    if (!id) return null;
+    const p = state.tickets.find((t) => t.id === id);
+    if (p) return p;
+    const h = state.history.find((h) => h.ticket.id === id);
+    return h ? h.ticket : null;
+  }
+  function isDecided(t) { return !!t && t.status === 'decided'; }
+  function decisionOutcome(t) {
+    if (!t || !t.decision) return null;
+    return t.decision.outcome || (t.decision.approved ? 'approved' : 'denied');
+  }
+  function outcomeHeading(outcome, label) {
+    const base = outcome === 'approved' ? '已批准'
+      : outcome === 'denied' ? '已拒绝'
+      : outcome === 'input' ? '已输入'
+      : outcome === 'replied' ? '已回复' : '已选择';
+    const skip = !label || label === '批准' || label === '拒绝' || label === '已回复' || label.startsWith('输入');
+    return skip ? base : base + ' · ' + label;
+  }
+  function firstArtifactId(t) { return t && t.artifacts && t.artifacts.length ? t.artifacts[0].id : null; }
+  function selectedTicket() { return getTicket(state.selectedTicketId); }
+  function selectedArtifact() {
+    const t = selectedTicket();
+    if (!t || !t.artifacts) return null;
+    return t.artifacts.find((a) => a.id === state.selectedArtifactId) || null;
+  }
+  function artifactsOf(t) { return (t && t.artifacts) || []; }
+  function ticketOptions(t) {
+    return [...((t && t.options) || []), DEFAULT_INPUT_OPTION];
+  }
+  function pendingTickets() { return state.tickets.filter((t) => !t.status || t.status === 'pending'); }
+
+  function dateKey(t) { return t.createdAt || ''; }
+  function compareTickets(a, b) {
+    if (!!a.blocking !== !!b.blocking) return a.blocking ? -1 : 1;
+    const da = a.deadline || '9999';
+    const db = b.deadline || '9999';
+    if (da !== db) return da < db ? -1 : 1;
+    return dateKey(a) < dateKey(b) ? -1 : 1;
+  }
+  function groupTree() {
+    const bySession = new Map();
+    for (const t of pendingTickets()) {
+      if (!bySession.has(t.sessionId)) bySession.set(t.sessionId, { id: t.sessionId, tickets: [], pipelines: new Map() });
+      const s = bySession.get(t.sessionId);
+      s.tickets.push(t);
+      if (!s.pipelines.has(t.pipelineId)) s.pipelines.set(t.pipelineId, { id: t.pipelineId, tickets: [] });
+      s.pipelines.get(t.pipelineId).tickets.push(t);
+    }
+    const groups = [...bySession.values()];
+    for (const s of groups) {
+      s.pipelines = [...s.pipelines.values()].map((p) => {
+        p.tickets.sort(compareTickets);
+        p.last = p.tickets.reduce((m, t) => Math.max(m, dateKey(t)), '');
+        return p;
+      }).sort((a, b) => {
+        if (b.tickets.length !== a.tickets.length) return b.tickets.length - a.tickets.length;
+        return a.last < b.last ? 1 : -1;
+      });
+      s.tickets.sort(compareTickets);
+      s.last = s.tickets.reduce((m, t) => Math.max(m, dateKey(t)), '');
+    }
+    groups.sort((a, b) => {
+      if (b.tickets.length !== a.tickets.length) return b.tickets.length - a.tickets.length;
+      return a.last < b.last ? 1 : -1;
+    });
+    return groups;
+  }
+
+  // ───────────────────────────── 渲染 ─────────────────────────────
+  function renderSummary() {
+    const pending = pendingTickets();
+    const decisions = pending.filter((t) => t.category === 'decision').length;
+    const perms = pending.filter((t) => t.category === 'permission').length;
+    const generics = pending.filter((t) => t.category === 'generic').length;
+    $('summary').innerHTML =
+      '<div class="summary-count">' +
+        '<span>待决策 <b>' + pending.length + '</b></span>' +
+        '<span><i class="dot dot-info"></i>决策 ' + decisions + '</span>' +
+        '<span><i class="dot dot-warn"></i>权限 ' + perms + '</span>' +
+        (generics ? '<span><i class="dot dot-muted"></i>交互 ' + generics + '</span>' : '') +
+      '</div>' +
+      '<div class="spacer"></div>' +
+      '<label class="check"><input type="checkbox" id="pendingOnly" ' + (state.pendingOnly ? 'checked' : '') + '/> 只看待审批</label>' +
+      '<div class="summary-actions">' +
+        '<button class="btn btn-ghost btn-xs" data-action="collapse-all">' + (state.collapsed.size ? '全部展开' : '全部折叠') + '</button>' +
+      '</div>';
+  }
+
+  function ticketRow(t, opts) {
+    opts = opts || {};
+    const selected = t.id === state.selectedTicketId;
+    const artCount = artifactsOf(t).length;
+    const badge = t.category === 'permission'
+      ? '<span class="badge badge-warn">' + icon('shield', 'icon-sm') + '权限</span>'
+      : t.category === 'decision'
+        ? '<span class="badge badge-info">决策</span>'
+        : '<span class="badge badge-neutral">交互</span>';
+    const decided = isDecided(t);
+    const outcome = decisionOutcome(t);
+    const resultBadge = decided
+      ? (outcome === 'approved'
+        ? '<span class="badge badge-success">' + icon('check', 'icon-sm') + '已批准</span>'
+        : outcome === 'denied'
+          ? '<span class="badge badge-danger">' + icon('x', 'icon-sm') + '已拒绝</span>'
+          : outcome === 'replied'
+            ? '<span class="badge badge-neutral">' + icon('comment', 'icon-sm') + '已回复</span>'
+            : '<span class="badge badge-info">' + icon('check', 'icon-sm') + '已选择</span>')
+      : '';
+    return '<button class="ticket-row ' + (selected ? 'selected' : '') + '" data-action="select-ticket" data-id="' + t.id + '">' +
+      '<span class="row1">' + badge +
+        '<span class="title truncate" title="' + esc(t.title) + '">' + esc(t.title) + '</span>' +
+        resultBadge +
+      '</span>' +
+      '<span class="row2">' +
+        (opts.source ? '<span>' + esc(SESSIONS[t.sessionId] || '') + ' · ' + esc(PIPELINES[t.pipelineId] || '') + '</span>' : '') +
+        (t.blocking && !decided ? '<span class="warn">' + icon('clock', 'icon-sm') + ' 须当场处理</span>' : '') +
+        (artCount ? '<span class="art-count">' + icon('layers', 'icon-sm') + ' ' + artCount + ' 件</span>' : '<span class="art-count">无产物</span>') +
+        (t.deadlineShort && !decided ? '<span style="margin-left:auto">截止 ' + esc(t.deadlineShort) + '</span>' : '') +
+      '</span>' +
+    '</button>';
+  }
+
+  function renderList() {
+    const scroll = $('listScroll');
+    if (state.pendingOnly) {
+      const list = pendingTickets().sort(compareTickets);
+      scroll.innerHTML = list.length
+        ? list.map((t) => ticketRow(t, { source: true })).join('')
+        : '<div class="list-empty">暂无待审批<br/><span style="font-size:11px">新审批到达时会自动入列</span></div>';
+      return;
+    }
+
+    const groups = groupTree();
+    let html = '';
+    if (!groups.length) {
+      html += '<div class="list-empty">暂无待审批<br/><span style="font-size:11px">全部处理完了，可以看下方历史记录</span></div>';
+    }
+    for (const s of groups) {
+      const sKey = 's:' + s.id;
+      const sCollapsed = state.collapsed.has(sKey);
+      html += '<button class="group-head" data-action="toggle-group" data-key="' + sKey + '">' +
+        icon('down', 'icon-sm chev ' + (sCollapsed ? 'collapsed' : '')) +
+        '<span class="name truncate">' + esc(SESSIONS[s.id] || s.id) + '</span>' +
+        '<span class="count">' + s.tickets.length + '</span>' +
+      '</button>';
+      if (!sCollapsed) {
+        html += '<div class="group-body">';
+        for (const p of s.pipelines) {
+          const pKey = 'p:' + s.id + ':' + p.id;
+          const pCollapsed = state.collapsed.has(pKey);
+          html += '<button class="subgroup-head" data-action="toggle-group" data-key="' + pKey + '">' +
+            icon('down', 'icon-sm chev ' + (pCollapsed ? 'collapsed' : '')) +
+            '<span class="name truncate">' + icon('layers', 'icon-sm') + ' ' + esc(PIPELINES[p.id] || p.id) + '</span>' +
+            '<span class="count">' + p.tickets.length + '</span>' +
+          '</button>';
+          if (!pCollapsed) {
+            html += '<div class="subgroup-body">' + p.tickets.map((t) => ticketRow(t)).join('') + '</div>';
+          }
+        }
+        html += '</div>';
+      }
+    }
+
+    if (state.history.length) {
+      html += '<div class="history">' +
+        '<button class="history-head" data-action="toggle-history">' +
+          icon('down', 'icon-sm chev ' + (state.historyOpen ? '' : 'collapsed')) +
+          '<span>最近已决 · ' + state.history.length + '</span>' +
+          '<span style="margin-left:auto;font-size:10px">演示用回看入口</span>' +
+        '</button>';
+      if (state.historyOpen) {
+        html += state.history.map((h) => {
+          const t = h.ticket;
+          const outcome = decisionOutcome(t);
+          return '<button class="history-item ' + (t.id === state.selectedTicketId ? 'selected' : '') + '" data-action="select-ticket" data-id="' + t.id + '">' +
+            (outcome === 'approved' ? icon('check', 'icon-sm')
+              : outcome === 'denied' ? icon('x', 'icon-sm')
+                : (outcome === 'replied' || outcome === 'input') ? icon('comment', 'icon-sm')
+                  : icon('check', 'icon-sm')) +
+            '<span class="t truncate" title="' + esc(t.title) + '">' + esc(t.title) + '</span>' +
+            '<span style="font-size:10px;color:var(--muted)">' + esc(t.decision ? t.decision.at : '') + '</span>' +
+          '</button>';
+        }).join('');
+      }
+      html += '</div>';
+    }
+    scroll.innerHTML = html;
+  }
+
+  function categoryBadge(t) {
+    if (t.category === 'permission') return '<span class="badge badge-warn">' + icon('shield', 'icon-sm') + '权限</span>';
+    if (t.category === 'generic') return '<span class="badge badge-neutral">交互</span>';
+    return '<span class="badge badge-info">决策</span>';
+  }
+  function statusBadge(t) {
+    const outcome = decisionOutcome(t);
+    if (!outcome) return '';
+    if (outcome === 'approved') return '<span class="badge badge-success">' + icon('check', 'icon-sm') + '已批准</span>';
+    if (outcome === 'denied') return '<span class="badge badge-danger">' + icon('x', 'icon-sm') + '已拒绝</span>';
+    if (outcome === 'replied' || outcome === 'input') return '<span class="badge badge-neutral">' + icon('comment', 'icon-sm') + (outcome === 'input' ? '已输入' : '已回复') + '</span>';
+    return '<span class="badge badge-info">' + icon('check', 'icon-sm') + '已选择</span>';
+  }
+  function caseHeader(t) {
+    const decided = isDecided(t);
+    return '<div class="case-head">' +
+      '<div class="case-title-row">' +
+        '<button class="btn btn-ghost btn-xs mobile-back" data-action="back-to-list" aria-label="返回列表">' + icon('arrowLeft') + '</button>' +
+        categoryBadge(t) + '<h1>' + esc(t.title) + '</h1>' + statusBadge(t) +
+      '</div>' +
+      '<div class="case-meta">' +
+        '<span>' + esc(PIPELINES[t.pipelineId] || '') + ' · ' + esc(SESSIONS[t.sessionId] || '') + '</span>' +
+        '<span class="sep">·</span>' +
+        '<span>' + (decided ? '已处理' : '截止 ' + esc(t.deadline)) + '</span>' +
+        '<span class="sep">·</span>' +
+        '<span>' + ticketOptions(t).length + ' 个处理选项</span>' +
+        (t.blocking && !decided ? '<span class="badge badge-warn">须当场处理</span>' : '') +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderCase() {
+    const pane = $('casePane');
+    const t = selectedTicket();
+    if (!t) {
+      pane.innerHTML = '<div class="artifact-empty"><div class="big">' + icon('inbox') + '</div><div class="t">从左侧选择一条审批</div><div class="s">列表是索引，这里展示单票的完整判断材料。</div></div>';
+      return;
+    }
+    const decided = isDecided(t);
+    const arts = artifactsOf(t);
+    let html = caseHeader(t);
+    if (decided) {
+      const outcome = decisionOutcome(t);
+      const tone = outcome === 'approved' ? 'ok' : outcome === 'denied' ? 'no' : 'info';
+      const bIcon = outcome === 'approved' ? 'check' : outcome === 'denied' ? 'x' : (outcome === 'replied' || outcome === 'input') ? 'comment' : 'check';
+      html += '<div class="decided-banner ' + tone + '">' +
+        icon(bIcon) +
+        '<div><div class="b-title">' + esc(outcomeHeading(outcome, t.decision ? t.decision.label : '')) + '</div>' +
+        '<div class="b-sub">' + esc(t.decision ? t.decision.at : '') + ' · 已从待办移除；本页只读，产物仍可回看。</div>' +
+        (t.decision && t.decision.inputText
+          ? '<div class="reply-quote">' + esc(t.decision.inputText) + '</div>'
+          : '') +
+        '</div>' +
+      '</div>';
+    }
+    html += '<div class="case-body">';
+    html += '<div class="section"><h3>需求原文</h3><p>' + esc(t.description) + '</p></div>';
+    if (t.criteria && t.criteria.length) {
+      html += '<div class="section"><h3>判定条件</h3><ul class="criteria">' +
+        t.criteria.map((c, i) => '<li><span class="idx">' + (i + 1) + '</span><span>' + esc(c) + '</span></li>').join('') +
+      '</ul></div>';
+    }
+    if (t.intent) {
+      html += '<div class="section"><h3>执行意图</h3><div class="intent-box">' +
+        '<pre class="intent-cmd"><span style="color:var(--success)">$ </span>' + esc(t.intent.command) + '</pre>' +
+        '<div class="intent-row"><span class="k">工作目录</span><span class="v mono">' + esc(t.intent.cwd) + '</span></div>' +
+        '<div class="intent-row"><span class="k">命中规则</span><span class="v">' + esc(t.intent.rule) + '</span></div>' +
+      '</div></div>';
+    }
+    html += '<div class="section"><h3>' + (decided ? '审批产物' : '待审批产物') + ' · ' + arts.length + ' 件</h3>';
+    if (!arts.length) {
+      html += '<div class="empty-box"><div class="empty-title">此审批没有产物</div>依据为需求原文与判定条件，可直接在底部作出决定。</div>';
+    } else {
+      html += '<div class="artifact-cards">' + arts.map((a) => {
+        const selected = a.id === state.selectedArtifactId;
+        const annCount = (a.annotations || []).length;
+        const chips = [];
+        if (a.changed) chips.push('<span class="chip chip-warn">已变更</span>');
+        if (a.missing) chips.push('<span class="chip chip-danger">不可用</span>');
+        if (annCount) chips.push('<span class="chip chip-muted">' + icon('comment', 'icon-sm') + ' ' + annCount + '</span>');
+        return '<button class="artifact-card ' + (selected ? 'selected' : '') + '" data-action="select-artifact" data-id="' + a.id + '">' +
+          '<span class="a-icon">' + icon(KIND_ICON[a.kind] || 'file') + '</span>' +
+          '<span class="a-main"><span class="a-title truncate" title="' + esc(a.title) + '">' + esc(a.title) + '</span>' +
+          '<span class="a-sub"><span>' + esc(KIND_LABEL[a.kind] || a.kind) + '</span><span>·</span><span>' + esc(a.summary || '') + '</span></span></span>' +
+          '<span class="a-right">' + chips.join('') + icon('right', 'icon-sm') + '</span>' +
+        '</button>';
+      }).join('') + '</div>';
+    }
+    html += '</div>';
+    html += '<details class="meta-details"><summary>详情</summary><div>请求 ' + esc(t.requestId) + ' · 创建 ' + esc(t.createdAt) + ' · ' + esc(t.category) + (t.blocking ? ' · blocking' : '') + '</div></details>';
+    html += '</div>';
+    pane.innerHTML = html;
+  }
+
+  function renderDiff(a) {
+    const rows = a.diff || [];
+    if (state.diffMode === 'unified') {
+      let html = '<div class="diff-table">';
+      for (const r of rows) {
+        if (r.t === 'mod') {
+          html += '<div class="diff-row unified"><span class="ln">' + r.o + '</span><span class="ln"></span><span class="marker del">−</span><span class="code del">' + esc(r.old) + '</span></div>';
+          html += '<div class="diff-row unified"><span class="ln"></span><span class="ln">' + r.n + '</span><span class="marker add">+</span><span class="code add">' + esc(r.new) + '</span></div>';
+        } else {
+          const cls = r.t === 'add' ? 'add' : r.t === 'del' ? 'del' : '';
+          const mark = r.t === 'add' ? '+' : r.t === 'del' ? '−' : '';
+          html += '<div class="diff-row unified"><span class="ln">' + (r.o || '') + '</span><span class="ln">' + (r.n || '') + '</span><span class="marker ' + cls + '">' + mark + '</span><span class="code ' + cls + '">' + esc(r.text || '') + '</span></div>';
+        }
+      }
+      return html + '</div>';
+    }
+    let html = '<div class="diff-table">';
+    for (const r of rows) {
+      if (r.t === 'mod') {
+        html += '<div class="diff-row"><span class="ln">' + r.o + '</span><span class="code del">' + esc(r.old) + '</span><span class="ln">' + r.n + '</span><span class="code add">' + esc(r.new) + '</span></div>';
+      } else if (r.t === 'del') {
+        html += '<div class="diff-row"><span class="ln">' + r.o + '</span><span class="code del">' + esc(r.text) + '</span><span class="ln blank"></span><span class="code blank"></span></div>';
+      } else if (r.t === 'add') {
+        html += '<div class="diff-row"><span class="ln blank"></span><span class="code blank"></span><span class="ln">' + r.n + '</span><span class="code add">' + esc(r.text) + '</span></div>';
+      } else {
+        html += '<div class="diff-row"><span class="ln">' + r.o + '</span><span class="code">' + esc(r.text || '') + '</span><span class="ln">' + r.n + '</span><span class="code">' + esc(r.text || '') + '</span></div>';
+      }
+    }
+    return html + '</div>';
+  }
+
+  function renderMarkdown(md) {
+    const lines = String(md || '').split('\n');
+    let html = '';
+    let inList = false;
+    const closeList = () => { if (inList) { html += '</ul>'; inList = false; } };
+    for (const raw of lines) {
+      const line = raw.replace(/\s+$/, '');
+      if (!line.trim()) { closeList(); continue; }
+      if (/^###\s+/.test(line)) { closeList(); html += '<h3>' + esc(line.replace(/^###\s+/, '')) + '</h3>'; continue; }
+      if (/^##\s+/.test(line)) { closeList(); html += '<h3>' + esc(line.replace(/^##\s+/, '')) + '</h3>'; continue; }
+      if (/^#\s+/.test(line)) { closeList(); html += '<h2>' + esc(line.replace(/^#\s+/, '')) + '</h2>'; continue; }
+      if (/^-\s+/.test(line)) {
+        if (!inList) { html += '<ul>'; inList = true; }
+        const text = line.replace(/^-\s+/, '').replace(/`([^`]+)`/g, '<code>$1</code>');
+        html += '<li>' + esc(text).replace(/&lt;code&gt;/g, '<code>').replace(/&lt;\/code&gt;/g, '</code>') + '</li>';
+        continue;
+      }
+      closeList();
+      html += '<p>' + esc(line) + '</p>';
+    }
+    closeList();
+    return '<div class="markdown">' + html + '</div>';
+  }
+
+  function renderImage(a) {
+    // 演示用内联截图，避免外部资源依赖
+    return '<div class="image-frame"><svg viewBox="0 0 720 420" role="img" aria-label="预发环境截图（演示）">' +
+      '<rect width="720" height="420" fill="#0b1118"/>' +
+      '<rect width="720" height="34" fill="#141d27"/>' +
+      '<circle cx="18" cy="17" r="4" fill="#ef6b78"/><circle cx="32" cy="17" r="4" fill="#e2a33c"/><circle cx="46" cy="17" r="4" fill="#45b98a"/>' +
+      '<rect x="70" y="10" width="300" height="14" rx="7" fill="#1c2734"/>' +
+      '<rect x="0" y="34" width="180" height="386" fill="#0e151e"/>' +
+      '<rect x="14" y="50" width="152" height="26" rx="6" fill="#172231"/>' +
+      '<rect x="26" y="58" width="86" height="9" rx="4" fill="#2d3c4e"/>' +
+      '<rect x="14" y="90" width="152" height="18" rx="4" fill="#131d28"/>' +
+      '<rect x="26" y="96" width="70" height="6" rx="3" fill="#263544"/>' +
+      '<rect x="14" y="114" width="152" height="18" rx="4" fill="#131d28"/>' +
+      '<rect x="26" y="120" width="96" height="6" rx="3" fill="#263544"/>' +
+      '<rect x="14" y="138" width="152" height="18" rx="4" fill="#1b2a3b"/>' +
+      '<rect x="26" y="144" width="60" height="6" rx="3" fill="#5b8cff"/>' +
+      '<rect x="200" y="56" width="496" height="38" rx="8" fill="#141d27"/>' +
+      '<rect x="216" y="68" width="120" height="12" rx="6" fill="#2a3a4d"/>' +
+      '<rect x="200" y="110" width="496" height="70" rx="8" fill="#141d27"/>' +
+      '<rect x="216" y="126" width="180" height="10" rx="5" fill="#33465b"/>' +
+      '<rect x="216" y="146" width="300" height="8" rx="4" fill="#223244"/>' +
+      '<rect x="200" y="196" width="150" height="92" rx="8" fill="#141d27"/>' +
+      '<rect x="216" y="210" width="54" height="8" rx="4" fill="#2a3a4d"/>' +
+      '<rect x="216" y="230" width="84" height="22" rx="4" fill="#5b8cff" opacity=".8"/>' +
+      '<rect x="200" y="300" width="496" height="104" rx="8" fill="#141d27"/>' +
+      '<rect x="216" y="316" width="120" height="9" rx="4" fill="#2a3a4d"/>' +
+      '<rect x="216" y="336" width="460" height="7" rx="3" fill="#1f2e3f"/>' +
+      '<rect x="216" y="352" width="420" height="7" rx="3" fill="#1f2e3f"/>' +
+      '<rect x="216" y="368" width="440" height="7" rx="3" fill="#1f2e3f"/>' +
+    '</svg></div>';
+  }
+
+  function renderArtifactBody(a) {
+    if (!a) return '';
+    let html = '';
+    if (a.changed) {
+      html += '<div class="banner warn">' + icon('clock') + '<div><b>该文件在审批创建后已变更</b>（快照 ' + esc(a.snapshot) + ' · 当前 14:18）。本页展示审批时快照，批准依据以快照为准。</div></div>';
+    }
+    if (a.missing) {
+      html += '<div class="banner danger">' + icon('x') + '<div><b>产物不可用</b>：目标文件已移动或删除。' + (a.reason ? ' ' + esc(a.reason) : '') + '</div></div>';
+    }
+    if (a.kind === 'diff') {
+      html += '<div class="viewer-toolbar">' +
+        '<span>对比基线 <span class="mono">main</span> → <span class="mono">工作区</span></span>' +
+        '<span class="spacer"></span>' +
+        '<button class="btn btn-xs" data-action="toggle-diff">' + (state.diffMode === 'side-by-side' ? '切换为统一视图' : '切换为对比视图') + '</button>' +
+      '</div>' +
+      '<div class="diff-wrap"><div class="diff-head">' + icon('diff', 'icon-sm') + '<span class="file">' + esc(a.title) + '</span><span style="margin-left:auto">' + esc(a.summary || '') + '</span></div>' +
+      renderDiff(a) + '</div>';
+    } else if (a.kind === 'code') {
+      const lines = String(a.content || '').split('\n');
+      html += '<div class="code-block"><div class="code-head">' + icon('code', 'icon-sm') + '<span class="file mono">' + esc(a.title) + '</span><span style="margin-left:auto">' + esc(a.snapshot || '') + '</span></div><pre>' +
+        lines.map((line, i) => '<div class="code-line"><span class="no">' + (i + 1) + '</span><span' + (a.command ? ' class="cmd-line"' : '') + '>' + (a.command ? '<span class="cmd-prompt">$ </span>' : '') + esc(line) + '</span></div>').join('') +
+      '</pre></div>';
+    } else if (a.kind === 'file' || a.kind === 'text') {
+      html += '<div class="code-block"><div class="code-head">' + icon('file', 'icon-sm') + '<span class="file mono">' + esc(a.title) + '</span><span style="margin-left:auto">' + esc(a.snapshot || '') + '</span></div><div style="padding:14px">' + renderMarkdown(a.content || '') + '</div></div>';
+    } else if (a.kind === 'image') {
+      html += '<div class="viewer-toolbar"><span>快照 ' + esc(a.snapshot || '') + '</span><span class="spacer"></span><span>' + esc(a.summary || '') + '</span></div>' + renderImage(a);
+    } else if (a.kind === 'link') {
+      html += '<div class="link-card"><div class="l-icon">' + icon('link') + '</div><div class="l-main"><div class="l-title">' + esc(a.title) + '</div><div class="l-url">' + esc(a.target) + '</div></div><button class="btn btn-xs" data-action="open-link">打开链接</button></div>';
+    } else {
+      html += '<div class="empty-box">该产物类型暂不支持内嵌预览，请用外部程序打开。</div>';
+    }
+    return html;
+  }
+
+  function renderArtifact() {
+    const pane = $('artifactPane');
+    const t = selectedTicket();
+    const a = selectedArtifact();
+    const closeBackdrop = () => { $('backdrop').classList.remove('show'); pane.classList.remove('open'); };
+
+    if (!t) {
+      pane.innerHTML = '<div class="artifact-empty"><div class="big">' + icon('diff') + '</div><div class="t">还没有选中审批</div><div class="s">选择一张票据后，这里展示它的产物证据。</div></div>';
+      closeBackdrop();
+      return;
+    }
+    if (!a) {
+      pane.innerHTML =
+        '<div class="artifact-head"><div class="crumbs"><span>审批列表</span><span>/</span><span class="crumb-current">' + esc(t.title) + '</span><span>/</span><span>产物</span></div>' +
+        '<div class="artifact-title-row"><h2>无可审阅产物</h2></div></div>' +
+        '<div class="artifact-empty"><div class="big">' + icon('layers') + '</div><div class="t">此审批没有产物</div><div class="s">' + (artifactsOf(t).length ? '选择左侧的产物卡片开始审阅。' : '依据为需求原文与判定条件，可直接在底部作出决定。') + '</div></div>';
+      closeBackdrop();
+      return;
+    }
+    const arts = artifactsOf(t);
+    const idx = arts.findIndex((x) => x.id === a.id);
+    const annCount = (a.annotations || []).length;
+    const decided = isDecided(t);
+    let html = '<div class="artifact-head">' +
+      '<div class="crumbs">' +
+        '<button class="crumb-btn" data-action="back-to-list">审批列表</button><span>/</span>' +
+        '<button class="crumb-btn" data-action="back-to-case">' + esc(t.title) + '</button><span>/</span>' +
+        '<span class="crumb-current">' + esc(a.title) + '</span>' +
+      '</div>' +
+      '<div class="artifact-title-row">' +
+        '<h2 title="' + esc(a.title) + '">' + esc(a.title) + '</h2>' +
+        '<span class="badge badge-neutral">' + esc(KIND_LABEL[a.kind] || a.kind) + '</span>' +
+        (a.changed ? '<span class="chip chip-warn">已变更</span>' : '') +
+        '<button class="btn btn-ghost btn-xs drawer-close" data-action="back-to-case" title="返回案卷">' + icon('arrowLeft', 'icon-sm') + ' 返回案卷</button>' +
+        '<span class="pager">' +
+          '<button data-action="prev-artifact" ' + (idx <= 0 ? 'disabled' : '') + ' aria-label="上一件">' + icon('left', 'icon-sm') + '</button>' +
+          '<span class="num">' + (idx + 1) + ' / ' + arts.length + '</span>' +
+          '<button data-action="next-artifact" ' + (idx >= arts.length - 1 ? 'disabled' : '') + ' aria-label="下一件">' + icon('right', 'icon-sm') + '</button>' +
+        '</span>' +
+      '</div>' +
+      '<div class="artifact-sub">' +
+        '<span>快照 <span class="snap">' + esc(a.snapshot || '无') + '</span></span>' +
+        '<span>·</span><span>' + esc(a.summary || '') + '</span>' +
+        (decided ? '<span class="chip chip-muted">只读</span>' : '') +
+      '</div>' +
+    '</div>' +
+    '<div class="artifact-body">' +
+      renderArtifactBody(a) +
+      '<div class="annotations">' +
+        '<div class="ann-head">' + icon('comment', 'icon-sm') + ' 批注 · ' + annCount + '</div>' +
+        '<div class="ann-list">' +
+          (annCount
+            ? a.annotations.map((n) => '<div class="ann-item"><span class="ann-avatar">' + esc((n.author || 'U').slice(0, 1).toUpperCase()) + '</span><div class="ann-main"><div class="ann-meta">' + esc(n.author || '') + ' · ' + esc(n.time || '') + '</div><div class="ann-text">' + esc(n.text) + '</div></div></div>').join('')
+            : '<div class="ann-empty">还没有批注。批注属于这件产物，但决定仍属于整张票据。</div>') +
+        '</div>' +
+        (decided
+          ? '<div class="ann-empty" style="margin-top:8px">审批已处理，批注只读。</div>'
+          : '<div class="ann-form"><input id="annotationInput" placeholder="对这件产物写一条批注…" maxlength="200"/><button class="btn btn-xs" data-action="add-annotation">添加</button></div>') +
+      '</div>' +
+    '</div>';
+    pane.innerHTML = html;
+    if (window.matchMedia('(max-width: 1199px)').matches) {
+      pane.classList.toggle('open', state.artifactOpen);
+      $('backdrop').classList.toggle('show', state.artifactOpen);
+    }
+  }
+
+  function optionClass(o) {
+    if (o.semantics === 'deny') return 'btn btn-danger';
+    if (o.semantics && o.semantics.startsWith('approve')) return 'btn btn-primary';
+    if (o.label && o.label.includes('推荐')) return 'btn btn-primary';
+    return 'btn';
+  }
+  function hasInput(o) { return !!o && o.type === 'input'; }
+  function optionKey(t, o) { return t.id + ':' + o.id; }
+  function optionDraft(t, o) { return state.optionDrafts[optionKey(t, o)] || ''; }
+
+  function optionButton(t, o) {
+    const active = state.activeOptionId === o.id;
+    return '<button class="' + optionClass(o) + (active ? ' active' : '') + '" data-action="pick-option" data-option="' + esc(o.id) + '"' +
+      (state.submitting ? ' disabled' : '') + '>' +
+      esc(o.label) +
+      (hasInput(o) ? '<span class="opt-input-hint">文本</span>' : '') +
+    '</button>';
+  }
+
+  function renderOptionInput(t, o) {
+    return '<div class="option-input">' +
+      '<div class="option-input-head">' + icon('comment', 'icon-sm') +
+        '<span>已选「' + esc(o.label) + '」</span><span class="req">必填</span>' +
+      '</div>' +
+      '<textarea id="optionInput" class="compose-input" rows="' + (o.rows || 3) + '" ' +
+        (state.submitting ? 'disabled' : '') +
+        ' placeholder="' + esc(o.placeholder || '请输入内容') + '">' + esc(optionDraft(t, o)) + '</textarea>' +
+      '<div class="option-input-actions">' +
+        '<span class="hint">提交后该票从待办移除，记录进入「最近已决」</span>' +
+        '<div class="spacer"></div>' +
+        '<button class="btn btn-ghost btn-xs" data-action="cancel-option" ' + (state.submitting ? 'disabled' : '') + '>取消</button>' +
+        '<button class="btn btn-primary" data-action="submit-option" ' + (state.submitting ? 'disabled' : '') + '>' +
+          (state.submitting ? '提交中…' : '提交「' + esc(o.label) + '」') +
+        '</button>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderActionbar() {
+    const bar = $('actionbar');
+    const t = selectedTicket();
+    if (!t) { bar.className = 'actionbar'; bar.innerHTML = '<span class="hint">从左侧选择一条审批开始处理。</span>'; return; }
+    if (isDecided(t)) {
+      const outcome = decisionOutcome(t);
+      const tone = outcome === 'approved' ? 'result-ok' : outcome === 'denied' ? 'result-no' : 'result-info';
+      const bIcon = outcome === 'approved' ? 'check' : outcome === 'denied' ? 'x' : (outcome === 'replied' || outcome === 'input') ? 'comment' : 'check';
+      bar.className = 'actionbar';
+      bar.innerHTML = '<div class="label"><div class="l1">' + esc(t.requestId) + '</div><div class="l2">' + esc(t.title) + '</div></div>' +
+        '<div class="result ' + tone + '">' + icon(bIcon) +
+        '<span>' + esc(outcomeHeading(outcome, t.decision ? t.decision.label : '')) + ' · ' + esc(t.decision ? t.decision.at : '') + '</span></div>' +
+        '<div class="hint" style="margin-left:auto">已从待办移除，记录保留</div>';
+      return;
+    }
+    const permission = t.category === 'permission';
+    const options = ticketOptions(t);
+    const active = options.find((o) => o.id === state.activeOptionId && o.type === 'input');
+    bar.className = 'actionbar' + (active ? ' option-open' : '');
+    const label = '<div class="label"><div class="l1">' +
+      (permission ? '权限审批 · 须当场处理' : '待处理') +
+      '</div><div class="l2" title="' + esc(t.title) + '">选择处理方式「' + esc(t.title) + '」</div></div>';
+    const opts = '<div class="opts">' +
+      (state.submitting
+        ? '<span class="hint">提交中…</span><button class="btn" disabled>请稍候</button>'
+        : (options.length
+          ? options.map((o) => optionButton(t, o)).join('')
+          : '<span class="hint">该票没有可选项</span>') +
+          '<span class="opts-divider"></span>' +
+          '<button class="btn btn-ghost" data-action="enter-chat">' + icon('comment', 'icon-sm') + ' 进入对话</button>') +
+    '</div>';
+    if (!active) { bar.innerHTML = label + opts; return; }
+    bar.innerHTML = '<div class="actionbar-top">' + label + opts + '</div>' + renderOptionInput(t, active);
+  }
+
+  function blockingPermission() {
+    const selected = selectedTicket();
+    if (selected && selected.category === 'permission' && selected.blocking && !isDecided(selected)) {
+      return selected;
+    }
+    return state.tickets
+      .filter((x) => x.category === 'permission' && x.blocking && !isDecided(x))
+      .sort(compareTickets)[0] || null;
+  }
+
+  function renderBlocking() {
+    const slot = $('blockingSlot');
+    const t = blockingPermission();
+    if (!t) { slot.innerHTML = ''; return; }
+    const selected = t.id === state.selectedTicketId;
+    slot.innerHTML = '<div class="blocking-card" role="complementary" aria-label="权限审批阻塞提醒">' +
+      '<div class="bc-top">' + icon('shield', 'icon-sm') + ' 权限审批 · 须当场处理</div>' +
+      '<div class="bc-title truncate" title="' + esc(t.title) + '">' + esc(t.title) + '</div>' +
+      '<div class="bc-sub">阻塞中的工具调用正在等待答复，不能延后为普通待办。</div>' +
+      '<div class="bc-actions">' +
+        '<button class="btn btn-warn btn-xs" data-action="select-ticket" data-id="' + t.id + '">' + (selected ? '正在处理 · 查看案卷' : '查看并处理') + '</button>' +
+        '<span class="hint">阻塞卡常驻，不可延后</span>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function renderChatPage() {
+    const page = $('chatPage');
+    const t = state.chatTicketId ? getTicket(state.chatTicketId) : null;
+    if (!page) return;
+    if (!state.inChat || !t) {
+      page.classList.remove('active');
+      return;
+    }
+    $('cpMeta').textContent = t.title + ' · ' + (SESSIONS[t.sessionId] || t.sessionId) + ' · ' + (PIPELINES[t.pipelineId] || t.pipelineId);
+    $('cpRid').textContent = t.requestId;
+    const all = [...state.tickets, ...state.history.map((h) => h.ticket)];
+    $('cpSessions').innerHTML = Object.entries(SESSIONS).map(([sid, name]) => {
+      const active = sid === t.sessionId;
+      const pipelines = [...new Set(all.filter((x) => x.sessionId === sid).map((x) => x.pipelineId))];
+      return '<div class="cp-session ' + (active ? 'active' : '') + '">' + esc(name) + '</div>' +
+        (active ? pipelines.map((pid) =>
+          '<div class="cp-pipeline ' + (pid === t.pipelineId ? 'active' : '') + '">' + esc(PIPELINES[pid] || pid) + '</div>'
+        ).join('') : '');
+    }).join('');
+    const msgs = state.chatStore[t.id] || [];
+    $('cpThread').innerHTML = msgs.map((m) =>
+      '<div class="cp-msg ' + (m.from === 'user' ? 'user' : 'agent') + '">' + esc(m.text) + '</div>'
+    ).join('');
+    page.classList.add('active');
+    const thread = $('cpThread');
+    thread.scrollTop = thread.scrollHeight;
+  }
+
+  function enterChat() {
+    const t = selectedTicket();
+    if (!t) return;
+    state.inChat = true;
+    state.chatTicketId = t.id;
+    // 进入对话只做两件事：把聊天主页放到下面，把审批浮窗收起；
+    // 不换页、不出现「返回审批」——徽标就是审批浮窗的回来入口。
+    state.carrier = 'float';
+    state.floatMinimized = true;
+    document.body.classList.add('float-mode', 'float-minimized', 'in-chat');
+    if (!state.chatStore[t.id]) {
+      state.chatStore[t.id] = [{
+        from: 'agent',
+        text: '这是「' + t.title + '」对应的对话。审批浮窗已收起到右上角徽标，处理时再展开。',
+      }];
+    }
+    render();
+    setTimeout(() => { const el = $('cpInput'); if (el) el.focus(); }, 0);
+  }
+
+  function sendChat() {
+    const t = state.chatTicketId ? getTicket(state.chatTicketId) : null;
+    const input = $('cpInput');
+    const text = input ? input.value.trim() : '';
+    if (!t || !text) { if (!text) toast('消息不能为空', '', null, null, true); return; }
+    if (!state.chatStore[t.id]) state.chatStore[t.id] = [];
+    state.chatStore[t.id].push({ from: 'user', text });
+    input.value = '';
+    renderChatPage();
+    setTimeout(() => {
+      if (!state.inChat || state.chatTicketId !== t.id) return;
+      state.chatStore[t.id].push({ from: 'agent', text: '已记录你的补充。提交决定时仍以处理选项为准。' });
+      renderChatPage();
+    }, 450);
+  }
+
+  function renderFloatState() {
+    const pending = pendingTickets();
+    const perms = pending.filter((x) => x.category === 'permission' && x.blocking);
+    document.body.classList.toggle('has-permission', perms.length > 0 && state.carrier === 'float' && state.floatMinimized);
+
+    const badge = $('floatBadge');
+    if (badge) {
+      if (state.carrier === 'float' && state.floatMinimized && pending.length) {
+        badge.innerHTML = '<span class="fb-dot"></span><span>' + pending.length + ' 项待决策</span>' +
+          (perms.length ? '<span class="fb-warn">权限 ' + perms.length + ' · 须当场处理</span>' : '');
+        badge.style.display = 'inline-flex';
+      } else {
+        badge.style.display = 'none';
+      }
+    }
+
+    const mini = $('floatBlockingMini');
+    if (mini) {
+      if (state.carrier === 'float' && state.floatMinimized && perms.length) {
+        const selected = selectedTicket();
+        const p = (selected && selected.category === 'permission' && selected.blocking && !isDecided(selected))
+          ? selected
+          : perms.sort(compareTickets)[0];
+        mini.innerHTML = '<div class="fbm-top">' + icon('shield', 'icon-sm') + ' 权限审批 · 须当场处理</div>' +
+          '<div class="fbm-title" title="' + esc(p.title) + '">' + esc(p.title) + '</div>' +
+          '<button class="btn btn-warn btn-xs" data-action="restore-float" data-id="' + p.id + '">处理这条</button>';
+        mini.style.display = 'flex';
+      } else {
+        mini.style.display = 'none';
+      }
+    }
+
+    const toggle = document.querySelector('.demo-controls [data-action="toggle-float"]');
+    if (toggle) {
+      toggle.textContent = state.inChat
+        ? (state.floatMinimized ? '展开浮窗' : '收起浮窗')
+        : state.carrier === 'page'
+          ? '浮窗预览'
+          : state.floatMinimized ? '展开浮窗' : '回到工作台';
+    }
+  }
+
+  function toggleFloat() {
+    // 对话页里审批只以浮窗形态存在：顶部入口只做展开/收起，不切三栏工作台
+    if (state.inChat) {
+      if (state.floatMinimized) restoreFloat();
+      else minimizeFloat();
+      return;
+    }
+    if (state.carrier === 'float' && state.floatMinimized) {
+      restoreFloat();
+      return;
+    }
+    if (state.carrier === 'float') {
+      state.carrier = 'page';
+      state.floatMinimized = false;
+      document.body.classList.remove('float-mode', 'float-minimized', 'has-permission');
+    } else {
+      state.carrier = 'float';
+      state.floatMinimized = false;
+      document.body.classList.add('float-mode');
+      document.body.classList.remove('float-minimized', 'has-permission');
+    }
+    render();
+  }
+
+  function minimizeFloat() {
+    if (state.carrier !== 'float') return;
+    if (state.submitting) {
+      toast('提交中，暂不能缩小', '等这次提交完成后再收起浮窗', null, null, true);
+      return;
+    }
+    state.floatMinimized = true;
+    document.body.classList.add('float-minimized');
+    renderFloatState();
+  }
+
+  function restoreFloat(id) {
+    state.floatMinimized = false;
+    document.body.classList.remove('float-minimized', 'has-permission');
+    if (id) selectTicket(id);
+    else render();
+    renderFloatState();
+  }
+
+  function simulateTicket(kind) {
+    const isPerm = kind === 'permission';
+    const id = 'sim-' + Date.now();
+    const t = {
+      id, status: 'pending', sessionId: 's1', pipelineId: 'p1',
+      title: isPerm ? '新权限审批：写入工作区外' : '新审批：升级依赖锁文件',
+      category: isPerm ? 'permission' : 'decision', blocking: isPerm,
+      requestId: 'req-sim-' + id.slice(-5),
+      createdAt: nowTime(), deadline: '12-10 23:00', deadlineShort: '演示',
+      description: isPerm
+        ? '工具请求写入工作区之外的文件，命中路径闸，需要人工确认。'
+        : '升级 package-lock.json 与三个依赖，已通过本地构建，等待确认。',
+      criteria: isPerm
+        ? ['确认目标路径不在允许写区内', '确认写入内容可以回退']
+        : ['锁文件变更与依赖清单一致', '本地构建通过'],
+      options: isPerm
+        ? [
+            { id: 'once', label: '仅本次', semantics: 'approve_once' },
+            { id: 'deny', label: '拒绝', semantics: 'deny' },
+          ]
+        : [
+            { id: 'approve', label: '批准', semantics: 'approve_once' },
+            { id: 'deny', label: '拒绝', semantics: 'deny' },
+          ],
+      artifacts: [],
+    };
+    state.tickets.unshift(t);
+
+    if (isPerm) {
+      if (state.carrier === 'float') {
+        state.floatMinimized = false;
+        document.body.classList.remove('float-minimized');
+      }
+      selectTicket(id);
+      toast('权限审批已到达', state.carrier === 'float' ? '浮窗已强制展开，阻塞卡常驻' : '列表置顶并显示阻塞卡');
+      return;
+    }
+
+    if (state.carrier === 'float' && state.floatMinimized) {
+      state.floatMinimized = false;
+      document.body.classList.remove('float-minimized', 'has-permission');
+      selectTicket(id);
+      toast('新审批已到达，浮窗默认展开', '已选中新审批');
+      return;
+    }
+
+    if (!selectedTicket()) selectTicket(id);
+    else render();
+    toast('新决策审批已加入队列', '未切换当前选中，点列表行可查看');
+  }
+
+  function render() {
+    renderSummary();
+    renderList();
+    renderCase();
+    renderArtifact();
+    renderActionbar();
+    renderBlocking();
+    renderFloatState();
+    renderChatPage();
+  }
+
+  // ───────────────────────────── 交互 ─────────────────────────────
+  function selectTicket(id, openArtifact) {
+    const t = getTicket(id);
+    if (!t) return;
+    state.selectedTicketId = id;
+    state.selectedArtifactId = firstArtifactId(t);
+    state.activeOptionId = null;
+    if (window.innerWidth < 800) document.body.classList.add('detail-view');
+    if (window.matchMedia('(max-width: 1199px)').matches && !openArtifact) {
+      state.artifactOpen = false;
+    }
+    render();
+  }
+
+  function selectArtifact(id) {
+    const t = selectedTicket();
+    if (!t) return;
+    state.selectedArtifactId = id;
+    if (state.carrier === 'float') {
+      // 对话页中看产物 = 暂时离开对话、回到工作台；继续对话时再点「进入对话」
+      if (state.inChat) {
+        state.inChat = false;
+        document.body.classList.remove('in-chat');
+        renderChatPage();
+      }
+      state.carrier = 'page';
+      state.floatMinimized = false;
+      document.body.classList.remove('float-mode', 'float-minimized', 'has-permission');
+      render();
+      toast('已切到工作台查看产物', '继续对话时点「进入对话」');
+      return;
+    }
+    state.artifactOpen = true;
+    renderCase();
+    renderArtifact();
+    renderActionbar();
+  }
+
+  function moveArtifact(delta) {
+    const t = selectedTicket();
+    if (!t || !t.artifacts || !t.artifacts.length) return;
+    const idx = t.artifacts.findIndex((a) => a.id === state.selectedArtifactId);
+    const next = Math.max(0, Math.min(t.artifacts.length - 1, (idx < 0 ? 0 : idx) + delta));
+    selectArtifact(t.artifacts[next].id);
+  }
+
+  function nowTime() {
+    return new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  }
+
+  function outcomeText(outcome, label) {
+    if (outcome === 'approved') return '已批准';
+    if (outcome === 'denied') return '已拒绝';
+    if (outcome === 'input') return '已输入';
+    if (outcome === 'replied') return '已回复';
+    return '已选择';
+  }
+
+  function finalizeDecision(t, decision) {
+    t.status = 'decided';
+    t.decision = decision;
+    state.tickets = state.tickets.filter((x) => x.id !== t.id);
+    state.history.unshift({ ticket: t, at: decision.at });
+    state.historyOpen = true;
+    state.submitting = false;
+    state.submittingOptionId = null;
+    state.activeOptionId = null;
+    render();
+    const next = pendingTickets().sort(compareTickets)[0];
+    const title = decision.outcome === 'selected'
+      ? '已选择：' + decision.label
+      : decision.outcome === 'input'
+        ? '已输入：' + t.title
+        : outcomeText(decision.outcome, decision.label) + '「' + t.title + '」';
+    const note = decision.inputText
+      ? '说明：' + decision.inputText.slice(0, 42) + (decision.inputText.length > 42 ? '…' : '')
+      : '已从待办移除，记录保留在「最近已决」';
+    toast(
+      title,
+      note,
+      next ? '下一条' : null,
+      next ? () => selectTicket(next.id) : null
+    );
+  }
+
+  function finalizeOption(t, option, inputText) {
+    const outcome = option.type === 'input' ? 'input'
+      : option.semantics === 'deny' ? 'denied'
+        : option.semantics && option.semantics.startsWith('approve') ? 'approved'
+          : 'selected';
+    state.submitting = true;
+    state.submittingOptionId = option.id;
+    renderActionbar();
+    setTimeout(() => {
+      finalizeDecision(t, {
+        label: option.label,
+        outcome,
+        at: nowTime(),
+        optionId: option.id,
+        inputText: inputText || '',
+      });
+    }, 380);
+  }
+
+  function pickOption(optionId) {
+    const t = selectedTicket();
+    if (!t || isDecided(t) || state.submitting) return;
+    const option = ticketOptions(t).find((o) => o.id === optionId);
+    if (!option) return;
+    if (option.type !== 'input') {
+      finalizeOption(t, option, '');
+      return;
+    }
+    if (state.activeOptionId === option.id) {
+      const el = $('optionInput');
+      if (el) el.focus();
+      return;
+    }
+    state.activeOptionId = option.id;
+    renderActionbar();
+    setTimeout(() => { const el = $('optionInput'); if (el) el.focus(); }, 0);
+  }
+
+  function submitOption() {
+    const t = selectedTicket();
+    if (!t || isDecided(t) || state.submitting) return;
+    const option = ticketOptions(t).find((o) => o.id === state.activeOptionId && o.type === 'input');
+    if (!option) return;
+    const text = optionDraft(t, option).trim();
+    if (!text) {
+      toast('请输入内容后再提交', option.placeholder || '', null, null, true);
+      const el = $('optionInput');
+      if (el) el.focus();
+      return;
+    }
+    finalizeOption(t, option, text);
+  }
+
+  function cancelOption() {
+    state.activeOptionId = null;
+    renderActionbar();
+  }
+
+  function addAnnotation() {
+    const t = selectedTicket();
+    const a = selectedArtifact();
+    if (!t || !a || isDecided(t)) return;
+    const input = $('annotationInput');
+    const text = input ? input.value.trim() : '';
+    if (!text) { toast('批注不能为空', '', null, null, true); return; }
+    a.annotations = a.annotations || [];
+    a.annotations.push({ id: 'n' + Date.now(), author: 'you', time: new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }), text });
+    renderCase();
+    renderArtifact();
+    toast('批注已添加（演示，不会落库）');
+  }
+
+  function toast(main, sub, actionLabel, action, isError) {
+    const box = $('toasts');
+    const el = document.createElement('div');
+    el.className = 'toast';
+    if (isError) el.style.borderColor = 'rgba(239,107,120,.5)';
+    el.innerHTML = '<span style="color:' + (isError ? 'var(--danger)' : 'var(--success)') + '">' + icon(isError ? 'x' : 'check') + '</span>' +
+      '<div class="t-main"><div>' + esc(main) + '</div>' + (sub ? '<div class="t-sub">' + esc(sub) + '</div>' : '') + '</div>' +
+      (actionLabel ? '<button class="btn btn-xs t-act">' + esc(actionLabel) + '</button>' : '') +
+      '<button class="t-close" aria-label="关闭">' + icon('x', 'icon-sm') + '</button>';
+    box.appendChild(el);
+    while (box.children.length > 2) box.removeChild(box.firstElementChild);
+    const close = () => { if (el.parentNode) el.remove(); };
+    el.querySelector('.t-close').addEventListener('click', close);
+    if (actionLabel && action) el.querySelector('.t-act').addEventListener('click', () => { action(); close(); });
+    setTimeout(close, 6500);
+  }
+
+  function handleAction(action, el) {
+    switch (action) {
+      case 'select-ticket': selectTicket(el.dataset.id); break;
+      case 'select-artifact': selectArtifact(el.dataset.id); break;
+      case 'prev-artifact': moveArtifact(-1); break;
+      case 'next-artifact': moveArtifact(1); break;
+      case 'toggle-diff':
+        state.diffMode = state.diffMode === 'side-by-side' ? 'unified' : 'side-by-side';
+        renderArtifact();
+        break;
+      case 'add-annotation': addAnnotation(); break;
+      case 'pick-option': pickOption(el.dataset.option); break;
+      case 'submit-option': submitOption(); break;
+      case 'cancel-option': cancelOption(); break;
+      case 'enter-chat': enterChat(); break;
+      case 'send-chat': sendChat(); break;
+      case 'toggle-group': {
+        const key = el.dataset.key;
+        if (state.collapsed.has(key)) state.collapsed.delete(key); else state.collapsed.add(key);
+        renderList();
+        break;
+      }
+      case 'toggle-history':
+        state.historyOpen = !state.historyOpen;
+        renderList();
+        break;
+      case 'collapse-all': {
+        if (state.collapsed.size) state.collapsed.clear();
+        else for (const s of groupTree()) { state.collapsed.add('s:' + s.id); for (const p of s.pipelines) state.collapsed.add('p:' + s.id + ':' + p.id); }
+        renderList();
+        break;
+      }
+      case 'back-to-list':
+        if (window.innerWidth < 800) document.body.classList.remove('detail-view');
+        state.artifactOpen = false;
+        $('artifactPane').classList.remove('open');
+        $('backdrop').classList.remove('show');
+        break;
+      case 'back-to-case':
+      case 'close-artifact':
+        state.artifactOpen = false;
+        $('artifactPane').classList.remove('open');
+        $('backdrop').classList.remove('show');
+        break;
+      case 'toggle-float': toggleFloat(); break;
+      case 'minimize-float': minimizeFloat(); break;
+      case 'restore-float': restoreFloat(el.dataset.id); break;
+      case 'simulate-decision': simulateTicket('decision'); break;
+      case 'simulate-permission': simulateTicket('permission'); break;
+      case 'reset':
+        resetState();
+        render();
+        toast('演示数据已重置');
+        break;
+      case 'dismiss-guide':
+        $('guide').style.display = 'none';
+        break;
+      case 'open-link':
+        toast('演示环境：外部链接不会真的打开', '真实产品走 artifactOpener，无宿主处理器时会 toast 明示');
+        break;
+      default: break;
+    }
+  }
+
+  document.addEventListener('click', (e) => {
+    const el = e.target.closest('[data-action]');
+    if (!el) return;
+    e.preventDefault();
+    handleAction(el.dataset.action, el);
+  });
+
+  document.addEventListener('change', (e) => {
+    if (e.target && e.target.id === 'pendingOnly') {
+      state.pendingOnly = e.target.checked;
+      renderSummary();
+      renderList();
+    }
+  });
+
+  // 键盘上下切换（桌面用）
+  document.addEventListener('input', (e) => {
+    if (e.target && e.target.id === 'optionInput') {
+      const t = selectedTicket();
+      const o = t && ticketOptions(t).find((x) => x.id === state.activeOptionId);
+      if (t && o) state.optionDrafts[optionKey(t, o)] = e.target.value;
+    }
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.target && e.target.id === 'cpInput' && e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      sendChat();
+      return;
+    }
+    if (e.target && e.target.id === 'optionInput' && (e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      submitOption();
+      return;
+    }
+    if (e.target && /INPUT|TEXTAREA/.test(e.target.tagName)) return;
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    const list = pendingTickets().slice().sort(compareTickets);
+    if (!list.length) return;
+    e.preventDefault();
+    const idx = list.findIndex((t) => t.id === state.selectedTicketId);
+    const next = e.key === 'ArrowDown'
+      ? Math.min(list.length - 1, (idx < 0 ? -1 : idx) + 1)
+      : Math.max(0, (idx < 0 ? 0 : idx) - 1);
+    if (list[next]) selectTicket(list[next].id);
+  });
+
+  // 初始化
+  resetState();
+  render();
+  window.__approvalDemo = { state, initialTickets, resetState, render };
+})();
+</script>
+</body>
+</html>

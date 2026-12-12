@@ -34,6 +34,7 @@ pub const VENV_INTERPRETER_MISSING_MSG_MARKER: &str = "venv 解释器缺失";
 
 pub use invoker::{
     builtin_group_host_dir, find_group_host_dir, find_venv_interpreter, is_cohost_member,
-    is_plain_python_command, HostProcSnapshot, PluginInvokerImpl, PluginScopedRouter,
-    SpawnBreakerNotice, SpawnRecoveredNotice,
+    is_plain_python_command, resolve_light_slot_capacity, HostProcSnapshot,
+    LightSlotCapacityObservation, PluginInvokerImpl, PluginScopedRouter, SpawnBreakerNotice,
+    SpawnRecoveredNotice,
 };

@@ -9,8 +9,10 @@
 
 import { render, renderHook } from '@testing-library/react'
 import React from 'react'
+import { vi } from 'vitest'
 import type { RenderFragment } from '@/components/chat/hooks/useMessageRender'
 import type { InteractionCardProps } from '@/components/chat/InteractionCard'
+import type { PendingInteraction } from '@/stores/interactionStore'
 import type { ActivityCardProps, ActivityData  } from '@/types/activity'
 import type { MessagePart, PartState, ToolCallPartState } from '@/types/messageParts'
 import type { Message, MessageToolCall } from '@/types/models'
@@ -454,6 +456,49 @@ export async function renderMessageContent(
     }),
     options?.renderOptions,
   )
+}
+
+/**
+ * 创建 PendingInteraction 对象（交互流兄弟测试共用的默认形状）
+ *
+ * @param overrides - 部分覆盖默认交互属性
+ * @returns 完整的 PendingInteraction 对象
+ */
+export function createPendingInteraction(
+  overrides: Partial<PendingInteraction> = {},
+): PendingInteraction {
+  return {
+    requestId: 'req-1',
+    mode: 'choice',
+    title: '选择操作',
+    description: '',
+    threadId: 'thread-1',
+    tabId: 'tab-1',
+    agentId: 'agent-1',
+    timestamp: new Date().toISOString(),
+    status: 'pending',
+    ...overrides,
+  }
+}
+
+/**
+ * 创建完整的 InteractionCardProps
+ *
+ * @param overrides - 部分覆盖卡片属性（interaction 经 createPendingInteraction 合并）
+ * @returns 可直接渲染的 InteractionCardProps
+ */
+export function createCardProps(
+  overrides: Partial<InteractionCardProps> = {},
+): InteractionCardProps {
+  return {
+    interaction: createPendingInteraction(
+      overrides.interaction as Partial<PendingInteraction> | undefined,
+    ),
+    onRespondChoice: overrides.onRespondChoice ?? vi.fn(),
+    onRespondText: overrides.onRespondText ?? vi.fn(),
+    onNavigateToTab: overrides.onNavigateToTab ?? vi.fn(),
+    isSubmitting: overrides.isSubmitting ?? false,
+  }
 }
 
 /**

@@ -18,7 +18,7 @@ vi.mock('@/services/api/config', () => ({
 }))
 const fetchStatesMock = vi.fn()
 vi.mock('@/services/api/pipelines', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('@/services/api/pipelines')>()),
+  ...(await importOriginal<Record<string, unknown>>()),
   fetchPipelineStates: (...args: unknown[]) => fetchStatesMock(...args),
 }))
 import { useAgentTabStore } from '@/stores/agentTabStore'
@@ -59,13 +59,15 @@ afterEach(() => {
 
 describe('ContextUsageWidget', () => {
   it('state 行齐全：模型名+圆环+已用/上限，窗口取行内 context_window（注册表无此模型也渲染）', async () => {
-    fetchStatesMock.mockResolvedValue([
-      stateRow('p1', {
-        llm_model: 'MiniMax-M3',
-        context_window: 1_000_000,
-        'track.llm_usage': { last_input_tokens: 63260, last_output_tokens: 539 },
-      }),
-    ])
+    fetchStatesMock.mockResolvedValue({
+      items: [
+        stateRow('p1', {
+          llm_model: 'MiniMax-M3',
+          context_window: 1_000_000,
+          'track.llm_usage': { last_input_tokens: 63260, last_output_tokens: 539 },
+        }),
+      ],
+    })
     useAgentTabStore.setState({ tabs: [makeTab('p1')], activeTabId: 'sub-p1' })
 
     renderWithProviders(<ContextUsageWidget />)
@@ -77,12 +79,14 @@ describe('ContextUsageWidget', () => {
   })
 
   it('state 行缺 context_window：回退模型注册表查询', async () => {
-    fetchStatesMock.mockResolvedValue([
-      stateRow('p2', {
-        llm_model: 'MiniMax-M3',
-        'track.llm_usage': { last_input_tokens: 1000 },
-      }),
-    ])
+    fetchStatesMock.mockResolvedValue({
+      items: [
+        stateRow('p2', {
+          llm_model: 'MiniMax-M3',
+          'track.llm_usage': { last_input_tokens: 1000 },
+        }),
+      ],
+    })
     getModelsMock.mockResolvedValue({ models: { 'MiniMax-M3': { context_window: 128_000 } } })
     useAgentTabStore.setState({ tabs: [makeTab('p2')], activeTabId: 'sub-p2' })
 
@@ -92,7 +96,7 @@ describe('ContextUsageWidget', () => {
   })
 
   it('无匹配行且无兜底模型名：不渲染（既无徽标也无「模型无效」误报）', async () => {
-    fetchStatesMock.mockResolvedValue([])
+    fetchStatesMock.mockResolvedValue({ items: [] })
     useAgentTabStore.setState({ tabs: [makeTab('p3')], activeTabId: 'sub-p3' })
 
     renderWithProviders(<ContextUsageWidget />)
@@ -102,7 +106,7 @@ describe('ContextUsageWidget', () => {
   })
 
   it('无匹配行 + 静态兜底 modelName：显示兜底模型名；注册表也无窗口真值时圆环无进度语义、无数字', async () => {
-    fetchStatesMock.mockResolvedValue([])
+    fetchStatesMock.mockResolvedValue({ items: [] })
     useAgentTabStore.setState({ tabs: [makeTab('p4')], activeTabId: 'sub-p4' })
 
     renderWithProviders(<ContextUsageWidget modelName="deepseek-v3" />)
@@ -116,13 +120,15 @@ describe('ContextUsageWidget', () => {
   })
 
   it('行内 llm_model 优先于静态兜底模型名（state 真值 > 宿主猜测）', async () => {
-    fetchStatesMock.mockResolvedValue([
-      stateRow('p5', {
-        llm_model: 'MiniMax-M3',
-        context_window: 1_000_000,
-        'track.llm_usage': { last_input_tokens: 10 },
-      }),
-    ])
+    fetchStatesMock.mockResolvedValue({
+      items: [
+        stateRow('p5', {
+          llm_model: 'MiniMax-M3',
+          context_window: 1_000_000,
+          'track.llm_usage': { last_input_tokens: 10 },
+        }),
+      ],
+    })
     useAgentTabStore.setState({ tabs: [makeTab('p5')], activeTabId: 'sub-p5' })
 
     renderWithProviders(<ContextUsageWidget modelName="deepseek-v3" />)

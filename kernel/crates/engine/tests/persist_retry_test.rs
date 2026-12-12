@@ -7,6 +7,9 @@
 //! 3. upsert_state_field 失败 1 次 → 重试成功
 //! 4. upsert_state_field 连续 3 次失败 → run 失败且错误可见
 
+#[macro_use]
+mod common;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -144,8 +147,7 @@ fn take_one_fail(counter: &AtomicUsize) -> Result<(), agentos_core::types::Stora
     }
 }
 
-#[async_trait]
-impl StorageBackend for FlakyStorage {
+storage_noop_boilerplate!(FlakyStorage, {
     async fn get_run(&self, _run_id: &str) -> Result<RunRecord, agentos_core::types::StorageError> {
         Err(agentos_core::types::StorageError::NotFound("null".into()))
     }
@@ -215,94 +217,7 @@ impl StorageBackend for FlakyStorage {
         self.checkpoint_attempts.fetch_add(1, Ordering::SeqCst);
         take_one_fail(&self.checkpoint_failures_remaining)
     }
-    async fn store_blob(
-        &self,
-        _data: &[u8],
-        _mime_type: &str,
-    ) -> Result<String, agentos_core::types::StorageError> {
-        Ok("null".to_string())
-    }
-    async fn create_session(
-        &self,
-        _session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn get_session(
-        &self,
-        _thread_id: &str,
-    ) -> Result<Option<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn list_sessions(
-        &self,
-        _filter: agentos_core::traits::SessionListFilter,
-    ) -> Result<Vec<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn update_session(
-        &self,
-        _session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn delete_session(
-        &self,
-        _thread_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        Ok(Vec::new())
-    }
-    async fn link_pipeline_session(
-        &self,
-        _pipeline_id: &str,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn list_pipeline_ids_by_thread(
-        &self,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn get_step_traces_by_thread(
-        &self,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Vec<agentos_core::types::TraceEntry>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn create_user(
-        &self,
-        _user: &agentos_core::types::UserRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn get_user_by_id(
-        &self,
-        _user_id: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn get_user_by_username(
-        &self,
-        _username: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn list_users(
-        &self,
-    ) -> Result<Vec<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(Vec::new())
-    }
-    async fn update_last_login(
-        &self,
-        _user_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
+
     async fn update_user_password(
         &self,
         _user_id: &str,
@@ -311,11 +226,7 @@ impl StorageBackend for FlakyStorage {
     ) -> Result<bool, agentos_core::types::StorageError> {
         unreachable!("FlakyStorage 不提供口令更新")
     }
-
-    async fn delete_user(&self, _user_id: &str) -> Result<bool, agentos_core::types::StorageError> {
-        Ok(false)
-    }
-}
+});
 
 /// 单体单步管道：step 引用 `writer` 插件（写 state 键 → step diff 非空 → 落 trace）。
 fn make_config() -> PipelineConfig {

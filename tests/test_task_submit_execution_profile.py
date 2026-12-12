@@ -25,7 +25,7 @@ pytestmark = pytest.mark.unit
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _SDK_DIR = _REPO_ROOT / "plugins" / "sdk" / "src"
 _TASKS_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"
-_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "task_submit"
+_TOOL_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"  # 三插件合并后提交面实现 = submit_tool.py
 _SYSTEM_DIR = _REPO_ROOT / "plugins" / "shared"
 
 
@@ -45,7 +45,7 @@ def _module_sys_path() -> Any:
 @pytest.fixture(scope="module")
 def tool_module() -> Any:
     spec = importlib.util.spec_from_file_location(
-        "task_submit_tool_execution_profile_test_mod", _TOOL_DIR / "tool.py"
+        "task_submit_tool_execution_profile_test_mod", _TOOL_DIR / "submit_tool.py"
     )
     assert spec is not None
     assert spec.loader is not None

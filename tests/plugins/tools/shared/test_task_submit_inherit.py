@@ -34,10 +34,13 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-_TS_DIR = Path(__file__).resolve().parents[4] / "plugins" / "shared" / "task_submit"
+# task_submit 随 C4/三插件合并（2026-12-10，74387048c）并入 tasks（task_service）：
+# 权威实现 = plugins/shared/tasks/submit_tool.py（原 task_submit/tool.py 纯改名
+# 迁入，行为面零变更）——加载点重指向合并权威位。
+_TASKS_DIR = Path(__file__).resolve().parents[4] / "plugins" / "shared" / "tasks"
 _SHARED_ROOT = Path(__file__).resolve().parents[4] / "plugins" / "shared"
 
-for _d in [_SHARED_ROOT, _SHARED_ROOT / "tasks"]:
+for _d in [_SHARED_ROOT, _TASKS_DIR]:
     if str(_d) not in sys.path:
         sys.path.insert(0, str(_d))
 
@@ -46,7 +49,7 @@ def _load_module() -> Any:
     mod_name = "task_submit_tool_inherit_test"
     if mod_name in sys.modules:
         return sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, _TS_DIR / "tool.py")
+    spec = importlib.util.spec_from_file_location(mod_name, _TASKS_DIR / "submit_tool.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
@@ -485,7 +488,12 @@ class TestInheritParamSurface:
         assert "inherit_mode" not in props, "inherit_mode 已撤下（pipe 空壳，上下文不建机制）"
         desc = props["inherit_from"]["description"]
         assert "源任务 ID" in desc
-        assert "接续" in desc
+        # 契约措辞对齐「长跑直派契约」裁定（2026-12-10）：整份承接工作空间坐标、
+        # 上下文重新开始（旧词「接续」已随描述改写退役；同款对齐见 fb4dd154c
+        # 对 plugins/shared/task/test_task_submit.py 的先行修复——本文件当时因
+        # 死路径加载失败从未执行到该断言，属同刀补齐）。
+        assert "整份承接" in desc
+        assert "上下文重新开始" in desc
 
     def test_workspace_description_points_to_inherit_from(self, mod: Any) -> None:
         props = mod._TASK_SUBMIT_INPUT_SCHEMA["properties"]

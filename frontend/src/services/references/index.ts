@@ -11,9 +11,7 @@ export {
   buildReferenceBlock,
   getReferenceProviders,
   registerReferenceProvider,
-  type ReferenceProvider,
   type ReferenceSelection,
-  type ReferenceSelectionItem,
   type ReferenceRowState,
 } from './referenceProviders'
 

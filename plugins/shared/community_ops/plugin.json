@@ -17,7 +17,7 @@
     "tools": [
       {
         "name": "github_ops",
-        "description": "GitHub 开源仓操作：巡检 issue/PR（list_issues/list_prs/get_issue/repo_stats）与评论发布（create_comment，强制人工审批）。鉴权令牌读环境变量 AGENTOS_GITHUB_TOKEN（回退 GITHUB_TOKEN），未配置时只读可用（匿名限额 60 次/小时）、评论被拒绝。",
+        "description": "GitHub 仓操作：巡检 issue/PR、查仓库统计、发评论（create_comment 强制人工审批）。未配置令牌时只读可用（匿名限额 60 次/小时），评论被拒绝。",
         "render": {
           "card": "form",
           "title": "GitHub 社区"
@@ -33,13 +33,12 @@
                 "list_prs",
                 "repo_stats",
                 "create_comment"
-              ],
-              "description": "操作类型"
+              ]
             },
             "repo": {
               "type": "string",
               "pattern": "^[\\w.-]+/[\\w.-]+$",
-              "description": "仓库（owner/repo），默认 jianchen08/Agent-os-open"
+              "description": "仓库 owner/repo（默认 jianchen08/Agent-os-open）"
             },
             "state": {
               "type": "string",
@@ -93,7 +92,7 @@
       },
       {
         "name": "feedback_ledger",
-        "description": "社区反馈登记册（JSON 单文件）：append 登记、update_status 推进状态、list 查询。状态：待处置/已回复/已入候选池/已入 ROADMAP/已否决/挂起。路径解析：参数 ledger_path > 环境变量 AGENTOS_COMMUNITY_LEDGER > <cwd>/data/community/feedback_ledger.json。",
+        "description": "社区反馈登记册：append 登记、update_status 推进状态、list 查询。",
         "render": {
           "card": "form",
           "title": "反馈台账"
@@ -103,8 +102,7 @@
           "properties": {
             "action": {
               "type": "string",
-              "enum": ["append", "update_status", "list"],
-              "description": "操作类型"
+              "enum": ["append", "update_status", "list"]
             },
             "source": {
               "type": "string",
@@ -137,15 +135,11 @@
                 "已否决",
                 "挂起"
               ],
-              "description": "状态（update_status 必填）"
+              "description": "状态（update_status 必填；append 可选，缺省待处置；list 按状态过滤）"
             },
             "note": {
               "type": "string",
               "description": "处置备注（update_status 可选，覆盖写）"
-            },
-            "filter_status": {
-              "type": "string",
-              "description": "list 按状态过滤（可选）"
             },
             "limit": {
               "type": "integer",
@@ -154,7 +148,7 @@
             },
             "ledger_path": {
               "type": "string",
-              "description": "登记册文件路径（可选，覆盖默认与环境变量）"
+              "description": "登记册文件路径（可选，覆盖默认）"
             }
           },
           "required": ["action"]

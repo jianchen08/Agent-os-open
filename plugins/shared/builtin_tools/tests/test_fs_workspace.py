@@ -122,7 +122,7 @@ class TestFileWriteCreatesParentDirs:
     """file_write 写文件语义自包含：目标父目录缺失时自动创建。
 
     agents 配置常把过程文档写到 docs/working/ 等深层路径，全新隔离工作区
-    该目录不存在；write/append/insert 不建父目录时 write_text 直接抛
+    该目录不存在；write/append 不建父目录时 write_text 直接抛
     errno 2（IO error），逼 agent 绕道 create_directory 才能落盘。
     """
 
@@ -131,7 +131,6 @@ class TestFileWriteCreatesParentDirs:
         [
             ("write", {}, "hello"),
             ("append", {}, "hello"),
-            ("insert", {"line": 0}, "hello\n"),
         ],
     )
     async def test_missing_parent_dirs_auto_created(

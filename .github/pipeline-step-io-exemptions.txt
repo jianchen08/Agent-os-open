@@ -31,4 +31,26 @@ sync_agent:server.py:_BackupKernelReads.list_pipeline_messages#1 | non-round | e
 # 空间的兜底臂）。确需本管道以外数据、且是按 id 的单行点查（pipeline-state.get
 # 单 id 简写形，非全量聚合）；执行入口每 run 至多一次（有父且读面在位才查）。
 workspace_lifecycle:server.py:_on_load.<locals>._read_parent_row#1 | cross-pipeline | external=父管道行的 task.ws_meta / ws_meta（子任务共享父工作空间的坐标） | id=pipeline_id | note=实参值来自本管道 state 的 lineage.parent_pipeline_id；每 run 至多一次单行点查
-entries=5
+entries=22
+
+# tasks（三插件合并后成为步骤提供方：pipeline_task_gate）：HTTP 面 / 启动对账 /
+# on_load 注入读面全是非每轮路径，逐调用点登记（合并前分散在 task_submit/
+# task_evaluate 两包不在本闸分析面，合并后逐步可判定——句柄取用改
+# _caps.get_capability(字面量) 使命名空间归约成立，读取点由此全部可见）。
+tasks:events.py:_list_state_rows#1 | non-round | entry=server.py:_on_domain_event | note=终态域事件补发/回执按任务行聚合读，领域事件订阅入口触发
+tasks:http_api.py:_read_task_row#1 | non-round | entry=server.py:http_handle | note=HTTP 详情/恢复仲裁按 pipeline_id 点查任务投影行
+tasks:http_api.py:_stale_pending_clear_fields#1 | non-round | entry=server.py:http_handle | note=陈旧挂号键清理读任务行判定，HTTP 面触发
+tasks:http_api.py:_cascade_suspend_children#1 | non-round | entry=server.py:http_handle | note=取消任务时级联挂起 lineage 子管道，按父 id 筛子行
+tasks:http_api.py:_list_tasks_from_state#1 | non-round | entry=server.py:http_handle | note=任务列表端点读 state 聚合（HTTP 请求触发）
+tasks:http_api.py:update_task#1 | non-round | entry=server.py:http_handle | note=任务更新端点读任务行做状态机校验
+tasks:http_api.py:delete_task#1 | non-round | entry=server.py:http_handle | note=任务删除端点读任务行做依赖校验
+tasks:http_api.py:_project_child_pids#1 | non-round | entry=server.py:http_handle | note=项目名下子任务读取，HTTP 项目操作触发
+tasks:http_api.py:get_project#1 | non-round | entry=server.py:http_handle | note=项目详情端点读名下子任务摘要
+tasks:http_api.py:auto_resume_drained_tasks#1 | non-round | entry=server.py:_on_load | note=排空任务自动恢复扫描（启动与排空水位触发）
+tasks:reconcile.py:reconcile_startup#1 | non-round | entry=server.py:_on_load | note=启动对账全表读（装载期一次）
+tasks:reconcile.py:reconcile_startup#2 | non-round | entry=server.py:_on_load | note=启动对账读 run 簿记（pipeline-runs.list 按状态分页）
+tasks:server.py:_on_load.<locals>._submit_read_state_rows#1 | non-round | entry=server.py:task_submit | note=提交期解析短 id/依赖点查任务行（task_submit 工具调用触发）
+tasks:server.py:_on_load.<locals>._submit_read_state_rows_point#1 | non-round | entry=server.py:task_submit | note=提交期按 pipeline_id 点查任务行
+tasks:server.py:_on_load.<locals>._reminder_read_state_rows_point#1 | non-round | entry=server.py:_on_load | note=提醒轮点名管线点查（注入读面，按 pipeline_id）
+tasks:server.py:_setup_eval_executor.<locals>._read_state_rows#1 | non-round | entry=server.py:task_evaluate | note=评估执行面按任务读 state 行（task_evaluate 工具调用触发）
+human:server.py:_on_load.<locals>._read_task_status#1 | non-round | entry=server.py:_on_load | note=审批等待期回传目标任务状态（按 pipeline_id 点查 task.id/task.status），交互收尾判定用

@@ -1,4 +1,4 @@
-/** @feature 插件设置页 VSCode 扩展面板式 | @ci: frontend-test */
+/** @feature FP-T12 插件设置页 VSCode 扩展面板式 | @ci: frontend-test */
 /**
  * PluginsSettingsPage 组件测试（VSCode 扩展面板式重构版）
  *
@@ -16,42 +16,15 @@ import React from 'react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { PluginsSettingsPage } from '../PluginsSettingsPage'
-import { MONITORING_PLUGIN, apiClientStub } from './pluginsSettingsTestUtils'
+import {
+  BASE_VIEW_PLUGINS,
+  apiClientStub,
+  setupPluginsApi,
+} from './pluginsSettingsTestUtils'
 
 // ── Mock API 层（apiClient.get 按 URL 分流插件面/schema tools 面）──
-const mockPlugins = [
-  MONITORING_PLUGIN,
-  {
-    plugin_id: 'bash_tool',
-    name: 'Bash Execute Tool',
-    description: '执行 Shell 命令',
-    config_type: 'tool',
-    host_type: 'sidecar',
-    version: '1.2.0',
-    enabled: true,
-    activation: 'lazy',
-    status: 'active',
-    config_files: [],
-    has_contributes: false,
-    has_http_endpoints: false,
-    error: null,
-  },
-  {
-    plugin_id: 'context_build',
-    name: 'Context Build',
-    description: null,
-    config_type: 'pipeline',
-    host_type: 'sidecar',
-    version: '1.0.0',
-    enabled: false,
-    activation: 'lazy',
-    status: 'disabled',
-    config_files: [],
-    has_contributes: false,
-    has_http_endpoints: false,
-    error: null,
-  },
-]
+// 插件夹具共用 pluginsSettingsTestUtils；工具面为本文件专属（3 个工具名各有断言）
+const mockPlugins = BASE_VIEW_PLUGINS
 const mockTools = [
   { name: 'bash_execute', description: '执行 Shell 命令', plugin_id: 'bash_tool', category: 'system', source: 'mcp' },
   { name: 'resource_search', description: '搜索系统内资源', plugin_id: 'resource_search_tool', category: 'system', source: 'mcp' },
@@ -62,21 +35,16 @@ vi.mock('@/services/api/client', async () => ({
   default: (await import('./pluginsSettingsTestUtils')).apiClientStub,
 }))
 
-vi.mock('@/services/modules/GrowthLoop', () => ({
-  refreshPluginContributions: vi.fn().mockResolvedValue(undefined),
-}))
+vi.mock('@/services/modules/GrowthLoop', async () =>
+  (await import('./pluginsSettingsTestUtils')).growthLoopMock(),
+)
 
 vi.mock('@/components/ui/sonner', async () => ({
   toast: (await import('./pluginsSettingsTestUtils')).toastStub,
 }))
 
 function setupApi(contract: unknown = { plugins: [] }) {
-  apiClientStub.get.mockImplementation(async (url: string) => {
-    if (url === '/api/v1/plugins') return { data: mockPlugins }
-    if (url === '/api/v1/schema') return { data: { tools: mockTools } }
-    if (url === '/api/v1/plugins/contract-status') return { data: contract }
-    throw new Error(`unexpected url: ${url}`)
-  })
+  setupPluginsApi({ plugins: mockPlugins, tools: mockTools, contract })
 }
 
 function renderPage() {

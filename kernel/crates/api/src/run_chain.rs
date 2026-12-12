@@ -552,6 +552,9 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn panic_does_not_poison_chain() {
+        // 与 panic_log 的 hook 安装测试串行：安装窗口内的全局 hook（backtrace
+        // 捕获）在插桩构建下可拖死 panic 任务自清理，使 30s 排空预算假红。
+        let _hook_guard = crate::panic_log::PANIC_HOOK_TESTS_LOCK.lock().await;
         let reg = RunChainRegistry::new(0);
         let log: Log = Arc::new(parking_lot::Mutex::new(Vec::new()));
         reg.enqueue("p1", "", async {
@@ -682,6 +685,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn try_direct_reaps_finished_zombie_and_runs() {
+        let _hook_guard = crate::panic_log::PANIC_HOOK_TESTS_LOCK.lock().await;
         let reg = RunChainRegistry::new(0);
         let log: Log = Arc::new(parking_lot::Mutex::new(Vec::new()));
         // 构造僵尸：panic 任务——fut.await 展开跳过自清理段，条目残留且 handle
@@ -715,6 +719,7 @@ mod tests {
     /// WARN 取证面：僵尸摘除必须落 WARN 且带条目年龄（监控台账消费字段）。
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn zombie_reap_warn_carries_entry_age() {
+        let _hook_guard = crate::panic_log::PANIC_HOOK_TESTS_LOCK.lock().await;
         let reg = RunChainRegistry::new(0);
         reg.enqueue("p-warn", "", async {
             panic!("前序 panic（构造僵尸条目）");

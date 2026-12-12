@@ -17,72 +17,23 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { toast } from '@/components/ui/sonner'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { LlmSettingsPage } from '../LlmSettingsPage'
+import { llmSettingsApiMock as mock, primeLlmSettingsApiMock } from './helpers/llmSettingsMocks'
 
-const mock = {
-  getLLMConfig: vi.fn(),
-  getLLMPresets: vi.fn(),
-  getProviderTypes: vi.fn(),
-  getRemoteModels: vi.fn(),
-  addModel: vi.fn(),
-  updateModel: vi.fn(),
-  deleteModel: vi.fn(),
-  addProvider: vi.fn(),
-  deleteProvider: vi.fn(),
-  updateProviderConfig: vi.fn(),
-  saveDefaults: vi.fn(),
-}
-
-vi.mock('@/services/api/config', () => ({
-  getLLMConfig: (...a: unknown[]) => mock.getLLMConfig(...a),
-  getLLMPresets: (...a: unknown[]) => mock.getLLMPresets(...a),
-  getProviderTypes: (...a: unknown[]) => mock.getProviderTypes(...a),
-  getRemoteModels: (...a: unknown[]) => mock.getRemoteModels(...a),
-  addModel: (...a: unknown[]) => mock.addModel(...a),
-  updateModel: (...a: unknown[]) => mock.updateModel(...a),
-  deleteModel: (...a: unknown[]) => mock.deleteModel(...a),
-  addProvider: (...a: unknown[]) => mock.addProvider(...a),
-  deleteProvider: (...a: unknown[]) => mock.deleteProvider(...a),
-  updateProviderConfig: (...a: unknown[]) => mock.updateProviderConfig(...a),
-  saveDefaults: (...a: unknown[]) => mock.saveDefaults(...a),
-}))
-
-vi.mock('@/components/ui/button', () => ({
-  Button: ({ children, onClick, disabled, ...props }: any) => (
-    <button onClick={onClick} disabled={disabled} {...props}>
-      {children}
-    </button>
-  ),
-}))
-vi.mock('@/components/ui/input', () => ({
-  Input: ({ value, onChange, type, ...props }: any) => (
-    <input value={value ?? ''} onChange={onChange} type={type} {...props} />
-  ),
-}))
-vi.mock('@/components/ui/sonner', () => ({
-  toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
-}))
-vi.mock('@/components/ui/select', async () => {
-  const { createContext, useContext } = await import('react')
-  const SelectCtx = createContext<{ onValueChange?: (v: string) => void }>({})
-  return {
-    Select: ({ children, onValueChange }: any) => (
-      <SelectCtx.Provider value={{ onValueChange }}>{children}</SelectCtx.Provider>
-    ),
-    SelectTrigger: ({ children }: any) => <div>{children}</div>,
-    SelectValue: ({ placeholder }: any) => <span>{placeholder}</span>,
-    SelectContent: ({ children }: any) => <div>{children}</div>,
-    SelectGroup: ({ children }: any) => <div>{children}</div>,
-    SelectLabel: ({ children }: any) => <div>{children}</div>,
-    SelectItem: ({ value, children }: any) => {
-      const { onValueChange } = useContext(SelectCtx)
-      return (
-        <button type="button" onClick={() => onValueChange?.(value)}>
-          {children}
-        </button>
-      )
-    },
-  }
-})
+vi.mock('@/services/api/config', async () =>
+  (await import('./helpers/llmSettingsMocks')).configApiMock(),
+)
+vi.mock('@/components/ui/button', async () =>
+  (await import('./helpers/llmSettingsMocks')).buttonMock(),
+)
+vi.mock('@/components/ui/input', async () =>
+  (await import('./helpers/llmSettingsMocks')).inputMock(),
+)
+vi.mock('@/components/ui/sonner', async () =>
+  (await import('./helpers/llmSettingsMocks')).sonnerMock(),
+)
+vi.mock('@/components/ui/select', async () =>
+  (await import('./helpers/llmSettingsMocks')).selectMock(),
+)
 
 const configFixture = {
   models: {
@@ -128,25 +79,18 @@ const presetsFixture = {
 }
 
 async function renderLoaded() {
-  mock.getLLMConfig.mockResolvedValue(configFixture)
-  mock.getLLMPresets.mockResolvedValue(presetsFixture)
-  mock.getProviderTypes.mockResolvedValue({ types: ['openai', 'anthropic', 'zai', 'gemini'] })
-  mock.getRemoteModels.mockResolvedValue({
-    provider: 'openai',
-    models: [
-      { id: 'gpt-a', owned_by: 'openai' },
-      { id: 'gpt-b', owned_by: 'openai' },
-    ],
+  primeLlmSettingsApiMock({
+    config: configFixture,
+    presets: presetsFixture,
+    providerTypes: { types: ['openai', 'anthropic', 'zai', 'gemini'] },
+    remoteModels: {
+      provider: 'openai',
+      models: [
+        { id: 'gpt-a', owned_by: 'openai' },
+        { id: 'gpt-b', owned_by: 'openai' },
+      ],
+    },
   })
-  // 返回形状对齐组件消费契约：provider/model 变更端点直接返回映射本身
-  // （仅 addModel 包 {models, added_ids} 信封）；双层包裹会把 config 写坏
-  mock.updateProviderConfig.mockResolvedValue(configFixture.providers)
-  mock.deleteProvider.mockResolvedValue(configFixture.providers)
-  mock.addProvider.mockResolvedValue(configFixture.providers)
-  mock.saveDefaults.mockResolvedValue(configFixture.defaults)
-  mock.deleteModel.mockResolvedValue(configFixture.models)
-  mock.updateModel.mockResolvedValue(configFixture.models)
-  mock.addModel.mockResolvedValue({ models: configFixture.models, added_ids: ['x'] })
   renderWithProviders(<LlmSettingsPage />)
   await waitFor(() => expect(screen.getByText('已注册模型 (2)')).toBeInTheDocument())
 }
@@ -373,10 +317,13 @@ describe('LlmSettingsPage 缺口：默认模型指派与添加参数草稿', () 
     fireEvent.click(within(chatRow).getByRole('button', { name: 'm-1' }))
     fireEvent.click(within(embeddingRow).getByRole('button', { name: 'm-2' }))
     fireEvent.click(screen.getByRole('button', { name: '保存默认模型' }))
-    await waitFor(() =>
-      expect(mock.saveDefaults).toHaveBeenCalledWith(
-        expect.objectContaining({ chat: 'm-1', embedding: 'm-2' }),
-      ),
+    await waitFor(
+      () =>
+        expect(mock.saveDefaults).toHaveBeenCalledWith(
+          expect.objectContaining({ chat: 'm-1', embedding: 'm-2' }),
+        ),
+      // 全量 4 worker 负载下默认 1s 窗偶发假红（单跑约 0.3s）；活性守卫非行为断言
+      { timeout: 5000 },
     )
     expect(toast.success).toHaveBeenCalledWith('默认模型已保存')
   })

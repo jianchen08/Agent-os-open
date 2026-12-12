@@ -73,8 +73,13 @@ async def _on_dsh_adapter_load(params: dict) -> None:  # noqa: ARG001
     幂等：生成值与 manifest 现值一致则不写（避免 watcher 指纹抖动循环）；
     不一致才写回——plugin_watcher 检测 manifest 变化自动 reenable 重注册，
     前端主题列表/渲染兜底随即更新。
+
+    聚合要遍历已装包的文件树（逐文件 stat + 读源码），这段同步工作在 worker
+    线程执行：宿主事件循环是单线程心跳，同步遍历会让心跳停摆，超阈值即被判
+    停摆自杀重建，其间同宿主的 HTTP 端点全部超时。on_load 仍等聚合完成才返回
+    （宿主就绪语义不变），接线排在聚合之后（顺序不变）。
     """
-    _sync_manifest_contributions()
+    await asyncio.to_thread(_sync_manifest_contributions)
     _wire_bridge_kernel_caller()
 
 
@@ -925,10 +930,7 @@ _TOOL_CALL_OUTPUT_SCHEMA: dict[str, Any] = {
     schema={"type": "object", "properties": {}},
     output_schema=_TOOL_LIST_OUTPUT_SCHEMA,
     render={"card": "generic"},
-    description=(
-        "List tools registered by installed DSH plugins in the DSH host "
-        "(name/description/parameters). Call dsh.tool.call to execute one."
-    ),
+    description="列出 DSH 宿主里已装 DSH 插件注册的工具（name/description/parameters）；用 dsh.tool.call 执行。",
 )
 async def dsh_tool_list() -> dict[str, Any]:
     """DSH 宿主工具清单（bridge.list_tools 投影，失败 fail-visible）。"""
@@ -964,10 +966,7 @@ async def dsh_tool_list() -> dict[str, Any]:
     },
     output_schema=_TOOL_CALL_OUTPUT_SCHEMA,
     render={"card": "generic"},
-    description=(
-        "Execute a tool registered by an installed DSH plugin (bridge tool/call). "
-        "Discover names with dsh.tool.list first."
-    ),
+    description="执行 DSH 宿主里已装 DSH 插件注册的工具（桥接 tool/call）；工具名先用 dsh.tool.list 查。",
 )
 async def dsh_tool_call(tool: str = "", args: dict[str, Any] | None = None) -> dict[str, Any]:
     """执行一个 DSH 宿主工具（信封原样透传；空名 fail-visible）。"""

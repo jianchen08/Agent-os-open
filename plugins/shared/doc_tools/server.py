@@ -49,20 +49,19 @@ DOC_CONVERT_SCHEMA: dict[str, Any] = {
     "properties": {
         "source_path": {
             "type": "string",
-            "description": "源文件路径（.md/.markdown/.docx/.pdf，相对工作区或工作区内绝对路径）",
+            "description": "源文件路径（.md/.markdown/.docx/.pdf，≤50MB；相对工作区或工作区内绝对路径）",
         },
         "target_format": {
             "type": "string",
             "enum": ["md", "docx", "pdf"],
-            "description": "目标格式：md（Markdown）/ docx（Word）/ pdf",
         },
         "target_path": {
             "type": "string",
-            "description": "目标文件路径（缺省=源文件同目录同名换扩展名）",
+            "description": "目标文件路径（缺省=源文件同目录同名换扩展名；父目录须已存在）",
         },
         "overwrite": {
             "type": "boolean",
-            "description": "目标文件已存在时是否覆盖（默认 false，显式拒绝防误写）",
+            "description": "目标已存在时覆盖（缺省 false：已存在即拒）",
         },
     },
     "required": ["source_path", "target_format"],
@@ -85,7 +84,7 @@ DOC_EXTRACT_SCHEMA: dict[str, Any] = {
     "properties": {
         "source_path": {
             "type": "string",
-            "description": "源文件路径（.md/.markdown/.docx/.pdf，相对工作区或工作区内绝对路径）",
+            "description": "源文件路径（.md/.markdown/.docx/.pdf，≤50MB；相对工作区或工作区内绝对路径）",
         },
         "max_chars": {
             "type": "integer",
@@ -193,7 +192,7 @@ def create_plugin() -> AgentOSPlugin:
         "doc_convert",
         DOC_CONVERT_SCHEMA,
         doc_convert,
-        "文档格式转换（Markdown/Word/PDF 互转）",
+        "文档格式转换（md/docx/pdf 互转；同格式显式拒绝）",
         output_schema=DOC_CONVERT_OUTPUT_SCHEMA,
         render={"card": "file", "title": "文档转换"},
     )
@@ -201,7 +200,7 @@ def create_plugin() -> AgentOSPlugin:
         "doc_extract_text",
         DOC_EXTRACT_SCHEMA,
         doc_extract_text,
-        "文档文本提取（Word/PDF/Markdown → 纯文本）",
+        "文档文本提取（md/docx/pdf → 纯文本）",
         output_schema=DOC_EXTRACT_OUTPUT_SCHEMA,
         render={"card": "read", "title": "文本提取"},
     )

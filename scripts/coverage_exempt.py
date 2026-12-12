@@ -41,6 +41,12 @@ ROOT = Path(__file__).resolve().parent.parent
 BASE_TEST_PATHS: list[str] = [
     "plugins/test_system_plugins.py",
     "plugins/shared/llm/",
+    # 2026-12-11 LLM wire 栈物理单源（llm ↔ llm_core 的线材机器收敛进共享件
+    # _llm_wire_stack/）：复制件基线测试随切换退役，接手的共享件单测（含退役前
+    # 收编的独有断言）必须进插桩度量面。实测不登记时共享件 831 条语句有 39 行
+    # 无任何基集测试触达（deepseek 适配器 69%），登记后余 1 行；diff coverage
+    # 对 scope 内新文件 fail-loud 同理。
+    "plugins/shared/_llm_wire_stack/",
     "plugins/shared/tasks/",
     # 模式插件出厂种子契约测试（2026-09-15 四模式种子接线：缺此条目则
     # 模式包出厂种子契约测试（拍平后集中于 _libs/mode_tests，SEEDS 驱动；
@@ -82,7 +88,6 @@ BASE_TEST_PATHS: list[str] = [
     "tests/test_rp_state_audit.py",
     "plugins/shared/task/",
     "plugins/shared/human/",
-    "plugins/shared/task_evaluate/",
     "plugins/shared/web_ext/",
     "plugins/shared/builtin_tools/tests/",
     "plugins/shared/dsh_adapter/tests/",
@@ -165,7 +170,6 @@ BASE_TEST_PATHS: list[str] = [
     "plugins/shared/context_window_guard/",
     "plugins/shared/prompt_build/",
     "plugins/shared/security_check/",
-    "plugins/shared/task_reminder/",
     "plugins/shared/tool_cache_writer/",
     # 模式体系收口批D度量面登记（2026-10-09）：todo_track 进程内测试（importlib
     # 唯一模块名加载 tool/server）登记进基集，防批内改动的 server.py/tool.py
@@ -198,7 +202,10 @@ BASE_TEST_PATHS: list[str] = [
     # 10.2s 后接入；此前在车道名单外 → llm_core adapter 16.6%/system.llm
     # adapter 17.8%/isolation workspace 三件 7.6-17.9% 的覆盖率失真）。
     "tests/test_llm_core_thinking_strength.py",
-    "tests/test_llm_adapter_call_streaming.py",
+    # via=plugin provider 流出路径契约门禁（2026-12-11 登记：此前不在任何车道，
+    # 2026-11-21 默认配置切 via=plugin 后即红，2026-12-10 才被人工发现——门禁不进
+    # 车道等于没有）。
+    "tests/test_llm_provider_translator_contract.py",
     "tests/test_model_prompt_adapter_plugin.py",
     "tests/test_pipeline_tool_calls_standardization_imports.py",
     "tests/test_workspace_lifecycle_mode.py",
@@ -312,10 +319,6 @@ BASE_TEST_PATHS: list[str] = [
     # 2026-11-19 LLM 两类收敛批 4（dsh 方言注册表扩展）：新增 llm_dsh.py 必须
     # 进插桩度量面（同上批 3 理由，逐文件登记、自带 sys.path 装载）。
     "plugins/shared/llm_core/test_llm_dsh_dialect.py",
-    "plugins/shared/llm_core/test_llm_minimax_copy.py",
-    "plugins/shared/llm_core/test_llm_provider_adapters_copy.py",
-    "plugins/shared/llm_core/test_llm_stream_copy.py",
-    "plugins/shared/llm_core/test_llm_wire_copy.py",
     # 2026-09-14 覆盖率补测批十（簇 B/C）：shared 根散模块 + 三个未登记插件目录
     # 的缺口补测——这些文件不在任何已登记目录下，缺此条目则模块覆盖率失真。
     "tests/test_host_shared_modules_gaps.py",  # project_registry/tenant_data/repo_anchor/proc_tree/user_space/state_fields/uploads_path

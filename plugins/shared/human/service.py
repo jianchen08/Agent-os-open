@@ -121,10 +121,16 @@ def _option_semantics(opt: dict[str, Any]) -> str:
 _DECISION_WORDS = {
     "approved": "已批准",
     "denied": "已拒绝",
+    "replied": "已回复",
     "expired": "已过期",
     "withdrawn": "已撤回",
     "cancelled": "已取消",
 }
+
+# 回传目标收尾态（FP-TASK AC-21）：任务已 completed / failed 的管道不接收决定
+# 消息——收尾任务的 run 已结束，灌消息只会起一轮被 task_reminder 当轮掐断的
+# 空 run（任务终态不动、上级零知情）。返工走上级 task_manage continue。
+FINISHED_TASK_STATUSES = frozenset({"completed", "failed"})
 
 
 def _option_label(ticket: dict[str, Any], option_id: str) -> str:
@@ -138,8 +144,8 @@ def _option_label(ticket: dict[str, Any], option_id: str) -> str:
 def _format_decision_message(ticket: dict[str, Any]) -> str:
     """决定消息正文（以用户消息发给 agent）。
 
-    首行 ``【审批决定】<标题>：<结论>``，选了选项带 ``（选项：<文案>）``；
-    有用户备注另起一行。
+    首行 ``【审批决定】<标题>：<结论>``；选了选项带 ``（选项：<文案>）``；
+    自由文本回复另起 ``用户回复``；有用户备注另起一行。
     """
     decision = ticket.get("decision") or {}
     status = str(ticket.get("status") or "")
@@ -148,9 +154,16 @@ def _format_decision_message(ticket: dict[str, Any]) -> str:
     selected = decision.get("selected_option")
     if selected:
         line += f"（选项：{_option_label(ticket, str(selected))}）"
+    reply_lines: list[str] = []
+    answers = decision.get("answers")
+    if isinstance(answers, list):
+        reply_lines = [str(a).strip() for a in answers if str(a).strip()]
+    if reply_lines:
+        line += "\n用户回复：" + "\n".join(reply_lines)
     feedback = decision.get("feedback")
-    if feedback:
-        line += f"\n用户备注：{feedback}"
+    if feedback and str(feedback).strip() not in reply_lines:
+        label = "用户回复" if status == "replied" and not reply_lines else "用户备注"
+        line += f"\n{label}：{feedback}"
     return line
 
 
@@ -250,6 +263,10 @@ class HumanInteractionService(IHumanInteractionService):
         # 清票面：决定送达后真删 approval.tickets.<id>。签名 (pipeline_id,
         # ticket_id)；server.py on_load 注入（pipeline-state.update delete_keys）。
         self._ticket_deleter: Callable[[str, str], Awaitable[None]] | None = None
+        # 回传目标任务状态读面：签名 (pipeline_id) → task.status 词（None = 查无
+        # 行/非任务管道）；server.py on_load 注入（pipeline-state.get 点查），测试
+        # 可替换。收尾判定（哪些状态算收尾）归本类 FINISHED_TASK_STATUSES。
+        self._task_status_reader: Callable[[str], Awaitable[str | None]] | None = None
         # 在飞回传任务（测试收口用：await gather 断言前排空）
         self._delivery_tasks: set[asyncio.Task[None]] = set()
 
@@ -262,6 +279,44 @@ class HumanInteractionService(IHumanInteractionService):
     def set_ticket_deleter(self, deleter: Callable[[str, str], Awaitable[None]] | None) -> None:
         """注入清票面（server.py on_load 装配；None = 卸载）。"""
         self._ticket_deleter = deleter
+
+    def set_task_status_reader(
+        self, reader: Callable[[str], Awaitable[str | None]] | None
+    ) -> None:
+        """注入回传目标任务状态读面（server.py on_load 装配；None = 卸载）。"""
+        self._task_status_reader = reader
+
+    async def _deliver_decision_checked(self, pipeline_id: str, ticket: dict[str, Any]) -> None:
+        """投递前查目标任务：已收尾（FINISHED_TASK_STATUSES）则不投递。
+
+        不投递时票保留备查（决定已落、未送达），并发
+        ``decision_not_delivered_task_finished`` anomaly 告警。读面缺席/异常按
+        未收尾照常投递——守卫失效不退化成决定丢失。
+        """
+        status: str | None = None
+        if self._task_status_reader is not None:
+            try:
+                status = await self._task_status_reader(pipeline_id)
+            except Exception:
+                logger.exception(
+                    "[HumanInteraction] 回传目标任务状态读取失败（按未收尾照常投递）"
+                    "| pipeline_id=%s",
+                    pipeline_id,
+                )
+        if (status or "") in FINISHED_TASK_STATUSES:
+            ticket_id = str(ticket.get("ticket_id") or "")
+            await self._notify_anomaly(
+                ticket_id,
+                anomaly="decision_not_delivered_task_finished",
+                detail=(
+                    f"审批决定未送达：任务已收尾（task.status={status}），不接收"
+                    f"直发消息（pipeline_id={pipeline_id}）："
+                    f"{ticket.get('title') or ticket_id}；返工请上级 continue"
+                ),
+                thread_id=str(ticket.get("thread_id") or ""),
+            )
+            return
+        self._deliver_decision(pipeline_id, ticket)
 
     def _deliver_decision(self, pipeline_id: str, ticket: dict[str, Any]) -> None:
         """fire-and-forget：决定以消息发给 agent，送达后清票（非核心旁路：
@@ -485,6 +540,8 @@ class HumanInteractionService(IHumanInteractionService):
         presentation: str = "choice",
         initial_message: str | None = None,
         suggestions: list[str] | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
+        judgment_criteria: str | None = None,
     ) -> str:
         """创建交互请求（统一入口，全仓唯一创建站点），返回 request_id。
 
@@ -542,6 +599,11 @@ class HumanInteractionService(IHumanInteractionService):
             **({"agent_level": agent_level} if agent_level else {}),
             **({"pipeline_id": pipeline_id} if pipeline_id else {}),
             **({"agent_name": agent_name} if agent_name else {}),
+            # 判断卡材料（FP-INTERACT E1）：判定条件 + 结构化产物项。需求描述
+            # 原文即 description 字段（判断页第一区，不另造双字段）；缺省键
+            # 整体省略不落空值（同来源四元组契约）
+            **({"artifacts": artifacts} if artifacts else {}),
+            **({"judgment_criteria": judgment_criteria} if judgment_criteria else {}),
         }
         if mode is InteractionMode.CONVERSATION:
             extra["initial_message"] = initial_message
@@ -985,13 +1047,22 @@ class HumanInteractionService(IHumanInteractionService):
 
         # 审批非阻塞 M1（T1 决定面）：决定回写 ticket——改状态不删键（非阻塞
         # 票的决定送达 agent 后由回传面清票）。answered+选项 = approved
-        # （用户点了选项即批准推进）；denied → denied；其余按词形如实落。
+        # （用户点了选项即批准推进）；自由文本回复（answered 且无选项、带
+        # answers/feedback）= replied（输入是回复不是批准，权限放行判定不认它）；
+        # denied → denied；其余按词形如实落。
         pipeline_id = str(msg_data.get("pipeline_id") or "")
         if pipeline_id:
+            free_reply = (
+                response_type == ResponseType.ANSWERED.value
+                and not selected_option
+                and bool(answers or feedback)
+            )
             ticket = self._make_ticket(request_record)
             ticket["status"] = (
                 "denied"
                 if response_type == ResponseType.DENIED.value
+                else "replied"
+                if free_reply
                 else "approved"
                 if response_type == ResponseType.APPROVED.value or selected_option
                 else "cancelled"
@@ -1000,19 +1071,21 @@ class HumanInteractionService(IHumanInteractionService):
                 "response_type": response_type,
                 "selected_option": selected_option,
                 "selected_semantics": selected_semantics,
+                "answers": answers,
                 "feedback": feedback,
                 "decided_at": now,
             }
             await self._persist_ticket(pipeline_id, ticket)
             # 决定回传（RQ-APV-01 SR-03）：非阻塞票决定已落 state 后以一条消息
             # 发给该管道 agent（run 在飞时消息入队等 run 边界，空闲时直接起
-            # 新一轮）。阻塞票唤醒归 Event/挂起恢复链；「进入对话」（approved
-            # 无选项）由对话挂起等用户消息推进，均不走本通道（超时/取消不经
+            # 新一轮）；目标任务已收尾则不投递（_deliver_decision_checked）。
+            # 阻塞票唤醒归 Event/挂起恢复链；「进入对话」（approved 无选项）由
+            # 对话挂起等用户消息推进，均不走本通道（超时/取消不经
             # submit_response，天然不触发）。
             if not bool(msg_data.get("blocking", False)) and not (
                 response_type == ResponseType.APPROVED.value and not selected_option
             ):
-                self._deliver_decision(pipeline_id, ticket)
+                await self._deliver_decision_checked(pipeline_id, ticket)
 
         async with self._lock:
             event_exists = request_id in self._pending_events

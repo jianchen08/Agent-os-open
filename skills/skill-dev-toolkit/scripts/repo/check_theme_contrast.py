@@ -68,9 +68,7 @@ REPO = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE = REPO / ".github" / "theme-contrast-baseline.txt"
 PRESETS_DIR = REPO / "frontend" / "src" / "config" / "themes" / "presets"
 SKINS_DIR = REPO / "frontend" / "src" / "themes"
-SNAPSHOT_PATH = (
-    REPO / "frontend" / "src" / "config" / "themes" / "__tests__" / "presets-extract-snapshot.json"
-)
+SNAPSHOT_PATH = REPO / "frontend" / "src" / "config" / "themes" / "__tests__" / "presets-extract-snapshot.json"
 
 # 扫描面：插件 web/webview 资产（与 check_theme_color_hygiene 2026-11-07 扩面同球）。
 ASSET_GLOBS = (
@@ -258,24 +256,27 @@ def _parse_literal(text: str, pos: int = 0) -> tuple[object, int]:
                 i += 1
             if i < n and text[i] == closer:
                 return container, i + 1
+            item: object
             if ch == "{":
                 key, i = _read_key(text, i)
                 while i < n and text[i] in " \t\r\n":
                     i += 1
                 if i >= n or text[i] != ":":
                     raise ThemeParseError(f"对象键缺冒号: {key!r}")
-                value, i = _parse_literal(text, i + 1)
-                container[key] = value
+                item, i = _parse_literal(text, i + 1)
+                assert isinstance(container, dict)  # ch=='{' 分支 container 恒为 dict（收窄供键写）
+                container[key] = item
             else:
-                value, i = _parse_literal(text, i)
-                container.append(value)
+                item, i = _parse_literal(text, i)
+                assert isinstance(container, list)  # ch=='[' 分支 container 恒为 list
+                container.append(item)
     if ch in ("'", '"'):
         return _read_string(text, i)
     match = re.match(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", text[i:])
     if match:
         raw = match.group(0)
-        value: object = float(raw) if any(c in raw for c in ".eE") else int(raw)
-        return value, i + len(raw)
+        num: object = float(raw) if any(c in raw for c in ".eE") else int(raw)
+        return num, i + len(raw)
     for literal, value in (("true", True), ("false", False), ("null", None)):
         if text.startswith(literal, i):
             return value, i + len(literal)
@@ -345,14 +346,18 @@ def load_preset_themes() -> dict[str, dict[str, object]]:
 def merge_skin(base: dict[str, object], custom: dict[str, object]) -> dict[str, object]:
     """动态皮肤合并（themeStorage.mergeTheme colors 侧同式：色标量浅覆盖、
     background/text/border/status/bubble 五个子节深合并）。"""
-    base_colors = dict(base.get("colors") or {})
-    custom_colors = dict(custom.get("colors") or {})
+    base_raw = base.get("colors")
+    custom_raw = custom.get("colors")
+    if not isinstance(base_raw, dict) or not isinstance(custom_raw, dict):
+        raise ThemeParseError("merge_skin 入参 colors 非对象（主题面漂移）")
+    base_colors: dict[str, object] = dict(base_raw)
+    custom_colors: dict[str, object] = dict(custom_raw)
     merged_colors: dict[str, object] = {**base_colors, **custom_colors}
     for section in ("background", "text", "border", "status", "bubble"):
-        merged_colors[section] = {
-            **dict(base_colors.get(section) or {}),
-            **dict(custom_colors.get(section) or {}),
-        }
+        b_sec, c_sec = base_colors.get(section), custom_colors.get(section)
+        b_map: dict[str, object] = dict(b_sec) if isinstance(b_sec, dict) else {}
+        c_map: dict[str, object] = dict(c_sec) if isinstance(c_sec, dict) else {}
+        merged_colors[section] = {**b_map, **c_map}
     return {**base, "id": custom.get("id") or base.get("id"), "colors": merged_colors}
 
 
@@ -365,8 +370,9 @@ def load_all_themes() -> dict[str, dict[str, object]]:
         if base_id not in themes:
             raise ThemeParseError(f"{path.name}: basedOn={base_id!r} 无对应预设主题")
         merged = merge_skin(themes[base_id], dict(skin.get("customizations") or {}))
-        merged["id"] = skin.get("id") or f"{base_id}:{path.stem}"
-        themes[merged["id"]] = merged
+        merged_id = str(skin.get("id") or f"{base_id}:{path.stem}")
+        merged["id"] = merged_id
+        themes[merged_id] = merged
     return themes
 
 
@@ -715,9 +721,7 @@ def evaluate_asset(
     for theme_id, theme in sorted(themes.items()):
         ag_tokens = build_ag_tokens(theme)
         try:
-            terminal_raw = resolve_color_layers(
-                ag_tokens.get("--ag-bg") or "var(--ag-bg)", ag_tokens, page_tokens
-            )
+            terminal_raw = resolve_color_layers(ag_tokens.get("--ag-bg") or "var(--ag-bg)", ag_tokens, page_tokens)
         except Unresolved as exc:
             identity = f"{rel_path}|<TERMINAL>|UNRESOLVED→--ag-bg"
             pair_results.setdefault(identity, {})[theme_id] = 0.0
@@ -734,17 +738,14 @@ def evaluate_asset(
             if fg_norm in ("inherit", "currentcolor", "transparent"):
                 continue  # 已声明语义：无自有前景/未绘制文字
             identity = (
-                f"{rel_path}|{rule.selector}|{_norm_expr(fg_value)}"
-                f"→{_norm_expr(bg_value) if bg_value else '页面透明'}"
+                f"{rel_path}|{rule.selector}|{_norm_expr(fg_value)}→{_norm_expr(bg_value) if bg_value else '页面透明'}"
             )
             if _is_page_level(rule.selector) and rule.media == "":
                 base_stack = [value for j, value in page_stack if j != idx]
             else:
                 base_stack = [value for _, value in page_stack]
             try:
-                fg_candidates = [
-                    c for c in resolve_color_layers(fg_value, ag_tokens, page_tokens) if c[3] > 0.0
-                ]
+                fg_candidates = [c for c in resolve_color_layers(fg_value, ag_tokens, page_tokens) if c[3] > 0.0]
                 chains = _expand_bg_chains(bg_value, base_stack, ag_tokens, page_tokens, terminal_raw)
             except Unresolved as exc:
                 pair_results.setdefault(identity, {})[theme_id] = 0.0
@@ -754,11 +755,7 @@ def evaluate_asset(
                 continue
             if not fg_candidates:
                 continue
-            worst = min(
-                contrast_ratio(*_chain_rendered(fg, chain))
-                for fg in fg_candidates
-                for chain in chains
-            )
+            worst = min(contrast_ratio(*_chain_rendered(fg, chain)) for fg in fg_candidates for chain in chains)
             threshold = _threshold_for(rule)
             if worst < threshold:
                 pair_results.setdefault(identity, {})[theme_id] = worst
@@ -840,21 +837,13 @@ def evaluate_theme_pairs(theme_id: str, theme: dict[str, object]) -> list[Findin
     text_section = colors.get("text")
     if isinstance(text_section, dict):
         for name, threshold in FACE1_TEXT_PAIRS:
-            findings.extend(
-                _face1_check(theme_id, f"text.{name}", text_section.get(name), surfaces, threshold)
-            )
+            findings.extend(_face1_check(theme_id, f"text.{name}", text_section.get(name), surfaces, threshold))
     status_section = colors.get("status")
     if isinstance(status_section, dict):
         for name in sorted(status_section):
-            findings.extend(
-                _face1_check(theme_id, f"status.{name}", status_section.get(name), main_surface, AA_TEXT)
-            )
-    findings.extend(
-        _face1_check(theme_id, "accent", colors.get("accent"), main_surface + card_surface, VISIBLE)
-    )
-    findings.extend(
-        _face1_check(theme_id, "primary", colors.get("primary"), main_surface + card_surface, VISIBLE)
-    )
+            findings.extend(_face1_check(theme_id, f"status.{name}", status_section.get(name), main_surface, AA_TEXT))
+    findings.extend(_face1_check(theme_id, "accent", colors.get("accent"), main_surface + card_surface, VISIBLE))
+    findings.extend(_face1_check(theme_id, "primary", colors.get("primary"), main_surface + card_surface, VISIBLE))
     bubble = colors.get("bubble")
     if isinstance(bubble, dict):
         for side in ("user", "ai"):
@@ -894,9 +883,7 @@ def _face1_check(
         if not bg_candidates:
             continue
         worst = min(
-            contrast_ratio(composite(fg, bg) if fg[3] < 1.0 else fg, bg)
-            for fg in fg_stops
-            for bg in bg_candidates
+            contrast_ratio(composite(fg, bg) if fg[3] < 1.0 else fg, bg) for fg in fg_stops for bg in bg_candidates
         )
         if worst < threshold:
             out.append(

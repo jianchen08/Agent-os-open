@@ -25,22 +25,25 @@ import pytest
 
 pytestmark = pytest.mark.unit
 
-_TS_DIR = Path(__file__).resolve().parents[4] / "plugins" / "shared" / "task_submit"
+# task_submit 随 C4/三插件合并（2026-12-10，74387048c）并入 tasks（task_service）：
+# 权威实现 = plugins/shared/tasks/submit_tool.py（原 task_submit/tool.py 纯改名
+# 迁入，行为面零变更）——加载点重指向合并权威位。
+_TASKS_DIR = Path(__file__).resolve().parents[4] / "plugins" / "shared" / "tasks"
 _SYSTEM_ROOT = Path(__file__).resolve().parents[4] / "plugins" / "shared"
 
-# 0.2 平铺模块目录（与 task_submit/server.py 的 sys.path 装配一致）
-for _d in [_SYSTEM_ROOT, _SYSTEM_ROOT / "tasks", _SYSTEM_ROOT / "channel_api"]:
+# 0.2 平铺模块目录（与 tasks/server.py 的 sys.path 装配一致）
+for _d in [_SYSTEM_ROOT, _TASKS_DIR, _SYSTEM_ROOT / "channel_api"]:
     if str(_d) not in sys.path:
         sys.path.insert(0, str(_d))
 
 
 def _load_module() -> Any:
-    """加载 task_submit/tool.py（唯一模块名，进程内缓存）。"""
+    """加载 tasks/submit_tool.py（唯一模块名，进程内缓存）。"""
     mod_name = "task_submit_tool_under_test"
     if mod_name in sys.modules:
         return sys.modules[mod_name]
-    module_path = _TS_DIR / "tool.py"
-    assert module_path.exists(), f"tool.py missing at {module_path}"
+    module_path = _TASKS_DIR / "submit_tool.py"
+    assert module_path.exists(), f"submit_tool.py missing at {module_path}"
     spec = importlib.util.spec_from_file_location(mod_name, module_path)
     assert spec is not None, "cannot load task_submit tool.py"
     assert spec.loader is not None, "cannot load task_submit tool.py"

@@ -1241,9 +1241,13 @@ async fn state_handler_memory_rows_tenant_filtered_with_summary() {
     );
 
     let state = AppState::new();
-    let resp = pipelines_state_handler(axum::extract::State(state), axum::http::HeaderMap::new())
-        .await
-        .unwrap();
+    let resp = pipelines_state_handler(
+        axum::extract::State(state),
+        axum::http::HeaderMap::new(),
+        axum::extract::Query(crate::routes::PipelinesStateQuery::default()),
+    )
+    .await
+    .unwrap();
     let items = resp.0["items"].as_array().unwrap();
     let row = items
         .iter()
@@ -1290,9 +1294,13 @@ async fn state_handler_backfills_export_declared_keys_from_store() {
         json!({"run_status": "running"}),
     );
 
-    let resp = pipelines_state_handler(axum::extract::State(state), axum::http::HeaderMap::new())
-        .await
-        .unwrap();
+    let resp = pipelines_state_handler(
+        axum::extract::State(state),
+        axum::http::HeaderMap::new(),
+        axum::extract::Query(crate::routes::PipelinesStateQuery::default()),
+    )
+    .await
+    .unwrap();
     let row = resp.0["items"]
         .as_array()
         .unwrap()
@@ -1336,9 +1344,13 @@ async fn state_handler_cold_rows_from_table_and_orphans_skipped() {
 
     let mut state = AppState::new();
     state.db = Some(db);
-    let resp = pipelines_state_handler(axum::extract::State(state), axum::http::HeaderMap::new())
-        .await
-        .unwrap();
+    let resp = pipelines_state_handler(
+        axum::extract::State(state),
+        axum::http::HeaderMap::new(),
+        axum::extract::Query(crate::routes::PipelinesStateQuery::default()),
+    )
+    .await
+    .unwrap();
     let items = resp.0["items"].as_array().unwrap();
     let cold = items
         .iter()

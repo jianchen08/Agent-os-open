@@ -276,7 +276,9 @@ impl PipelineExecutor {
         let tenant_id = self.default_tenant.tenant_id.clone();
         // messages 不在此投影——op 模型下 merge 时已实时落 message_slots（一次 apply）。
         // 此处投影 persistent_fields 声明的累计标量字段 + 内核自有跨 run 键
-        // （声明即契约，逐键 upsert，值在 state 才写）。
+        // （声明即契约；批量一次落库——WP-C #10：逐键 upsert 是每键一个 DB 任务
+        // 加一个事务，批量接口单事务一次写，写面语义不变）。
+        let mut fields = serde_json::Map::new();
         for key in self
             .persistent_fields
             .iter()
@@ -284,13 +286,17 @@ impl PipelineExecutor {
             .chain(KERNEL_PERSIST_STATE_KEYS.iter().copied())
         {
             if let Some(v) = state.get(key) {
-                self.retry_persist("upsert_state_field", || {
-                    self.store
-                        .upsert_state_field(pipeline_id, &tenant_id, key, v)
-                })
-                .await?;
+                fields.insert(key.to_string(), v.clone());
             }
         }
+        if fields.is_empty() {
+            return Ok(());
+        }
+        self.retry_persist("upsert_state_fields", || {
+            self.store
+                .upsert_state_fields(pipeline_id, &tenant_id, &fields)
+        })
+        .await?;
         Ok(())
     }
 }

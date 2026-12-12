@@ -556,14 +556,12 @@ class TestDingTalkStreamLoop:
 
     @pytest.mark.asyncio
     async def test_connect_retries_and_gives_up(self, monkeypatch) -> None:
-        import stream_client as sc
-
         client = self._client(max_retries=2)
         client._ensure_token = AsyncMock()
         fake_session = MagicMock()
         fake_session.ws_connect = AsyncMock(side_effect=OSError("conn refused"))
-        # connect() 内部 aiohttp.ClientSession() 新建真实会话——monkeypatch 工厂
-        monkeypatch.setattr(sc.aiohttp, "ClientSession", lambda **_kwargs: fake_session)
+        # connect() 内部 aiohttp.ClientSession() 首调惰性导入——monkeypatch 工厂
+        monkeypatch.setattr(aiohttp, "ClientSession", lambda **_kwargs: fake_session)
         client._get_endpoint = AsyncMock(return_value="wss://fake")
         await client.connect()  # 重试耗尽后正常退出
         # 重试耗尽的公共可观察面：从未连接成功；连接尝试次数与 max_retries 一致
@@ -675,13 +673,11 @@ class TestDingTalkConnectPath:
 
     @pytest.mark.asyncio
     async def test_connect_success_path(self, monkeypatch) -> None:
-        import stream_client as sc
-
         client = self._client(max_retries=1)
         client._ensure_token = AsyncMock()
         fake_session = MagicMock()
         fake_session.ws_connect = AsyncMock(return_value=_FakeWs([]))
-        monkeypatch.setattr(sc.aiohttp, "ClientSession", lambda **_kwargs: fake_session)
+        monkeypatch.setattr(aiohttp, "ClientSession", lambda **_kwargs: fake_session)
         # 第一次循环端点成功；第二次端点空 → RuntimeError → 重试耗尽退出 while
         client._get_endpoint = AsyncMock(side_effect=["wss://fake", ""])
         client._receive_loop = AsyncMock()  # 直接返回，避免真实迭代
@@ -692,13 +688,11 @@ class TestDingTalkConnectPath:
 
     @pytest.mark.asyncio
     async def test_connect_endpoint_failure_retries(self, monkeypatch) -> None:
-        import stream_client as sc
-
         client = self._client(max_retries=1)
         client._ensure_token = AsyncMock()
         fake_session = MagicMock()
         fake_session.ws_connect = AsyncMock()
-        monkeypatch.setattr(sc.aiohttp, "ClientSession", lambda **_kwargs: fake_session)
+        monkeypatch.setattr(aiohttp, "ClientSession", lambda **_kwargs: fake_session)
         client._get_endpoint = AsyncMock(return_value="")  # 端点为空 → RuntimeError
         await client.connect()
         assert fake_session.ws_connect.call_count == 0  # 端点失败不尝试连接

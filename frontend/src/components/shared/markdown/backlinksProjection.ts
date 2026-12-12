@@ -12,7 +12,7 @@
 
 import apiClient from '@/services/api/client'
 import { WORKSPACE_SERVICE_ENDPOINTS as W } from '@/services/api/endpoints.generated'
-import { DOC_ID_HINT } from './wikilinkAdapter'
+import { DOC_ID_HINT } from './wikilinkSyntax'
 
 /** 反链投影条目（与 graph_aggregate.build_backlinks 落盘契约一致） */
 export interface BacklinkEntry {

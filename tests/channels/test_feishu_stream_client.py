@@ -526,7 +526,7 @@ class TestConnectDisconnect:
     async def test_connect_success_path(self, monkeypatch) -> None:
         client = _make_client(max_retries=2)
         session = _fake_session()
-        monkeypatch.setattr(_stream_client_mod.aiohttp, "ClientSession", lambda **_kwargs: session)
+        monkeypatch.setattr(aiohttp, "ClientSession", lambda **_kwargs: session)
         client._ensure_token = AsyncMock()
         client._get_endpoint = AsyncMock(return_value="wss://stream.feishu.cn/ws")
         ws = MagicMock()
@@ -557,7 +557,7 @@ class TestConnectDisconnect:
         client = _make_client(max_retries=2, base_delay=0.01)
         session = _fake_session()
         session.post.return_value = _fake_response({"data": {}})  # 端点为空
-        monkeypatch.setattr(_stream_client_mod.aiohttp, "ClientSession", lambda **_kwargs: session)
+        monkeypatch.setattr(aiohttp, "ClientSession", lambda **_kwargs: session)
         client._ensure_token = AsyncMock()
 
         sleeps: list[float] = []

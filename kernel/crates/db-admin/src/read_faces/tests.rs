@@ -956,3 +956,107 @@ fn open_read_only_conn_sets_busy_timeout() {
     assert_eq!(v, SQLITE_BUSY_TIMEOUT_MS);
     assert_eq!(v, 5000);
 }
+
+// ── face 声明的 blob 重建列（FP-PSLIST AC-3） ────────────────────────
+
+/// 带 blob 重建声明的 face（生产 yaml 的 pipeline_state_resolved 同形）。
+const RESOLVED_FACES_YAML: &str = "\
+faces:
+  - id: pipeline_state
+    table: pipeline_state
+    scope: tenant
+    tenant_column: tenant_id
+  - id: pipeline_state_resolved
+    table: pipeline_state
+    scope: tenant
+    tenant_column: tenant_id
+    resolve_blob_columns: [value]
+";
+
+/// blob 重建：声明面 value 列携带内容原文（value_kind 仍 blob_ref，出处不
+/// 掩盖），未声明面仍拿 blob_id（既有行为零变化）；悬空 id 原样保留不造值。
+#[test]
+fn resolve_blob_columns_replaces_value_on_declared_face_only() {
+    let (dir, db_path) = contract_db();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "CREATE TABLE blobs (blob_id TEXT PRIMARY KEY, mime_type TEXT, \
+             size_bytes INTEGER, data BLOB, created_at TEXT)",
+            [],
+        )
+        .unwrap();
+        let content = "{\"ticket\": \"正文\", \"pad\": \"y\"}";
+        conn.execute(
+            "INSERT INTO blobs VALUES ('blob-live', 'application/json', ?1, ?2, \
+             '2026-01-01T00:00:00Z')",
+            rusqlite::params![content.len() as i64, content.as_bytes()],
+        )
+        .unwrap();
+        for (key, blob_id) in [
+            ("approval.tickets.live", "blob-live"),
+            ("approval.tickets.gone", "blob-gone"),
+        ] {
+            conn.execute(
+                "INSERT INTO pipeline_state (pipeline_id, field_key, value, value_kind, \
+                 tenant_id, updated_at) VALUES ('p-a', ?1, ?2, 'blob_ref', 'tenant-a', \
+                 '2026-10-01T00:00:00Z')",
+                rusqlite::params![key, blob_id],
+            )
+            .unwrap();
+        }
+        conn.close().unwrap();
+    }
+    let sql = "SELECT pipeline_id, field_key, value, value_kind, tenant_id FROM pipeline_state \
+               WHERE field_key >= 'approval.tickets.' AND field_key < 'approval.tickets0'";
+
+    // 声明面：活 blob → 内容原文；悬空 → id 原样。
+    let content_expected = "{\"ticket\": \"正文\", \"pad\": \"y\"}";
+    let reg = ReadFacesRegistry::from_yaml(RESOLVED_FACES_YAML, db_path.to_str().unwrap()).unwrap();
+    let res = query(
+        &reg,
+        "pipeline_state_resolved",
+        sql,
+        &json!({}),
+        &tid("tenant-a"),
+        None,
+    )
+    .unwrap();
+    let live = res
+        .rows
+        .iter()
+        .find(|r| r[1] == json!("approval.tickets.live"))
+        .unwrap();
+    assert_eq!(
+        live[2],
+        json!(content_expected),
+        "声明面重建内容原文（字符串形态，与写盘编码文本对称）"
+    );
+    assert_eq!(live[3], json!("blob_ref"), "value_kind 出处不掩盖");
+    let gone = res
+        .rows
+        .iter()
+        .find(|r| r[1] == json!("approval.tickets.gone"))
+        .unwrap();
+    assert_eq!(gone[2], json!("blob-gone"), "悬空 id 原样保留不造值");
+
+    // 未声明面：拿到的仍是 blob_id（既有行为零变化）。
+    let reg_plain = ReadFacesRegistry::from_yaml(FACES_YAML, db_path.to_str().unwrap()).unwrap();
+    let res = query(
+        &reg_plain,
+        "pipeline_state",
+        sql,
+        &json!({}),
+        &tid("tenant-a"),
+        None,
+    )
+    .unwrap();
+    let live = res
+        .rows
+        .iter()
+        .find(|r| r[1] == json!("approval.tickets.live"))
+        .unwrap();
+    assert_eq!(live[2], json!("blob-live"), "未声明面保持 blob_id");
+
+    dir.close().unwrap();
+}

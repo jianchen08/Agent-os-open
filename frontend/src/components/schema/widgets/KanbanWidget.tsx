@@ -197,4 +197,3 @@ export function KanbanWidget(props: KanbanWidgetProps) {
   )
 }
 
-export default KanbanWidget

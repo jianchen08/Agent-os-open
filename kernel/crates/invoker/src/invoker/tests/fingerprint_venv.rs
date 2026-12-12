@@ -388,8 +388,9 @@ fn test_resolve_sidecar_command_falls_back_to_user_space_venv() {
 }
 #[test]
 fn test_resolve_sidecar_command_plugin_dir_venv_wins_over_user_space() {
-    // 解析序优先级：两级都有 → 插件目录 .venv 赢（纯 dev 路径零变化——
-    // dev 机器即使用户空间残留登记项也绝不改变解析结果）。
+    // 解析序优先级：两级都有且登记处**无供给指纹**（dev 手工构建/旧版落位形态）
+    // → 插件目录 .venv 赢（纯 dev 路径零变化——dev 机器即使用户空间残留登记项
+    // 也绝不改变解析结果）。
     let plugin_dir = tempfile::tempdir().unwrap();
     let local = fake_venv(plugin_dir.path(), true);
     let user_root = tempfile::tempdir().unwrap();
@@ -408,7 +409,65 @@ fn test_resolve_sidecar_command_plugin_dir_venv_wins_over_user_space() {
     assert_eq!(
         cmd,
         local.to_string_lossy().into_owned(),
-        "插件目录 .venv 恒优先于登记处"
+        "登记处无供给指纹时插件目录 .venv 恒优先"
+    );
+}
+
+#[test]
+fn test_resolve_sidecar_command_managed_venv_wins_when_fingerprint_current() {
+    // 解析序①：登记处托管 venv 的供给指纹与当前 pyproject.toml+uv.lock 一致
+    //（uv_provision 已按当前锁备好依赖）→ 即使插件目录 .venv 在也取托管 venv。
+    // 装机包内目录 .venv 是打包期快照，锁变动后不再更新；旧快照遮蔽已供给环境
+    // 会让成员 import 失败（rich 缺失）→ 整组驱逐（2026-12-09 WP-M 根因）。
+    let plugin_dir = tempfile::tempdir().unwrap();
+    let local = fake_venv(plugin_dir.path(), true);
+    std::fs::write(plugin_dir.path().join("uv.lock"), b"version = 1\n").unwrap();
+    let user_root = tempfile::tempdir().unwrap();
+    let _guard = UserRootGuard::pin_to(user_root.path());
+    let managed = fake_managed_venv(plugin_dir.path(), user_root.path(), "demo_tool", true);
+    assert_ne!(managed, local, "两级解释器路径必须可区分，否则判不了优先序");
+
+    let loader = Arc::new(MockLoader::new());
+    loader.plugin_dirs.write().insert(
+        "demo_tool".to_string(),
+        plugin_dir.path().to_string_lossy().into_owned(),
+    );
+    let invoker = PluginInvokerImpl::new(loader);
+    let manifest = make_sidecar_manifest("demo_tool", "python server.py");
+
+    let (cmd, _) = invoker.resolve_sidecar_command(&manifest).unwrap();
+    assert_eq!(
+        cmd,
+        managed.to_string_lossy().into_owned(),
+        "供给指纹命中当前依赖契约时托管 venv 必须赢（旧目录快照不得遮蔽）"
+    );
+}
+
+#[test]
+fn test_resolve_sidecar_command_dir_venv_wins_when_fingerprint_stale() {
+    // 反向判别：登记处 marker 与当前 pyproject.toml+uv.lock 不一致（供给已过期）
+    // → 退回目录 .venv——「依赖没备好就用下一档」，绝不拿过期托管 venv 起进程。
+    let plugin_dir = tempfile::tempdir().unwrap();
+    let local = fake_venv(plugin_dir.path(), true);
+    std::fs::write(plugin_dir.path().join("uv.lock"), b"version = 1\n").unwrap();
+    let user_root = tempfile::tempdir().unwrap();
+    let _guard = UserRootGuard::pin_to(user_root.path());
+    let managed = fake_managed_venv(plugin_dir.path(), user_root.path(), "demo_tool", false);
+    assert_ne!(managed, local, "两级解释器路径必须可区分");
+
+    let loader = Arc::new(MockLoader::new());
+    loader.plugin_dirs.write().insert(
+        "demo_tool".to_string(),
+        plugin_dir.path().to_string_lossy().into_owned(),
+    );
+    let invoker = PluginInvokerImpl::new(loader);
+    let manifest = make_sidecar_manifest("demo_tool", "python server.py");
+
+    let (cmd, _) = invoker.resolve_sidecar_command(&manifest).unwrap();
+    assert_eq!(
+        cmd,
+        local.to_string_lossy().into_owned(),
+        "供给指纹失配时不得采用托管 venv（退回目录 .venv）"
     );
 }
 #[test]

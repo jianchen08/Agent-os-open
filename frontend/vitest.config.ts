@@ -47,9 +47,12 @@ export default defineConfig({
     exclude: ['node_modules', 'dist'],
     // 全局 API（describe, it, expect 等）
     globals: true,
-    // 超时配置
-    testTimeout: 10000,
-    hookTimeout: 10000,
+    // 超时配置（全量并行下的 I/O 扫描头寸）：多个契约用例要遍历 plugins/shared
+    // 真实语料（插件声明/工具名/状态字面量），4 worker 满套件并行时实测可超
+    // 10s（2026-12-11 全量实证：三例 Test timed out，单跑均秒级）。超时是
+    // 活性守卫而非行为断言，放到 30s；真挂死仍在有界窗内暴露。
+    testTimeout: 30000,
+    hookTimeout: 30000,
     // 不监听，单次运行
     watch: false,
     // pnpm 布局修复：@rjsf/* 外化后由 Node 原生解析，@rjsf/core 的 lib barrel
@@ -81,10 +84,6 @@ export default defineConfig({
         // 自动生成图标聚合器：零测试引用走 uncovered raw-parse，rolldown 把
         // `import type {` 按 JS 解析崩（公开仓 CI 首跑实证）——生成物不度量
         'src/assets/icons/index.ts',
-        // 布局几何门禁工装（8548000a0e）：sceneHarness/sceneLayoutChecker 由
-        // frontend-e2e 车道消费，非单测度量面——卷入度量面会拉低整体 Lines%
-        // 棘轮（99.20 基线下实测 -0.12%）
-        'src/__preview__/**',
       ],
       thresholds: {
         lines: 1,

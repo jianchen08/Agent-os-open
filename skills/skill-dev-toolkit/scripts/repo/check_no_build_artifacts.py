@@ -40,6 +40,9 @@ ROOT = Path(__file__).resolve().parent.parent
 MAX_TRACKED_BYTES = 95 * 1024 * 1024
 
 #: 产物路径禁入模式（fnmatch，* 跨 /；加新模式须同步 ADR 归档节）。
+#: 三层政策（ADR 2026-12-01-artifact-policy-and-history-slim）：最新编译二进制
+#: 唯一豁免位 = kernel/dist/（不命中下述任何模式，95MiB 限天然覆盖）；过程
+#: 缓存与打包应用全深度禁入。
 PATH_DENY_PATTERNS: tuple[str, ...] = (
     # cargo 构建目录：标准 target/ 已由 .gitignore 锚定，备用目录（target-cov-g2、
     # target-rel-alt、target_release_check…）是两次事故的实际形态——按前缀整族收
@@ -59,14 +62,31 @@ PATH_DENY_PATTERNS: tuple[str, ...] = (
     # 二进制构建副产物：源码仓不应出现
     "*.pdb",
     "*.rlib",
+    "*.rmeta",
     "*.blockmap",
+    # 过程缓存与运行时库（历史病灶形态，2026-12-01 历史清洗后补闸）：
+    # sccache 缓存二进制、scratch 测试内核树、SQLite 运行时库族（db/-wal/-shm/clear-backup）
+    "docker/agentos/sccache-bin/*",
+    ".test_kernel/*",
+    "agentos_kernel.db*",
+    # 打包应用全深度禁入（历史病灶：debug APK ×3 版本直入 app-mobile；安装器/云包同名异位）
+    "*lingxi-agentos-*.apk",
+    "*lingxi-agentos-setup*.exe",
+    "*Setup *.exe",
 )
+
+#: 豁免模式（先于禁入判定）：vendored 构建输入位——uia2-server 等 apk 是移动壳
+#: 构建期依赖（非我方打包应用），随源码入库；新 vendored 依赖位在此登记。
+PATH_EXEMPT_PATTERNS: tuple[str, ...] = ("app-mobile/android/app/src/main/assets/*",)
 
 _MAX_LISTED = 30
 
 
 def match_denied(path: str) -> str | None:
-    """返回命中的禁入模式；未命中返回 None。"""
+    """返回命中的禁入模式；豁免命中或未命中禁入返回 None。"""
+    for pattern in PATH_EXEMPT_PATTERNS:
+        if fnmatch.fnmatch(path, pattern):
+            return None
     for pattern in PATH_DENY_PATTERNS:
         if fnmatch.fnmatch(path, pattern):
             return pattern

@@ -10,7 +10,7 @@ import {
   findVerticalOverlaps,
   OVERLAP_TOLERANCE_PX,
   type BoxRect,
-} from '@/__preview__/sceneLayoutChecker'
+} from '../../../../../devtools/preview/sceneLayoutChecker'
 
 function rect(label: string, top: number, bottom: number, left = 0, right = 400): BoxRect {
   return { label, top, bottom, left, right }

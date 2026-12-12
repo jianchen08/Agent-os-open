@@ -117,9 +117,8 @@ class GitHubOpsTool(BuiltinTool):
         return Tool(
             name="github_ops",
             description=(
-                "GitHub 开源仓操作：巡检 issue/PR、查看仓库状态、发布 issue 评论。"
-                "create_comment 属对外发布，会触发人工审批；未配置"
-                " AGENTOS_GITHUB_TOKEN 时只读可用、评论被拒绝。"
+                "GitHub 仓操作：巡检 issue/PR、查仓库统计、发评论（create_comment 强制人工审批）。"
+                "未配置令牌时只读可用（匿名限额 60 次/小时），评论被拒绝。"
             ),
             input_schema={
                 "type": "object",
@@ -133,12 +132,11 @@ class GitHubOpsTool(BuiltinTool):
                             "repo_stats",
                             "create_comment",
                         ],
-                        "description": "操作类型",
                     },
                     "repo": {
                         "type": "string",
                         "pattern": r"^[\w.-]+/[\w.-]+$",
-                        "description": "仓库（owner/repo），默认开源仓",
+                        "description": "仓库 owner/repo（默认 jianchen08/Agent-os-open）",
                     },
                     "state": {
                         "type": "string",
@@ -274,7 +272,7 @@ class GitHubOpsTool(BuiltinTool):
         assert result.output is not None
         items = [_parse_issue(item) for item in result.output["payload"]]
         return create_success_result(
-            data={"action": kind, "items": items},
+            data={"success": True, "action": kind, "items": items},
             metadata={"repo": repo},
         )
 
@@ -307,6 +305,7 @@ class GitHubOpsTool(BuiltinTool):
         )
         return create_success_result(
             data={
+                "success": True,
                 "action": "get_issue",
                 "issue": {
                     **_parse_issue(issue),
@@ -325,6 +324,7 @@ class GitHubOpsTool(BuiltinTool):
         payload = result.output["payload"]
         return create_success_result(
             data={
+                "success": True,
                 "action": "repo_stats",
                 "stats": {
                     "stars": payload.get("stargazers_count", 0),
@@ -371,6 +371,7 @@ class GitHubOpsTool(BuiltinTool):
         assert result.output is not None
         return create_success_result(
             data={
+                "success": True,
                 "action": "create_comment",
                 "comment_url": result.output["payload"].get("html_url", ""),
             },
@@ -385,17 +386,13 @@ class FeedbackLedgerTool(BuiltinTool):
     def get_tool_definition() -> Tool:
         return Tool(
             name="feedback_ledger",
-            description=(
-                "社区反馈登记册：登记来源（GitHub/群聊等）的反馈条目、推进状态、"
-                "按状态查询。状态取值：待处置/已回复/已入候选池/已入 ROADMAP/已否决/挂起。"
-            ),
+            description="社区反馈登记册：append 登记、update_status 推进状态、list 查询。",
             input_schema={
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
                         "enum": ["append", "update_status", "list"],
-                        "description": "操作类型",
                     },
                     "source": {
                         "type": "string",
@@ -421,15 +418,11 @@ class FeedbackLedgerTool(BuiltinTool):
                     "status": {
                         "type": "string",
                         "enum": list(_LEDGER_STATUSES),
-                        "description": "状态（update_status 必填）",
+                        "description": "状态（update_status 必填；append 可选，缺省待处置；list 按状态过滤）",
                     },
                     "note": {
                         "type": "string",
                         "description": "处置备注（update_status 可选，覆盖写）",
-                    },
-                    "filter_status": {
-                        "type": "string",
-                        "description": "list 按状态过滤（可选）",
                     },
                     "limit": {
                         "type": "integer",
@@ -438,7 +431,7 @@ class FeedbackLedgerTool(BuiltinTool):
                     },
                     "ledger_path": {
                         "type": "string",
-                        "description": "登记册文件路径（可选，覆盖默认与环境变量）",
+                        "description": "登记册文件路径（可选，覆盖默认）",
                     },
                 },
                 "required": ["action"],
@@ -540,7 +533,7 @@ class FeedbackLedgerTool(BuiltinTool):
         }
         data["entries"].append(entry)
         self._save(path, data)
-        return create_success_result(data={"entry": entry})
+        return create_success_result(data={"success": True, "entry": entry})
 
     def _update_status(self, path: Path, inputs: dict[str, Any]) -> ToolExecutionResult:
         entry_id = inputs.get("id")
@@ -558,7 +551,7 @@ class FeedbackLedgerTool(BuiltinTool):
                     entry["note"] = str(inputs["note"])
                 self._save(path, data)
                 return create_success_result(
-                    data={"entry": entry}
+                    data={"success": True, "entry": entry}
                 )
         return create_failure_result(
             error=f"条目不存在: {entry_id}",
@@ -567,7 +560,7 @@ class FeedbackLedgerTool(BuiltinTool):
 
     def _list(self, path: Path, inputs: dict[str, Any]) -> ToolExecutionResult:
         data = self._load(path)
-        filter_status = inputs.get("filter_status")
+        filter_status = inputs.get("status")
         filter_id = inputs.get("id")
         # id 过滤未命中 = 空集如实返回
         entries = [
@@ -581,5 +574,5 @@ class FeedbackLedgerTool(BuiltinTool):
         if limit is not None:
             entries = entries[: int(limit)]
         return create_success_result(
-            data={"entries": entries, "total": total}
+            data={"success": True, "entries": entries, "total": total}
         )

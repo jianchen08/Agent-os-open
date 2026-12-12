@@ -22,21 +22,25 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-# ── task_submit 是独立插件目录，动态 import 其 tool.py ──
-# tool.py 加载为唯一模块名，避免与其它插件目录的 tool.py 冲突。
-_TASK_SUBMIT_DIR = Path(__file__).resolve().parent.parent / "task_submit"
-_TASKS_DIR = Path(__file__).resolve().parent.parent.parent / "system" / "tasks"
-for _d in (str(_TASK_SUBMIT_DIR), str(_TASKS_DIR)):
+# ── task_submit 工具随 C4/三插件合并迁入 tasks（task_service）──
+# 权威实现 = plugins/shared/tasks/submit_tool.py（2026-12-10 合并落盘）；
+# 动态 import 为唯一模块名，避免与其它插件目录的同名模块冲突。
+# submit_tool 顶部裸名依赖：_libs/* 与 _root_api 在共享根、prompts 等任务域
+# 模块在 tasks/ 目录——两处都注入 sys.path（懒加载面 `from service import …`
+# 也在 tasks/ 解析）。
+_TASKS_DIR = Path(__file__).resolve().parent.parent / "tasks"
+_SHARED_ROOT = Path(__file__).resolve().parent.parent
+for _d in (str(_SHARED_ROOT), str(_TASKS_DIR)):
     if _d not in sys.path:
         sys.path.insert(0, _d)
 
 import importlib.util  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
-    "task_submit_tool_test", _TASK_SUBMIT_DIR / "tool.py"
+    "task_submit_tool_test", _TASKS_DIR / "submit_tool.py"
 )
-assert _spec is not None, "Cannot load task_submit/tool.py"
-assert _spec.loader is not None, "Cannot load task_submit/tool.py"
+assert _spec is not None, "Cannot load tasks/submit_tool.py"
+assert _spec.loader is not None, "Cannot load tasks/submit_tool.py"
 _tool_mod = importlib.util.module_from_spec(_spec)
 sys.modules["task_submit_tool_test"] = _tool_mod
 _spec.loader.exec_module(_tool_mod)
@@ -152,7 +156,10 @@ def test_inherit_from_schema_only():
     assert props["inherit_from"].get("type") == "string"
     desc = props["inherit_from"]["description"]
     assert "源任务 ID" in desc
-    assert "接续" in desc
+    # 契约措辞对齐「长跑直派契约」裁定（2026-12-10）：整份承接工作空间坐标、
+    # 上下文重新开始（旧词「接续」已随描述改写退役）。
+    assert "整份承接" in desc
+    assert "上下文重新开始" in desc
 
 
 def test_workspace_description_points_to_inherit_from():

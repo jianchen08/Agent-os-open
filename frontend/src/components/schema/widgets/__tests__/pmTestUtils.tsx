@@ -71,6 +71,14 @@ export const pmSeed = {
   rebuildSessionFromThread: vi.fn(),
   usePipelineRunsQuery: vi.fn(() => ({ data: runs })),
   usePipelineStatesQuery: vi.fn(() => ({ data: states })),
+  /** 单管道全量点拉（FE-10 详情展开面）：按行内 pipeline_id 命中播种容器（键名
+   *  无关，等同 ids= 语义）——播种行即全量行（含错误正文/归因全文），
+   *  EntryDetail 的错误/归因行数据源 */
+  usePipelineStateDetailQuery: vi.fn((pipelineId?: string) => ({
+    data: pipelineId
+      ? Object.values(states).find((row) => row.pipeline_id === pipelineId)
+      : undefined,
+  })),
   /** runs 缓存非组件读/写面（openEntryConversation 预热走这两口）：
    *  写面经 updater 归一后回填播种容器，容器即断言面。 */
   readPipelineRuns: vi.fn(() => ({ ...runs })),
@@ -116,6 +124,7 @@ export const pmMod = {
   pipelineRunsQuery: () => ({
     usePipelineRunsQuery: pmSeed.usePipelineRunsQuery,
     usePipelineStatesQuery: pmSeed.usePipelineStatesQuery,
+    usePipelineStateDetailQuery: pmSeed.usePipelineStateDetailQuery,
     readPipelineRuns: pmSeed.readPipelineRuns,
     updatePipelineRunsCache: pmSeed.updatePipelineRunsCache,
   }),

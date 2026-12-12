@@ -394,7 +394,9 @@ def test_start_action_dispatches_task_submit() -> None:
               raw_body=json.dumps({"question": "量化方案怎么选", "depth": "deep"}))
     )
     assert body == {"task_id": "task-r1"}
-    assert captured["tool_name"] == "task_submit" and captured["plugin_id"] == "task_submit_tool"
+    # task_submit 已并入 tasks 插件：派发载荷按名解析，不再携已退役的
+    # task_submit_tool plugin_id（废弃值零残留锁）
+    assert captured["tool_name"] == "task_submit" and "plugin_id" not in captured
     args = captured["args"]
     assert args["target_type"] == "agent"
     assert args["target_id"] == "orchestrator/research_orchestrator_agent"

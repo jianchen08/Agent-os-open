@@ -129,4 +129,3 @@ export function DigitalHumanWidget(props: DigitalHumanWidgetProps): React.ReactN
 
 DigitalHumanWidget.displayName = 'DigitalHumanWidget'
 
-export default DigitalHumanWidget

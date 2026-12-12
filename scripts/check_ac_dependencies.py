@@ -19,7 +19,11 @@ A 功能点依赖 B 功能点时，必须在 A 的 AC 里显式引用 B 的具�
 其余（``req/<X>/<X>.md``、req 根 README 等）= 上层聚合。下层→上层 = 反向。
 
 CLI 契约（FP-DOCS AC-9）：无参门禁（绿 0 / 红 1 / 环境错 2）、--json、
---init-baseline。零 AgentOS 依赖（标准库 + git）。
+--init-baseline、--staged。零 AgentOS 依赖（标准库 + git）。
+
+两档执法面：提交通道判暂存面（git index = 本次提交后将被存在的文件集，
+内容读暂存 blob）——别人的未跟踪草稿、未暂存改动不进判定；全树档
+（CI / 手动）判磁盘。
 """
 
 from __future__ import annotations
@@ -167,11 +171,15 @@ def main(argv: list[str] | None = None, root: Path | None = None) -> int:
     parser = argparse.ArgumentParser(description="功能点间依赖引用闸（FP-JUDGMENT AC-11）")
     jg.add_standard_args(parser)
     ns = parser.parse_args(argv)
+    jg.apply_staged_flag(ns)
     root = root if root is not None else jg.ROOT
-    if ns.init_baseline:
-        print_baseline(root)
-        return 0
-    return run_gate(root, json_flag=ns.json)
+    try:
+        if ns.init_baseline:
+            print_baseline(root)
+            return 0
+        return run_gate(root, json_flag=ns.json)
+    except RuntimeError as exc:
+        return jg.env_error("ac-dependencies", exc)
 
 
 if __name__ == "__main__":

@@ -4,8 +4,8 @@
 覆盖缺口：
 - 共享根 sys.path 自举（fresh import 无 plugins/shared 时守卫插入）；
 - file_read：目录模式、二进制/编码失败、读 IO 故障；
-- file_write：search_replace/insert/delete_lines 的参数缺失与 not found
-  分支、未知 action、写 IO 故障、.bak 备份真实创建；
+- file_write：search_replace 的参数缺失与 not found 分支、未知 action、
+  写 IO 故障、.bak 备份真实创建；
 - create_directory：mkdir IO 故障；
 - copy_file：批量 copies、参数缺失、目录 copytree（含 overwrite 合并）、
   复制 IO 故障；
@@ -151,40 +151,6 @@ async def test_search_replace_old_str_not_found(tmp_path: Path) -> None:
     assert target.read_text(encoding="utf-8") == "hello world"
 
 
-async def test_insert_without_line_rejected(tmp_path: Path) -> None:
-    """insert 缺 line：参数错误（385 行）。"""
-    ws = _ws(tmp_path)
-
-    result = await file_write(
-        path="f.txt", action="insert", content="x", workspace=str(ws)
-    )
-
-    assert result.success is False
-    assert "line is required" in result.error
-
-
-async def test_delete_lines_without_start_line_rejected(tmp_path: Path) -> None:
-    """delete_lines 缺 start_line：参数错误（405 行）。"""
-    ws = _ws(tmp_path)
-
-    result = await file_write(path="f.txt", action="delete_lines", workspace=str(ws))
-
-    assert result.success is False
-    assert "start_line is required" in result.error
-
-
-async def test_delete_lines_missing_file_rejected(tmp_path: Path) -> None:
-    """delete_lines 目标不存在：File not found（407 行）。"""
-    ws = _ws(tmp_path)
-
-    result = await file_write(
-        path="ghost.txt", action="delete_lines", start_line=1, workspace=str(ws)
-    )
-
-    assert result.success is False
-    assert "File not found" in result.error
-
-
 async def test_unknown_action_rejected(tmp_path: Path) -> None:
     """未知 action：显式报错，无文件副作用（425 行）。"""
     ws = _ws(tmp_path)
@@ -229,9 +195,9 @@ async def test_no_backup_created_for_existing_file(tmp_path: Path) -> None:
 
 
 async def test_no_bak_generated_for_all_actions(tmp_path: Path) -> None:
-    """五 action 写已存在文件均不产生 .bak 残留（备份能力退役的性质断言）。"""
+    """三 action 写已存在文件均不产生 .bak 残留（备份能力退役的性质断言）。"""
     ws = _ws(tmp_path)
-    for name in ("w.txt", "a.txt", "r.txt", "i.txt", "d.txt"):
+    for name in ("w.txt", "a.txt", "r.txt"):
         (ws / name).write_text("seed\n", encoding="utf-8")
 
     await file_write(str(ws / "w.txt"), action="write", content="v2\n", workspace=str(ws))
@@ -239,13 +205,9 @@ async def test_no_bak_generated_for_all_actions(tmp_path: Path) -> None:
     await file_write(
         str(ws / "r.txt"), action="search_replace", old_str="seed", new_str="v2", workspace=str(ws)
     )
-    await file_write(str(ws / "i.txt"), action="insert", content="v2", line=1, workspace=str(ws))
-    await file_write(
-        str(ws / "d.txt"), action="delete_lines", start_line=1, end_line=1, workspace=str(ws)
-    )
 
     assert list(ws.glob("*.bak")) == []
-    for name in ("w.txt", "a.txt", "r.txt", "i.txt", "d.txt"):
+    for name in ("w.txt", "a.txt", "r.txt"):
         assert not (ws / f"{name}.bak").exists()
     final = await file_write(str(ws / "w.txt"), action="write", content="v3\n", workspace=str(ws))
     assert "backup" not in final.output
@@ -305,6 +267,9 @@ async def test_copy_file_batch_reports_per_item(tmp_path: Path) -> None:
     assert result.success is True
     flags = [(r["source"], r["success"]) for r in result.output["results"]]
     assert flags == [("a.txt", True), ("missing.txt", False)]
+    ok_item, failed_item = result.output["results"]
+    assert "error" not in ok_item
+    assert "Source not found: missing.txt" in failed_item["error"]
     assert (ws / "b.txt").read_text(encoding="utf-8") == "A"
     assert not (ws / "c.txt").exists()
 
@@ -380,6 +345,9 @@ async def test_move_file_batch_reports_per_item(tmp_path: Path) -> None:
     assert result.success is True
     flags = [(r["source"], r["success"]) for r in result.output["results"]]
     assert flags == [("a.txt", True), ("missing.txt", False)]
+    ok_item, failed_item = result.output["results"]
+    assert "error" not in ok_item
+    assert "Source not found: missing.txt" in failed_item["error"]
     assert (ws / "b.txt").read_text(encoding="utf-8") == "A"
     assert not (ws / "a.txt").exists()
     assert not (ws / "c.txt").exists()

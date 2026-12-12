@@ -64,7 +64,7 @@ plugins:
     enabled: true
   agentos-builtin-tools:
     enabled: true
-  task_submit_tool:
+  task_service:
     enabled: true
   trigger_setup_tool:
     enabled: true

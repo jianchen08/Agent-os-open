@@ -1,3 +1,4 @@
+# @feature: FP-0.2.二 内部模块 manifest | @ci: python-coverage
 import tests._isolation_path  # noqa: F401  注入 isolation 插件目录到 sys.path
 
 """场景3：隔离模式端到端测试。
@@ -12,7 +13,7 @@ import tests._isolation_path  # noqa: F401  注入 isolation 插件目录到 sys
 0.2 迁移：isolation.X → 平铺 X；isolation.types → isolation_types（0.2 重命名）。
 """
 import pytest
-from decider import IsolationDecider, IsolationError
+from _libs.isolation_decider import IsolationDecider, IsolationError
 from agentos_plugin_sdk.isolation_types import IsolationLevel
 from agentos_plugin_sdk.permission_checker import PermissionChecker, check_write_permission
 from agentos_plugin_sdk.permission_policy import (

@@ -22,7 +22,6 @@ merge/cleanup 主路径上的同步文件操作直接跑在合宿宿主事件循
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 import shutil
 import sys
@@ -40,56 +39,19 @@ _PLUGIN_DIR = Path(__file__).resolve().parent
 if str(_PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_DIR))
 
+# plugins/shared（_libs 命名空间包根）：活性锁装配单源 LoopTicker 所在。
+_SHARED_ROOT = _PLUGIN_DIR.parents[0]
+if str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
+
+from _libs.testing.loop_liveness import LoopTicker as _Ticker  # noqa: E402
+
 # 心跳观测阈值：宿主 watchdog 判停滞 30s 太宽（单测不可等），取 0.1s 作
 # 「事件循环未被饿死」的机械判据——假身阻塞量级 0.3s 必破此界。
+# （阈值归本文件：装配单源收敛不弱化断言强度。）
 _MAX_TICK_GAP = 0.1
 
 _STUB_DELAY = 0.3
-
-
-class _Ticker:
-    """心跳协程：记录 tick 间隔 + 被测段收尾时刻。
-
-    末段必须计入：阻塞期间停摆的心跳在收尾时无法补点（stop 已置位），
-    只比 tick 与 tick 的间隔会把整段停滞漏判成 0。
-    """
-
-    def __init__(self, interval: float = 0.01) -> None:
-        self._interval = interval
-        self._ticks: list[float] = []
-        self._stop: asyncio.Event | None = None
-        self._task: asyncio.Task[None] | None = None
-        self._end: float = 0.0
-
-    async def __aenter__(self) -> _Ticker:
-        self._stop = asyncio.Event()
-        self._task = asyncio.create_task(self._run())
-        # 预热：让至少两 tick 落在被测调用之前（阻塞段前有基线 tick）
-        await asyncio.sleep(self._interval * 3)
-        return self
-
-    async def __aexit__(self, *_exc: Any) -> None:
-        assert self._stop is not None
-        assert self._task is not None
-        self._end = time.monotonic()
-        self._stop.set()
-        await self._task
-
-    async def _run(self) -> None:
-        assert self._stop is not None
-        while not self._stop.is_set():
-            self._ticks.append(time.monotonic())
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self._interval)
-            except TimeoutError:
-                continue
-
-    @property
-    def max_gap(self) -> float:
-        points = [*self._ticks, self._end]
-        return max(
-            (b - a for a, b in zip(points, points[1:], strict=False)), default=0.0
-        )
 
 
 def _load_tool() -> Any:

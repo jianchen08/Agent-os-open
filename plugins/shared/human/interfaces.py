@@ -129,6 +129,8 @@ class IHumanInteractionService(ABC):
         presentation: str = "choice",
         initial_message: str | None = None,
         suggestions: list[str] | None = None,
+        artifacts: list[dict[str, Any]] | None = None,
+        judgment_criteria: str | None = None,
     ) -> str:
         """创建交互请求（统一入口）：问题 + 可选 options。
 

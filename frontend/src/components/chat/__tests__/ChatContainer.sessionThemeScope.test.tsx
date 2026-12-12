@@ -47,6 +47,8 @@ vi.mock('@/hooks/queries/useAgentsQuery', () => ({
 }))
 vi.mock('@/hooks/queries/usePipelineRunsQuery', () => ({
   usePipelineRunsQuery: () => ({ data: {} }),
+  // 输入区小组件的单管道点拉（FE-10）：挂起态
+  usePipelineStateDetailQuery: () => ({ data: undefined }),
 }))
 vi.mock('@/hooks/queries/useLlmQueries', () => ({
   useLlmConfigQuery: () => ({ data: undefined, isError: false }),

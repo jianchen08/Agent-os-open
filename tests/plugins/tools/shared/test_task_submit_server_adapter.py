@@ -1,16 +1,27 @@
 # @feature: FP-MIGR 模式体系测试补标 | @ci: python-coverage
 # @feature: 模式体系P2 编排运行面 | @ci: python-coverage
-"""task_submit MCP 适配层（server.py）失败载荷契约测试。
+"""task_submit 工具适配层（tasks/server.py）失败载荷契约测试。
 
-覆盖：失败载荷显式 success=False（内核归一化只认显式 success 键——裸
-{"error": …} 会被包成 success=true 信封，tasks/http_api 等按 success 判定的
-消费方会把拒绝载荷当成功 data）+ 透传 error_code 与结构化 metadata
-（H3/M2：编排键不存在/完备性失败等错误携 {missing_fields, orchestration_key,
-suggestion, available_orchestrations} 随载荷可编程消费——错误是值，不只给人
-读文本）；成功原样返回 output。
+C4/三插件合并（2026-12-10，74387048c）后适配层真身 =
+plugins/shared/tasks/server.py（原 task_submit/server.py 随目录退役）。
+信封契约保持合并前扁平形态（4522028de 恢复）：成功 = output 原样返回；
+失败 = 显式 success=False + error/error_code + metadata 键展平随行。
+内核可见载荷链：handler 返回值（dict）→ SDK server 序列化 → 内核 invoker
+normalize_mcp_tool_result ②-b 按显式 success 键分流、metadata 随行。
 
-装配同 test_task_server.py 先例：importlib 显式路径加载 + 唯一模块名 +
-裸名 "tool" 槽位治理。
+契约（断扁平 dict = 内核实际消费形状）：
+- 失败显式 success=False（内核归一化只认显式 success 键——无该键的载荷
+  会被包成 success=true 信封，tasks/http_api 等按 success 判定的消费方会把
+  拒绝载荷当成功 data）；
+- error_code 与结构化 metadata 透传、可编程消费（H3/M2：编排键不存在/
+  完备性失败等错误携 {missing_fields, orchestration_key, suggestion,
+  available_orchestrations}——错误是值，不只给人读文本；metadata 键位
+  展平进载荷顶层，与合并前 task_submit/server.py 逐键同构）；
+- 成功路径 output 原样、无错误键混入。
+
+装配同车道先例（test_task_submit_orchestration.py 等）：importlib 显式路径
+唯一模块名 + 裸名闭包逐出/还原（tasks/server.py 裸名依赖清单与
+plugins/shared/tasks/test_server_adapter.py 同源）。
 """
 
 from __future__ import annotations
@@ -18,6 +29,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -25,42 +37,79 @@ import pytest
 pytestmark = pytest.mark.unit
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
-_TS_DIR = _REPO_ROOT / "plugins" / "shared" / "task_submit"
 _TASKS_DIR = _REPO_ROOT / "plugins" / "shared" / "tasks"
-_SYSTEM_DIR = _REPO_ROOT / "plugins" / "shared"
 _SHARED_ROOT = _REPO_ROOT / "plugins" / "shared"
-
-for _d in (str(_TS_DIR), str(_TASKS_DIR), str(_SYSTEM_DIR), str(_SHARED_ROOT)):
+for _d in (str(_SHARED_ROOT), str(_TASKS_DIR)):
     if str(_d) not in sys.path:
         sys.path.insert(0, str(_d))
 
-for _bare in ("tool",):
-    sys.modules.pop(_bare, None)
-sys.modules.pop("task_submit_server_adapter_test", None)
-_spec = importlib.util.spec_from_file_location(
-    "task_submit_server_adapter_test", _TS_DIR / "server.py"
+# tasks/server.py 模块导入闭包的平铺裸名（合宿/测试语境下可能被其他插件或
+# 先前收集文件的同名模块占据槽位）：装载前逐出、装载后还原（tasks 域
+# test_server_adapter 同款清单，另含 server.py 顶部 tasks 独占平铺件）。
+# tasks.service 等 tasks 命名空间包与裸名同权逐出/还原，防跨例模块代际残留。
+_EVICT_NAMES = (
+    "task_types",
+    "state_machine",
+    "storage",
+    "service",
+    "timer_manager",
+    "agents_types",
+    "enum_utils",
+    "workspace",
+    "service_access",
+    "_task_cleanup",
+    "_task_crud",
+    "_task_state",
+    "server",
+    "events",
+    "http_api",
+    "submit_tool",
+    "task_reminder_impl",
+    "tool",
+    "acceptance",
+    "tasks",
+    "tasks.service",
+    "tasks.service_access",
 )
-assert _spec is not None
-assert _spec.loader is not None
-_server_mod = importlib.util.module_from_spec(_spec)
-sys.modules["task_submit_server_adapter_test"] = _server_mod
-_spec.loader.exec_module(_server_mod)
 
-import tool as _tool_mod  # noqa: E402 — 裸名 tool（_TS_DIR 优先解析到 task_submit）
+_SERVER_MOD: Any = None
 
 
-@pytest.fixture(autouse=True)
-def _restore_tool_slot():
-    """裸名 "tool" 槽位治理：用例前重绑本目录 tool.py，用后还原。"""
-    sys.modules["tool"] = _tool_mod
-    saved = sys.modules.get("tool")
+def _load_server() -> Any:
+    """装载 tasks/server.py（唯一模块名，进程内缓存一次，跑序无关）。"""
+    global _SERVER_MOD
+    if _SERVER_MOD is not None:
+        return _SERVER_MOD
+    mod_name = "task_submit_server_adapter_test"
+    if mod_name in sys.modules:
+        _SERVER_MOD = sys.modules[mod_name]
+        return _SERVER_MOD
+    # 装载前把 tasks 目录推到 sys.path 最前：server.py 顶部裸名
+    # `import tool` / `import submit_tool` 等解析到 tasks 权威位，不被
+    # task/tool.py 等竞争件截胡（bootstrap_plugin 亦注入，此处显式置前
+    # 保证测试语境下的解析序）。
+    while str(_TASKS_DIR) in sys.path:
+        sys.path.remove(str(_TASKS_DIR))
+    sys.path.insert(0, str(_TASKS_DIR))
+    evicted: dict[str, ModuleType] = {}
+    for name in _EVICT_NAMES:
+        if name in sys.modules:
+            evicted[name] = sys.modules.pop(name)
+    spec = importlib.util.spec_from_file_location(mod_name, _TASKS_DIR / "server.py")
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = module
     try:
-        yield
+        spec.loader.exec_module(module)
+    except BaseException:
+        del sys.modules[mod_name]
+        raise
     finally:
-        if saved is not None:
-            sys.modules["tool"] = saved
-        else:
-            sys.modules.pop("tool", None)
+        for name, mod in evicted.items():
+            sys.modules[name] = mod
+    _SERVER_MOD = module
+    return module
 
 
 class _FakeTool:
@@ -79,7 +128,7 @@ async def test_failure_payload_carries_structured_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """H3 结构化错误随载荷透传：显式 success=False + error/error_code +
-    metadata 字段可编程消费。"""
+    结构化 metadata（内核 ②-b 按 success 分流、metadata 随行，可编程消费）。"""
     from agentos_plugin_sdk import create_failure_result
 
     fake = _FakeTool(
@@ -93,14 +142,17 @@ async def test_failure_payload_carries_structured_fields(
             },
         )
     )
-    monkeypatch.setattr(_server_mod, "TaskSubmitTool", lambda: fake)
-    out = await _server_mod.task_submit(goal_title="t", goal_description="d")
-    assert out["success"] is False
-    assert out["error_code"] == "ORCHESTRATION_KEY_NOT_FOUND"
-    assert out["orchestration_key"] == "mode_writing/nope"
-    assert out["available_orchestrations"] == ["autonomous"]
-    assert "mode_writing/nope" in out["error"]
-    assert out["action"] == "task_submit"
+    srv = _load_server()
+    monkeypatch.setattr(srv, "submit_tool", SimpleNamespace(TaskSubmitTool=lambda: fake))
+    out = await srv.task_submit(goal_title="t", goal_description="d")
+    # 扁平失败信封：metadata 键位展平进载荷顶层（合并前 task_submit 逐键同构）。
+    payload = out
+    assert payload["success"] is False
+    assert payload["error_code"] == "ORCHESTRATION_KEY_NOT_FOUND"
+    assert payload["action"] == "task_submit"
+    assert payload["orchestration_key"] == "mode_writing/nope"
+    assert payload["available_orchestrations"] == ["autonomous"]
+    assert "mode_writing/nope" in payload["error"]
     # 入参原样进 execute（schema 展开 kwargs）
     assert fake.seen_inputs == {"goal_title": "t", "goal_description": "d"}
 
@@ -122,11 +174,15 @@ async def test_failure_payload_carries_completeness_fields(
             },
         )
     )
-    monkeypatch.setattr(_server_mod, "TaskSubmitTool", lambda: fake)
-    out = await _server_mod.task_submit(goal_title="t", goal_description="d")
-    assert out["missing_fields"] == ["tool_ids"]
-    assert out["orchestration_key"] == "autonomous"
-    assert out["suggestion"] == "补齐后重提"
+    srv = _load_server()
+    monkeypatch.setattr(srv, "submit_tool", SimpleNamespace(TaskSubmitTool=lambda: fake))
+    out = await srv.task_submit(goal_title="t", goal_description="d")
+    payload = out
+    assert payload["success"] is False
+    assert payload["error_code"] == "INCOMPLETE_INITIAL_INPUTS"
+    assert payload["missing_fields"] == ["tool_ids"]
+    assert payload["orchestration_key"] == "autonomous"
+    assert payload["suggestion"] == "补齐后重提"
 
 
 async def test_success_returns_output_verbatim(
@@ -141,9 +197,13 @@ async def test_success_returns_output_verbatim(
             metadata={"action": "task_submit"},
         )
     )
-    monkeypatch.setattr(_server_mod, "TaskSubmitTool", lambda: fake)
-    out = await _server_mod.task_submit(goal_title="t", goal_description="d")
+    srv = _load_server()
+    monkeypatch.setattr(srv, "submit_tool", SimpleNamespace(TaskSubmitTool=lambda: fake))
+    out = await srv.task_submit(goal_title="t", goal_description="d")
     assert out == {"task_id": "abcdef123456", "status": "running"}
+    assert "success" not in out
+    assert "error" not in out
+    assert "error_code" not in out
 
 
 async def test_plain_failure_keeps_legacy_shape(
@@ -153,6 +213,9 @@ async def test_plain_failure_keeps_legacy_shape(
     from agentos_plugin_sdk import create_failure_result
 
     fake = _FakeTool(create_failure_result(error="必须提供 goal（含 title 字段）"))
-    monkeypatch.setattr(_server_mod, "TaskSubmitTool", lambda: fake)
-    out = await _server_mod.task_submit(goal_title="t", goal_description="d")
+    srv = _load_server()
+    monkeypatch.setattr(srv, "submit_tool", SimpleNamespace(TaskSubmitTool=lambda: fake))
+    out = await srv.task_submit(goal_title="t", goal_description="d")
     assert out == {"success": False, "error": "必须提供 goal（含 title 字段）"}
+    assert "error_code" not in out
+    assert "metadata" not in out

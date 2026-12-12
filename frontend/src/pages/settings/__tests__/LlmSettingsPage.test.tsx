@@ -20,81 +20,23 @@ import { toast } from '@/components/ui/sonner'
 import { renderWithProviders } from '@/test/renderWithProviders'
 import { LlmSettingsPage } from '../LlmSettingsPage'
 import { DEFAULT_MAX_TOKENS } from '../modelParams'
+import { llmSettingsApiMock as mock } from './helpers/llmSettingsMocks'
 
-// ── Mock API 层 ──
-const mock = {
-  getLLMConfig: vi.fn(),
-  getLLMPresets: vi.fn(),
-  getProviderTypes: vi.fn(),
-  getRemoteModels: vi.fn(),
-  addModel: vi.fn(),
-  updateModel: vi.fn(),
-  deleteModel: vi.fn(),
-  addProvider: vi.fn(),
-  deleteProvider: vi.fn(),
-  updateProviderConfig: vi.fn(),
-  saveDefaults: vi.fn(),
-}
-
-vi.mock('@/services/api/config', () => ({
-  getLLMConfig: (...a: unknown[]) => mock.getLLMConfig(...a),
-  getLLMPresets: (...a: unknown[]) => mock.getLLMPresets(...a),
-  getProviderTypes: (...a: unknown[]) => mock.getProviderTypes(...a),
-  getRemoteModels: (...a: unknown[]) => mock.getRemoteModels(...a),
-  addModel: (...a: unknown[]) => mock.addModel(...a),
-  updateModel: (...a: unknown[]) => mock.updateModel(...a),
-  deleteModel: (...a: unknown[]) => mock.deleteModel(...a),
-  addProvider: (...a: unknown[]) => mock.addProvider(...a),
-  deleteProvider: (...a: unknown[]) => mock.deleteProvider(...a),
-  updateProviderConfig: (...a: unknown[]) => mock.updateProviderConfig(...a),
-  saveDefaults: (...a: unknown[]) => mock.saveDefaults(...a),
-}))
-
-// ── Mock UI 基础组件（简化依赖，聚焦业务行为）──
-vi.mock('@/components/ui/button', () => ({
-  Button: ({ children, onClick, disabled, ...props }: any) => (
-    <button onClick={onClick} disabled={disabled} {...props}>
-      {children}
-    </button>
-  ),
-}))
-
-vi.mock('@/components/ui/input', () => ({
-  Input: ({ value, onChange, type, ...props }: any) => (
-    <input value={value ?? ''} onChange={onChange} type={type} {...props} />
-  ),
-}))
-
-vi.mock('@/components/ui/sonner', () => ({
-  toast: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
-}))
-
-vi.mock('@/components/ui/select', async () => {
-  const { createContext, useContext } = await import('react')
-  // 最小上下文：SelectItem 点击回传 onValueChange，驱动真实选择逻辑
-  const SelectCtx = createContext<{ onValueChange?: (v: string) => void }>({})
-  return {
-    Select: ({ children, onValueChange }: any) => (
-      <SelectCtx.Provider value={{ onValueChange }}>{children}</SelectCtx.Provider>
-    ),
-    SelectTrigger: ({ children }: any) => <div>{children}</div>,
-    SelectValue: ({ placeholder }: any) => <span>{placeholder}</span>,
-    SelectContent: ({ children }: any) => <div>{children}</div>,
-    SelectGroup: ({ children }: any) => <div>{children}</div>,
-    SelectLabel: ({ children }: any) => <div>{children}</div>,
-    SelectItem: ({ value, children }: any) => {
-      const { onValueChange } = useSelectCtx(SelectCtx)
-      return (
-        <button type="button" onClick={() => onValueChange?.(value)}>
-          {children}
-        </button>
-      )
-    },
-  }
-  function useSelectCtx(ctx: React.Context<{ onValueChange?: (v: string) => void }>) {
-    return useContext(ctx)
-  }
-})
+vi.mock('@/services/api/config', async () =>
+  (await import('./helpers/llmSettingsMocks')).configApiMock(),
+)
+vi.mock('@/components/ui/button', async () =>
+  (await import('./helpers/llmSettingsMocks')).buttonMock(),
+)
+vi.mock('@/components/ui/input', async () =>
+  (await import('./helpers/llmSettingsMocks')).inputMock(),
+)
+vi.mock('@/components/ui/sonner', async () =>
+  (await import('./helpers/llmSettingsMocks')).sonnerMock(),
+)
+vi.mock('@/components/ui/select', async () =>
+  (await import('./helpers/llmSettingsMocks')).selectMock(),
+)
 
 /** 样例配置：两个内置提供商（openai 已配 / qwen 未配）+ 一个自定义提供商 + 两个模型 */
 const sampleLLMConfig = {

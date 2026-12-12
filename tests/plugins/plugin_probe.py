@@ -11,10 +11,12 @@
 
 用法：
     python plugin_probe.py <plugin_dir> [--invoke '<json: {tool: {kwargs}}>']
+                           [--report-env-prefix 'P1_,P2_']
 输出（stdout，单行 JSON）：
     {dir, load_ok, load_error, plugin_name, tools, resources,
      lifecycle_on_load, lifecycle_on_load_error,
-     lifecycle_on_unload, invocations: {tool: {ok, error}}}
+     lifecycle_on_unload, invocations: {tool: {ok, error}},
+     env: {…}}   # env 仅在显式传 --report-env-prefix 时回显（前缀过滤）
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -111,9 +114,18 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("plugin_dir", type=Path)
     parser.add_argument("--invoke", default="{}", help="JSON: {tool: {kwargs}}")
+    parser.add_argument(
+        "--report-env-prefix",
+        default="",
+        help="逗号分隔前缀：回显子进程 env 中命中前缀的键值（隔离开关注入实证用；"
+        "不传则不回显 env，报告形态对既有消费方零变化）",
+    )
     args = parser.parse_args()
 
     report: dict = {"dir": str(args.plugin_dir)}
+    prefixes = tuple(p for p in args.report_env_prefix.split(",") if p)
+    if prefixes:
+        report["env"] = {k: v for k, v in sorted(os.environ.items()) if k.startswith(prefixes)}
     plugin, load_error = _load_plugin(args.plugin_dir)
     report["load_ok"] = plugin is not None
     report["load_error"] = load_error

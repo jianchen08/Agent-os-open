@@ -185,4 +185,3 @@ export const BacklinksPanel: FC<BacklinksPanelProps> = ({ filePath, className })
   )
 }
 
-export default BacklinksPanel

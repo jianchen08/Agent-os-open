@@ -17,69 +17,24 @@ handler 做 ``asyncio.to_thread`` 下放，async handler 直接在合宿宿主�
 
 from __future__ import annotations
 
-import asyncio
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
 import skill_landing
+from _libs.testing.loop_liveness import LoopTicker as _Ticker
 from codex_fixtures import load_tool_module
 
 pytestmark = pytest.mark.unit
 
 # 心跳观测阈值：宿主 watchdog 判停滞 30s 太宽（单测不可等），取 0.1s 作
 # 「事件循环未被饿死」的机械判据——假身阻塞量级 0.3s 必破此界。
+# （阈值归本文件：装配单源收敛不弱化断言强度。）
 _MAX_TICK_GAP = 0.1
 
 # 假身阻塞量级（落地段的现实量级缩影）
 _BLOCK_SECS = 0.3
-
-
-class _Ticker:
-    """心跳协程：记录 tick 间隔 + 被测段收尾时刻；事件循环被同步阻塞时
-    max_gap（含末段 tick→收尾）超阈值。
-
-    末段必须计入：阻塞期间停摆的心跳在收尾时无法补点（stop 已置位），
-    只比 tick 与 tick 的间隔会把整段停滞漏判成 0。
-    """
-
-    def __init__(self, interval: float = 0.01) -> None:
-        self._interval = interval
-        self._ticks: list[float] = []
-        self._stop: asyncio.Event | None = None
-        self._task: asyncio.Task[None] | None = None
-        self._end: float = 0.0
-
-    async def __aenter__(self) -> _Ticker:
-        self._stop = asyncio.Event()
-        self._task = asyncio.create_task(self._run())
-        # 预热：让至少两 tick 落在被测调用之前（阻塞段前有基线 tick）
-        await asyncio.sleep(self._interval * 3)
-        return self
-
-    async def __aexit__(self, *_exc: Any) -> None:
-        assert self._stop is not None
-        assert self._task is not None
-        self._end = time.monotonic()
-        self._stop.set()
-        await self._task
-
-    async def _run(self) -> None:
-        assert self._stop is not None
-        while not self._stop.is_set():
-            self._ticks.append(time.monotonic())
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=self._interval)
-            except TimeoutError:
-                continue
-
-    @property
-    def max_gap(self) -> float:
-        points = [*self._ticks, self._end]
-        return max(
-            (b - a for a, b in zip(points, points[1:], strict=False)), default=0.0
-        )
 
 
 def _slow_apply(monkeypatch: pytest.MonkeyPatch, delay: float) -> list[int]:

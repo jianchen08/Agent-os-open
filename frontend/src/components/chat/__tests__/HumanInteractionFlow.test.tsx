@@ -1,4 +1,4 @@
-/**
+/** @feature FP-INTERACT 交互能力（人工交互流程） | @ci: frontend-test
  * HumanInteractionFlow.test.tsx
  *
  * 验证 AC-1i: 人工交互流程完整跑通（审批/选择/对话→用户响应→Agent继续执行）
@@ -17,6 +17,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { InteractionCard } from '@/components/chat/InteractionCard'
 import { useInteractionStore } from '@/stores/interactionStore'
 import {
+  createCardProps,
+  createPendingInteraction,
   renderInteractionCard,
 } from './testUtils'
 import type { InteractionCardProps } from '@/components/chat/InteractionCard'
@@ -78,39 +80,6 @@ vi.mock('@/components/ui/dialog', () => ({
 // ---------------------------------------------------------------------------
 //  工厂函数
 // ---------------------------------------------------------------------------
-
-/** 创建 PendingInteraction 对象 */
-function createPendingInteraction(
-  overrides: Partial<PendingInteraction> = {},
-): PendingInteraction {
-  return {
-    requestId: 'req-1',
-    mode: 'choice',
-    title: '选择操作',
-    description: '',
-    threadId: 'thread-1',
-    tabId: 'tab-1',
-    agentId: 'agent-1',
-    timestamp: new Date().toISOString(),
-    status: 'pending',
-    ...overrides,
-  }
-}
-
-/** 创建完整的 InteractionCardProps */
-function createCardProps(
-  overrides: Partial<InteractionCardProps> = {},
-): InteractionCardProps {
-  return {
-    interaction: createPendingInteraction(
-      overrides.interaction as Partial<PendingInteraction> | undefined,
-    ),
-    onRespondChoice: overrides.onRespondChoice ?? vi.fn(),
-    onRespondText: overrides.onRespondText ?? vi.fn(),
-    onNavigateToTab: overrides.onNavigateToTab ?? vi.fn(),
-    isSubmitting: overrides.isSubmitting ?? false,
-  }
-}
 
 /** 组装卡片 props（interaction 走 createPendingInteraction 覆盖）并渲染 */
 function renderCard(

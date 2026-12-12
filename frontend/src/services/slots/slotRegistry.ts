@@ -401,4 +401,3 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 /** 全局单例 */
 export const slotRegistry = new SlotRegistry()
 
-export default slotRegistry

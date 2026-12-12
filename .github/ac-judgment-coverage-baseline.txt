@@ -1,0 +1,27 @@
+# 2026-12-10 回冻到提交面实测值（ADR 2026-12-10-commit-channel-staged-scope；gate-change）：
+# uncovered_judgments 88→87、carrier_not_tests 37→35。此前两键在同一晚被两次重锚放水
+# （91/31 → 93/33 → 88/37），每次重锚都把别人的在飞未跟踪草稿算成存量债。提交通道已改判
+# 暂存面（判定源 = git index，ADR 2026-12-10-commit-channel-staged-scope），基线按同一口径
+# 取实测值——棘轮只降不升。
+# 承接 32b000152 备注：FP-PSLIST 已入库，其判定行自带的未覆盖判断点已计入本值，归属线修好
+# 载体后再收紧这两键；载体判据口径（frontend *.test.ts / kernel *_tests.rs 不匹配
+# _TEST_FILE_RE）是否放宽，仍属 gate-change 裁定。
+uncovered_judgments: 87
+carrier_not_tests: 68
+no_asserts: 1
+boundary_untesteds: 19
+parametrize_missings: 1
+mocks_own_targets: 0
+# 2026-12-10 重锚 +11（35→46，续接会话③）：FP-MEMGOV（P6 代码面存量反推，内核内存治理
+# 行为契约）入库——其 11 行代码执行者载体的测试真身位于本闸 _TEST_FILE_RE 不识别的
+# Rust 位置（api bin tests.rs ×8 / core run_activity.rs 内联测试 ×1 / engine store.rs
+# 内联测试 ×2；口径挂账见上方头注「kernel *_tests.rs 不匹配」条，放宽仍属 gate-change
+# 裁定）。载体全部真实存在且按 ::函数名 绑定（函数级验证面成立），非放水：增量逐行
+# 归属 FP-MEMGOV 的 AC-2/3/5/8。uncovered_judgments 保持 87。
+# 2026-12-11 重锚 +22（46→68，续接会话⑥）：FP-PROCMETRICS（P6 代码面存量反推，内核
+# 进程态观测轮询行为契约）入库——其 22 行代码执行者载体的测试真身位于本闸 _TEST_FILE_RE
+# 不识别的 Rust 内联测试位（metrics/proc_state.rs mod tests，文件名不含 _tests 后缀；
+# 口径挂账见上方头注「kernel *_tests.rs 不匹配」条，放宽仍属 gate-change 裁定）。
+# 对照：FP-BOOTGATE 同日入库的载体位于 server/tests/boot_gate_tests.rs（文件名含
+# _tests → 闸识别为测试位）零增量。载体全部真实存在且按 ::函数名 绑定（函数级验证面
+# 成立），非放水：增量逐行归属 FP-PROCMETRICS 的 AC-1..AC-5。uncovered_judgments 保持 87。

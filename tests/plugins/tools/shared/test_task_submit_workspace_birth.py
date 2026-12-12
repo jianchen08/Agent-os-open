@@ -29,10 +29,13 @@ pytestmark = pytest.mark.unit
 
 from tests import _task_birth_workspace as _birth_ws  # noqa: E402
 
-_TS_DIR = Path(__file__).resolve().parents[4] / "plugins" / "shared" / "task_submit"
+# task_submit 随 C4/三插件合并（2026-12-10，74387048c）并入 tasks（task_service）：
+# 权威实现 = plugins/shared/tasks/submit_tool.py（原 task_submit/tool.py 纯改名
+# 迁入，行为面零变更）——加载点重指向合并权威位。
+_TASKS_DIR = Path(__file__).resolve().parents[4] / "plugins" / "shared" / "tasks"
 _SHARED_ROOT = Path(__file__).resolve().parents[4] / "plugins" / "shared"
 
-for _d in (_SHARED_ROOT, _SHARED_ROOT / "tasks"):
+for _d in (_SHARED_ROOT, _TASKS_DIR):
     if str(_d) not in sys.path:
         sys.path.insert(0, str(_d))
 
@@ -41,7 +44,7 @@ def _load_module() -> Any:
     mod_name = "task_submit_tool_workspace_birth_test"
     if mod_name in sys.modules:
         return sys.modules[mod_name]
-    spec = importlib.util.spec_from_file_location(mod_name, _TS_DIR / "tool.py")
+    spec = importlib.util.spec_from_file_location(mod_name, _TASKS_DIR / "submit_tool.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
@@ -160,13 +163,15 @@ class TestPrepareSuccess:
 
     async def test_schema_status_no_longer_advertises_running(self) -> None:
         """output_schema 的 status 描述不得再宣称 running/submitted/active
-        （出口已改为回显真实投影状态）。契约声明面在 plugin.json。"""
+        （出口已改为回显真实投影状态）。契约声明面在 plugin.json；三插件合并
+        后 manifest = tasks/plugin.json，按工具名取 task_submit 声明位。"""
         import json
 
         manifest = json.loads(
-            (_TS_DIR / "plugin.json").read_text(encoding="utf-8")
+            (_TASKS_DIR / "plugin.json").read_text(encoding="utf-8")
         )
-        props = manifest["capabilities"]["tools"][0]["output_schema"]["properties"]
+        declared_tools = {t["name"]: t for t in manifest["capabilities"]["tools"]}
+        props = declared_tools["task_submit"]["output_schema"]["properties"]
         assert "running" not in props["status"]["description"]
 
 

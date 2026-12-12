@@ -20,6 +20,6 @@
 #   - task_reminder 的 3 行长期留存：该目录有他人在飞改动，未指派；解锁后由调度方改派
 #     修复线，改写入库时同刀摘除这 3 行。
 entries=3
-task_reminder:plugin.py:TaskReminder._db_task_status#1 | readers=active_children.py:read_state_rows,server.py:_on_load.<locals>._read_state_rows | owner=未指派（该目录有他人在飞改动，解锁后由调度方改派） | remove_when=task_reminder「声明 + 投喂」改写入库的同刀
-task_reminder:plugin.py:TaskReminder._has_active_children#1 | readers=active_children.py:find_active_children,server.py:_on_load.<locals>._read_state_rows | owner=未指派（该目录有他人在飞改动，解锁后由调度方改派） | remove_when=task_reminder「声明 + 投喂」改写入库的同刀
-task_reminder:server.py:_on_load.<locals>._read_state_rows#1 | faces=pipeline-state.list | owner=未指派（该目录有他人在飞改动，解锁后由调度方改派） | remove_when=task_reminder「声明 + 投喂」改写入库的同刀
+tasks:server.py:_on_load.<locals>._reminder_read_state_rows#1 | faces=pipeline-state.list | owner=任务域判定面（pipeline_task_gate 读面改造，tasks 插件维护线） | remove_when=pipeline_task_gate 改走 manifest state.reads 声明 + 引擎切片投喂（活动子任务探测改读投喂键）后同刀摘除
+tasks:task_reminder_impl.py:TaskReminder._db_task_status#1 | readers=active_children.py:read_state_rows,server.py:_on_load.<locals>._reminder_read_state_rows | owner=任务域判定面（pipeline_task_gate 读面改造，tasks 插件维护线） | remove_when=pipeline_task_gate 改走 manifest state.reads 声明 + 引擎切片投喂（活动子任务探测改读投喂键）后同刀摘除
+tasks:task_reminder_impl.py:TaskReminder._has_active_children#1 | readers=active_children.py:find_active_children,server.py:_on_load.<locals>._reminder_read_state_rows | owner=任务域判定面（pipeline_task_gate 读面改造，tasks 插件维护线） | remove_when=pipeline_task_gate 改走 manifest state.reads 声明 + 引擎切片投喂（活动子任务探测改读投喂键）后同刀摘除

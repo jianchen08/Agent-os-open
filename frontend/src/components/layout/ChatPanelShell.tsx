@@ -8,4 +8,3 @@
  */
 
 export { FiveSpaceLayout as ChatPanelShell } from './FiveSpaceLayout'
-export type { FiveSpaceLayoutProps as ChatPanelShellProps } from './FiveSpaceLayout'

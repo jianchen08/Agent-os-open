@@ -17,12 +17,21 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import subprocess
 import sys
+import tempfile
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+
+from tests._hindsight_test_isolation import (
+    HindsightIsolationPlan,
+    IsolationPrecheckError,
+    aux_venv_python,
+    cleanup_instance,
+    create_plan,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -53,9 +62,7 @@ _PROBE_ENV["PYTHONPATH"] = os.pathsep.join(
 # 必须以插件 .venv 解释器启动、无 PYTHONPATH 注入（SDK/依赖由 editable install 解析）。
 # 冒烟矩阵对齐该语义：优先 venv 解释器 + 剥离 PYTHONPATH；仅 venv 缺失的场景
 # （探针自检等非插件目录）回退 sys.executable + PYTHONPATH。
-_PROBE_ENV_NO_PYTHONPATH = {
-    k: v for k, v in _PROBE_ENV.items() if k != "PYTHONPATH"
-}
+_PROBE_ENV_NO_PYTHONPATH = {k: v for k, v in _PROBE_ENV.items() if k != "PYTHONPATH"}
 
 
 def _venv_python(plugin_dir: Path) -> str | None:
@@ -72,7 +79,11 @@ def _venv_python(plugin_dir: Path) -> str | None:
 # channel_* 渠道凭据 + trace_exporter 上报三元组（ingestion_url/origin_host/token）
 # + sync_agent 端侧同步三元组（relay_url/token/watch 根，2b 多端同步）。
 _CREDENTIAL_GUARDED_PLUGINS = {
-    "channel_dingtalk", "channel_feishu", "channel_qq", "channel_wecom", "trace_exporter",
+    "channel_dingtalk",
+    "channel_feishu",
+    "channel_qq",
+    "channel_wecom",
+    "trace_exporter",
     "sync_agent",
 }
 
@@ -102,8 +113,14 @@ def _discover_plugin_dirs() -> list[Path]:
     2026-08-19 批 D 本地复现实证）。
     """
     skip_walk = {
-        "node_modules", "__pycache__", "target", "runtime", "dsh_plugins",
-        ".venv", ".venv-hindsight", ".ai_workspaces",
+        "node_modules",
+        "__pycache__",
+        "target",
+        "runtime",
+        "dsh_plugins",
+        ".venv",
+        ".venv-hindsight",
+        ".ai_workspaces",
     }
     dirs: list[Path] = []
     for cur, subdirs, files in os.walk(ROOT / "plugins"):
@@ -173,12 +190,19 @@ NATIVE_PLUGIN_DIRS = [d for d in _discover_plugin_dirs() if _is_native_plugin(d)
 PROBE_TIMEOUT_S = 240
 
 
-def _run_probe(plugin_dir: Path, invoke: dict | None = None) -> dict:
+def _run_probe(
+    plugin_dir: Path,
+    invoke: dict | None = None,
+    extra_env: dict | None = None,
+    report_env_prefix: str | None = None,
+) -> dict:
     """子进程运行探针，返回 JSON 报告；超时/崩溃记为失败。
 
     生产等价（批 D 单轨）：插件目录有 .venv → 用 venv 解释器且**不注入
     PYTHONPATH**（对齐 invoker 翻转后的真实 spawn 环境）；无 .venv 的目录
     （探针自检等）回退 sys.executable + PYTHONPATH。
+    extra_env：按车道注入的额外环境变量（hindsight 隔离三要件；其余插件不传）。
+    report_env_prefix：传给探针的 env 回显前缀（注入实证用；不传则报告无 env 键）。
     """
     venv_py = _venv_python(plugin_dir)
     if venv_py:
@@ -187,6 +211,11 @@ def _run_probe(plugin_dir: Path, invoke: dict | None = None) -> dict:
     else:
         cmd = [sys.executable, str(PROBE), str(plugin_dir)]
         env = _PROBE_ENV
+    if extra_env:
+        env = dict(env)
+        env.update(extra_env)
+    if report_env_prefix:
+        cmd += ["--report-env-prefix", report_env_prefix]
     if invoke:
         cmd += ["--invoke", json.dumps(invoke, ensure_ascii=False)]
     try:
@@ -220,6 +249,7 @@ def _run_probe(plugin_dir: Path, invoke: dict | None = None) -> dict:
 # 安全工具调用清单：只调用无网络/无 LLM/无副作用的纯工具
 # 键为插件相对路径（唯一映射插件目录）
 # ────────────────────────────────────────────────────────────
+
 
 def _safe_invocations(plugin_dir: Path, tmp_path: Path) -> dict:
     """按插件目录返回可安全执行的 {tool: kwargs}。"""
@@ -257,15 +287,69 @@ def _safe_invocations(plugin_dir: Path, tmp_path: Path) -> dict:
 # 矩阵测试
 # ────────────────────────────────────────────────────────────
 
+# hindsight 探针首选独立端口（8420 生产 API 口 / 5432 生产 PG 口红线永不取；
+# 28421 避开 WP-K 实测曾用的 28420）；被占用时预检自动换随机空闲口。
+_HINDSIGHT_PROBE_API_PORT_CANDIDATES = [28421]
+_HINDSIGHT_PROBE_PG_PORT_CANDIDATES = [55434]
+
+
+@pytest.fixture
+def hindsight_isolation(plugin_dir: Path, tmp_path: Path) -> Iterator[HindsightIsolationPlan | None]:
+    """hindsight 探针的隔离三要件（fail-closed，ISO-1 单源）。
+
+    背景：hindsight on_load 复用 8420 健康服务或 spawn（默认库 URL=pg0 → 全局
+    实例 hindsight），不注入即读写装机生产记忆库（WP-K §二）。本 fixture 只对
+    hindsight_memory 插件产出隔离坐标（其余插件恒 None、零额外坐标），预检不过
+    即 skip 该参数化用例（可见原因），绝不回落默认坐标；清场只 drop 自己的实例。
+    """
+    if plugin_dir.name != "hindsight_memory":
+        yield None
+        return
+    try:
+        plan = create_plan(
+            "probe",
+            tmp_path / "hindsight_probe_data",
+            api_port_candidates=_HINDSIGHT_PROBE_API_PORT_CANDIDATES,
+            pg_port_candidates=_HINDSIGHT_PROBE_PG_PORT_CANDIDATES,
+        )
+    except IsolationPrecheckError as exc:
+        pytest.skip(f"[hindsight 隔离] 预检未过，fail-closed skip（绝不回落默认坐标连生产）: {exc}")
+    try:
+        yield plan
+    finally:
+        cleanup_instance(
+            plan,
+            aux_python=aux_venv_python(ROOT / "plugins" / "shared" / "hindsight_memory"),
+        )
+
+
 @pytest.mark.parametrize("plugin_dir", PLUGIN_DIRS, ids=[str(d.relative_to(ROOT)) for d in PLUGIN_DIRS])
-def test_plugin_loads_and_executes(plugin_dir: Path, tmp_path: Path) -> None:
+def test_plugin_loads_and_executes(
+    plugin_dir: Path, tmp_path: Path, hindsight_isolation: HindsightIsolationPlan | None
+) -> None:
     """插件可加载、注册工具、触发生命周期；精选工具可真实执行。"""
-    report = _run_probe(plugin_dir, _safe_invocations(plugin_dir, tmp_path))
+    extra_env = hindsight_isolation.env_vars() if hindsight_isolation is not None else None
+    report = _run_probe(
+        plugin_dir,
+        _safe_invocations(plugin_dir, tmp_path),
+        extra_env=extra_env,
+        report_env_prefix="HINDSIGHT_" if hindsight_isolation is not None else None,
+    )
 
     assert report.get("load_ok") is True, (
-        f"插件加载失败: {report.get('load_error')}\n"
-        f"探针报告: {json.dumps(report, ensure_ascii=False)[:500]}"
+        f"插件加载失败: {report.get('load_error')}\n探针报告: {json.dumps(report, ensure_ascii=False)[:500]}"
     )
+
+    # hindsight 隔离实证：探针子进程 env 必须带着本用例的隔离坐标（探针回显），
+    # 实例名绝不等于生产实例 hindsight——on_load 的复用/spawn 链只许落在隔离实例上。
+    if hindsight_isolation is not None:
+        assert hindsight_isolation.instance_name != "hindsight"
+        probe_env = report.get("env") or {}
+        assert probe_env.get("HINDSIGHT_API_DATABASE_URL") == hindsight_isolation.database_url, (
+            f"隔离库 URL 未注入探针子进程: {probe_env}"
+        )
+        assert probe_env.get("HINDSIGHT_PORT") == str(hindsight_isolation.api_port)
+        assert probe_env.get("HINDSIGHT_DATA_DIR") == str(hindsight_isolation.data_dir)
 
     # 声明式插件（capabilities.tools 空 + contributes 前端声明，如 debug_center
     # 纯页面路由）：零工具是**契约本身**，
@@ -294,9 +378,7 @@ def test_plugin_loads_and_executes(plugin_dir: Path, tmp_path: Path) -> None:
 
     invocations = report.get("invocations", {})
     for tool_name, result in invocations.items():
-        assert result.get("ok") is True, (
-            f"插件 {plugin_dir.name} 工具 {tool_name} 执行失败: {result.get('error')}"
-        )
+        assert result.get("ok") is True, f"插件 {plugin_dir.name} 工具 {tool_name} 执行失败: {result.get('error')}"
 
 
 @pytest.mark.parametrize("plugin_dir", EXTERNAL_MCP_DIRS, ids=[str(d.relative_to(ROOT)) for d in EXTERNAL_MCP_DIRS])
@@ -312,9 +394,7 @@ def test_external_mcp_plugin_json_valid(plugin_dir: Path) -> None:
     mcp = meta.get("mcp")
     assert isinstance(mcp, dict), f"{plugin_dir.name} 缺少顶层 mcp 配置（McpConfig）"
     transport = str(mcp.get("transport", ""))
-    assert transport in ("stdio", "streamable_http"), (
-        f"{plugin_dir.name} mcp.transport 未知: {transport}"
-    )
+    assert transport in ("stdio", "streamable_http"), f"{plugin_dir.name} mcp.transport 未知: {transport}"
     endpoint = mcp.get("endpoint")
     assert isinstance(endpoint, dict), f"{plugin_dir.name} mcp.endpoint 缺失"
     if transport == "stdio":
@@ -408,8 +488,7 @@ def test_python_sidecar_plugins_have_uv_contract() -> None:
     missing = [
         str(d.relative_to(ROOT))
         for d in PLUGIN_DIRS
-        if not _is_cohost_member(d)
-        and (not (d / "pyproject.toml").is_file() or _venv_python(d) is None)
+        if not _is_cohost_member(d) and (not (d / "pyproject.toml").is_file() or _venv_python(d) is None)
     ]
     assert not missing, (
         "以下 Python sidecar 插件缺 uv 单轨契约（pyproject.toml + .venv），"

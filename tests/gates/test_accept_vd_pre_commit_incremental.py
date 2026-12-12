@@ -59,6 +59,12 @@ LANE_TOTAL_BEFORE = {
     "config-static",
     "frontend-lint",
     "frontend-lint-type",  # 2026-11-30 两层化新增慢车道门禁（ADR frontend-lint-two-tier-fast-lane）
+    # AC 判断体系 D 族四闸（FP-JUDGMENT，gate-change ADR
+    # 2026-12-09-ac-judgment-coverage-gate）——docs/tests 车道增补，一条不删。
+    "ac-completeness",
+    "carrier-exists",
+    "ac-dependencies",
+    "ac-judgment-coverage",
 }
 
 ONE_FILE_PER_LANE = (

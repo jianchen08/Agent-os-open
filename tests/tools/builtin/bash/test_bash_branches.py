@@ -629,7 +629,10 @@ async def test_on_output_callback_receives_lines_real_subprocess(tmp_path: Path)
         _py_print_cmd("callback_sees_me"), on_output=received.append
     )
     try:
-        await mgr.wait_output_settled(pid, timeout=10)
+        # Windows 有 wsl 时命令经 wsl -e bash 路由，冷启动/满套件资源争抢下
+        # 偶发超过原 10s 窗（2026-12-11 全量实证：11-14s 才收尾）；等待的是
+        # 真实子进程收尾而非行为语义，放宽到 30s。
+        await mgr.wait_output_settled(pid, timeout=30)
         # 回调投递经读线程派发，与 settled 判定存在调度竞态（高负载实测
         # >50ms）：轮询等待而非定长睡眠，断言语义不变（必须收到该行）。
         for _ in range(60):
@@ -637,7 +640,9 @@ async def test_on_output_callback_receives_lines_real_subprocess(tmp_path: Path)
                 break
             await asyncio.sleep(0.05)
         content = log_file.read_text(encoding="utf-8")
-        assert any("callback_sees_me" in line for line in received)
+        assert any("callback_sees_me" in line for line in received), (
+            f"回调未收到行：received={received!r} content={content!r}"
+        )
         assert "callback_sees_me" in content
         assert "# Process ended with exit code: 0" in content
         assert pid not in mgr.active_processes  # 正常退出即时清理
@@ -658,7 +663,7 @@ async def test_on_output_callback_exception_isolated_real_subprocess(
         _py_print_cmd("logged_anyway"), on_output=exploding_callback
     )
     try:
-        await mgr.wait_output_settled(pid, timeout=10)
+        await mgr.wait_output_settled(pid, timeout=30)  # 同上：WSL 路由冷启动窗
         await asyncio.sleep(0.05)
         content = log_file.read_text(encoding="utf-8")
         assert "logged_anyway" in content

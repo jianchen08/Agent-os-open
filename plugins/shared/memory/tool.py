@@ -155,10 +155,10 @@ class MemoryTool(WorkspaceAwareMixin):
 
     @staticmethod
     def _extract_memory_id(value: Any) -> str:
-        """从 file_path（可能带 memory:// 前缀）或裸 id 提取 memory_id。
+        """从锚点值（可能带 memory:// 前缀）或裸 id 提取 memory_id。
 
         Args:
-            value: file_path 或 memory_id 原始值
+            value: memory_id / document_id 原始值
 
         Returns:
             提取后的 memory_id；空值返回 ""
@@ -205,11 +205,7 @@ class MemoryTool(WorkspaceAwareMixin):
         return Tool(
             name="memory",
             description=(
-                "记忆工具：存储和检索知识、情景记忆，支持导入文本和文件知识。\n"
-                "⚠️ 重要：存储记忆时必须填写 tags 参数，用简洁的关键词标签标记内容分类和主题，"
-                "便于后续精准检索。系统会自动将当前 Agent 名称作为标签注入，无需手动添加。\n"
-                "⚠️ id 契约：store/update 返回的 memory_id 是文档锚点（delete/update 按它定向）；"
-                "retrieve 返回条目的 id 是抽取后的记忆单元 id，不能直接用于 delete/update。"
+                "存取知识与情景记忆。存的时候填 tags（系统会自动加当前 Agent 名）。id 契约：store/update 返回的 memory_id 是文档锚点，delete/update 按它定向；retrieve 结果里的 id 是记忆单元 id，不能用于 delete/update。"
             ),
             input_schema={
                 "type": "object",
@@ -226,44 +222,42 @@ class MemoryTool(WorkspaceAwareMixin):
                             "get_context",
                             "list",
                         ],
-                        "description": "操作类型",
+                        "description": "store 存（content）｜retrieve 检索（query）｜get_context 会话上下文｜list 列举（filter）｜import_text 导入文本（content+name）｜import_file 导入文件（file_path）｜update 更新（content+memory_id/document_id）｜delete 删除（memory_id/document_id）",
                     },
                     "content": {
                         "type": "string",
-                        "description": "内容（store/import_text时使用）",
+                        "description": "内容（store/import_text/update 必填）",
                     },
                     "name": {
                         "type": "string",
-                        "description": "知识名称（import_text时使用）",
+                        "description": "知识名称（import_text 必填；import_file 缺省取文件名）",
                     },
                     "file_path": {
                         "type": "string",
-                        "description": "文件路径（import_file/update/delete时使用）",
+                        "description": "文件路径（import_file 必填）",
                     },
                     "memory_id": {
                         "type": "string",
-                        "description": "记忆ID（delete时使用，与 file_path 二选一）",
+                        "description": "文档锚点 id（delete/update 用）：用 store/update 返回的 memory_id，不要用 retrieve 结果里的 id",
                     },
                     "document_id": {
                         "type": "string",
-                        "description": "文档ID（store/update时使用，作为记忆的文档锚点，delete 时按此定向删除）",
+                        "description": "文档锚点 id：store 指定=同 id 覆盖；update/delete 作锚点",
                     },
                     "query": {
                         "type": "string",
-                        "description": "检索查询（retrieve时使用）",
+                        "description": "检索词（retrieve 必填；get_context/list 可省）",
                     },
                     "tags": {
                         "type": "array",
                         "items": {"type": "string"},
                         "description": (
-                            "标签列表（强烈建议填写）。用于标记内容分类和主题，"
-                            "支持后续按标签精准检索。例如：['coding_standards', 'python']、"
-                            "['bug_pattern', 'timeout']。系统会自动追加当前 Agent 名称作为标签。"
+                            "标签列表（建议填）：标记分类主题，供按标签检索；系统自动追加当前 Agent 名"
                         ),
                     },
                     "filter": {
                         "type": "object",
-                        "description": "筛选条件（第一层决策）",
+                        "description": "筛选条件（retrieve/list 用）",
                         "properties": {
                             "memory_type": {
                                 "type": "string",
@@ -273,11 +267,11 @@ class MemoryTool(WorkspaceAwareMixin):
                             },
                             "knowledge_id": {
                                 "type": "string",
-                                "description": "知识库ID（与 knowledge_name 二选一）",
+                                "description": "知识库 ID（未接线，请用 knowledge_name）",
                             },
                             "knowledge_name": {
                                 "type": "string",
-                                "description": "知识库名称（与 knowledge_id 二选一）",
+                                "description": "知识库名称",
                             },
                             "tags": {
                                 "type": "array",
@@ -288,7 +282,7 @@ class MemoryTool(WorkspaceAwareMixin):
                                 "type": "string",
                                 "enum": ["any", "all", "any_strict", "all_strict", "exact"],
                                 "default": "any",
-                                "description": "标签匹配模式（any=OR 含无标签 / all=AND 含无标签 / any_strict=OR 排除无标签 / all_strict=AND 排除无标签 / exact=集合相等）",
+                                "description": "标签匹配：any/all=OR/AND（含无标签）；any_strict/all_strict=OR/AND（排除无标签）；exact=集合相等",
                             },
                             "session_id": {
                                 "type": "string",
@@ -299,7 +293,7 @@ class MemoryTool(WorkspaceAwareMixin):
                     "top_k": {
                         "type": "integer",
                         "default": 5,
-                        "description": "检索数量",
+                        "description": "返回条数（retrieve 默认 5，get_context 10，list 20）",
                     },
                 },
                 "required": ["action"],
@@ -532,12 +526,10 @@ class MemoryTool(WorkspaceAwareMixin):
             return create_failure_result("memory backend 未注入")
         content = inputs.get("content")
         tags = self._inject_agent_tags(inputs, list(inputs.get("tags", [])))
-        # 锚点源：memory_id / document_id / file_path（schema 声明 update 按
-        # document_id 定向）——三者皆缺时自动生成（写入必须可确认）
+        # 锚点源：memory_id / document_id——皆缺时自动生成（写入必须可确认）。
+        # file_path 作锚点已删（2026-12-10 用户裁定不留兼容：memory_id 是超集）
         target_id = self._extract_memory_id(
-            inputs.get("memory_id")
-            or inputs.get("document_id")
-            or inputs.get("file_path")
+            inputs.get("memory_id") or inputs.get("document_id")
         )
 
         if not content:
@@ -587,17 +579,14 @@ class MemoryTool(WorkspaceAwareMixin):
     async def _delete(self, inputs: dict[str, Any]) -> ToolExecutionResult:
         """删除记忆。
 
-        锚点源：memory_id / document_id / file_path（schema 声明 delete 按
-        document_id 定向删除）。失败必须带具体原因——裸 {"success": false}
+        锚点源：memory_id / document_id。失败必须带具体原因——裸 {"success": false}
         无 error 键会被内核归一层掩蔽成无信息的 "tool execution failed"。
         """
         backend = self._memory_backend
         if backend is None:
             return create_failure_result("memory backend 未注入")
         memory_id = self._extract_memory_id(
-            inputs.get("memory_id")
-            or inputs.get("document_id")
-            or inputs.get("file_path")
+            inputs.get("memory_id") or inputs.get("document_id")
         )
 
         if not memory_id:

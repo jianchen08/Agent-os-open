@@ -48,11 +48,7 @@ def find_missing_locks(plugins_root: Path) -> list[str]:
         return [f"插件根不存在（fail-closed）：{plugins_root}"]
     violations: list[str] = []
     for dirpath, dirnames, filenames in os.walk(plugins_root):
-        dirnames[:] = [
-            d
-            for d in dirnames
-            if d not in PRUNED_DIR_NAMES and not d.startswith(PRUNED_DIR_PREFIXES)
-        ]
+        dirnames[:] = [d for d in dirnames if d not in PRUNED_DIR_NAMES and not d.startswith(PRUNED_DIR_PREFIXES)]
         if "pyproject.toml" not in filenames:
             continue
         plugin_dir = Path(dirpath)
@@ -75,12 +71,10 @@ def main() -> int:
     args = parser.parse_args()
     violations = find_missing_locks(args.plugins_root)
     if violations:
-        print(f"插件交付完整性缺口 {len(violations)} 项（pyproject.toml 无 uv.lock，"
-              f"装机首启 uv sync --frozen 必败）：")
+        print(f"插件交付完整性缺口 {len(violations)} 项（pyproject.toml 无 uv.lock，装机首启 uv sync --frozen 必败）：")
         for rel in violations:
             print(f"  - {rel}")
-        print("修复：在插件目录生成 uv.lock（uv lock）后 commit；"
-              "确不走 frozen 自愈的进脚本 WAIVED 并附理由。")
+        print("修复：在插件目录生成 uv.lock（uv lock）后 commit；确不走 frozen 自愈的进脚本 WAIVED 并附理由。")
         return 1
     print(f"插件交付完整性全绿：{args.plugins_root} 下 pyproject 面全部带 uv.lock")
     return 0

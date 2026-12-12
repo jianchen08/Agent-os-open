@@ -114,7 +114,7 @@ class ResourceMergeTool(BuiltinTool):
                     "target_files": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "目标文件路径列表，用于 prepare（复制到workspace）和 merge（确定合并范围）操作",
+                        "description": "merge：限定合并范围的文件（相对 workspace）；缺省取全部变更",
                     },
                     "target_dir": {
                         "type": "string",
@@ -126,7 +126,7 @@ class ResourceMergeTool(BuiltinTool):
                     },
                     "checkpoint_id": {
                         "type": "string",
-                        "description": "指定回滚到的 commit hash，用于 rollback 操作。不指定则回滚到上一个 commit",
+                        "description": "merge（copy）的 diff 基线：只合并该 commit 到 HEAD 已提交的变更；缺省与 HEAD 比（含未提交改动）；rollback 不用",
                     },
                     "merge_strategy": {
                         "type": "string",
@@ -329,8 +329,6 @@ class ResourceMergeTool(BuiltinTool):
             changed_files: list[str] = []
             if is_worktree:
                 base_commit = inputs.get("checkpoint_id")
-                if not base_commit:
-                    base_commit = inputs.get("base_commit")
 
                 if target_files:
                     changed_files = target_files

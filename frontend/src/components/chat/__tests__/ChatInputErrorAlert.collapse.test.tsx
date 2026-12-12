@@ -45,6 +45,18 @@ describe('ChatInputErrorAlert — 折叠三态（P1-6）', () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledWith(LONG_ASR_ERROR))
   })
 
+  it('复制失败：剪贴板拒绝走 catch 分支（不崩溃，复制动作已发起）', async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error('denied'))
+    Object.assign(navigator, { clipboard: { writeText } })
+    mount()
+    fireEvent.click(screen.getByTestId('input-error-expand'))
+    fireEvent.click(screen.getByTestId('input-error-copy'))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(LONG_ASR_ERROR))
+    // catch 分支在拒绝微任务后执行：下一轮事件循环仍可交互
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(screen.getByTestId('input-error-copy')).toBeInTheDocument()
+  })
+
   it('收起：点「收起」回折叠态（全文退场、摘要回场）', () => {
     mount()
     fireEvent.click(screen.getByTestId('input-error-expand'))

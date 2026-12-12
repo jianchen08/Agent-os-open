@@ -46,8 +46,3 @@ export const STORAGE_KEYS = {
   /** 思考模式启用状态 */
   THINKING_MODE_ENABLED: 'thinking_mode_enabled',
 } as const
-
-/**
- * 存储键名类型
- */
-export type StorageKey = (typeof STORAGE_KEYS)[keyof typeof STORAGE_KEYS]

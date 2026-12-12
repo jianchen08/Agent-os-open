@@ -15,7 +15,7 @@
     "tools": [
       {
         "name": "image_generate",
-        "description": "图片生成",
+        "description": "按 prompt 生成图片，返回落盘路径 file_path",
         "render": {
           "card": "image",
           "title": "图片生成"
@@ -24,14 +24,8 @@
           "type": "object",
           "properties": {
             "prompt": {
-              "type": "string"
-            },
-            "size": {
-              "type": "string"
-            },
-            "n": {
-              "type": "integer",
-              "default": 1
+              "type": "string",
+              "description": "画面描述"
             }
           },
           "required": [
@@ -65,7 +59,7 @@
       },
       {
         "name": "music_generate",
-        "description": "音乐生成",
+        "description": "按 prompt 生成音乐，返回落盘路径 file_path",
         "render": {
           "card": "file",
           "title": "音乐生成"
@@ -74,11 +68,8 @@
           "type": "object",
           "properties": {
             "prompt": {
-              "type": "string"
-            },
-            "duration": {
-              "type": "integer",
-              "default": 30
+              "type": "string",
+              "description": "音乐描述"
             }
           },
           "required": [
@@ -96,7 +87,10 @@
               "type": "string"
             },
             "duration_seconds": {
-              "type": "number"
+              "type": [
+                "number",
+                "null"
+              ]
             },
             "provider_name": {
               "type": "string"
@@ -113,7 +107,7 @@
       },
       {
         "name": "video_generate",
-        "description": "视频生成",
+        "description": "按 prompt 生成视频，返回落盘路径 file_path；duration/fps/resolution/style 缺省由后端定",
         "render": {
           "card": "file",
           "title": "视频生成"
@@ -123,27 +117,27 @@
           "properties": {
             "prompt": {
               "type": "string",
-              "description": "视频内容描述，用于指导视频生成（必填）"
+              "description": "视频内容描述"
             },
             "duration": {
               "type": "number",
-              "description": "视频时长（秒），默认由 Provider 决定"
+              "description": "时长（秒）"
             },
             "fps": {
               "type": "integer",
-              "description": "帧率（fps），默认由 Provider 决定"
+              "description": "帧率"
             },
             "resolution": {
               "type": "string",
-              "description": "视频分辨率（如 '1920x1080'），默认由 Provider 决定"
+              "description": "分辨率（如 1920x1080）"
             },
             "style": {
               "type": "string",
-              "description": "视频风格（如 'realistic', 'anime', 'cartoon'），默认由 Provider 决定"
+              "description": "风格（如 realistic/anime/cartoon）"
             },
             "provider": {
               "type": "string",
-              "description": "指定使用的视频生成 Provider（不填则自动选择）"
+              "description": "指定后端 provider（缺省自动选）"
             }
           },
           "required": [
@@ -161,7 +155,10 @@
               "type": "string"
             },
             "duration_seconds": {
-              "type": "number"
+              "type": [
+                "number",
+                "null"
+              ]
             },
             "provider_name": {
               "type": "string"
@@ -178,7 +175,7 @@
       },
       {
         "name": "tts_generate",
-        "description": "文本转语音",
+        "description": "文本转语音，返回落盘路径 file_path",
         "render": {
           "card": "file",
           "title": "语音生成"
@@ -188,16 +185,15 @@
           "properties": {
             "text": {
               "type": "string",
-              "description": "要合成的文本内容"
+              "description": "要合成的文本"
             },
             "voice": {
               "type": "string",
-              "description": "语音名称（如 alloy, echo, fable 等）",
+              "description": "音色名（如 alloy/echo/fable）",
               "default": "alloy"
             },
             "format": {
               "type": "string",
-              "description": "输出音频格式（mp3, wav, ogg）",
               "default": "mp3",
               "enum": [
                 "mp3",
@@ -207,7 +203,7 @@
             },
             "speed": {
               "type": "number",
-              "description": "语速倍率（0.5 ~ 2.0）",
+              "description": "语速倍率 0.5~2.0（越界即报错）",
               "default": 1.0
             }
           },
@@ -223,7 +219,10 @@
               "description": "合成语音落盘路径"
             },
             "duration_seconds": {
-              "type": "number"
+              "type": [
+                "number",
+                "null"
+              ]
             },
             "format": {
               "type": "string"

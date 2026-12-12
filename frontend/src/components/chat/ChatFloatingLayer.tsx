@@ -192,4 +192,3 @@ function isOffset(v: unknown): v is { x?: number; y?: number } {
   return (o.x === undefined || typeof o.x === 'number') && (o.y === undefined || typeof o.y === 'number')
 }
 
-export default ChatFloatingLayer

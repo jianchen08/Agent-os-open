@@ -297,7 +297,7 @@ class TestForceHostPolicy:
 class TestDeciderResolve:
     def test_resolve_returns_policy_without_availability_check(self) -> None:
         """``resolve`` 不做可用性检查（可用性检查属 check_availability 路径）。"""
-        import decider as decider_mod
+        import _libs.isolation_decider as decider_mod
 
         d = decider_mod.IsolationDecider()
 
@@ -309,7 +309,7 @@ class TestDeciderResolve:
 
     def test_policy_loader_property_exposes_loader(self) -> None:
         """policy_loader 属性暴露同一加载器实例（调用方复用同一策略真值源）。"""
-        import decider as decider_mod
+        import _libs.isolation_decider as decider_mod
 
         d = decider_mod.IsolationDecider()
 

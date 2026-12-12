@@ -41,7 +41,9 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { failureClassLabel } from '@/constants/failureAttribution'
+import { usePipelineStateDetailQuery } from '@/hooks/queries/usePipelineRunsQuery'
 import { useTaskActing } from '@/hooks/useTaskActing'
+import { mapStateInfoToViewModel } from '@/services/api/pipelines'
 import { entryDurationMs, formatDuration } from '@/types/activity'
 import { stopReasonLabel, suspendedReasonLabel, taskStatusLabel } from '@/types/taskStatus'
 import { resolveAgentIcon } from './agentIcon'
@@ -51,6 +53,7 @@ import { pipelineRowActions } from './pipelineRowLifecycle'
 import { entryShowsRunning, entryStatusIconKind, entryStatusVisual } from './pipelineStatusVisuals'
 import type { Session } from '@/types/models'
 import type { PipelineViewEntry } from '@/types/pipeline'
+import type { KeyboardEvent, PointerEvent } from 'react'
 
 /** 提取条目的 token 展示值（实时 usage 优先，回退 summaries 汇总） */
 function entryTokenTotal(entry: PipelineViewEntry): number | null {
@@ -441,6 +444,11 @@ function EntryMetaChips({
 /** 「⋮」动作菜单（行内低频操作的唯一常驻入口，任何宽度都不依赖 hover）。
  *
  * 自 EntryRow 抽出（函数体治理）：菜单项与可用条件不变。
+ *
+ * 菜单根按需挂载：打开过的入口才有 Radix DropdownMenu 根（面板常驻的全部入口
+ * 不因常驻而各挂一套 Radix 根）。首次打开由触发按钮自举——打开条件与
+ * DropdownMenuTrigger 同口径（左键 pointerdown / Enter / Space / ArrowDown）；
+ * 此后根常驻本行，开合交回 Radix。开合状态由行持有，面板隐藏/再显示不丢。
  */
 function EntryActionsMenu({
   entry,
@@ -459,20 +467,47 @@ function EntryActionsMenu({
   // （用户裁定）；暂停/恢复仅运行态（终态无可暂停对象，语义合理保留）。
   // session 行的动作执行走 pipelines 域端点（Widget handleAction 按 taskId 有无分流）。
   const acts = pipelineRowActions(entry)
+  /** 菜单根挂载标记：首次打开后常驻本行 */
+  const [menuMounted, setMenuMounted] = useState(false)
+  const rootMounted = menuMounted || open
+  /** 自举期（根未挂载）触发按钮自带的一组属性：打开手势 + 菜单语义。根挂载后
+   *  整组不传——Slot 合并子级优先，传 undefined 会盖掉 Radix 触发器的同名属性 */
+  const bootstrapProps = rootMounted
+    ? {}
+    : {
+        onPointerDown: (e: PointerEvent<HTMLButtonElement>) => {
+          if (e.button !== 0 || e.ctrlKey) return
+          e.preventDefault()
+          setMenuMounted(true)
+          onOpenChange(true)
+        },
+        onKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => {
+          if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'ArrowDown') return
+          e.preventDefault()
+          setMenuMounted(true)
+          onOpenChange(true)
+        },
+        'aria-haspopup': 'menu' as const,
+        'aria-expanded': false,
+      }
+  const trigger = (
+    <button
+      type="button"
+      className="text-muted-foreground hover:bg-muted hover:text-foreground flex h-6 w-6 items-center justify-center rounded transition-colors"
+      onClick={(e) => e.stopPropagation()}
+      title="更多操作"
+      aria-label="更多操作"
+      data-testid={`pipeline-entry-more-${entry.key}`}
+      tabIndex={-1}
+      {...bootstrapProps}
+    >
+      <MoreHorizontal className="h-4 w-4" />
+    </button>
+  )
+  if (!rootMounted) return trigger
   return (
     <DropdownMenu open={open} onOpenChange={onOpenChange}>
-              <DropdownMenuTrigger asChild>
-                <button
-                  className="text-muted-foreground hover:bg-muted hover:text-foreground flex h-6 w-6 items-center justify-center rounded transition-colors"
-                  onClick={(e) => e.stopPropagation()}
-                  title="更多操作"
-                  aria-label="更多操作"
-                  data-testid={`pipeline-entry-more-${entry.key}`}
-                  tabIndex={-1}
-                >
-                  <MoreHorizontal className="h-4 w-4" />
-                </button>
-              </DropdownMenuTrigger>
+              <DropdownMenuTrigger asChild>{trigger}</DropdownMenuTrigger>
               <DropdownMenuContent align="end" collisionPadding={12} className="w-52">
                 {/* 任务现场入口已移除（用户裁定 2026-11-20）：消息流「最新 AI 气泡状态行」
                     是唯一主入口，列表不再留重复项。 */}
@@ -588,6 +623,7 @@ function EntryRow({
         className={`@container/entry group/entry transition-colors ${
           entry.kind === 'project' ? '' : 'hover:bg-muted cursor-pointer'
         } ${isLocated ? 'bg-primary/10' : ''}`}
+        /* eslint-disable-next-line no-restricted-syntax -- 缩进随树深度逐行变化，Tailwind 静态类无法承载 */
         style={{ paddingLeft: `${depth * 16 + 8}px` }}
       >
         {/* 主行：树 chevron + 状态图标 + agent 图标 + 名称 + 辅助信息(宽) + 两个常驻操作。
@@ -802,6 +838,17 @@ function EntryDetail({
   taskActing?: boolean
 }) {
   const tokenTotal = entryTokenTotal(entry)
+  // 详情按需点拉（FE-10）：错误正文/归因全文等非索引字段随展开挂载按 ids= 取回
+  // （挂载面 = 展开面）；短摘要即时可用，全文到达即热替换
+  const { data: detailRow } = usePipelineStateDetailQuery(entry.pipelineId)
+  const detailView = detailRow ? mapStateInfoToViewModel(detailRow) : undefined
+  // 短摘要即时可用（entry 投影自带），点拉全文到达后热替换——展开面首帧不得
+  // 空白（非索引字段不进常驻缓存，但 entry 上已有的摘要优先展示）
+  const rawError = detailView?.rawError ?? entry.rawError
+  const stopReason = detailView?.stopReason ?? entry.stopReason
+  const suspendedReason = detailView?.suspendedReason ?? entry.suspendedReason
+  const failureClass = detailView?.failureClass ?? entry.failureClass
+  const failureReason = detailView?.failureReason ?? entry.failureReason
   // 详情标题：管道名 + 运行状态（面板自带标题，独立读时不必回看行首）
   const status = entryStatusVisual(entry)
   // 操作条按钮统一判定（与「⋮」菜单/行内删除同源，pipelineRowActions 单点）
@@ -839,12 +886,12 @@ function EntryDetail({
   if (entry.currentPhase) rows.push({ kind: 'text', label: '当前阶段', value: entry.currentPhase })
   if (entry.messageCount != null)
     rows.push({ kind: 'text', label: '消息条数', value: String(entry.messageCount) })
-  if (entry.rawError) rows.push({ kind: 'longtext', label: '错误', value: entry.rawError })
-  if (entry.stopReason) rows.push({ kind: 'text', label: '停止原因', value: stopReasonLabel(entry.stopReason) })
-  if (entry.suspendedReason)
-    rows.push({ kind: 'text', label: '挂起原因', value: suspendedReasonLabel(entry.suspendedReason) })
-  if (entry.failureClass || entry.failureReason) {
-    const parts = [failureClassLabel(entry.failureClass ?? ''), entry.failureReason]
+  if (rawError) rows.push({ kind: 'longtext', label: '错误', value: rawError })
+  if (stopReason) rows.push({ kind: 'text', label: '停止原因', value: stopReasonLabel(stopReason) })
+  if (suspendedReason)
+    rows.push({ kind: 'text', label: '挂起原因', value: suspendedReasonLabel(suspendedReason) })
+  if (failureClass || failureReason) {
+    const parts = [failureClassLabel(failureClass ?? ''), failureReason]
     rows.push({ kind: 'text', label: '失败归因', value: parts.filter(Boolean).join('：') })
   }
   if (entry.totalTokens && typeof entry.totalTokens === 'object') {
@@ -864,6 +911,7 @@ function EntryDetail({
   return (
     <div
       className="border-muted/50 bg-muted/20 border-l-2 py-1.5 pr-3"
+      /* eslint-disable-next-line no-restricted-syntax -- 缩进随树深度逐行变化，Tailwind 静态类无法承载 */
       style={{ paddingLeft: `${depth * 16 + 28}px` }}
       data-testid="pipeline-detail-panel"
     >
@@ -973,6 +1021,7 @@ function EntryDetail({
           <div className="bg-muted h-1.5 flex-1 overflow-hidden rounded-full">
             <div
               className="bg-status-info h-full rounded-full transition-all duration-500"
+              /* eslint-disable-next-line no-restricted-syntax -- 进度条宽度取任务进度百分比，Tailwind 静态类无法承载 */
               style={{ width: `${Math.max(0, Math.min(100, entry.progress))}%` }}
             />
           </div>

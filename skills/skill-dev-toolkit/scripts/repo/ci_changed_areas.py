@@ -105,6 +105,26 @@ def compute_lanes(files: list[str]) -> dict[str, bool]:
     }
 
 
+def direct_lanes(files: list[str]) -> dict[str, bool]:
+    """按路径直接命中的车道（不受 full 短路聚合影响）。
+
+    ``compute_lanes`` 的重车道瀑布（full 覆盖 python_full/related）适合远端
+    workflow job 选择；本地打包取证的并集选择需要「这批文件实际改了哪些域」，
+    否则混合改动（kernel + plugins + frontend）会在 full 档丢掉非 full 前缀
+    的域（2026-12-11 实测：kernel+plugins 混合提交只跑 kernel 面）。
+    """
+    return {
+        "python_full": _hits(files, PYTHON_CORE_PREFIXES, PYTHON_CORE_FILES),
+        "related": _hits(files, RELATED_PREFIXES, RELATED_FILES)
+        or any(_is_root_ops_script(f) for f in files),
+        "frontend": _hits(files, FRONTEND_PREFIXES, FRONTEND_FILES),
+        "electron": _hits(files, ELECTRON_PREFIXES, ELECTRON_FILES),
+        "endpoints": _hits(files, ENDPOINTS_PREFIXES, ENDPOINTS_FILES),
+        "mobile": _hits(files, MOBILE_PREFIXES, MOBILE_FILES),
+        "deploy": _hits(files, DEPLOY_PREFIXES, DEPLOY_FILES),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="CI 变更面分档（车道选择）")
     parser.add_argument("--base", help="基线分支/提交（默认 GITHUB_BASE_REF / push 口径）")

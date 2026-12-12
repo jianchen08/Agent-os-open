@@ -6,6 +6,8 @@ status: active
 
 # CI/CD 流水线指南
 
+> 产物文档（体系外）：面向使用方的操作说明，不参与文档体系门禁。
+
 > 灵汐系统（Agent OS）测试与持续集成完整手册
 > 适用对象：人类开发者、AI Agent、新成员
 
@@ -90,7 +92,7 @@ pip install ruff mypy
 │     channel-copy-guard,plugins-coverage,channel-per-file-coverage,      │
 │     plugins-diff-coverage,plugins-mypy-baseline：                       │
 │     插桩 + 失败数基线锁 + mypy 基线(0) + 改动行 diff 100%；             │
-│     整体覆盖率基线 2026-09-01 起挂起观察 --skip，插桩照跑）             │
+│     整体覆盖率基线 90.0 执法，2026-09-24 D1 拍板摘除 --skip）           │
 │   python-heavy-suites（重型套件，失败数基线锁）                          │
 ├─────────────────────────────────────────────────────────────────────────┤
 │  前端 / 桌面                                                            │
@@ -157,16 +159,18 @@ tests/
 │   └── report_generator.py  # 结构化报告生成器
 ├── unit/                    # 单元测试（独立模块，无外部依赖）
 ├── channels/                # 通道层测试
-├── connectors/              # 连接器测试
 ├── tools/                   # 工具测试
 ├── monitoring/              # 监控模块测试
 ├── multimodal/              # 多模态测试
 ├── suites/                  # 测试套件（按功能组织）
 ├── plugins/                 # 插件车道镜像测试（CI 必跑，分层 marker 强制）
 ├── gates/                   # 门禁自检测试
+├── ci_packs/                # CI 打包车道测试（birth assembly / checkers / e2e commit）
+├── deploy/                  # 部署脚本测试（交付清单 / seed 物化 / 装机升级 overlay）
+├── eval_bench/              # 评估基准测试
+├── signed/                  # 试点签收测试（watchdog 水位 / 报告签收行）
 ├── e2e_02/                  # 0.2 端到端测试（真实内核 + WebSocket/LLM，e2e workflow 跑）
-├── manual/                  # 手动脚本预留目录（需手动环境，当前为空，不入默认收集）
-└── test_*.py                # 各功能模块测试文件（60+ 文件）
+└── test_*.py                # 各功能模块测试文件（150+ 文件）
 ```
 
 ### 3.2 pytest 常用命令
@@ -241,7 +245,7 @@ CI 不再单独拼 pytest 命令——Python 测试车道统一经 `scripts/run_
 
 - **失败数基线锁**：失败数 > `.github/pytest-failure-baseline.txt` 基线 → CI 红（拦截增长）；≤ 基线 → 绿（允许 pre-existing 持平，修好后收紧基线并 commit 留归因）。当前基线：plugins-coverage 0 / heavy 0。
 - **mypy 基线**：`.github/mypy-baseline.txt` 现值 0，只减不增。
-- **整体覆盖率基线**：2026-09-01 用户裁定暂时挂起观察（基线检查脚本以 `--skip` 挂起，插桩与 coverage.xml 产出照跑，diff/车道门禁仍消费）；恢复 = 去掉 `scripts/run_gates.py` 对应门禁命令中的 `--skip` 参数。
+- **整体覆盖率基线**：90.0 执法（2026-09-24 D1 拍板：整体基线 100.00→90.0 并摘除 `--skip` 恢复执法，出处 `scripts/run_gates.py` 内 D1 拍板注释行）；插桩与 coverage.xml 产出照跑，diff/车道门禁照常消费。
 - e2e 与真实 LLM 链路不在 ci.yml，在独立的 `.github/workflows/e2e.yml`（`check-key` 前置 → `e2e` job 跑 `tests/e2e_02`，编译 Linux 内核 + 插件 venv/cdylib 后真机验证；schedule 定时 + push 触发）。
 
 > 完整 job 定义与触发条件以 `.github/workflows/ci.yml` / `e2e.yml` 为准。
@@ -283,7 +287,7 @@ markers = [
 
 #### 排除的测试目录
 
-`tests/manual/` 预留给需手动环境（kernel + LLM key）的脚本（无断言或命中真实外部 API），不进默认收集，避免污染 `pytest tests/`（当前为空目录）；`tests/channels/`、`tests/suites/` 等集成测试正常收集。
+`tests/channels/`、`tests/suites/` 等集成测试正常收集（原 `tests/manual/` 预留目录已不存在）；需手动环境（kernel + LLM key）的脚本当前无独立目录。
 
 ### 3.6 可用的 pytest Fixture
 
@@ -423,7 +427,7 @@ ws.onopen = () => {
   }));
 };
 
-// 出站：流式事件序列（契约真值源 config/kernel_capabilities/streaming.json）
+// 出站：流式事件序列（契约真值源 config/kernel/kernel_capabilities/streaming.json）
 ws.onmessage = (event) => {
   const msg = JSON.parse(event.data);
   // connection_confirmation → stream_start
@@ -1009,9 +1013,9 @@ def test_with_context(log_context):
 | 测试类型 | 放置位置 | 示例 |
 |----------|----------|------|
 | 模块单元测试 | `tests/test_<模块>.py` | `test_bug_fixes.py` |
-| 集成测试 | `tests/integration/` | `integration/test_pipeline.py` |
-| E2E 测试 | `tests/e2e/` | `e2e/test_full_flow.py` |
-| 工具测试 | `tests/tools/` | `tools/test_bash.py` |
+| 集成测试 | `tests/channels/`、`tests/suites/` | `channels/test_feishu.py` |
+| E2E 测试 | `tests/e2e_02/` | `e2e_02/test_05_pipeline_chat.py` |
+| 工具测试 | `tests/tools/` | `tools/test_task_permission_p0.py` |
 | 通道测试 | `tests/channels/` | `channels/test_feishu.py` |
 
 ### 9.6 注意事项
@@ -1110,3 +1114,7 @@ def test_with_context(log_context):
 | `plugins/sdk/src/agentos_plugin_sdk/logging/config.py` | 日志配置 |
 | `plugins/sdk/src/agentos_plugin_sdk/logging/formatters.py` | 日志格式化器（JSON + 结构化文本） |
 | `plugins/sdk/src/agentos_plugin_sdk/logging/context.py` | 日志上下文追踪 |
+
+## 关联功能点
+
+- [FP-JUDGMENT 统一判断与验证体系](../req/M-ENGINE/FP-JUDGMENT/FP-JUDGMENT.md)——本手册所述机械门禁（`scripts/run_gates.py`）的接线与元门禁治理见其 AC-13「门禁体系自身受治理」。

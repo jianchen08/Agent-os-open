@@ -18,16 +18,16 @@
     "tools": [
       {
         "name": "qq.send_message",
-        "description": "Send a message to a QQ user or group via OneBot HTTP API",
+        "description": "给 QQ 用户或群发消息（OneBot）",
         "input_schema": {
           "properties": {
             "user_id": {
               "type": "integer",
-              "description": "QQ user number"
+              "description": "QQ 号（私聊目标；群消息缺 group_id 时当群号用）"
             },
             "content": {
               "type": "string",
-              "description": "Message content text"
+              "description": "消息文本"
             },
             "message_type": {
               "type": "string",
@@ -39,7 +39,7 @@
             },
             "group_id": {
               "type": "integer",
-              "description": "Group ID (required for group messages)"
+              "description": "群号（message_type=group 时用，缺省取 user_id）"
             }
           },
           "required": [
@@ -51,8 +51,17 @@
         "output_schema": {
           "type": "object",
           "properties": {
-            "success": {
-              "type": "boolean"
+            "status": {
+              "type": "string",
+              "description": "OneBot 回执状态（ok=成功）"
+            },
+            "retcode": {
+              "type": "integer",
+              "description": "OneBot 返回码（0=成功）"
+            },
+            "data": {
+              "type": "object",
+              "description": "回执数据（message_id=消息 id）"
             }
           }
         },

@@ -12,7 +12,7 @@
    setns 特征错误不触发 destroy+recreate 自愈（错误如实回传）；
 5. unbind：双键解除、幂等。
 
-隔离策略：manager 顶层 import 的 decider/providers.*/hardware_profile 全部用
+隔离策略：manager 顶层 import 的 _libs.isolation_decider/providers.*/hardware_profile 全部用
 sys.modules 伪模块注入（与 test_isolation_manager.py 同款约定）；外部 provider
 桩为功能型 Fake（记录调用、可配结果），不 mock 被测对象（manager 本体真实）。
 """
@@ -45,7 +45,7 @@ pytestmark = pytest.mark.unit
 _PLUGIN_DIR = Path(__file__).resolve().parent
 
 _STUB_KEYS = (
-    "decider",
+    "_libs.isolation_decider",
     "providers",
     "providers.base",
     "providers.docker_provider",
@@ -141,7 +141,8 @@ class FakeExternalProvider:
 
 
 def _install_stubs() -> None:
-    decider = types.ModuleType("decider")
+    # decider 真源 = _libs/isolation_decider.py，桩按真源模块名安装
+    decider = types.ModuleType("_libs.isolation_decider")
 
     class IsolationUnrecoverableError(Exception):
         pass
@@ -157,7 +158,7 @@ def _install_stubs() -> None:
 
     decider.IsolationDecider = IsolationDecider
     decider.IsolationUnrecoverableError = IsolationUnrecoverableError
-    sys.modules["decider"] = decider
+    sys.modules["_libs.isolation_decider"] = decider
 
     providers_pkg = types.ModuleType("providers")
     providers_pkg.__path__ = []

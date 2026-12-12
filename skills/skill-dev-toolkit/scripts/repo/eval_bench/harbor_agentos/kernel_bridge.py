@@ -130,9 +130,7 @@ def compose_task_description(instruction: str, budget_s: float) -> tuple[str, bo
     inline = compose_dispatch_message(instruction, budget_s)
     if len(inline) <= INLINE_DESCRIPTION_MAX_CHARS:
         return inline, False
-    pointer = CONTAINER_INSTRUCTION_POINTER_TEMPLATE.format(
-        path=CONTAINER_INSTRUCTION_PATH
-    )
+    pointer = CONTAINER_INSTRUCTION_POINTER_TEMPLATE.format(path=CONTAINER_INSTRUCTION_PATH)
     return f"{pointer}\n\n{harness_time_budget_note(budget_s)}", True
 
 
@@ -208,8 +206,7 @@ class KernelBridge:
         password = admin_password or os.environ.get("AGENTOS_ADMIN_PASSWORD") or ""
         if not password:
             raise KernelBridgeError(
-                "缺少内核口令：设置 AGENTOS_ADMIN_PASSWORD 环境变量或显式传入"
-                "（口令恒读环境/参数，不落代码）"
+                "缺少内核口令：设置 AGENTOS_ADMIN_PASSWORD 环境变量或显式传入（口令恒读环境/参数，不落代码）"
             )
         self._base_url = base_url.rstrip("/")
         self._username = username
@@ -313,9 +310,7 @@ class KernelBridge:
             return "", {}
         return str(body.get("status") or ""), body
 
-    async def poll_task_status(
-        self, task_id: str, timeout_s: float
-    ) -> tuple[str, dict[str, Any]]:
+    async def poll_task_status(self, task_id: str, timeout_s: float) -> tuple[str, dict[str, Any]]:
         """轮询 task.status 至任务域终态（completed/failed/timeout）。
 
         超时返回当前快照（status 可能为 running/stopped/空——调用方按未收敛
@@ -336,8 +331,7 @@ class KernelBridge:
             now = loop.time()
             if now - last_progress >= POLL_PROGRESS_LOG_INTERVAL_S:
                 logger.info(
-                    "[KernelBridge] task 轮询进行中 | task=%s | elapsed=%ds/%ds"
-                    " | status=%s",
+                    "[KernelBridge] task 轮询进行中 | task=%s | elapsed=%ds/%ds | status=%s",
                     task_id,
                     int(now - started),
                     int(timeout_s),
@@ -346,8 +340,7 @@ class KernelBridge:
                 last_progress = now
             await asyncio.sleep(self._poll_interval_s)
         logger.warning(
-            "[KernelBridge] task 轮询预算耗尽 | task=%s | budget=%ds"
-            " | last_status=%s",
+            "[KernelBridge] task 轮询预算耗尽 | task=%s | budget=%ds | last_status=%s",
             task_id,
             int(timeout_s),
             status or "<unread>",
@@ -495,12 +488,8 @@ class KernelBridge:
         判分在 harbor verifier）。
         """
         if instruction_file_path:
-            pointer = CONTAINER_INSTRUCTION_POINTER_TEMPLATE.format(
-                path=instruction_file_path
-            )
-            description = (
-                f"{pointer}\n\n{harness_time_budget_note(poll_timeout_s)}"
-            )
+            pointer = CONTAINER_INSTRUCTION_POINTER_TEMPLATE.format(path=instruction_file_path)
+            description = f"{pointer}\n\n{harness_time_budget_note(poll_timeout_s)}"
         else:
             description = compose_dispatch_message(instruction, poll_timeout_s)
         outcome = RunOutcome(
@@ -509,9 +498,7 @@ class KernelBridge:
             dispatch_mode="task",
             instruction_file_path=instruction_file_path,
         )
-        task_id = self.create_task(
-            title=title, description=description, agent_id=agent_id, workspace=workspace
-        )
+        task_id = self.create_task(title=title, description=description, agent_id=agent_id, workspace=workspace)
         outcome.task_id = task_id
         # 任务即管道（GAP-1 统一）：引擎生成 pipeline_id = task.id
         outcome.pipeline_id = task_id
@@ -528,9 +515,7 @@ class KernelBridge:
                     status or "<unread>",
                 )
             except KernelClientError as exc:
-                logger.warning(
-                    "[KernelBridge] 孤儿任务取消失败（快照照常返回）: %s", exc
-                )
+                logger.warning("[KernelBridge] 孤儿任务取消失败（快照照常返回）: %s", exc)
         outcome.task_status = status
         result = body.get("result")
         outcome.task_result = result if isinstance(result, dict) else None
@@ -607,8 +592,7 @@ class KernelBridge:
             now = loop.time()
             if now - last_progress >= POLL_PROGRESS_LOG_INTERVAL_S:
                 logger.info(
-                    "[KernelBridge] 管道轮询进行中 | pipeline=%s | elapsed=%ds/%ds"
-                    " | status=%s",
+                    "[KernelBridge] 管道轮询进行中 | pipeline=%s | elapsed=%ds/%ds | status=%s",
                     pipeline_id,
                     int(now - started),
                     int(timeout_s),

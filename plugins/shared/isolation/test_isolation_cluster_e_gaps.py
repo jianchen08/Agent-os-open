@@ -14,7 +14,7 @@
    （委托 provider / provider 缺失返 None / 委托抛错吞掉按不存在处理）。
 4. manager.py 1101-1106：`_destroy_container_by_name` 的 wsl_native 按名删档
    委托（provider 缺失静默返回 / 删除失败如实告警）。
-5. decider.py 65-91：decide 不做可用性检查直返 / 级别不可用抛 IsolationError
+5. _libs/isolation_decider.py decide 不做可用性检查直返 / 级别不可用抛 IsolationError
    不降级 / 可用直返 / 缺键按不可用 / resolve 便捷通路 / policy_loader 属性。
 6. workspace_lifecycle.py 可达分支（288-306 显式 plain 建目录）与非 plain
    返 None；332-342 的不可达证明见「不可达残留」一节。
@@ -128,7 +128,7 @@ def _ctx(task_id: str = "t1", workspace: str | None = None) -> IsolationContext:
 # ═══════════════════════════════════════════════════════════
 
 _MANAGER_STUB_KEYS = (
-    "decider",
+    "_libs.isolation_decider",
     "providers",
     "providers.base",
     "providers.docker_provider",
@@ -142,7 +142,8 @@ _MANAGER_STUB_KEYS = (
 
 
 def _install_manager_stubs() -> None:
-    decider = types.ModuleType("decider")
+    # decider 真源 = _libs/isolation_decider.py，桩按真源模块名安装
+    decider = types.ModuleType("_libs.isolation_decider")
 
     class IsolationUnrecoverableError(Exception):
         pass
@@ -156,7 +157,7 @@ def _install_manager_stubs() -> None:
 
     decider.IsolationDecider = IsolationDecider
     decider.IsolationUnrecoverableError = IsolationUnrecoverableError
-    sys.modules["decider"] = decider
+    sys.modules["_libs.isolation_decider"] = decider
 
     providers_pkg = types.ModuleType("providers")
     providers_pkg.__path__ = []
@@ -249,7 +250,7 @@ def _load_manager() -> Any:
 
 
 def _make_manager(mod: Any) -> Any:
-    decider_cls = sys.modules["decider"].IsolationDecider
+    decider_cls = sys.modules["_libs.isolation_decider"].IsolationDecider
     return mod.IsolationManager(
         providers={IsolationLevel.CONTAINER: object()},
         decider=decider_cls(None),
@@ -378,7 +379,7 @@ class TestManagerWslNativeDelegation:
 
 
 # ═══════════════════════════════════════════════════════════
-# 5. decider（65-91）
+# 5. _libs/isolation_decider（decide/resolve/policy_loader）
 # ═══════════════════════════════════════════════════════════
 
 
@@ -400,7 +401,7 @@ def _policy(level: IsolationLevel, execution: str = "command_in_container") -> A
 
 class TestIsolationDecider:
     def _decider(self, level: IsolationLevel) -> tuple[Any, Any]:
-        mod = _load("isolation_decider_gaps_test", "decider.py")
+        mod = _load("isolation_decider_gaps_test", "../_libs/isolation_decider.py")
         loader = _FakeLoader(_policy(level))
         return mod, mod.IsolationDecider(policy_loader=loader)
 
@@ -435,7 +436,7 @@ class TestIsolationDecider:
 
     def test_resolve_skips_availability_check(self) -> None:
         """resolve 便捷通路：直取策略（不做可用性检查），保留 execution 语义。"""
-        mod = _load("isolation_decider_gaps_test", "decider.py")
+        mod = _load("isolation_decider_gaps_test", "../_libs/isolation_decider.py")
         loader = _FakeLoader(_policy(IsolationLevel.CONTAINER, "host_direct"))
         decider = mod.IsolationDecider(policy_loader=loader)
         got = decider.resolve("task_submit", "host")
@@ -444,7 +445,7 @@ class TestIsolationDecider:
 
     def test_policy_loader_property_returns_injected_instance(self) -> None:
         """policy_loader 属性暴露注入实例（同一性可观察）。"""
-        mod = _load("isolation_decider_gaps_test", "decider.py")
+        mod = _load("isolation_decider_gaps_test", "../_libs/isolation_decider.py")
         loader = _FakeLoader(_policy(IsolationLevel.CONTAINER))
         assert mod.IsolationDecider(policy_loader=loader).policy_loader is loader
 
@@ -939,5 +940,40 @@ class TestHostProviderSharedRootPath:
         )
         before = list(sys.path)
         _load("isolation_host_provider_gaps_test", "providers/host_provider.py")
+        assert sys.path == before
+        assert sys.path.count(self._SHARED_ROOT) == 1
+
+
+# ═══════════════════════════════════════════════════════════
+# 13. manager 共享根 sys.path 守卫（46-47，_libs 单源件解析前提）
+# ═══════════════════════════════════════════════════════════
+
+
+class TestManagerSharedRootPath:
+    """manager 自持共享根解析（同 §12 host_provider 先例同构）。
+
+    覆盖背景：decider 单源化后 manager 顶层 import _libs.isolation_decider，
+    本插件不经 bootstrap_plugin 引导（server.py 只注入插件目录），独占/探针
+    装载位依赖此守卫提供 _libs 解析前提。
+    """
+
+    _SHARED_ROOT = str(_PLUGIN_DIR.parents[0])  # plugins/shared
+
+    def test_absent_shared_root_inserted_on_load(self, real_providers: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        """共享根不在 sys.path → manager 装载即插入，_libs 单源件可解析。"""
+        monkeypatch.setattr(sys, "path", [p for p in sys.path if p != self._SHARED_ROOT])
+        assert self._SHARED_ROOT not in sys.path
+        _load("isolation_manager_shared_root_test", "manager.py")
+        assert self._SHARED_ROOT in sys.path
+
+    def test_present_shared_root_not_duplicated_on_load(self, real_providers: None, monkeypatch: pytest.MonkeyPatch) -> None:
+        """共享根已在表内 → 不重复插入（路径表不膨胀）。"""
+        monkeypatch.setattr(
+            sys,
+            "path",
+            [self._SHARED_ROOT, *[p for p in sys.path if p != self._SHARED_ROOT]],
+        )
+        before = list(sys.path)
+        _load("isolation_manager_shared_root_test", "manager.py")
         assert sys.path == before
         assert sys.path.count(self._SHARED_ROOT) == 1

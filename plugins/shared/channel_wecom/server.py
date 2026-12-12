@@ -106,8 +106,8 @@ async def _on_domain_event(params: dict[str, Any]) -> None:
     schema={
         "type": "object",
         "properties": {
-            "user_id": {"type": "string", "description": "WeCom user UserID"},
-            "content": {"type": "string", "description": "Message content text"},
+            "user_id": {"type": "string", "description": "企业微信 UserID"},
+            "content": {"type": "string", "description": "消息文本（msg_type=markdown 时为 Markdown）"},
             "msg_type": {
                 "type": "string",
                 "enum": ["text", "markdown"],
@@ -116,7 +116,7 @@ async def _on_domain_event(params: dict[str, Any]) -> None:
         },
         "required": ["user_id", "content"],
     },
-    description="Send a text message to a WeCom user via HTTP API",
+    description="给企业微信用户发消息（HTTP API）",
 )
 async def wecom_send_message(
     user_id: str, content: str, msg_type: str = "text"

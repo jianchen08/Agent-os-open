@@ -336,7 +336,7 @@ def _caps(monkeypatch: pytest.MonkeyPatch, state: _FakeStateCap, frontend: _Fake
     def _get(name: str):
         return handles[name]
 
-    monkeypatch.setattr(http_api, "_capability", _get)
+    monkeypatch.setattr(http_api._caps, "get_capability", _get)
 
 
 def test_write_cancel_terminal_emits_ws_after_terminal_write(monkeypatch):
@@ -468,7 +468,7 @@ def test_write_cancel_terminal_frontend_absent_is_silent(monkeypatch):
             raise KeyError(f"capability not injected: {name}")
         return {"pipeline-state": state}[name]
 
-    monkeypatch.setattr(http_api, "_capability", _get)
+    monkeypatch.setattr(http_api._caps, "get_capability", _get)
     asyncio.run(http_api._write_cancel_terminal("pipe_t1"))
     assert state.updates, "终态随写不受 WS 腿缺席影响"
 
@@ -482,6 +482,6 @@ def test_write_cancel_terminal_notify_failure_is_silent(monkeypatch):
 
     state = _FakeStateCap([_task_row("running")])
     handles = {"pipeline-state": state, "frontend": _BrokenFrontendHandle()}
-    monkeypatch.setattr(http_api, "_capability", lambda name: handles[name])
+    monkeypatch.setattr(http_api._caps, "get_capability", lambda name: handles[name])
     asyncio.run(http_api._write_cancel_terminal("pipe_t1"))
     assert state.updates, "终态随写不受推送故障影响"

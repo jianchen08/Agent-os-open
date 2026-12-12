@@ -558,7 +558,8 @@ export function handleRunFailed(eventData: RunFailedEvent) {
   pipelineStore.getState().setGenerationSettled(pipelineId, false)
   pipelineStore.getState().setRoundQueueDepth(pipelineId, 0)
   usePipelineRegistryStore.getState().applyStreamStatus(pipelineId, 'failed')
-  invalidatePipelineStates()
+  // FE-10：携带变更管道坐标 → 重拉走 ids= 点拉（只拉变更管道）
+  invalidatePipelineStates([pipelineId])
 
   if (shouldSuppressFailureCard(pipelineId)) return
   noteFailureCard(pipelineId)

@@ -32,7 +32,7 @@ pub use capability_provider::{
     register_provided_capabilities, CapabilityBridge, CapabilityRoute, McpBridge,
     ProvidedCapabilityHandler, VerificationGateLookup,
 };
-pub use enablement::{PluginEnablement, PluginProfile, ProfileEntry};
+pub use enablement::{PluginEnablement, PluginEnablementCache, PluginProfile, ProfileEntry};
 pub use error::LoaderError;
 pub use instance_config::{
     boot_load_manifest_snapshot, build_load_manifest, load_instance_config, load_tier_manifest,

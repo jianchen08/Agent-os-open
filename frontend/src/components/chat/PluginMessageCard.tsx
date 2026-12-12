@@ -29,6 +29,7 @@ interface MessageStyleProps {
  * WebviewWidget 以缺省 /webview 端点加载并在失败态显式报错，不静默）。
  * 无声明（未声明/禁用）返回 null——调用方回退默认渲染。
  */
+// eslint-disable-next-line react-refresh/only-export-components -- 声明解析纯函数（卡片渲染与单测共用），与组件同文件归置
 export function resolveMessageStyle(
   styleId: unknown,
 ): { page: PageDeclaration; pluginId: string; htmlPath?: string; widgetId?: string } | null {
@@ -92,4 +93,3 @@ export function PluginMessageCard({ instanceKey, styleId, message, fit = 'fixed'
   )
 }
 
-export default PluginMessageCard

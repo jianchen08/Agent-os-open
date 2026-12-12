@@ -58,3 +58,36 @@ export function userScopedKey(base: string): string {
   const id = currentCacheUserId()
   return id ? `ag-u:${id}:${base}` : `ag-anon:${base}`
 }
+
+/**
+ * 已被账户命名空间键取代的遗留键：`legacy` = 旧形态键名，`base` = 其后继
+ * （当前账户命名空间下的同 base 键）。后继键名与 stores/fileEditorRegistry.ts
+ * STORAGE_KEY、stores/notificationStore.ts persist name 同名。
+ */
+const SUPERSEDED_LEGACY_KEYS: ReadonlyArray<{ legacy: string; base: string }> = [
+  // 无命名空间时代的注册表裸键
+  { legacy: 'file-editor-registry', base: 'file-editor-registry' },
+  // 匿名期通知键（匿名态下后继即自身——本键现役，不回收）
+  { legacy: 'ag-anon:notification-storage', base: 'notification-storage' },
+]
+
+/**
+ * 回收已被命名空间后继取代的遗留键。每次启动执行一次，幂等。
+ *
+ * 仅当后继键在场时回收旧键：后继缺席说明该数据仍无替代，保留不丢。
+ */
+export function purgeSupersededLegacyKeys(): void {
+  try {
+    for (const { legacy, base } of SUPERSEDED_LEGACY_KEYS) {
+      const successor = userScopedKey(base)
+      if (successor === legacy) continue
+      if (localStorage.getItem(legacy) !== null && localStorage.getItem(successor) !== null) {
+        localStorage.removeItem(legacy)
+      }
+    }
+  } catch {
+    // 存储不可用（禁用/权限受限）：清理是尽力而为面，不阻断启动
+  }
+}
+
+purgeSupersededLegacyKeys()

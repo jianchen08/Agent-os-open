@@ -35,8 +35,8 @@ pytestmark = pytest.mark.unit
 
 
 def _load_task_submit_tool() -> Any:
-    """按文件路径装载 task_submit/tool.py（免裸名 ``tool`` 跨插件串扰）。"""
-    path = _SHARED_ROOT / "task_submit" / "tool.py"
+    """按文件路径装载 tasks/submit_tool.py（免裸名 ``tool`` 跨插件串扰）。"""
+    path = _SHARED_ROOT / "tasks" / "submit_tool.py"
     spec = importlib.util.spec_from_file_location("task_submit_tool_paths_canon_test", path)
     assert spec is not None, "spec_from_file_location 必命中"
     assert spec.loader is not None, "文件源 loader 必在"

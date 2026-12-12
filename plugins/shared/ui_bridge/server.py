@@ -65,15 +65,15 @@ _UI_DESCRIBE_INPUT_SCHEMA: dict[str, Any] = {
             "type": "string",
             "enum": ["sidebar"],
             "default": "sidebar",
-            "description": "界面对象区域，默认 sidebar（P0 仅侧边栏）",
+            "description": "区域（仅 sidebar）",
         },
         "client_id": {
             "type": "string",
-            "description": "前端实例标识（缺省取最近上报端）",
+            "description": "前端实例 id（缺省取最近上报端）",
         },
         "all": {
             "type": "boolean",
-            "description": "true 时返回全部端快照列表（按 received_at 降序）",
+            "description": "true=返回全部端（clients，按上报时间降序）",
         },
     },
 }
@@ -91,6 +91,11 @@ _UI_DESCRIBE_OUTPUT_SCHEMA: dict[str, Any] = {
             "description": "快照体：state{collapsed,width_ratio,active_view,unread_count}"
             " + items[] + sessions[] + actions[]",
         },
+        "clients": {
+            "type": "array",
+            "description": "all=true 时的全部端（每项 client_id/received_at/fresh/snapshot）",
+            "items": {"type": "object"},
+        },
         "error": {"type": "string"},
     },
 }
@@ -104,7 +109,7 @@ _UI_ACT_INPUT_SCHEMA: dict[str, Any] = {
         "region": {
             "type": "string",
             "default": "sidebar",
-            "description": "界面对象区域，默认 sidebar（P1 仅侧边栏）",
+            "description": "区域（仅 sidebar）",
         },
         "action": {
             "type": "string",
@@ -542,10 +547,9 @@ plugin.register_tool(
     schema=_UI_DESCRIBE_INPUT_SCHEMA,
     handler=_ui_describe_tool,
     description=(
-        "读取前端界面对象快照（P0：侧边栏）。返回 status=ok|stale|no_snapshot 与快照体"
-        "（state 视图态 4 字段 / items 侧栏项 / sessions 会话列表 / actions 支持的操作词表）；"
-        "freshness 由插件收到时刻 30s 窗口判定，过期如实 stale。可选 client_id 定向某前端实例，"
-        "all=true 返回全部端。"
+        "读取前端界面快照（侧边栏）。返回 status=ok|stale|no_snapshot 与快照体"
+        "（state/items/sessions/actions）；收到后 30s 内为 ok，过期仍返回快照但标 stale。"
+        "client_id 定向某前端实例，all=true 返回全部端。"
     ),
     output_schema=_UI_DESCRIBE_OUTPUT_SCHEMA,
     render=_UI_DESCRIBE_RENDER,
@@ -567,12 +571,11 @@ plugin.register_tool(
     schema=_UI_ACT_INPUT_SCHEMA,
     handler=_ui_act_tool,
     description=(
-        "操作前端界面对象（P1：侧边栏命令闭环）。词表封闭四动作：navigate（target=item id"
-        " 或会话 id，切侧栏视图）/ set_collapsed（collapsed=true|false 折叠侧栏）/ open_page"
-        "（page_id=插件页 id，开对应工作区页签）/ highlight（item_id 高亮侧栏项，"
-        "duration_ms ≤5000 默认 2000 自动消退）。fail-closed：未知动作/缺参/目标不在最新"
-        "快照即 rejected（reason 注明）；合法命令广播给全部前端实例，2s 内任一端 applied"
-        " 即 applied（附最新快照），否则如实 timeout。"
+        "操作前端界面（侧边栏）。四动作：navigate{target=侧栏项或会话 id}、"
+        "set_collapsed{collapsed}、open_page{page_id}、"
+        "highlight{item_id, duration_ms?≤5000 缺省 2000}。"
+        "未知动作/缺参/目标不在最新快照即 rejected（reason 注明）；"
+        "合法命令广播全部前端，2s 内任一端 applied 即 applied（附最新快照），否则 timeout。"
     ),
     output_schema=_UI_ACT_OUTPUT_SCHEMA,
     render=_UI_ACT_RENDER,

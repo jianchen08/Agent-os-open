@@ -1,4 +1,4 @@
-/**
+/** @feature FP-INTERACT 交互能力（choice 选项描述弹窗） | @ci: frontend-test
  * ChoiceDescriptionDialog.test.tsx
  *
  * 验证 Backlog 1.2: Choice 模式选项描述弹窗渲染
@@ -14,8 +14,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react'
 import React from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { InteractionCard } from '@/components/chat/InteractionCard'
-import type { InteractionCardProps } from '@/components/chat/InteractionCard'
-import type { PendingInteraction } from '@/stores/interactionStore'
+import { createCardProps, createPendingInteraction } from './testUtils'
 
 // ---------------------------------------------------------------------------
 //  Mock: lucide-react
@@ -48,43 +47,6 @@ vi.mock('@/components/ui/button', async () => (await import('./helpers/chatFlowM
 //  Mock: Dialog — 简化渲染，通过 data-testid 标识各部分
 // ---------------------------------------------------------------------------
 vi.mock('@/components/ui/dialog', async () => (await import('./helpers/chatFlowMocks')).dialogMock())
-
-// ---------------------------------------------------------------------------
-//  工厂函数
-// ---------------------------------------------------------------------------
-
-/** 创建 PendingInteraction 对象 */
-function createPendingInteraction(
-  overrides: Partial<PendingInteraction> = {},
-): PendingInteraction {
-  return {
-    requestId: 'req-1',
-    mode: 'choice',
-    title: '选择操作',
-    description: '',
-    threadId: 'thread-1',
-    tabId: 'tab-1',
-    agentId: 'agent-1',
-    timestamp: new Date().toISOString(),
-    status: 'pending',
-    ...overrides,
-  }
-}
-
-/** 创建完整的 InteractionCardProps */
-function createCardProps(
-  overrides: Partial<InteractionCardProps> = {},
-): InteractionCardProps {
-  return {
-    interaction: createPendingInteraction(
-      overrides.interaction as Partial<PendingInteraction> | undefined,
-    ),
-    onRespondChoice: overrides.onRespondChoice ?? vi.fn(),
-    onRespondText: overrides.onRespondText ?? vi.fn(),
-    onNavigateToTab: overrides.onNavigateToTab ?? vi.fn(),
-    isSubmitting: overrides.isSubmitting ?? false,
-  }
-}
 
 // ---------------------------------------------------------------------------
 //  测试

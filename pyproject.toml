@@ -241,6 +241,9 @@ unfixable = ["F401"]  # 不自动删除未使用 import（可能是 re-export）
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401", "F403"]  # __init__.py 允许未使用 import
 "tests/**" = ["B011", "PT009", "PT027"]  # 测试文件：允许 assert 调试残留与 unittest 风格断言
+# gates 测试的 AC-token 测试名（test_AC1_*）是被测「名称绑定」判据的活样例
+# （check_ac_judgment_coverage._NAME_TOKEN_RE 大小写敏感），机械转小写会破坏样例
+"tests/gates/test_check_ac_judgment_coverage.py" = ["N802"]
 "plugins/shared/channel_cli/**" = ["T201"]  # CLI 允许 print
 # isolation/manager.py 的函数内 docker 延迟导入（已标 noqa: PLC0415），
 # 其 import 排序对延迟加载场景意义有限，避免与延迟加载意图冲突

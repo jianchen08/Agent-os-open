@@ -31,13 +31,13 @@ import logging
 import os
 import sys
 import time
+import uuid
 from typing import TYPE_CHECKING, Any
 
 from agentos_plugin_sdk.bootstrap import bootstrap_plugin
 
 if TYPE_CHECKING:
     import subprocess
-    from collections.abc import Awaitable, Callable
 
 # 本地模块可达性（插件目录）+ 共享层自举（http_json 经 plugins/shared/ 裸名导入）。
 _paths = bootstrap_plugin(__file__)  # 插件目录 + plugins/shared 根入 sys.path
@@ -54,12 +54,52 @@ from _root_api import (  # noqa: E402
     parse_multipart as _parse_multipart,
 )
 from direct_store import (  # noqa: E402 — 同插件平铺模块（直存 strategy 确保/核验）
-    DIRECT_STORE_STRATEGY,
     ensure_direct_strategy,
 )
+from embedding_on_demand import (  # noqa: E402 — 同插件平铺模块（FP-EMB 按需化调度器/配置面）
+    EmbeddingOnDemand,
+    OnDemandConfig,
+    resolve_config as resolve_on_demand_config,
+)
 from memory_backend import (  # noqa: E402 — 同插件单源（tag/bank 前缀契约，B11-S5）
-    SESSION_TAG_PREFIX as _SESSION_TAG_PREFIX,
+    SESSION_TAG_PREFIX as _SESSION_TAG_PREFIX,  # noqa: F401 —— 测试符号面保留（re-export；tag 归一已平移 server_support）
     THREAD_BANK_PREFIX as _THREAD_BANK_PREFIX,
+)
+
+# server.py 无状态助手平移件（retain 重试/tag 投影/响应投影/llm.yaml 端点解析/
+# spawn 子进程支撑，文件长度闸触碰即拆，win_job 同款纪律）；re-import 保持符号面
+# ——既有测试经 server.<名字> 直调的通路不变，留驻函数（_aretain_* 等读模块状态
+# 的助手未平移）经本模块名字解析调用平移件，打桩语义不变。
+from server_support import (  # noqa: E402 — 平铺同目录；符号面保留供测试/生产引用
+    _ALLOWED_DOC_EXTS,
+    _DEFAULT_REFLECT_QUERY,
+    _RETAIN_MAX_ATTEMPTS,  # noqa: F401 —— 测试符号面保留（re-export）
+    _RETAIN_RETRY_BASE_DELAY_S,  # noqa: F401 —— 测试符号面保留（re-export）
+    _STDERR_ROTATE_BACKUP_COUNT,  # noqa: F401 —— 测试符号面保留（re-export）
+    _STDERR_ROTATE_MAX_BYTES,  # noqa: F401 —— 测试符号面保留（re-export）
+    _admin_embeddings_request,
+    _build_api_env,
+    _build_stream_log_handler,
+    _build_tag_groups,
+    _degrade_dict,
+    _deleted_from_response,
+    _direct_store_item,
+    _extract_summary_text,
+    _is_retryable_error,  # noqa: F401 —— 测试符号面保留（re-export）
+    _normalize_thread_tag,  # noqa: F401 —— 测试符号面保留（re-export）
+    _recall_final_score,
+    _recall_items,
+    _resolve_env_ref,  # noqa: F401 —— 测试符号面保留（re-export）
+    _resolve_model_endpoint,
+    _thread_tag_filters,
+    _with_retain_retry,
+)
+from spawn_policy import (  # noqa: E402 — 同插件平铺模块（spawn 判定纯函数面，零 I/O；Q6 2026-12-11）
+    VERDICT_OWN_ORPHAN,
+    SpawnRecord,
+    classify_port_occupant,
+    fail_fast_reason,
+    prune_spawn_records,
 )
 
 from agentos_plugin_sdk import AgentOSPlugin  # noqa: E402
@@ -82,6 +122,17 @@ _init_inflight: asyncio.Event | None = None
 # 后台自连任务强引用（asyncio 只弱引用任务，无强引用可能被 GC 中途回收）；
 # 亦作测试驱动锚点（await 它等待后台初始化出结果）。
 _init_task: asyncio.Task[None] | None = None
+
+# ── 向量模型按需化（FP-EMB / WP-K）────────────────────────────
+# deferred 档触发调度器与兜底轮询任务；sync 档全 None（不引入账本面）。
+# 配置在 on_load 装配（plugin.json 配置面 embedding_on_demand 五旋钮）；
+# 调度器在 _connect_backend 成功后起（client 在位才能打管理端点）。
+_on_demand_cfg: OnDemandConfig | None = None
+_on_demand: EmbeddingOnDemand | None = None
+_on_demand_task: asyncio.Task[None] | None = None
+# 兜底轮询周期（秒）：兜底间隔本身是旋钮（默认 12h），轮询只是判定节奏——
+# 本地 HTTP GET 成本可忽略，取 60s 使兜底延迟 ≤ 间隔 + 1 分钟。
+_ON_DEMAND_POLL_S = 60.0
 # 冷启动窗有界等待上限（秒）：覆盖 _wait_api_ready 的轮询窗 + bank 建立。
 # 实测冷启动（装机 2026-10-20 夜间轮）：快档 30-50s，慢档（pg0 首启建库 +
 # LiteLLM 远程 cost map 拉取退避）可达 150s+——等待窗取 150s 与就绪轮询窗
@@ -99,14 +150,8 @@ _HINDSIGHT_PORT = "8420"
 # bank_id 缺省值（多租户隔离 key 缺省；运行时由内核注入 tenant_id）
 _DEFAULT_BANK_ID = os.environ.get("HINDSIGHT_DEFAULT_BANK_ID", "default")
 
-# reflect/summarize 缺省查询（query 未提供时触发反思/巩固的通用查询）
-_DEFAULT_REFLECT_QUERY = "总结最近的记忆和经验"
-
 # 缺省回落 "default" 的一次性告警开关（租户隔离未生效必须可观测）
 _bank_default_warned = False
-
-# 允许导入的文件扩展名
-_ALLOWED_DOC_EXTS = (".txt", ".md")
 
 # 会话 bank 前缀与 session tag 前缀（单源 memory_backend，见彼处契约注）：
 # thread-tag 召回的写入/召回两侧都以此判定会话 bank。
@@ -118,67 +163,6 @@ _ALLOWED_DOC_EXTS = (".txt", ".md")
 # 触发：实际 bank 数逼近上限时改最近活跃优先）。
 _RECALL_BANK_FANOUT_CAP = 20
 
-# retain 有界重试（装机 2026-11-05 §B3）：hindsight-api 对 retain 做事实抽取时
-# 内嵌调一次 LLM（同网关上游），上游 502 窗口把抽取失败包装成 HTTP 500——抽取
-# 调用单发无重试使多 agent 并发高峰窗口记忆写入 100% 全灭（装机断流 5 天实证）。
-# 只对 5xx/网络类指数退避重试（1s/2s，共 3 次尝试），4xx 客户端错误不重试。
-_RETAIN_MAX_ATTEMPTS = 3
-_RETAIN_RETRY_BASE_DELAY_S = 1.0
-
-
-def _degrade_dict(operation: str) -> dict[str, Any]:
-    """构造统一的降级返回（_client 未就绪时）。"""
-    return {
-        "error": "hindsight not initialized",
-        "initialized": False,
-        "operation": operation,
-    }
-
-
-def _is_retryable_error(exc: BaseException) -> bool:
-    """retain 重试面分类：5xx 与网络类可重试，4xx/未知形态不重试。
-
-    hindsight_client_api（OpenAPI 生成客户端）异常面：HTTP 错误统一 ApiException
-    家族带 ``status`` 属性——5xx=ServiceException；连接层失败包装 status=0
-    （rest.py）；4xx 按 BadRequestException/UnauthorizedException 等分型。非
-    ApiException 形态按超时/传输层基类判定（aiohttp ClientError 懒导入兜底）；
-    判不出的一律不重试（重试面白名单制，避免把参数错误放大成重试风暴）。
-    """
-    status = getattr(exc, "status", None)
-    if isinstance(status, int):
-        return status == 0 or 500 <= status <= 599
-    if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
-        return True
-    try:
-        import aiohttp  # noqa: PLC0415
-    except ImportError:
-        return False
-    return isinstance(exc, aiohttp.ClientError)
-
-
-async def _with_retain_retry(call: Callable[[], Awaitable[Any]]) -> Any:
-    """retain 调用有界重试：5xx/网络类指数退避重试（1s/2s），末次失败原样上抛。
-
-    仅 retain 工具路径消费——import_document 的 chunk 并发面错误已逐块降级，
-    不走本重试（需求面=装机 §B3 retain 抽取断流）。
-    """
-    for attempt in range(1, _RETAIN_MAX_ATTEMPTS + 1):
-        try:
-            return await call()
-        except Exception as exc:  # noqa: BLE001 — 分类后不可重试即原样上抛
-            if attempt >= _RETAIN_MAX_ATTEMPTS or not _is_retryable_error(exc):
-                raise
-            delay = _RETAIN_RETRY_BASE_DELAY_S * (2 ** (attempt - 1))
-            logger.warning(
-                "[hindsight.retain] 可重试错误（attempt %d/%d），%.1fs 后重试 | error=%s",
-                attempt,
-                _RETAIN_MAX_ATTEMPTS,
-                delay,
-                str(exc)[:200],
-            )
-            await asyncio.sleep(delay)
-    raise RuntimeError("unreachable: retry loop always returns or raises")  # pragma: no cover
-
 
 async def _aretain_with_retry(**call_kwargs: Any) -> Any:
     """默认 retain（LLM 抽取）的有界重试入口。"""
@@ -188,23 +172,6 @@ async def _aretain_with_retry(**call_kwargs: Any) -> Any:
 async def _aretain_batch_with_retry(**call_kwargs: Any) -> Any:
     """批量 retain（直存 strategy 按条携带）的有界重试入口。"""
     return await _with_retain_retry(lambda: _client.aretain_batch(**call_kwargs))
-
-
-def _direct_store_item(call_kwargs: dict[str, Any]) -> dict[str, Any]:
-    """默认 retain 的单条调用参数 → aretain_batch 的直存 item（按条带 strategy）。
-
-    document_id / retain_async / operation_id 走 aretain_batch 的批级参数，
-    item 只承载内容、tags、metadata、更新语义与 strategy。
-    """
-    item: dict[str, Any] = {
-        "content": call_kwargs["content"],
-        "metadata": call_kwargs["metadata"],
-        "tags": call_kwargs["tags"],
-        "strategy": DIRECT_STORE_STRATEGY,
-    }
-    if call_kwargs.get("update_mode"):
-        item["update_mode"] = call_kwargs["update_mode"]
-    return item
 
 
 async def _wait_backend_ready(operation: str) -> None:
@@ -416,6 +383,7 @@ async def hindsight_retain(
             # id 时宁缺毋假——operation_id 是调用方幂等 id 不是落库锚点，
             # 顶替回传会让 delete/update 定向通路打到不存在的锚点。
             mem_id = str(getattr(result, "id", "") or "")
+        await _on_demand_note_write()
         return {"id": mem_id, "stored": True, "metadata": meta}
     except Exception as e:
         logger.warning("[hindsight.retain] 调用失败 | error=%s", e)
@@ -423,69 +391,6 @@ async def hindsight_retain(
 
 
 # ── A4 thread-tag 召回：把「跨 bank 召回」转化为 tag 过滤（BUG-76 用户裁定）──
-
-
-def _normalize_thread_tag(tag: str) -> str:
-    """tag 归一为会话 bank id：剥 ``session:`` 前缀后须以 ``thread-`` 开头。
-
-    Args:
-        tag: 原始 tag（"thread-X" 原生 / "session:thread-X" memory 工具注入
-            形态 / 其他业务 tag）
-
-    Returns:
-        会话 bank id；非 thread tag 返回空串。
-    """
-    value = tag.removeprefix(_SESSION_TAG_PREFIX)
-    return value if value.startswith(_THREAD_BANK_PREFIX) else ""
-
-
-def _thread_tag_filters(tags: list[str]) -> list[str]:
-    """从合并 tags 提取 thread tag（两种形态归一到 bank id），保序去重。"""
-    out: list[str] = []
-    for tag in tags:
-        normalized = _normalize_thread_tag(str(tag))
-        if normalized and normalized not in out:
-            out.append(normalized)
-    return out
-
-
-def _build_tag_groups(merged_tags: list[str], thread_tags: list[str], tags_match: str) -> list[dict[str, Any]]:
-    """thread-tag 召回的服务端布尔 tag 组（组间 AND，组内按各自 match）。
-
-    - 组 1（会话归属）：thread tag 双形态（"thread-X" 原生注入 /
-      "session:thread-X" memory 工具注入——存量记忆只有后者）any_strict：
-      任一形态命中即归属该会话，无 tag 记忆排除（无标记不可归属）；
-    - 组 2（其余过滤）：type:*（memory_type）与调用方业务 tag，沿调用方
-      tags_match 语义（缺省 any）。
-    """
-    forms: list[str] = []
-    for normalized in thread_tags:
-        for form in (normalized, f"{_SESSION_TAG_PREFIX}{normalized}"):
-            if form not in forms:
-                forms.append(form)
-    groups: list[dict[str, Any]] = [{"tags": forms, "match": "any_strict"}]
-    others = [t for t in merged_tags if not _normalize_thread_tag(str(t))]
-    if others:
-        groups.append({"tags": others, "match": tags_match or "any"})
-    return groups
-
-
-def _recall_items(result: Any) -> list[dict[str, Any]]:
-    """arecall 响应 → 条目 dict 列表（results 主字段；text 统一为 content）。"""
-    items: list[dict[str, Any]] = []
-    collection = getattr(result, "results", None)
-    if collection:
-        for item in collection:
-            if hasattr(item, "model_dump"):
-                items.append(item.model_dump())
-            elif isinstance(item, dict):
-                items.append(item)
-            else:
-                items.append({"content": str(item)})
-    for item in items:
-        if "text" in item and "content" not in item:
-            item["content"] = item.pop("text")
-    return items
 
 
 async def _recall_target_banks(own_bank: str) -> list[str]:
@@ -512,13 +417,6 @@ async def _recall_target_banks(own_bank: str) -> list[str]:
         }
     )
     return (banks + extras)[:_RECALL_BANK_FANOUT_CAP]
-
-
-def _recall_final_score(item: dict[str, Any]) -> float:
-    """召回条目相关度：RecallResult 分数在嵌套 scores.final（顶层无 score 键）。"""
-    nested = item.get("scores")
-    final = nested.get("final") if isinstance(nested, dict) else None
-    return float(final) if isinstance(final, (int, float)) else 0.0
 
 
 async def _recall_across_banks(own_bank: str, query: str, tag_groups: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -673,29 +571,6 @@ async def hindsight_reflect(bank_id: str = "", query: str = "") -> dict[str, Any
         return {"error": str(e)}
 
 
-def _extract_summary_text(result: Any) -> str:
-    """从容错提取 reflect 输出中的摘要文本（字段名多样，逐个尝试）。
-
-    Returns:
-        摘要文本；无法提取时返回空串（调用方降级）。
-    """
-    # pydantic 响应（ReflectResponse 等）先 model_dump 再提取——直接
-    # str(obj) 会得到对象 repr（summarize 摘要面预存缺陷，与 arecall
-    # 传参 TypeError 同路径）
-    if hasattr(result, "model_dump"):
-        result = result.model_dump()
-    if isinstance(result, str):
-        return result
-    if isinstance(result, dict):
-        for key in ("summary", "text", "content", "result", "reflection", "response"):
-            val = result.get(key)
-            if isinstance(val, str) and val.strip():
-                return val
-        parts = [str(v) for v in result.values() if isinstance(v, (str, int, float)) and str(v).strip()]
-        return "\n".join(parts)
-    return str(result) if result is not None else ""
-
-
 @plugin.tool(
     name="hindsight.summarize",
     schema={
@@ -836,20 +711,6 @@ async def hindsight_delete(bank_id: str = "", memory_id: str = "") -> dict[str, 
         return {"deleted": False, "error": str(e)}
 
 
-def _deleted_from_response(resp: Any) -> bool:
-    """从 DeleteDocumentResponse 取语义值 success。
-
-    模型/dict 读 success 键；None 及其它形态按客户端契约视为成功
-    （204 风格无体删除响应）。
-    """
-    if hasattr(resp, "model_dump"):
-        payload = resp.model_dump()
-        return bool(payload.get("success", True))
-    if isinstance(resp, dict):
-        return bool(resp.get("success", True))
-    return True
-
-
 async def _resolve_unit_document_id(bank_id: str, memory_id: str) -> str | None:
     """记忆单元 id → 父文档 id（documents API 只认文档 id，删除回退用）。
 
@@ -958,6 +819,7 @@ async def hindsight_import_document(
             },
             tags=["type:semantic"],
         )
+        await _on_demand_note_write()
         return {"chunks_imported": 1, "knowledge_name": name}
     except Exception as e:
         logger.warning("[hindsight.import_document] 导入失败 | error=%s", e)
@@ -1200,40 +1062,6 @@ def _load_llm_yaml() -> dict[str, Any] | None:
     return None
 
 
-def _resolve_env_ref(ref: str, env_file: dict[str, str]) -> str:
-    """解析 ``${VAR}`` 凭证引用：进程 env 优先，项目根 .env 兜底；非引用式原样返回。"""
-    if ref.startswith("${") and ref.endswith("}"):
-        var = ref[2:-1]
-        return os.environ.get(var) or env_file.get(var, "")
-    return ref
-
-
-def _resolve_model_endpoint(
-    model_id: str, llm_cfg: dict[str, Any], env_file: dict[str, str]
-) -> tuple[str, str, str, str, str] | None:
-    """llm.yaml 模型 id → (api_base, model_name, 已解析 key, provider type, 声明维度)。
-
-    解析链 models[id] → providers[entry.provider]（keys[0].api_key 为 ${VAR}
-    引用）；id 或 provider 条目缺失返回 None。api_base 与主 LLM 路径同口径
-    （llm/_config_models.py）：模型条目优先，provider 条目回退——只配在
-    provider 上的端点（如 ollama-oline）否则解析为空串。维度取模型条目
-    dimension 字段，未声明为空串（消费方据此决定是否透传）。
-    """
-    entry = (llm_cfg.get("models") or {}).get(model_id)
-    provider = (llm_cfg.get("providers") or {}).get(str((entry or {}).get("provider")))
-    if not isinstance(entry, dict) or not isinstance(provider, dict):
-        return None
-    keys = provider.get("keys") or []
-    key_ref = str(keys[0].get("api_key", "")) if keys and isinstance(keys[0], dict) else ""
-    return (
-        str(entry.get("api_base", "") or provider.get("api_base", "")),
-        str(entry.get("model_name", "")),
-        _resolve_env_ref(key_ref, env_file),
-        str(provider.get("type", "")),
-        str(entry.get("dimension") or ""),
-    )
-
-
 def _manifest_model_config() -> dict[str, str]:
     """读本插件 manifest 内联配置字段（config_files[].fields 的 name→default）。
 
@@ -1275,6 +1103,9 @@ _LOCAL_EMBEDDINGS_ENVS = {
     "HINDSIGHT_API_EMBEDDINGS_ONNX_MODEL_ID": "BAAI/bge-m3",
     "HINDSIGHT_API_EMBEDDINGS_ONNX_QUERY_PREFIX": "",
     "HINDSIGHT_API_EMBEDDINGS_ONNX_PASSAGE_PREFIX": "",
+    # bge-m3 输出维度（WP-K 按需化前提：lazy 档启动期不加载模型，迁移/建库需要
+    # 显式维度——检测值与 1024 一致，行为中性；显式声明使「不加载模型也能建库」成立）
+    "HINDSIGHT_API_EMBEDDINGS_ONNX_DIMENSIONS": "1024",
     "HF_ENDPOINT": _HF_MIRROR_ENDPOINT,
     "HF_HUB_DISABLE_XET": "1",
 }
@@ -1418,28 +1249,6 @@ def _hindsight_api_up(base_url: str) -> bool:
         return False
 
 
-# hindsight-api 子进程流日志轮转上限（10MB × 3 备份）：uvicorn/pg0 日志无界
-# 追加是磁盘泄漏面，经父侧排空线程 + RotatingFileHandler 收敛。
-_STDERR_ROTATE_MAX_BYTES = 10 * 1024 * 1024
-_STDERR_ROTATE_BACKUP_COUNT = 3
-
-
-def _build_stream_log_handler(log_path: str) -> Any:
-    """构造 hindsight-api 子进程流（stdout/stderr）轮转 handler（10MB × 3 备份）。
-
-    单独成函数便于测试断言轮转配置（maxBytes/backupCount）生效。
-    """
-    from logging.handlers import RotatingFileHandler  # noqa: PLC0415
-
-    handler = RotatingFileHandler(
-        log_path,
-        maxBytes=_STDERR_ROTATE_MAX_BYTES,
-        backupCount=_STDERR_ROTATE_BACKUP_COUNT,
-    )
-    handler.setFormatter(logging.Formatter("%(message)s"))
-    return handler
-
-
 def _spawn_stream_drain(process: Any, stream_name: str, log_path: str) -> None:
     """排空子进程指定管道流（"stdout"/"stderr"）→ 父进程侧 RotatingFileHandler（daemon 线程）。
 
@@ -1479,24 +1288,113 @@ def _spawn_stream_drain(process: Any, stream_name: str, log_path: str) -> None:
     threading.Thread(target=_drain, name=f"hindsight-{stream_name}-drain", daemon=True).start()
 
 
-def _build_api_env() -> dict:
-    """API 子进程 env：BLAS/OMP 线程钳制（P0-3，commit 爆涨方案）+ UTF-8 强制。
+# ── 向量模型按需化运行面（FP-EMB；上游最小入口 patch 的插件侧消费）────────
 
-    numpy 捆绑 OpenBLAS 按 36 线程预分配 per-thread 缓冲是 idle commit 大头
-    （装机实测真身 36 线程/commit 1956MB/驻留 19MB）。setdefault 语义=部署侧
-    显式设置优先，插件钳制只兜缺省。
 
-    PYTHONUTF8：子进程 stdout 落管道（非控制台）时 Python 按 ANSI 代码页
-    编码——zh-CN 机器为 GBK，hindsight-api 启动横幅含方块字符（U+2580 等）
-    在 GBK 下不可编码，print_banner 即 UnicodeEncodeError 秒死（装机
-    2026-10-21 实证，stderr 日志累计 41 次）。强制子进程 UTF-8 模式根除；
-    外部显式设置（部署侧已自设 PYTHONUTF8/PYTHONIOENCODING）优先。
+def _apply_on_demand_env(cfg: OnDemandConfig) -> None:
+    """deferred 档把按需化开关注入子进程 env（setdefault：显式 env 逃生口最高优先）。
+
+    API 子进程从 env 读配置（`_build_api_env` 以 os.environ.copy() 为底）；未打
+    patch 的上游对未知 env 键不敏感（惰性忽略）——退化形态=现状语义（eager+sync），
+    不破坏写入/检索。
     """
-    env = os.environ.copy()
-    env.setdefault("OPENBLAS_NUM_THREADS", "1")
-    env.setdefault("OMP_NUM_THREADS", "1")
-    env.setdefault("PYTHONUTF8", "1")
-    return env
+    if not cfg.scheduler_enabled:
+        return
+    os.environ.setdefault("HINDSIGHT_API_EMBEDDINGS_WRITE_DEFERRED", "1")
+    os.environ.setdefault("HINDSIGHT_API_EMBEDDINGS_LAZY_LOAD", "1")
+    if cfg.model_idle_unload_secs > 0:
+        os.environ.setdefault("HINDSIGHT_API_EMBEDDINGS_IDLE_UNLOAD_SECS", str(cfg.model_idle_unload_secs))
+
+
+def _resolve_on_demand_config_from(config: dict[str, Any]) -> OnDemandConfig:
+    """内核注入配置 → 按需化五旋钮（FP-EMB AC-8）。
+
+    注入形态按 config_files[].id 命名空间嵌套（内核 build_injected_config，同
+    cost_control 约定）：``{"embedding_on_demand": {...}}``；未携带/形态非 dict
+    时回落 manifest 内联字段（_manifest_model_config：设置页保存写回本文件的
+    既有约定，字段值 str 形态由 resolve_config 统一解析）。两源合并注入优先。
+    """
+    injected = config.get("embedding_on_demand") if isinstance(config, dict) else None
+    base = _manifest_model_config()
+    merged = {**base, **injected} if isinstance(injected, dict) else base
+    return resolve_on_demand_config(merged)
+
+
+async def _start_on_demand_scheduler(base_url: str) -> None:
+    """deferred 档启动触发调度器 + 兜底轮询（client 在位后调用，幂等）。
+
+    上游 patch 缺失探测：status 端点 404 = 未打 patch → 按需化不生效（上游按
+    默认 eager+sync 跑），warn 一次性留痕；调度器不起（无账本可判）。
+    """
+    global _on_demand, _on_demand_task
+    if _on_demand_cfg is None or not _on_demand_cfg.scheduler_enabled or _on_demand is not None:
+        return
+    try:
+        await asyncio.to_thread(_admin_embeddings_request, base_url, "/v1/default/embeddings/status")
+    except Exception as exc:  # noqa: BLE001 —— 404/连接失败都按 patch 缺失处理
+        logger.warning(
+            "[hindsight.on-demand] 上游 embeddings 管理端点不可达（%s）——按需化未生效，"
+            "上游按现状语义运行（eager 预载 + 写入即向量化）",
+            exc,
+        )
+        return
+
+    def _status_fn() -> Any:
+        return asyncio.to_thread(_admin_embeddings_request, base_url, "/v1/default/embeddings/status")
+
+    def _trigger_fn(reason: str) -> Any:
+        return asyncio.to_thread(_admin_embeddings_request, base_url, "/v1/default/embeddings/backfill", "POST")
+
+    _on_demand = EmbeddingOnDemand(_on_demand_cfg, status_fn=_status_fn, trigger_fn=_trigger_fn)
+    _on_demand_task = asyncio.get_running_loop().create_task(_on_demand_loop())
+    logger.info(
+        "[hindsight.on-demand] 按需化调度器已启动 | mode=%s threshold=%d import=%d backstop=%ds idle=%ds",
+        _on_demand_cfg.write_mode,
+        _on_demand_cfg.batch_threshold,
+        _on_demand_cfg.bulk_import_chunks,
+        _on_demand_cfg.backstop_interval_secs,
+        _on_demand_cfg.model_idle_unload_secs,
+    )
+
+
+async def _on_demand_loop() -> None:
+    """时间兜底轮询体：每 _ON_DEMAND_POLL_S 判一次「超间隔且有增量才跑」。"""
+    assert _on_demand is not None
+    while True:
+        await asyncio.sleep(_ON_DEMAND_POLL_S)
+        try:
+            await _on_demand.poll_tick()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 —— 轮询异常留痕，下轮继续（兜底不丢）
+            logger.warning("[hindsight.on-demand] 兜底轮询异常（下轮继续） | error=%s", exc)
+
+
+async def _stop_on_demand() -> None:
+    """收口调度器与轮询任务（on_unload 调用）。"""
+    global _on_demand, _on_demand_task
+    if _on_demand_task is not None:
+        _on_demand_task.cancel()
+        try:
+            await _on_demand_task
+        except asyncio.CancelledError:
+            pass
+        _on_demand_task = None
+    _on_demand = None
+
+
+async def _on_demand_note_write() -> None:
+    """deferred 档写后判定（攒批阈值 / 批量导入触发）。
+
+    fire-and-forget：判定/触发失败只留痕，绝不把写入本身判失败——账本仍在，
+    兜底轮询会补触发。
+    """
+    if _on_demand is None:
+        return
+    try:
+        await _on_demand.note_write()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[hindsight.on-demand] 写后触发判定失败（兜底轮询兜底） | error=%s", exc)
 
 
 def _find_port_listener_pid(port: int) -> int | None:
@@ -1548,30 +1446,114 @@ def _process_cmdline(pid: int) -> list[str]:
         return []
 
 
-def _pre_clean_port(port: int) -> str:
-    """spawn 前端口清障（P0-3：剪断'孤儿占端口→bind 失败→重试风暴'环）。
+# ── spawn 记录注册表（Q6 2026-12-11 孤儿判定收窄的依据面）──────────────
+# spawn 时生成一次性 token 经 Popen env 注入并落本面数据目录注册表（win32 上
+# Popen pid 是 venv 跳板、监听真身是其子进程，pid/cmdline[0] 不可作判据；真身
+# 继承 env，判定时读占用者环境对账）。dev 与装机各自 token+数据目录不同 →
+# 判定面天然隔离；判定纯函数在 spawn_policy.py（零 I/O）。
+_SPAWN_REGISTRY_FILENAME = "hindsight_spawn_registry.json"
+_SPAWN_TOKEN_ENV_KEY = "AGENTOS_HINDSIGHT_SPAWN_TOKEN"
 
-    占用者 cmdline 含 hindsight_api.main（孤儿判定：宿主链已断才轮得到孤儿
-    占着）→ kill_process_tree 清掉放行；被无关活进程占用 → fail-fast（不静默
-    换端口——换端口会让孤儿继续占着 commit 不放）。无占用直接放行。
+
+def _resolve_data_dir() -> str:
+    """数据目录解析单源（on_load 与 spawn 记录注册表共用）：config→env→插件目录兜底。"""
+    config = plugin.get_config() or {}
+    return str(
+        config.get("data_dir")
+        or os.environ.get("HINDSIGHT_DATA_DIR")
+        or os.path.join(_THIS_DIR, "data", "hindsight")
+    )
+
+
+def _spawn_registry_path() -> str:
+    """本安装面 spawn 记录注册表路径（数据目录单源解析）。"""
+    return os.path.join(_resolve_data_dir(), _SPAWN_REGISTRY_FILENAME)
+
+
+def _load_spawn_records(registry_path: str) -> list[SpawnRecord]:
+    """读 spawn 记录注册表；缺失/损坏按无记录处理（占用者一律按非自起 fail-fast）。"""
+    try:
+        with open(registry_path, encoding="utf-8") as f:
+            raw = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        # 损坏注册表保守按无记录处理（不清任何占用者），warn 留痕可排查
+        logger.warning(
+            "[hindsight] spawn 记录注册表读取失败（按无记录处理）| path=%s error=%s",
+            registry_path,
+            exc,
+        )
+        return []
+    entries = raw.get("records") if isinstance(raw, dict) else raw
+    if not isinstance(entries, list):
+        return []
+    return [rec for entry in entries if isinstance(entry, dict) and (rec := SpawnRecord.from_dict(entry)) is not None]
+
+
+def _record_spawn(token: str, port: int, venv_python: str, data_dir: str) -> None:
+    """spawn 成功后登记 spawn 记录（best-effort：写失败 warn 不阻断 spawn——代价
+    仅是本进程留下的 stale 孤儿下次不自愈、按 fail-fast 人工处置）。"""
+    registry_path = os.path.join(data_dir, _SPAWN_REGISTRY_FILENAME)
+    try:
+        records = _load_spawn_records(registry_path)
+        spawned_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        records.append(SpawnRecord(token=token, port=port, venv_python=venv_python, spawned_at=spawned_at))
+        payload = {"records": [rec.to_dict() for rec in prune_spawn_records(records)]}
+        os.makedirs(os.path.dirname(registry_path), exist_ok=True)
+        tmp_path = f"{registry_path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, registry_path)  # noqa: PTH105 —— 与本函数 os.path 风格一致（knowledge_base.py:614 同款先例）
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "[hindsight] spawn 记录登记失败（后续自愈面退化为 fail-fast）| path=%s error=%s",
+            registry_path,
+            exc,
+        )
+
+
+def _read_process_env_token(pid: int) -> str | None:
+    """读占用者进程环境的 spawn token（真身继承跳板 env，win32 判据的关键一跳）。
+
+    读不到（AccessDenied/进程已消失/键缺失）返回 None → 判定按非自起 fail-fast
+    （既有「未知占用者」契约）。environ 键在 Windows 大小写不敏感，遍历对账。
+    """
+    import psutil  # noqa: PLC0415
+
+    try:
+        env = psutil.Process(pid).environ()
+    except (psutil.Error, OSError, ValueError):
+        return None
+    return next((str(v) for k, v in env.items() if k.upper() == _SPAWN_TOKEN_ENV_KEY and v), None)
+
+
+def _pre_clean_port(port: int) -> str:
+    """spawn 前端口清障（Q6 2026-12-11 孤儿判定收窄：只清本安装面自己拉起过的）。
+
+    判定（纯函数 spawn_policy.classify_port_occupant，依据=spawn 记录注册表）：
+    占用者 env 里的 spawn token 与记录命中（token+端口+api 模块三要件）→ 本面
+    stale 孤儿，kill_process_tree(监听者 pid) 清掉放行（跨重启自愈保留）；其余
+    一律不清 fail-fast（hindsight-api=疑似另一安装面；无关/未知=既有契约）。
+    代价（裁定已接受）：旧版遗留、无 token 的真孤儿不再自动清。
     """
     pid = _find_port_listener_pid(port)
     if pid is None:
         return f"clear({port})"
     cmdline = _process_cmdline(pid)
-    if any("hindsight_api.main" in part for part in cmdline):
+    token = _read_process_env_token(pid)
+    records = _load_spawn_records(_spawn_registry_path())
+    verdict = classify_port_occupant(cmdline, token, port, records)
+    if verdict == VERDICT_OWN_ORPHAN:
         killed = kill_process_tree(pid)
         logger.warning(
-            "[hindsight] 端口 %s 被孤儿 hindsight-api 占用（PID=%s），已清障：%s",
+            "[hindsight] 端口 %s 占用者命中本安装面 spawn 记录（PID=%s，本面 stale 孤儿），已清障：%s",
             port,
             pid,
             killed,
         )
         return f"killed-{pid}"
-    raise RuntimeError(
-        f"[hindsight] 端口 {port} 被无关活进程占用 PID={pid} cmdline={cmdline}——"
-        "按 fail-fast 拒绝 spawn（不静默换端口）；请人工处置占用者后重试"
-    )
+    raise RuntimeError(fail_fast_reason(verdict, port, pid, cmdline))
 
 
 # win32 Job Object 钉死/恢复簇平移至 win_job.py（文件长度闸触碰即拆，
@@ -1623,6 +1605,12 @@ def _start_api_server(port: int, data_dir: str) -> tuple[subprocess.Popen[bytes]
     # 进程内 BLAS 多线程无收益，单线程化把子进程 commit 从 ~940MB 压到 ~310MB。
     # （钳制装配收口为 _build_api_env，含 OMP；外部显式设置优先。）
     _api_env = _build_api_env()
+    # Q6：一次性 spawn token 经 env 注入（上游 API 惰性忽略未知键；不走命令行
+    # 参数防 argparse 拒识；不动 _build_api_env 的 setdefault 语义）。win32 上
+    # Popen pid 是 venv 跳板、监听真身是其子进程——真身继承本 env，注册表凭
+    # token 对账，pid/解释器路径都不可作判据。
+    _spawn_token = uuid.uuid4().hex
+    _api_env[_SPAWN_TOKEN_ENV_KEY] = _spawn_token
     _suspended = sys.platform == "win32"
     process = subprocess.Popen(
         [_venv_python, "-m", "hindsight_api.main", "--port", str(port), "--host", "127.0.0.1"],
@@ -1637,6 +1625,9 @@ def _start_api_server(port: int, data_dir: str) -> tuple[subprocess.Popen[bytes]
     # P0-3 Job Object 钉死：宿主死亡（含 panic 崩溃路径）孙进程整树陪葬，
     # 孤儿结构性归零（孤儿环=bind 冲突重试风暴的根，见方案 §3-P0-3）。
     _pin_process_to_job(process, suspended=_suspended)
+    # Q6：spawn 成功即登记 spawn 记录（token+端口落本面数据目录注册表）——
+    # 跨进程重启判「自己拉起过的」唯一依据（_pre_clean_port 收窄语义）。
+    _record_spawn(_spawn_token, port, _venv_python, data_dir)
     _spawn_stream_drain(process, "stderr", _stderr_path)
     _spawn_stream_drain(process, "stdout", _stdout_path)
     logger.info(
@@ -1853,7 +1844,7 @@ def _uv_executable() -> str | None:
 
 
 def _aux_provision_cmds(plugin_dir: str) -> list[list[str]]:
-    """供给命令序列（uv 路径）：uv venv --clear + uv pip install + 剪除步，三步。
+    """供给命令序列（uv 路径）：uv venv --clear + uv pip install + 剪除步 + 上游 patch 步，四步。
 
     落点 = 用户空间登记处（_aux_venv_landing_dir）：装机同步只镜像插件目录，
     登记处不在抹除半径内（R2 事故面）。
@@ -1864,8 +1855,9 @@ def _aux_provision_cmds(plugin_dir: str) -> list[list[str]]:
     用只读解析器会指向别的路径 → uv pip install exit 2，R2 实证）。
 
     第三步剪除 = requirements.txt 头注既定的卫生步（非功能要件）：上游依赖
-    解析会装回 240MB 的 claude.exe，重建后必须重跑剪除；失败不判供给失败
-    （执行处 _provision_aux_venv 对第三步宽容）。
+    解析会装回 240MB 的 claude.exe，重建后必须重跑剪除；失败不判供给失败。
+    第四步 = 上游最小入口 patch 应用（WP-K/FP-EMB，幂等）：未打 patch 的上游按
+    现状语义运行，按需化静默退化，同为卫生步不判供给失败。
     """
     uv = _uv_executable() or "uv"
     landing = _aux_venv_landing_dir(plugin_dir)
@@ -1882,11 +1874,27 @@ def _aux_provision_cmds(plugin_dir: str) -> list[list[str]]:
             os.path.join(plugin_dir, "requirements.txt"),
         ],
         [uv, "pip", "uninstall", "claude-agent-sdk", "--python", venv_python],
+        _upstream_patch_cmd(venv_python, landing, plugin_dir),
+    ]
+
+
+def _upstream_patch_cmd(venv_python: str, landing: str, plugin_dir: str) -> list[str]:
+    """供给第四步：对刚装好的 hindsight_api 应用上游最小入口 patch（WP-K/FP-EMB）。
+
+    幂等（patches/apply_upstream_patch.py 自带已应用判定）；卫生步语义——未打
+    patch 的上游按现状语义运行（eager 预载 + 写入即向量化），按需化静默退化为
+    现状，不影响启动。
+    """
+    return [
+        venv_python,
+        os.path.join(plugin_dir, "patches", "apply_upstream_patch.py"),
+        "--aux-venv-root",
+        landing,
     ]
 
 
 def _aux_fallback_provision_cmds(plugin_dir: str) -> list[list[str]]:
-    """降级供给命令（uv 缺席）：标准库 venv + pip 重建 + 同款剪除，三步。
+    """降级供给命令（uv 缺席）：标准库 venv + pip 重建 + 同款剪除 + 同款 patch，四步。
 
     electron 拉起链无 uv 时旧口径直接 raise → 辅助 venv 永不自愈 → on_load
     永久降级（R2 实证）。降级路径同落点、同 requirements.txt，仅解析器换标准库
@@ -1906,13 +1914,15 @@ def _aux_fallback_provision_cmds(plugin_dir: str) -> list[list[str]]:
             os.path.join(plugin_dir, "requirements.txt"),
         ],
         [venv_python, "-m", "pip", "uninstall", "-y", "claude-agent-sdk"],
+        _upstream_patch_cmd(venv_python, landing, plugin_dir),
     ]
 
 
 def _aux_provision_plan(plugin_dir: str) -> list[list[str]]:
-    """供给命令计划：uv 可用走 uv 三步；否则走标准库 venv+pip 降级三步。
+    """供给命令计划：uv 可用走 uv 四步；否则走标准库 venv+pip 降级四步。
 
-    第三步恒为 claude-agent-sdk 剪除（两路径同语义，见 requirements.txt 头注）。
+    第三步恒为 claude-agent-sdk 剪除（两路径同语义，见 requirements.txt 头注）；
+    第四步恒为上游最小入口 patch 应用（WP-K/FP-EMB，幂等卫生步）。
     """
     if _uv_executable() is not None:
         return _aux_provision_cmds(plugin_dir)
@@ -1923,13 +1933,14 @@ async def _provision_aux_venv(plugin_dir: str) -> None:
     """顺序执行供给命令；失败/超时以可读错误上抛（调用方 warn 降级）。
 
     供给计划二选一（_aux_provision_plan）：uv 可用 → uv venv + uv pip install +
-    剪除；uv 缺席（electron 拉起链，2026-10-21 装机实证）→ 标准库 venv + pip
-    重建 + 同款剪除（同落点、同清单，仅解析器不同）——不再因缺 uv 直接放弃自愈。
+    剪除 + 上游 patch；uv 缺席（electron 拉起链，2026-10-21 装机实证）→ 标准库
+    venv + pip 重建 + 同款剪除 + 同款 patch（同落点、同清单，仅解析器不同）——
+    不再因缺 uv 直接放弃自愈。
 
     宽容边界（按命令序位）：计划前两步 = 功能要件（venv 重建 + 装依赖），
-    失败/超时上抛；第三步起 = 卫生步（claude-agent-sdk 剪除，requirements.txt
-    头注既定）——该包全惰性导入，卸载失败只损 240MB 磁盘不损功能，失败/超时
-    仅 warn 留痕继续，不判供给失败。
+    失败/超时上抛；第三步起 = 卫生步（claude-agent-sdk 剪除 + 上游最小入口
+    patch 应用）——剪除失败只损 240MB 磁盘、patch 失败按需化退化现状语义，
+    均不损功能，失败/超时仅 warn 留痕继续，不判供给失败。
     """
     landing = _aux_venv_landing_dir(plugin_dir)
     os.makedirs(os.path.dirname(landing), exist_ok=True)
@@ -2040,6 +2051,8 @@ async def _connect_backend(port: str, data_dir: str) -> None:
         _DEFAULT_BANK_ID,
         os.environ.get("HINDSIGHT_API_LLM_MODEL"),
     )
+    # deferred 档：client 在位后启动按需化调度器（攒批/导入/兜底三路触发）。
+    await _start_on_demand_scheduler(base_url)
 
 
 async def _on_load_init(ready: asyncio.Event) -> bool:
@@ -2049,7 +2062,7 @@ async def _on_load_init(ready: asyncio.Event) -> bool:
     返回，等待者由 _connect_then_ready 出口唤醒；False（辅助 venv 后台自愈
     分支）由 on_load 出口立即唤醒——供给期工具面快速降级，既有语义不变。
     """
-    global _client, _DEFAULT_BANK_ID, _api_process, _init_task
+    global _client, _DEFAULT_BANK_ID, _api_process, _init_task, _on_demand_cfg
 
     config = plugin.get_config() or {}
     # 单键：default_bank_id（与 env HINDSIGHT_DEFAULT_BANK_ID 同名）。
@@ -2059,10 +2072,15 @@ async def _on_load_init(ready: asyncio.Event) -> bool:
     if cfg_default_bank:
         _DEFAULT_BANK_ID = str(cfg_default_bank)
 
-    # 数据目录(pg0 数据存放)
-    data_dir = (
-        config.get("data_dir") or os.environ.get("HINDSIGHT_DATA_DIR") or os.path.join(_THIS_DIR, "data", "hindsight")
-    )
+    # 向量模型按需化（FP-EMB）：五旋钮经插件配置面解析（注入命名空间优先、
+    # manifest 内联字段兜底——设置页保存写回 plugin.json，与本插件既有约定同源）；
+    # deferred 档在 spawn 前注入开关 env（_build_api_env 复制 os.environ → API
+    # 子进程生效）。
+    _on_demand_cfg = _resolve_on_demand_config_from(config)
+    _apply_on_demand_env(_on_demand_cfg)
+
+    # 数据目录(pg0 数据存放；解析单源 _resolve_data_dir——spawn 记录注册表同源)
+    data_dir = _resolve_data_dir()
     os.makedirs(data_dir, exist_ok=True)
 
     # LLM/embedding 环境变量(hindsight-api 从 env 读取配置)
@@ -2114,6 +2132,7 @@ async def _connect_then_ready(port: str, data_dir: str, ready: asyncio.Event) ->
 async def _on_unload(params: dict[str, Any]) -> None:
     """Cleanup hindsight client and stop api server on unload."""
     global _client, _api_process
+    await _stop_on_demand()
     if _client is not None:
         try:
             aclose = getattr(_client, "aclose", None)
@@ -2358,16 +2377,14 @@ async def _handle_kb_domain(
             filename = file_field.get("filename") or "upload"
             mime_type = file_field.get("content_type") or "application/octet-stream"
             data = file_field.get("data") or b""
-            return _ok(
-                _json_response(
-                    await kb.upload_document(
-                        filename=str(filename),
-                        content=data,
-                        mime_type=str(mime_type),
-                        headers=headers,
-                    )
-                )
+            upload_result = await kb.upload_document(
+                filename=str(filename),
+                content=data,
+                mime_type=str(mime_type),
+                headers=headers,
             )
+            await _on_demand_note_write()
+            return _ok(_json_response(upload_result))
         # GET /tags
         if sub == "/tags" and method == "GET":
             return _ok(_json_response(await kb.list_tags(headers=headers)))

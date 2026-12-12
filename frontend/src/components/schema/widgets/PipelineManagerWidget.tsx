@@ -24,6 +24,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { openTaskSceneTab } from '@/components/workspace/taskScene/taskSceneTab'
+import { PIPELINE_STATES_FALLBACK_INTERVAL } from '@/constants/query'
 import { useAgentsQuery } from '@/hooks/queries/useAgentsQuery'
 import { useAllTasksQuery } from '@/hooks/queries/useAllTasksQuery'
 import { invalidateLongTermTasks } from '@/hooks/queries/useLongTermTasksQuery'
@@ -33,11 +34,10 @@ import { useSessionsQuery } from '@/hooks/queries/useSessionsQuery'
 import { useAsyncResource } from '@/hooks/useAsyncResource'
 import { useElementVisible } from '@/hooks/useElementVisible'
 import { useVisibleRefetch } from '@/hooks/useVisibleRefetch'
-import { deletePipeline, mapStateInfoToViewModel, type PipelineStateEntryViewModel } from '@/services/api/pipelines'
+import { deletePipeline, mapStateInfoToViewModel, type PipelineStateEntryViewModel, type PipelineStateIndexEntry } from '@/services/api/pipelines'
 import { deleteProject, deleteTask } from '@/services/api/tasks'
 import { queryKeys } from '@/services/query/queryKeys'
 import { runPipelineRowAction, runTaskRowAction } from '@/services/taskRowActions'
-import { pipelineRowActions } from './pipelineRowLifecycle'
 import { openFolderWithFeedback } from '@/services/workspaceFolderOpener'
 import { useContextUsageStore } from '@/stores/contextUsageStore'
 import { useNotificationStore } from '@/stores/notificationStore'
@@ -63,7 +63,7 @@ import {
   resolveThreadTop,
   type PipelineTreeNode,
 } from './PipelineManagerTreeParts'
-import { pipelineRowLifecycleFields, pipelineRowTimeFields, taskRowTimeFields } from './pipelineRowLifecycle'
+import { pipelineRowActions, pipelineRowLifecycleFields, pipelineRowTimeFields, taskRowTimeFields  } from './pipelineRowLifecycle'
 import { resolveAgentLabel } from './pipelineShortLabel'
 import {
   entryShowsRunning,
@@ -152,8 +152,9 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
   /** 管道 runs 快照（query 化：queryKeys.pipelineRuns，30s 兜底轮询 + WS 流式事件增量） */
   const runsQuery = usePipelineRunsQuery(panelVisible ? undefined : false)
   const registryRuns = useMemo(() => runsQuery.data ?? EMPTY_RUNS, [runsQuery.data])
-  /** 管道 state 摘要（query 化：queryKeys.pipelineStates；states 侧失败仅 runs 快照仍可用） */
-  const statesQuery = usePipelineStatesQuery(panelVisible ? undefined : false)
+  /** 管道 state 索引（query 化：queryKeys.pipelineStates；FE-10：可见时 5min 单一
+   *  低频兜底 + 事件失效化，缓存只落白名单投影；states 侧失败仅 runs 快照仍可用） */
+  const statesQuery = usePipelineStatesQuery(panelVisible ? PIPELINE_STATES_FALLBACK_INTERVAL : false)
   const registryStates = useMemo(() => statesQuery.data ?? EMPTY_STATES, [statesQuery.data])
   const registryStatesError = statesQuery.error
   /** 实时 token 用量（cost_update 事件驱动） */
@@ -447,10 +448,20 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
   const [sessionFilter, setSessionFilter] = useState<string | null>(null)
   /** 当前活跃会话（聊天侧切换会话时驱动会话筛选联动） */
   const activeSessionId = useSessionStore((s) => s.activeSessionId)
+  // 状态筛选是否已被用户手动改过：面板可能在登录前挂载（此时缺省只显示
+  // 「运行中」），登录后活跃会话到达应回到「有活跃会话 → 不筛状态」的
+  // 既定缺省；用户已手动选过则保留其选择。
+  const statusFilterTouchedRef = useRef(false)
   // 会话筛选 = 活跃会话（聊天侧切换即跟随；× 清除后保持到下一个会话选择动作）
   // ——行级会话钉住入口已下线（挤占行内操作区并把其后操作按钮挤出屏幕外）
   useEffect(() => {
     setSessionFilter(activeSessionId)
+  }, [activeSessionId])
+  useEffect(() => {
+    if (!activeSessionId || statusFilterTouchedRef.current) return
+    setStatusFilters((prev) =>
+      prev.size === 1 && prev.has('running') ? new Set<string>() : prev,
+    )
   }, [activeSessionId])
   /** 树子级展开 key 集合（点击展开/收起，默认收起——树是点击展开） */
   const [treeOpenKeys, setTreeOpenKeys] = useState<Set<string>>(new Set())
@@ -532,6 +543,17 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
         : await deletePipeline(pipelineDeleteTarget.pipelineId)
       if (!ok) throw new Error('删除请求失败')
       queryClient.invalidateQueries({ queryKey: queryKeys.pipelineRuns })
+      // states 增量模式下删除不自纠正（updated_since 只回有更新的行，FP-PSLIST）：
+      // 定点移除缓存条目，删除即时生效；后续全量重拉再对账
+      queryClient.setQueryData<Record<string, PipelineStateIndexEntry>>(
+        queryKeys.pipelineStates,
+        (old) => {
+          if (!old) return old
+          const next = { ...old }
+          delete next[pipelineDeleteTarget.pipelineId]
+          return next
+        },
+      )
       queryClient.invalidateQueries({ queryKey: queryKeys.pipelineStates })
       queryClient.invalidateQueries({ queryKey: queryKeys.pipelineAllTasks })
       invalidateLongTermTasks()
@@ -574,6 +596,11 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
 
   /** 按类型 + 状态 + 会话 + 关键词筛选管道条目（各维度 AND 叠加，谓词在
    *  PipelineManagerFilterBar 单源） */
+  const handleStatusFiltersChange = useCallback((next: Set<string>) => {
+    statusFilterTouchedRef.current = true
+    setStatusFilters(next)
+  }, [])
+
   const filteredPipelineEntries = useMemo(
     () =>
       pipelineEntries.filter((entry) =>
@@ -699,8 +726,9 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
     for (const [taskId, node] of taskRowNodes) {
       // 项目挂靠优先：登记命中的任务挂项目分组节点（项目不是管道，不能当 lineage 父）
       const projId = projectOfTask.get(taskId)
-      if (projId && projectNodeKeys.has(projId)) {
-        pushChild(projectNodeKeys.get(projId)!, node)
+      const projKey = projId !== undefined ? projectNodeKeys.get(projId) : undefined
+      if (projKey !== undefined) {
+        pushChild(projKey, node)
         continue
       }
       const parentTaskId = parentTaskOf.get(taskId)
@@ -723,7 +751,7 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
       const tmeta = t?.metadata as Record<string, unknown> | undefined
       // thread_id 在 TaskModel.metadata 中（API 顶层无此字段）
       const tid = String(t?.thread_id ?? t?.threadId ?? tmeta?.thread_id ?? tmeta?.threadId ?? '')
-      const topKey = tid && threadTop.has(tid) ? threadTop.get(tid)! : ''
+      const topKey = tid && threadTop.has(tid) ? (threadTop.get(tid) ?? '') : ''
       const resolvedTop =
         topKey && topKey !== node.key ? ensureAnchorNode(topKey, anchorCtx) : undefined
       if (resolvedTop) {
@@ -968,7 +996,7 @@ export function PipelineManagerWidget({ focusTaskId }: { focusTaskId?: string })
         keyword={keyword}
         setKeyword={setKeyword}
         statusFilters={statusFilters}
-        setStatusFilters={setStatusFilters}
+        setStatusFilters={handleStatusFiltersChange}
         sessionFilter={sessionFilter}
         clearSessionFilter={() => {
           setSessionFilter(null)

@@ -287,6 +287,8 @@ const ORPHAN_THREAD_TASKS: Record<string, unknown>[] = [
 vi.mock('@/hooks/queries/usePipelineRunsQuery', () => ({
   usePipelineRunsQuery: pmSeed.usePipelineRunsQuery,
   usePipelineStatesQuery: pmSeed.usePipelineStatesQuery,
+  // 详情展开按 ids= 点拉（FE-10）：播种行即全量行（EntryDetail 错误/归因行数据源）
+  usePipelineStateDetailQuery: pmSeed.usePipelineStateDetailQuery,
   // 打开对话委托链（openEntryConversation）的非组件读/写面——接线后本文件
   // 的分流用例走真实模块路径，mock 须供齐两口（pmSeed 容器即断言面）
   readPipelineRuns: pmSeed.readPipelineRuns,

@@ -124,7 +124,10 @@ def main(argv: list[str] | None = None) -> int:
         help="装机基线路径（ADR 惯例 <user_root>/plugin-baseline.json，装机即 APPDATA 下 agentos 目录）",
     )
     parser.add_argument(
-        "--pack-root", type=Path, required=True, help="包内种子树所在根（含 plugins/shared 子树，装机即 <安装位>\\resources）"
+        "--pack-root",
+        type=Path,
+        required=True,
+        help="包内种子树所在根（含 plugins/shared 子树，装机即 <安装位>\\resources）",
     )
     args = parser.parse_args(argv)
 

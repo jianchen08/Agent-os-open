@@ -12,7 +12,7 @@ project_types:
     # schema_summary：工具 schema 中该类型的映射说明（运行时由本文件生成
     # project_type 的枚举与描述——唯一真值在本文件，plugin.json 为同步投影，
     # 由 TestManifestSchemaLockstep 锁步校验）
-    schema_summary: "Godot 4 游戏项目——出生即装两个宿主插件 addons/agentos（宿主桥：9600 探活/取上下文 + 选中引用推送）与 addons/godot_mcp（godot-mcp-go 执行面通道，配 godot_run 工具），并写入 project.godot [editor_plugins] 启用（清单缺失则脚手架最小 project.godot）；godot_run 执行面按任务 workspace 自动路由到本工程（编辑器打开即接线），机器 env 只需 GODOT_MCP_BIN"
+    schema_summary: "Godot 4 游戏项目——出生装 addons/agentos（宿主桥）与 addons/godot_mcp（godot_run 执行面通道），并写入 project.godot [editor_plugins] 启用"
     # 自动识别标记：项目文件夹存在该文件 → 视为 godot 项目
     detect_file: project.godot
     # CI 包装配（设计 docs/working/项目类型CI包设计_20261030.md §4.1）：出生装入

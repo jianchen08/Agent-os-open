@@ -22,13 +22,20 @@ import pytest
 _SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "gen_req_reverse_index.py"
 _REPO = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("gen_req_reverse_index", _SCRIPT)
-assert _spec is not None and _spec.loader is not None
+assert _spec is not None
+assert _spec.loader is not None
 _mod = importlib.util.module_from_spec(_spec)
 sys.modules.setdefault("gen_req_reverse_index", _mod)
 _spec.loader.exec_module(_mod)
+_gm_spec = importlib.util.spec_from_file_location("graph_model", _REPO / "scripts" / "graph_model.py")
+assert _gm_spec is not None
+assert _gm_spec.loader is not None
+_gm = importlib.util.module_from_spec(_gm_spec)
+sys.modules.setdefault("graph_model", _gm)
+_gm_spec.loader.exec_module(_gm)
 
 
-@pytest.fixture()
+@pytest.fixture
 def req_tree(tmp_path: Path) -> Path:
     """最小 req 目录：双 rq 共享 Python 载体 + Rust 载体 + 缺位载体 + 模板/README。"""
     req_dir = tmp_path / "docs" / "req" / "features"
@@ -103,15 +110,25 @@ def test_rq_ids_come_from_real_scanned_set(req_tree: Path) -> None:
 def test_live_repo_index_real_chain() -> None:
     """活体：真实 docs/req 全集生成非空索引，样例关联可复现（真实链路兜底）。
 
-    断言性质而非具体条目数（req 集合会增长）：RQ-APV-01 的样例载体
-    test_approval_m1.py 关联稳定存在，且 rq_id 全部来自真实 docs/req stem 集。
+    断言性质而非具体条目数（req 集合会增长；同一载体可被多条需求共享）：
+    RQ-APV-01 的样例载体 test_approval_m1.py 关联稳定存在，且 rq_id 全部来自
+    真实 docs/req stem 集。
     """
     index = _mod.build_index(_REPO)
     assert len(index) >= 5  # 三层 req（features/modules/project）均有代码载体
-    assert index["plugins/shared/human/test_approval_m1.py"] == ["RQ-APV-01"]
+    assert "RQ-APV-01" in index["plugins/shared/human/test_approval_m1.py"]
     real_stems = {p.stem for p in (_REPO / "docs" / "req").rglob("*.md")}
     for rqs in index.values():
         assert set(rqs) <= real_stems
+
+
+def test_rendered_frontmatter_within_doc_gate_enums() -> None:
+    """落盘件的 frontmatter 须落在文档门禁的枚举内（真值单源 = graph_model，
+    与 check_doc_frontmatter 同一集合）；类型 / 状态 / doc_id 三字段逐项判。"""
+    fields, _ = _gm.parse_frontmatter(_mod.render_markdown({"tests/a/test_x.py": ["RQ-A"]}))
+    assert fields["type"] in _gm.DOC_TYPES
+    assert fields["status"] in _gm.DOC_STATUSES
+    assert _gm.DOC_ID_RE.match(fields["doc_id"])
 
 
 def test_json_output_roundtrip(req_tree: Path) -> None:

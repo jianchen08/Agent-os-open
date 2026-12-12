@@ -387,158 +387,235 @@ export function mapBackendMessageToMessage(
   }
 }
 
-/** 消除合并组内 part.sequence 的冲突，保持每条消息内 parts 的逻辑顺序
- * （渲染层 buildFragmentsFromParts 按 part.sequence 数值升序渲染）。
+function isToolCallPart(part: MessagePart): part is ToolCallPart {
+  return part.type === 'tool_call'
+}
+
+/**
+ * assistant 消息的注入缓存项：tools = 注入所依据的紧随 tool 消息（身份元组），
+ * out = 注入后的副本。
  */
-function dedupePartSequences(partsByMessage: MessagePart[][]): MessagePart[] {
-  const result: MessagePart[] = []
-  const seen = new Set<number>()
-  // 组内最大 sequence：续接基准，随处理推进单调递增
-  let maxSeq = 0
-  for (const group of partsByMessage) {
-    for (const p of group) {
-      const seq = p.sequence
-      if (seq != null && !seen.has(seq)) {
-        // 无冲突：保留原 sequence，仅更新基准
-        seen.add(seq)
-        if (seq > maxSeq) maxSeq = seq
-        result.push(p)
-      } else {
-        // 冲突或缺失：从当前最大 sequence +1 续接，保证单调且不与已有值碰撞
-        maxSeq += 1
-        while (seen.has(maxSeq)) maxSeq += 1
-        seen.add(maxSeq)
-        p.sequence = maxSeq
-        result.push(p)
-      }
+interface AbsorbedAssistant {
+  tools: Message[]
+  out: Message
+}
+
+const absorbCache = new WeakMap<Message, AbsorbedAssistant>()
+
+/**
+ * 把 messages[index] 这条 assistant 之后紧随的 tool 消息的结果注入其 tool_call
+ * part，返回 [注入后的副本, 紧随 tool 消息之后的位置]。tool 消息本身不消费丢弃。
+ *
+ * 注入落在源 part 对象上（副本的 parts 数组与源消息共享 part 对象）——冷路径的
+ * tool 结果因此对 store 数据同样可见，preserveExistingToolResults 的结果保全
+ * 依赖这一点。
+ *
+ * 副本按消息身份缓存：同一条 assistant 后面跟着同一批 tool 消息时直接复用上一帧
+ * 的副本，不重读、不重拷贝、不重注入（注入幂等）。成立前提是消息对象不可变
+ * （内容变了就是另一个对象）且 part 对象不在消息间共享。
+ */
+function absorbToolResults(messages: Message[], index: number): [Message, number] {
+  const msg = messages[index]
+  const cached = absorbCache.get(msg)
+  if (cached) {
+    let cursor = index + 1
+    let matched = 0
+    while (
+      cursor < messages.length &&
+      messages[cursor].role === 'tool' &&
+      cached.tools[matched] === messages[cursor]
+    ) {
+      matched++
+      cursor++
+    }
+    if (matched === cached.tools.length && (cursor === messages.length || messages[cursor].role !== 'tool')) {
+      return [cached.out, cursor]
     }
   }
-  return result
+
+  const assistant: Message = { ...msg, parts: msg.parts ? [...msg.parts] : undefined }
+  const toolParts = (assistant.parts ?? []).filter(isToolCallPart)
+  const tools: Message[] = []
+  let cursor = index + 1
+  while (cursor < messages.length && messages[cursor].role === 'tool') {
+    const tm = messages[cursor]
+    tools.push(tm)
+    const target = tm.toolCallId ? toolParts.find((p) => p.callId === tm.toolCallId) : undefined
+    if (target) {
+      target.result = tm.toolResult
+      target.error = tm.toolError
+      // 权威派生 tool_call part 的 state（与流式 toolHandler 等价：success === false
+      // → 'error'，否则 'done'）。后端把工具执行结果持久化为 tool-role 消息的
+      // status（completed/failed）+ error；tm.toolError 承载后端 error，tm.status
+      // 承载后端 status。任一信号表明失败 → 'error'（刷新后失败工具不得显示
+      // completed）。tm.status 运行时可为 'failed'，用 as string 比较规避
+      // Message.status 联合类型未列 'failed' 的编译期告警。
+      const failed = !!tm.toolError || (tm.status as string) === 'failed'
+      target.state = failed ? 'error' : 'done'
+      target.durationMs = tm.durationMs ?? target.durationMs
+      // 结构化结果 envelope 注入（冷热一致性）：与流式 tool_result 事件的
+      // result_data / container_task_id 同源，刷新后工具卡片的 diff 徽标、
+      // 打开文件路径解析不降级。
+      target.resultData = tm.toolResultData ?? target.resultData
+      target.containerTaskId = tm.containerTaskId ?? target.containerTaskId
+    }
+    cursor++
+  }
+  absorbCache.set(msg, { tools, out: assistant })
+  return [assistant, cursor]
+}
+
+/**
+ * 对话轮次的折叠态：从一条 assistant 起，把其后连续的 assistant/tool 成员逐个折入。
+ * 每个成员只缓存「最近一个前驱 → 折叠结果」。成员身份不变则整组命中——未变成员的
+ * 正文与 parts 不被重读；只有发生变化的成员（及其后）重新折叠。
+ */
+interface GroupFold {
+  /** 已折入的成员（组首在索引 0） */
+  members: Message[]
+  /** 组内非空 assistant 正文段数 */
+  contentCount: number
+  /** 前 contentCount-1 段的连接结果（段间以空行分隔） */
+  contentHead: string
+  /** 最后一段 */
+  contentTail: string
+  /** part.sequence 冲突消除态：已占用的 sequence */
+  seenSequences: Set<number>
+  /** 组内最大的已占用 sequence：续接基准，随处理推进单调递增 */
+  maxSequence: number
+  /** 冲突消除后的 part 副本，保持每条消息内 parts 的逻辑顺序（渲染层
+   *  buildFragmentsFromParts 按 part.sequence 数值升序渲染） */
+  parts: MessagePart[]
+  /** 本折叠作为完整一轮的渲染行：单成员即成员本身；无正文且无 part 的空组回退为
+   *  成员原样；否则合并为一条（与流式渲染同构：多轮工具调用在一个气泡里） */
+  rows: Message[]
+}
+
+const foldCache = new WeakMap<Message, { prev: GroupFold | null; next: GroupFold }>()
+
+function foldGroupMember(prev: GroupFold | null, member: Message): GroupFold {
+  const cached = foldCache.get(member)
+  if (cached && cached.prev === prev) return cached.next
+
+  const members = prev ? [...prev.members, member] : [member]
+
+  let contentCount = prev?.contentCount ?? 0
+  let contentHead = prev?.contentHead ?? ''
+  let contentTail = prev?.contentTail ?? ''
+  if (member.role === 'assistant') {
+    const content = member.content
+    if (content?.trim()) {
+      contentHead = contentCount === 1 ? contentTail : contentCount === 0 ? '' : `${contentHead}\n\n${contentTail}`
+      contentTail = content
+      contentCount++
+    }
+  }
+
+  const seenSequences = new Set(prev?.seenSequences)
+  let maxSequence = prev?.maxSequence ?? 0
+  const parts = prev ? prev.parts.slice() : []
+  for (const source of member.parts ?? []) {
+    const part: MessagePart = { ...source }
+    const seq = part.sequence
+    if (seq != null && !seenSequences.has(seq)) {
+      // 无冲突：保留原 sequence，仅更新基准
+      seenSequences.add(seq)
+      if (seq > maxSequence) maxSequence = seq
+    } else {
+      // 冲突或缺失：从当前最大 sequence +1 续接，保证单调且不与已有值碰撞
+      maxSequence += 1
+      while (seenSequences.has(maxSequence)) maxSequence += 1
+      seenSequences.add(maxSequence)
+      part.sequence = maxSequence
+    }
+    parts.push(part)
+  }
+
+  let rows: Message[]
+  if (members.length === 1) {
+    rows = members
+  } else {
+    const content =
+      contentCount === 0 ? '' : contentCount === 1 ? contentTail : `${contentHead}\n\n${contentTail}`
+    // 合并文本只取 assistant 的 content（tool 的结果已注入 assistant 的 tool_call part）
+    rows =
+      !content && parts.length === 0
+        ? members
+        : ([{ ...members[0], content, parts: parts.length > 0 ? parts : undefined }] as Message[])
+  }
+
+  const next: GroupFold = {
+    members,
+    contentCount,
+    contentHead,
+    contentTail,
+    seenSequences,
+    maxSequence,
+    parts,
+    rows,
+  }
+  foldCache.set(member, { prev, next })
+  return next
+}
+
+/** 把 messages[index] 这条 assistant 及其紧随的 tool 消息依次折入 prev，返回
+ *  [折叠结果, 紧随 tool 消息之后的位置]。成员顺序 = 「assistant 声明 → tool 结果」。 */
+function foldAssistantWithTools(
+  messages: Message[],
+  index: number,
+  prev: GroupFold | null,
+): [GroupFold, number] {
+  const [entry, cursor] = absorbToolResults(messages, index)
+  let fold = foldGroupMember(prev, entry)
+  for (let t = index + 1; t < cursor; t++) fold = foldGroupMember(fold, messages[t])
+  return [fold, cursor]
 }
 
 /** 合并真正连续的 assistant 消息（仅用于历史 API 加载时的同一次响应拆分场景）
  *
  * 设计意图：后端可能将同一次 LLM 响应的 text 和 tool_calls 拆成多条 ExecutionRecordData
  * （如 assistant 声明 tool_call、tool 结果、assistant 基于结果的回答是同一轮响应的拆分），
- * 本函数将这些"真正连续"（中间无 tool 消息分隔）的 assistant 合并回一个气泡，并把
- * tool 结果注入对应 tool_call part。
+ * 本函数将这些"真正连续"（中间无 user / system 消息分隔）的 assistant 合并回一个气泡，
+ * 并把 tool 结果注入对应 tool_call part。
  *
- * 重要边界（多轮工具调用渲染）：
- *   - **tool 消息必须保留**：tool 角色消息是独立渲染的（MessageItem 有 isTool 分支），
- *     不能被合并逻辑吸收丢弃。原实现在第一遍用 `i++` 消费 tool 消息却不 push，
- *     导致工具结果消息全部丢失。
- *   - **被 tool 分隔的多轮 assistant 不得合并**：多轮工具调用中每一轮
- *     （assistant 声明 → tool 结果 → assistant 回答）是独立的气泡。
- *     原实现因 tool 被吞，多轮 assistant 在 absorbed 中变成"连续"，被第二遍
- *     合并成一条 —— 这是用户反馈"AI 消息只剩一条、工具消息不显示"的根因。
- *   - 仅当 assistant 真正相邻（无 tool 分隔，如同一次响应拆分的 thinking+text）
- *     时才合并。
+ * 边界（多轮工具调用渲染）：
+ *   - tool 消息始终保留在分组成员里：已吸收的 tool 行由渲染流水线
+ *     （buildRenderableMessages）过滤，未吸收的照常渲染，合并逻辑不丢 tool 消息。
+ *   - 一个对话轮次 = 一条 assistant 起、到下一条非 assistant/tool 消息止的连续序列，
+ *     与流式渲染同构（流式时多轮工具调用的 part 都在同一个 assistant 上）。
+ *   - 输出按消息身份缓存：输入里没变的消息，其渲染行（含 parts 数组）与上次调用是
+ *     同一对象；一次流式帧只有变化的那条消息所在的行换新对象。
+ *   - tool 结果注入落在源 part 对象上（见 absorbToolResults）。
  */
 export function mergeConsecutiveAssistantMessages(messages: Message[]): Message[] {
   if (messages.length <= 1) return messages
-  // 第一遍：将 tool 消息的结果注入前一个 assistant 的 tool_call part，
-  //         同时保留 tool 消息本身（消费 tool 必须 push，否则 tool 丢失）
-  const absorbed: Message[] = []
+  const result: Message[] = []
   let i = 0
   while (i < messages.length) {
-    const msg = messages[i]
-    if (msg.role !== 'assistant') {
-      absorbed.push(msg)
+    if (messages[i].role !== 'assistant') {
+      result.push(messages[i])
       i++
       continue
     }
-    const assistant = { ...msg, parts: msg.parts ? [...msg.parts] : undefined }
-    const toolParts = (assistant.parts || []).filter(
-      (p): p is ToolCallPart => p.type === 'tool_call',
-    )
-    i++
-    // 收集 tool 消息（注入结果到 tool_call part 后保留 tool 消息本身），
-    //   并在 assistant 之后入列，保持「assistant 声明 → tool 结果」的原始顺序。
-    //   只 i++ 消费 tool 却不 push 会导致 tool 消息全部丢失；
-    //   若在 assistant 之前 push 则顺序错乱，tool 无法分隔多轮 assistant。
-    const toolMessages: Message[] = []
-    while (i < messages.length && messages[i].role === 'tool') {
-      const tm = messages[i]
-      const tcId = tm.toolCallId
-      if (tcId) {
-        const target = toolParts.find((p: any) => p.callId === tcId)
-        if (target) {
-          target.result = tm.toolResult
-          target.error = tm.toolError
-          // 权威派生 tool_call part 的 state（与流式 toolHandler.ts:142 等价：
-          // success === false → 'error'，否则 'done'）。后端把工具执行结果持久化为
-          // tool-role 消息的 status（completed/failed）+ error；此处 tm.toolError
-          // 承载后端 error（见 mapBackendMessageToMessage），tm.status 承载后端 status。
-          // 任一信号表明失败 → 'error'（刷新后失败工具不得显示 completed）。
-          // 备注：tm.status 运行时可为 'failed'（后端真实值），用 as string 比较规避
-          // Message.status 联合类型未列 'failed' 的编译期告警。
-          const failed = !!tm.toolError || (tm.status as string) === 'failed'
-          target.state = failed ? 'error' : 'done'
-          target.durationMs = tm.durationMs ?? target.durationMs
-          // 结构化结果 envelope 注入（冷热一致性）：与流式 tool_result 事件的
-          // result_data / container_task_id 同源，刷新后工具卡片的 diff 徽标、
-          // 打开文件路径解析不降级。
-          target.resultData = tm.toolResultData ?? target.resultData
-          target.containerTaskId = tm.containerTaskId ?? target.containerTaskId
-        }
-      }
-      toolMessages.push(tm)
-      i++
+    let [group, cursor] = foldAssistantWithTools(messages, i, null)
+    while (cursor < messages.length && messages[cursor].role === 'assistant') {
+      const stepped = foldAssistantWithTools(messages, cursor, group)
+      group = stepped[0]
+      cursor = stepped[1]
     }
-    absorbed.push(assistant, ...toolMessages)
-  }
-  // 第二遍：合并一个对话轮次为一个气泡。
-  // 从一条 assistant 开始，把其后连续的 assistant/tool 交错序列（多轮工具调用）
-  // 合并成一条 assistant 消息——与流式渲染一致（流式时 tool_start/tool_result
-  // 把 tool_call part 追加/更新在同一个 assistant 的 parts 里，多轮天然一个气泡；
-  // 刷新后历史是分离消息，合并成同构结构）。
-  // 遇到下一条非 assistant/tool 消息（如 user / system）则结束本轮。
-  const result: Message[] = []
-  let j = 0
-  while (j < absorbed.length) {
-    const msg = absorbed[j]
-    if (msg.role !== 'assistant') {
-      result.push(msg)
-      j++
-      continue
-    }
-    const groupStart = j
-    while (j < absorbed.length && (absorbed[j].role === 'assistant' || absorbed[j].role === 'tool')) {
-      j++
-    }
-    const group = absorbed.slice(groupStart, j)
-    if (group.length === 1) {
-      result.push(group[0])
-      continue
-    }
-    const first = group[0]
-    // 合并文本：只取 assistant 的 content（tool 的结果已注入 assistant 的 tool_call part）
-    const mergedContent = group
-      .filter((m) => m.role === 'assistant')
-      .map((m) => m.content)
-      .filter((c) => c?.trim())
-      .join('\n\n')
-    // 合并 parts：按消息分组传入（而非 flatMap 打平），dedupePartSequences 据此保持
-    // 每条消息内 parts 的逻辑顺序（思考 → tool_call → 文本 → tool_call → 文本...）。
-    const partsByMessage = group.map((m) => (m.parts || []).map((p: any) => ({ ...p })))
-    const mergedParts = dedupePartSequences(partsByMessage)
-    if (!mergedContent && mergedParts.length === 0) {
-      for (const m of group) result.push(m)
-      continue
-    }
-    result.push({
-      ...first,
-      content: mergedContent,
-      parts: mergedParts.length > 0 ? mergedParts : undefined,
-    } as Message)
+    result.push(...group.rows)
+    i = cursor
   }
   return result
 }
 
+/** 会话列表端点的载荷形态：{threads} 包装（现行）或纯数组（兼容） */
+type SessionListPayload = ThreadStateResponse[] | { threads?: ThreadStateResponse[] }
+
 export async function getSessions(options: RetryOptions = {}): Promise<Session[]> {
   return requestWithRetry(async () => {
     // 只获取主管道会话（session_type=main_pipeline），过滤子任务管道
-    const response = await apiClient.get<any>(API_ENDPOINTS.SESSIONS.LIST, {
+    const response = await apiClient.get<SessionListPayload>(API_ENDPOINTS.SESSIONS.LIST, {
       params: { session_type: 'main_pipeline', limit: 100 },
     })
 
@@ -622,6 +699,14 @@ export async function deleteSession(sessionId: string, options: RetryOptions = {
   }, options)
 }
 
+/** 消息列表端点的信封：{messages, total, has_more}，另可带存活中间态 */
+interface MessageListPayload {
+  messages?: BackendMessageResponse[]
+  total?: number
+  has_more?: boolean
+  transient_states?: TransientStateEntry[]
+}
+
 export async function getMessages(
   sessionId: string,
   filters?: {
@@ -648,7 +733,7 @@ export async function getMessages(
   validateSessionId(sessionId)
 
   return requestWithRetry(async () => {
-    const params: Record<string, any> = {}
+    const params: Record<string, string | number> = {}
     if (filters) {
       if (filters.agentId) params.agent_id = filters.agentId
       if (filters.parentId) params.parent_id = filters.parentId
@@ -661,7 +746,10 @@ export async function getMessages(
       if (filters.after_sequence !== undefined) params.after_sequence = filters.after_sequence
     }
 
-    const response = await apiClient.get<any>(API_ENDPOINTS.MESSAGES.LIST(sessionId), { params })
+    const response = await apiClient.get<MessageListPayload>(
+      API_ENDPOINTS.MESSAGES.LIST(sessionId),
+      { params },
+    )
 
     // 后端 MessageListResponse 始终是对象格式 {messages, total, has_more}。
     // 防御传输层异常（拦截器返回 undefined / 204 无 body 等）：早退抛明确错误，

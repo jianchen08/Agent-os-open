@@ -113,6 +113,20 @@ class TestCohostCallConfigRouting:
         for pid, plugin in server._members.items():
             assert "b_ns" not in plugin.get_config(), f"成员 {pid} 视图不得被垃圾输入污染"
 
+    def test_call_config_transient_keys_not_exposed_to_owner_member(self) -> None:
+        """属主成员经真实分发拿到注入配置后，get_config() 不含调用瞬态键。"""
+        server = _cohost()
+        import asyncio
+
+        call = {
+            "name": "beta.beta_echo",
+            "arguments": {"config": {"b_ns": {"rules": [1, 2]}, "inputs": {"state": {}}}},
+        }
+
+        asyncio.run(server._server._handle_tools_call(call))
+
+        assert server._members["beta"].get_config() == {"b_ns": {"rules": [1, 2]}}
+
 
 class TestCohostHandshakeMemberConfigsRouting:
     """合宿握手 member_configs 按成员路由（2026-10-09 isolation_guard 注入断裂修复面）。

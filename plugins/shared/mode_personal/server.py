@@ -120,13 +120,13 @@ def set_store(store: PimStore | None) -> None:
             "action": {
                 "type": "string",
                 "enum": ["capture", "query", "op"],
-                "description": "capture=建卡（零确认直建，回执含 op_id 可撤销）；query=读聚合；op=状态机执行",
+                "description": "capture=建卡（直建不需确认，回执带 op_id 可 undo）；query=查询；op=执行",
             },
-            "payload": {"type": "object", "description": "capture: {title, domain?, due?, priority?, repeat?, direction?, status?, reminder_mode?: 'direct'|'agent_classified'（建卡时判定：到点只需看到卡片（纯时间提醒）→direct（缺省）；到点需你介入处理/组织信息→agent_classified，到点耗1次调用注入事实消息）, kind?: 'event', at?} 或 {text: '- [ ] 明天 #工作 !P1 交周报'}（行语法，与页面快速添加同一解析）；query: {scope: today|todo|event|habit|partner|journal|preference, id?, status?, domain?, month?, key?, from?, to?}；op: {op: accept|complete|defer|split|wait|fail|cancel|focus_start|focus_stop|undo, entity?: todo|event, id?, todo_id?(别名), op_id?(undo), new_time?/new_due?(defer), parts?(split), duration_minutes?(focus_start，缺省取配置)}。capture 可带 pipeline_id（当前会话主管道 id）= 日程到点提醒的承载管道锚（ADR 2026-11-03-pim-trigger-anchor：提醒挂创建会话，不随活跃会话漂移）"},
+            "payload": {"type": "object", "description": "按 action 取用。capture: {title 必填, domain?, due?, priority?, repeat?, direction?, status?, reminder_mode?: direct（缺省，到点只看卡）|agent_classified（到点需你介入）, kind?: 'event', at?（event 必须有 at 或 due）} 或 {text: '- [ ] 明天 #工作 !P1 交周报'}（行语法）；query: {scope 必填: today|todo|event|habit|partner|journal|preference, id?（单条）, status?, domain?, from?/to?（event）, month?（journal）, key?（preference）}；op: {op 必填: accept|complete|defer|split|wait|fail|cancel|focus_start|focus_stop|undo, entity?: todo|event（缺省 todo）, id?（或 todo_id）, op_id?（undo 必填）, new_time?/new_due?（defer）, parts?（split）, duration_minutes?（focus_start）}；cancel 只用于 event，split/focus_* 只用于 todo。capture 可带 pipeline_id（会话主管道 id，提醒挂创建会话）"},
         },
         "required": ["action"],
     },
-    description="个人事项助理（capture/query/op，全部走 op_log 可撤销）",
+    description="个人事项助理：capture 建卡 / query 查询 / op 执行（写操作可 undo）",
 )
 async def pim(action: str = "", payload: dict[str, Any] | None = None) -> dict[str, Any]:
     """pim 工具 handler（三 action 分发，错误以结构化回执返回不抛出）。"""

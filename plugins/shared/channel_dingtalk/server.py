@@ -103,8 +103,8 @@ async def _on_domain_event(params: dict[str, Any]) -> None:
     schema={
         "type": "object",
         "properties": {
-            "user_id": {"type": "string", "description": "DingTalk user staff_id"},
-            "content": {"type": "string", "description": "Message content text"},
+            "user_id": {"type": "string", "description": "钉钉 staff_id"},
+            "content": {"type": "string", "description": "消息文本（msg_type=markdown 时为 Markdown）"},
             "msg_type": {
                 "type": "string",
                 "enum": ["text", "markdown"],
@@ -113,7 +113,7 @@ async def _on_domain_event(params: dict[str, Any]) -> None:
         },
         "required": ["user_id", "content"],
     },
-    description="Send a text message to a DingTalk user via Stream API",
+    description="给钉钉用户发消息（Stream API）",
 )
 async def dingtalk_send_message(
     user_id: str, content: str, msg_type: str = "text"

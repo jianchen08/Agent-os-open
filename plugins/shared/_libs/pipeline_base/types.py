@@ -1,77 +1,23 @@
-"""管道核心类型定义。
+"""管道核心类型的 re-export 路径——单一真源 = ``agentos_plugin_sdk.pipeline_types``。
 
-只包含管道框架自身的类型。Agent 层级（AgentLevel）定义在 agents.types，
-任务优先级（TaskPriority）定义在 tasks.types，管道需要时通过参数传入。
+``_libs.pipeline_base.types`` 是对外保留的导入路径（包内 active_children 相对
+消费 + 全仓 from-import）。``ACTIVE_TASK_STATUSES`` 为本模块独有常量（SDK 未收）。
 """
 
-from __future__ import annotations
-
-from dataclasses import dataclass
-from enum import Enum
-from typing import Any
-
-
-class TargetType(Enum):
-    """核心执行目标类型。"""
-
-    LLM_CALL = "llm_call"
-    TOOL_EXECUTE = "tool_execute"
-
-
-class StateKeys:
-    """状态字典字段名常量。
-
-    用于统一引用 state 中的键名，避免硬编码字符串。
-    """
-
-    ITERATION = "iteration"
-    CORE_TYPE = "core_type"
-    ENDED = "ended"
-    SESSION_ID = "session_id"
-    # 任务身份权威键：内核 chat_send_handler 创建管道时注入（值 = pipeline_id）；
-    # 任务域键统一点号命名空间（task.*），无下划线 task_id 键。
-    TASK_ID = "task.id"
-    AGENT_LEVEL = "agent_level"
-    RAW_RESULT = "raw_result"
-    RAW_ERROR = "raw_error"
-    RAW_TOOL_CALLS = "raw_tool_calls"
-    RAW_THINKING = "raw_thinking"
-    TOOL_RESULTS = "tool_results"
-    SHOULD_STOP = "should_stop"
-    PIPELINE_ID = "pipeline_id"
-    CONVERSATION_MODE = "conversation_mode"
-    ATTACHMENTS = "attachments"
-
+from agentos_plugin_sdk.pipeline_types import (
+    StateKeys,
+    TargetType,
+    create_initial_state,
+)
 
 # 任务"活跃"状态全集（与 tasks.types.TaskStatus 枚举语义对齐：未到终态且
 # 未停摆）：pending / running / evaluating。任务域插件（task_reminder 活跃
 # 子任务判定、child_task_guard 挂起判定等）统一引用此常量，禁止各自散定义。
 ACTIVE_TASK_STATUSES = frozenset({"pending", "running", "evaluating"})
 
-
-def create_initial_state(**overrides: Any) -> dict[str, Any]:
-    """创建管道初始状态字典。
-
-    Args:
-        **overrides: 用于覆盖默认值的关键字参数。
-
-    Returns:
-        包含所有必要初始字段的管道状态字典。
-    """
-    state: dict[str, Any] = {
-        StateKeys.ITERATION: 0,
-        StateKeys.CORE_TYPE: TargetType.LLM_CALL.value,
-        StateKeys.ENDED: False,
-        StateKeys.SESSION_ID: "",
-        StateKeys.TASK_ID: "",
-        StateKeys.AGENT_LEVEL: "L1",
-        StateKeys.RAW_RESULT: None,
-        StateKeys.RAW_ERROR: None,
-        StateKeys.RAW_TOOL_CALLS: [],
-        StateKeys.RAW_THINKING: None,
-        StateKeys.TOOL_RESULTS: [],
-        StateKeys.SHOULD_STOP: False,
-        StateKeys.CONVERSATION_MODE: False,
-    }
-    state.update(overrides)
-    return state
+__all__ = [
+    "ACTIVE_TASK_STATUSES",
+    "StateKeys",
+    "TargetType",
+    "create_initial_state",
+]

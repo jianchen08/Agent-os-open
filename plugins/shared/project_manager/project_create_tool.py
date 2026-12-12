@@ -46,38 +46,32 @@ _PROJECT_INPUT_SCHEMA_STATIC: dict[str, Any] = {
         "goal": {
             "type": "string",
             "minLength": 1,
-            "description": (
-                "项目标题（必填）。项目 = 真实文件夹 + 登记行（任务树分组锚点），"
-                "不执行、无执行者；任务经 task_submit 的 project_id 挂靠后"
-                "在项目文件夹下执行（默认 worktree 从项目仓库分叉）。"
-            ),
+            "description": "项目标题（create 必填）",
         },
         "path": {
             "type": "string",
             "description": (
-                "项目文件夹（可选）。显式指定目录；缺省自动生成"
-                "{工作空间根}/projects/<标题>。已存在目录非 git 仓库会自动"
-                "git init（不删改现有文件）；同目录已登记时复用既有项目。"
+                "项目文件夹（create 可选）。缺省建在 {工作空间根}/projects/<标题>；"
+                "已存在目录非 git 仓库会自动 git init（不删改现有文件）；"
+                "同目录已登记则复用既有项目。"
             ),
         },
         "mode_tags": {
             "type": "array",
             "items": {"type": "string"},
             "description": (
-                "项目登记模式标签集合（可选，批 B8）。开放标签（非枚举），"
-                "每个标签须为已注册模式包（出厂/用户双根可解析，如 coding/"
-                "writing/godot/research），登记后 task_submit 显式带 mode 派发"
-                "时校验 mode ∈ 本集合；同路径复用既有项目时显式传入即补挂/"
-                "调整登记（不传则不动既有登记）。写入时各标签包的 skills/ 随之"
-                "播种到项目根 skills/（增量补缺不覆盖用户改动）。"
+                "项目登记的模式标签（create 可选），每个须为已注册模式包"
+                "（如 coding/writing/godot/research）。task_submit 带 mode 派发时"
+                "校验 mode ∈ 本集合；传入即补挂/调整登记，不传不动既有登记。"
+                "写入时把各标签包的 skills/ 播种到项目根 skills/"
+                "（增量补缺，不覆盖用户改动）。"
             ),
         },
         "default_mode": {
             "type": "string",
             "description": (
-                "主域标注（可选，批 B8）。必须是 mode_tags 之一；仅作说明面"
-                "消费（方案段第零步主域确定、AGENTS.md 主域标注），不做派发"
-                "回退。"
+                "主域标注（create 可选），须是 mode_tags 之一；"
+                "只作说明面消费，不做派发回退。"
             ),
         },
     },
@@ -86,8 +80,8 @@ _PROJECT_INPUT_SCHEMA_STATIC: dict[str, Any] = {
 
 # project_type 的不变行为契约（跨类型恒定，不属于配置映射面）
 _PROJECT_TYPE_CONTRACT = (
-    "auto（缺省）：目录已有该类型的清单文件时自动按该类型初始化。"
-    "未声明类型报错；初始化失败整体报错，同路径重跑幂等补装。"
+    "缺省 auto：目录已有该类型清单时自动按该类型初始化；显式指定未声明类型报错；"
+    "初始化失败整体报错，同路径重跑幂等补装。"
 )
 
 # 映射唯一真值 = config/tools/project_create.yaml：schema_summary（每类型说明）
@@ -102,8 +96,7 @@ def _build_project_type_property(types: dict[str, Any]) -> dict[str, Any]:
         for name, recipe in types.items()
     )
     description = (
-        "项目类型 → 出生初始化映射（唯一真值 config/tools/project_create.yaml，"
-        "本说明与枚举由其生成）。"
+        "项目类型（决定出生初始化内容）："
         + (mapping_text + "。" if mapping_text else "当前未声明任何类型，显式指定将报错。")
         + _PROJECT_TYPE_CONTRACT
     )

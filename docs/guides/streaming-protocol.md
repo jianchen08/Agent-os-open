@@ -6,6 +6,8 @@ status: active
 
 # 流式事件协议（Streaming Protocol）
 
+> 产物文档（体系外）：面向使用方的操作说明，不参与文档体系门禁。
+
 > 面向**想给灵汐 AgentOS 0.2 提供实时流式能力**的插件开发者，以及维护消息链路的前端/内核工程师。
 > 本文定义流式事件的**平台公共契约**：所有消息实时通道（LLM 流式回复、插件实时进度/结构化卡片）发射的事件信封统一走本协议。
 > 单一真值源：`config/kernel/kernel_capabilities/streaming.json`（内核入口校验 + 前端消费 + 插件发射端均读本文件，不读代码副本）。
@@ -250,7 +252,7 @@ await event_bus.notify("emit", {
 ## 8. part 类型（渲染扩展点）
 
 part 类型当前为**内置封闭集合**，由前端 handler 固定映射（块协议 `block_type`
-→part 类型，见 `blockHandler.ts` 的 `partTypeOf`）：
+→part 类型，见 `frontend/src/services/websocket/streaming/handlers/blockHandler.ts` 的 `partTypeOf`）：
 
 - `text`（正文）、`thinking`（思考折叠卡片）、`tool_call`（工具调用卡片，含结果/失败态）、`system`（系统通知）。
 

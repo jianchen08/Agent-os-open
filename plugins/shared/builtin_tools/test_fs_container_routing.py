@@ -146,7 +146,7 @@ class TestContainerRead:
         _attach_raw(monkeypatch, rec)
         result = _run(
             fs_tools.file_read(
-                "/f.txt", start_line=2, end_line=3, _container_id="tb-x", _container_workdir="/"
+                "/f.txt", offset=2, limit=2, _container_id="tb-x", _container_workdir="/"
             )
         )
         assert result.output["content"] == "l2\nl3"

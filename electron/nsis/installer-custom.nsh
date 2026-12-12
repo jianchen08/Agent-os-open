@@ -342,6 +342,19 @@ FunctionEnd
   DetailPrint "步骤 1/3：检查并关闭正在运行的旧版应用..."
   StrCpy $IsPowerShellAvailable 1
   !insertmacro _CHECK_APP_RUNNING
+  ; ── 前端产物残留清理（FE-5，2026-12-10）──
+  ;
+  ; 根因：更新语义修复（2026-12-08 customInit 清 UninstallString）后，升级
+  ; 不再经旧卸载器整树删除；而模板写入面只增/覆盖不清（app-builder-lib
+  ; 26.15.3 include/extractAppPackage.nsh extractUsing7za → CopyFiles /SILENT
+  ; "$PLUGINSDIR\7z-out\*" $OUTDIR），前端 dist 的内容哈希 chunk 文件名每轮
+  ; 构建全换 → 旧 chunk 逐轮累积（装机实测 12-07/12-09 两套并存 ≈18.5MB
+  ; 死文件）。清场点 = 本宏内 _CHECK_APP_RUNNING 之后：进程已杀（句柄已
+  ; 释放）、写入段未开始。只清包内产物面 resources\frontend\dist（新包写入
+  ; 时 CopyFiles 原样重建），不触用户数据面（userdata-guard 契约不受影响；
+  ; RMDir /r 失败静默继续——占用残留由写入段重试对话框兜底）。
+  DetailPrint "清理上一版前端产物（旧构建 chunk 残留）..."
+  RMDir /r "$INSTDIR\resources\frontend\dist"
   ; 2/3 覆盖「移除旧版 + 解压写入新资源」两段（其间无挂钩点），写入段最慢
   DetailPrint "步骤 2/3：移除旧版本并解压写入新版资源（最耗时，请耐心等待）..."
   DetailPrint "若本步骤长时间停留：可能是残留进程仍占用安装目录，请检查并结束相关进程"

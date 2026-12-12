@@ -5,6 +5,37 @@ use crate::test_env::{user_space_env_lock, UserRootGuard, UserSpaceEnvGuard};
 use agentos_core::traits::{HostType, PluginVisibility, ProvidedCapabilityHost, StepCapability};
 use std::fs;
 
+/// `.venv` / `__pycache__` 不下钻：虚拟环境与字节码缓存里即便出现 manifest 也
+/// 不是插件目录（环境产物不承载插件），且不得从它们继续下钻出伪命中。
+#[test]
+fn collect_plugin_dirs_skips_virtualenv_and_pycache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    // ① 真实插件：root/pkg/actual/plugin.json
+    fs::create_dir_all(root.join("pkg/actual")).unwrap();
+    fs::write(root.join("pkg/actual/plugin.json"), r#"{"id":"actual"}"#).unwrap();
+    // ② .venv 内的同类 manifest 不是插件
+    fs::create_dir_all(root.join("pkg/.venv/lib/site-packages/bogus")).unwrap();
+    fs::write(
+        root.join("pkg/.venv/lib/site-packages/bogus/plugin.json"),
+        r#"{"id":"bogus"}"#,
+    )
+    .unwrap();
+    // ③ __pycache__ 内的 yaml 兜底 manifest 同样不算
+    fs::create_dir_all(root.join("pkg/__pycache__")).unwrap();
+    fs::write(root.join("pkg/__pycache__/plugin.yaml"), "id: bogus2").unwrap();
+
+    let names: Vec<String> = collect_plugin_dirs(root)
+        .iter()
+        .map(|d| d.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["actual".to_string()],
+        "只有真实插件目录命中；.venv 与 __pycache__ 整棵不下钻"
+    );
+}
+
 /// 发现面收集原语（ADR 2026-10-13 拍平配套）：布局无关递归下钻——平铺一级、
 /// 旧类目录二级、三级深嵌套同样命中；无 manifest 的目录只作路径下钻；纯
 /// 文件不干扰；plugin.yaml 兜底同识别。
@@ -1377,6 +1408,50 @@ async fn test_load_config_reads_yaml_files() {
     assert_eq!(mem["cache_size"], 1000);
 }
 
+/// KE-4：共享装载（load_config_shared）缓存命中零拷贝——指纹未变的连续两次
+/// 调用返回指针同一的 Arc；文件内容变化（mtime+size 双变）后重载为新 Arc
+/// （新鲜度语义不因缓存劣化）；Owned 形态 load_config 与共享形态值等价。
+#[tokio::test]
+async fn test_load_config_shared_cache_hit_is_zero_copy_and_fresh() {
+    let _user_space = factory_only_user_space();
+    let config_dir = tempfile::tempdir().unwrap();
+    fs::write(config_dir.path().join("api.yaml"), "timeout: 30\n").unwrap();
+    let loader =
+        PluginLoaderImpl::new("/tmp/nonexistent", None).with_config_root(config_dir.path());
+
+    // 首装（未命中，构建+入缓存）→ 命中：指针同一（零拷贝性质面）。
+    let first = loader.load_config_shared().await.unwrap();
+    assert_eq!(first.as_ref()["api"]["timeout"], 30);
+    let second = loader.load_config_shared().await.unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &second),
+        "指纹未变的命中必须直传缓存 Arc（零拷贝）"
+    );
+
+    // Owned 形态与共享形态值等价（load_config 兼容面不受 Arc 化影响）。
+    let owned = loader.load_config().await.unwrap();
+    assert_eq!(owned, *second);
+
+    // 内容变化 → 新 Arc 新值；再连续两次命中指针同一。
+    fs::write(
+        config_dir.path().join("api.yaml"),
+        "timeout: 99\nextra: true\n",
+    )
+    .unwrap();
+    let reloaded = loader.load_config_shared().await.unwrap();
+    assert!(
+        !std::sync::Arc::ptr_eq(&first, &reloaded),
+        "指纹变化必须重载（绝不缓存指纹新于内容的快照）"
+    );
+    assert_eq!(reloaded.as_ref()["api"]["timeout"], 99);
+    assert_eq!(reloaded.as_ref()["api"]["extra"], true);
+    let again = loader.load_config_shared().await.unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&reloaded, &again),
+        "重载后命中零拷贝"
+    );
+}
+
 #[tokio::test]
 async fn test_load_config_handles_nested_dirs() {
     let _user_space = factory_only_user_space();
@@ -1624,6 +1699,203 @@ async fn test_visibility_unknown_value_does_not_skip_plugin() {
 
     assert_eq!(manifests.len(), 1, "未知 visibility 取值不得导致插件被跳过");
     assert_eq!(manifests[0].visibility, PluginVisibility::Public);
+}
+
+// ── 发现面日志降噪（KE-2 ②）───────────────────────────────────────────────
+//
+// 契约（装机稳态 423 条/趟 validated INFO + 118 条/趟 Same-id INFO 曾占内核
+// 日志约 91%）：成功清单的逐条校验留痕降 debug；同 id 裁决只在「新出现 /
+// 落选集变化 / 胜者变化」时逐条 WARN（稳态不重刷）；每趟 discover 恰一条
+// INFO 汇总行（validated / duplicates / plugins / elapsed_ms）。
+//
+// 捕获走进程级全局缓冲（invoker tests.rs captured_events 同款）：先安装再
+// 断言（callsite interest 按全局 default 注册一次，作用域订阅在并行用例下
+// 会随机空手——2026-12-10 本 crate 全套实测复现）；断言用本用例唯一夹具
+// 过滤（7 插件计数 / dup_x id 在全缓冲内唯一）。
+
+fn captured_events() -> &'static std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+    static BUF: std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<Vec<String>>>> =
+        std::sync::OnceLock::new();
+    BUF.get_or_init(|| {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _ = tracing::subscriber::set_global_default(CaptureSubscriber {
+            events: std::sync::Arc::clone(&buf),
+        });
+        buf
+    })
+}
+
+struct CaptureSubscriber {
+    events: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+struct FieldFlattener(String);
+impl tracing::field::Visit for FieldFlattener {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        use std::fmt::Write as _;
+        let _ = write!(self.0, "{}={:?} ", field.name(), value);
+    }
+}
+
+impl tracing::Subscriber for CaptureSubscriber {
+    fn register_callsite(
+        &self,
+        _metadata: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::always()
+    }
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::Id {
+        tracing::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::Id, _follows: &tracing::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut flat = FieldFlattener(format!("[{}] ", event.metadata().level()));
+        event.record(&mut flat);
+        self.events.lock().unwrap().push(flat.0);
+    }
+    fn enter(&self, _span: &tracing::Id) {}
+    fn exit(&self, _span: &tracing::Id) {}
+}
+
+/// 跑一轮 discover（全局捕获在位：首次调用先安装）。
+fn discover_pass(loader: &PluginLoaderImpl) {
+    let _ = captured_events();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("current-thread runtime");
+    rt.block_on(loader.discover(&[])).expect("discover ok");
+}
+
+/// 缓冲内匹配全部条件的行。
+fn log_lines(starts_level: &str, contains: &[&str]) -> Vec<String> {
+    captured_events()
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.starts_with(starts_level) && contains.iter().all(|c| line.contains(c)))
+        .cloned()
+        .collect()
+}
+
+/// 每趟 discover 恰一条 INFO 汇总（validated/plugins/duplicates 计数正确）；
+/// 逐清单校验行 INFO 零条（降 debug，级别断言单独一组）。
+#[test]
+fn discovery_pass_summary_replaces_per_manifest_info_lines() {
+    let builtin = tempfile::tempdir().unwrap();
+    // 7 插件夹具：validated=7/plugins=7 在全缓冲内唯一（其余用例均为 1-2 插件
+    // 或含同 id 归约），并行共享缓冲下按此组合过滤。
+    for id in [
+        "quiet_a", "quiet_b", "quiet_c", "quiet_d", "quiet_e", "quiet_f", "quiet_g",
+    ] {
+        create_test_plugin_dir(builtin.path(), id, "tool");
+    }
+    let loader = PluginLoaderImpl::new(builtin.path(), None);
+
+    discover_pass(&loader);
+    let summaries = log_lines("[INFO]", &["Plugin discovery pass finished", "validated=7"]);
+    assert_eq!(summaries.len(), 1, "每趟一条汇总: {summaries:?}");
+    for needle in ["plugins=7", "duplicates=0", "elapsed_ms="] {
+        assert!(
+            summaries[0].contains(needle),
+            "汇总行缺 {needle}: {}",
+            summaries[0]
+        );
+    }
+    // 逐清单校验行 INFO 零条（本夹具 id 唯一，跨缓冲断言稳健）。
+    assert!(
+        log_lines("[INFO]", &["Manifest validated", "id=quiet_a"]).is_empty(),
+        "成功清单的逐条校验行不得再打 INFO"
+    );
+
+    // 第二趟（内容不变）：该夹具的第二条汇总出现；逐条行仍零。
+    discover_pass(&loader);
+    assert_eq!(
+        log_lines("[INFO]", &["Plugin discovery pass finished", "validated=7"]).len(),
+        2,
+        "每趟各一条汇总"
+    );
+    assert!(
+        log_lines("[INFO]", &["Manifest validated", "id=quiet_a"]).is_empty(),
+        "第二趟仍不得打逐条 INFO"
+    );
+
+    // 对照组：逐条校验行在 DEBUG 级可见（降级不是删除）。
+    assert!(
+        !log_lines("[DEBUG]", &["Manifest validated", "id=quiet_a"]).is_empty(),
+        "逐条校验留痕应可在 debug 级可见"
+    );
+}
+
+/// 同 id 裁决：首次逐条 WARN；裁决结果不变的第二趟不再逐条（汇总 duplicates=1
+/// 常驻）；落选/胜者变化后再次逐条；新 loader（签名表空）再次逐条。
+#[test]
+fn same_id_conflict_detail_warns_only_on_resolution_change() {
+    let builtin = tempfile::tempdir().unwrap();
+    create_test_plugin_dir_with_version(builtin.path(), "dup_x", "tool", "1.0.0");
+    // 同 id 影子副本：独立目录、同 id、更高版本（version-max 裁决数据面）。
+    create_test_plugin_dir_with_version(builtin.path(), "dup_shadow", "tool", "1.0.1");
+    let shadow_path = builtin.path().join("dup_shadow").join("plugin.json");
+    let shadow_json = std::fs::read_to_string(&shadow_path)
+        .unwrap()
+        .replace("\"id\": \"dup_shadow\"", "\"id\": \"dup_x\"");
+    std::fs::write(&shadow_path, shadow_json).unwrap();
+    let loader = PluginLoaderImpl::new(builtin.path(), None);
+
+    let detail = |level: &str| {
+        log_lines(
+            &format!("[{level}]"),
+            &["Same-id duplicate candidates resolved", "id=dup_x"],
+        )
+    };
+    let summary = |pass: usize| {
+        let lines = log_lines(
+            "[INFO]",
+            &["Plugin discovery pass finished", "duplicates=1"],
+        );
+        assert!(
+            lines.len() >= pass,
+            "第 {pass} 趟应有汇总行（duplicates=1 常驻）: {lines:?}"
+        );
+        lines[pass - 1].clone()
+    };
+
+    // 首趟：逐条 WARN 一条 + 汇总 duplicates=1 / plugins=1。
+    discover_pass(&loader);
+    assert_eq!(detail("WARN").len(), 1, "首次裁决应逐条 WARN");
+    let s1 = summary(1);
+    assert!(s1.contains("plugins=1"), "同 id 归约后 plugins=1: {s1}");
+
+    // 第二趟（裁决结果不变）：不重刷逐条，汇总常驻。
+    discover_pass(&loader);
+    assert_eq!(detail("WARN").len(), 1, "裁决结果不变的趟不得重刷逐条 WARN");
+    assert!(summary(2).contains("duplicates=1"));
+
+    // 落选副本版本变化 → 裁决签名变化 → 再逐条一条。
+    let loser_path = builtin.path().join("dup_x").join("plugin.json");
+    let loser_json = std::fs::read_to_string(&loser_path)
+        .unwrap()
+        .replace("\"version\": \"1.0.0\"", "\"version\": \"0.9.0\"");
+    std::fs::write(&loser_path, loser_json).unwrap();
+    discover_pass(&loader);
+    assert_eq!(detail("WARN").len(), 2, "落选集变化后应再次逐条 WARN");
+
+    // 胜者变化（影子降到 0.8.0，主副本 0.9.0 反超）→ 再逐条一条。
+    let shadow_json = std::fs::read_to_string(&shadow_path)
+        .unwrap()
+        .replace("\"version\": \"1.0.1\"", "\"version\": \"0.8.0\"");
+    std::fs::write(&shadow_path, shadow_json).unwrap();
+    discover_pass(&loader);
+    assert_eq!(detail("WARN").len(), 3, "胜者变化后应再次逐条 WARN");
+
+    // 新 loader（签名表空）：同样的稳态布局再次逐条（可诊断性随装载面）。
+    let fresh = PluginLoaderImpl::new(builtin.path(), None);
+    discover_pass(&fresh);
+    assert_eq!(detail("WARN").len(), 4, "新 loader 首趟应逐条 WARN");
 }
 
 mod managed;

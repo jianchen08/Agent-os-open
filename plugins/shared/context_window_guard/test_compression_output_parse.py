@@ -334,6 +334,39 @@ class TestLosslessRepairs:
         assert parsed["state_snapshot"]["current_state"] == "第一步\n第二步"
 
     @pytest.mark.parametrize(
+        ("snapshot", "expected"),
+        [
+            (
+                '{"current_state": "A 已完成"\n "pending": "跑回归"}',
+                {"current_state": "A 已完成", "pending": "跑回归"},
+            ),
+            (
+                '{"current_state": "A 已完成" "pending": "跑回归"}',
+                {"current_state": "A 已完成", "pending": "跑回归"},
+            ),
+            (
+                '{"a": {"x": "1" "y": "2"}, "b": "w"}',
+                {"a": {"x": "1", "y": "2"}, "b": "w"},
+            ),
+        ],
+        ids=["newline-between-members", "single-line", "nested-object"],
+    )
+    def test_missing_comma_between_members(
+        self, mod: Any, snapshot: str, expected: dict[str, Any]
+    ) -> None:
+        """成员之间漏了逗号：补上结构逗号（装机实锤 "Expecting ',' delimiter"
+        同族失败，2026-12-08 主会话 7fb38fe89e82 压缩作废 96s 的错误形态）。"""
+        parsed, _ = mod.parse_compression_output(_tagged(l1=_L1, state_snapshot=snapshot))
+        assert parsed["state_snapshot"] == expected
+
+    def test_trailing_prose_with_braces_after_json(self, mod: Any) -> None:
+        """完整 JSON 值之后跟着含花括号的说明文字：只取首个完整值。"""
+        snapshot = f"{_SNAPSHOT}\n说明：以上格式 {{字段}} 为占位符。"
+        parsed, _ = mod.parse_compression_output(_tagged(l1=_L1, state_snapshot=snapshot))
+        assert parsed["state_snapshot"]["current_state"] == "已完成登录修复"
+        assert parsed["state_snapshot"]["pending"] == "跑回归"
+
+    @pytest.mark.parametrize(
         ("body", "expected"),
         [
             ('{"current_state": "x",}', {"current_state": "x"}),

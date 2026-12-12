@@ -3,25 +3,24 @@
 import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { API_ENDPOINTS } from '@/constants/api'
-import { ROUTES } from '@/constants/routes'
 import { WS_LOCAL_EVENTS, WS_SERVER_EVENTS } from '@/constants/websocket'
 import apiClient from '@/services/api/client'
 import { WORKSPACE_SERVICE_ENDPOINTS } from '@/services/api/endpoints.generated'
-import { navigateToPipeline } from '@/services/pipelineNavigator'
+import { navigateToPipeline, prepareConversationNavigation } from '@/services/pipelineNavigator'
 import { globalWS } from '@/services/websocket/GlobalWebSocket'
 import { registerFileEditor } from '@/stores/fileEditorRegistry'
 import { useInteractionStore } from '@/stores/interactionStore'
 import { useLayoutModeStore } from '@/stores/layoutModeStore'
 import { useNotificationStore } from '@/stores/notificationStore'
-import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
 import { useUIStore } from '@/stores/uiStore'
 import { PRIORITY_STYLES } from '@/types/notification'
 import { playNotificationSound } from '@/utils/audioNotification'
+import { blockReplyIfTaskFinished } from '@/utils/finishedTaskReplyGuard'
 import { resolveInteractionSourceLabel } from '@/utils/interactionOrigin'
 import { loggers } from '@/utils/logger'
 import { pollBackoffInterval } from '@/utils/pollBackoff'
 import { showSystemNotification } from '@/utils/systemNotification'
-import type { PendingInteraction } from '@/stores/interactionStore'
+import type { JudgmentArtifact, PendingInteraction } from '@/stores/interactionStore'
 import type { NotificationPriority } from '@/types/notification'
 
 /** 模块级标志位：防止多个组件调用 useInteractionHandler 时重复注册 WebSocket 事件订阅 */
@@ -125,6 +124,25 @@ function normalizeOptions(raw: unknown): PendingInteraction['options'] {
   return out.length > 0 ? out : undefined
 }
 
+/** 判断卡产物项归一（FP-INTERACT AC-4/AC-7）：畸形条目逐条丢弃，缺省 undefined */
+function normalizeJudgmentArtifacts(raw: unknown): PendingInteraction['artifacts'] {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined
+  const out = raw
+    .map((item) => {
+      if (!item || typeof item !== 'object') return null
+      const o = item as Record<string, unknown>
+      if (typeof o.kind !== 'string' || !o.kind) return null
+      if (typeof o.target !== 'string' || !o.target) return null
+      return {
+        kind: o.kind as JudgmentArtifact['kind'],
+        target: o.target,
+        ...(typeof o.label === 'string' && o.label ? { label: o.label } : {}),
+        ...(typeof o.reason === 'string' && o.reason ? { reason: o.reason } : {}),
+      }
+    })
+    .filter((x): x is JudgmentArtifact => x !== null)
+  return out.length > 0 ? out : undefined
+}
 /** parse 产物：交互对象（入 store）与文件全文（fileContents 仅在本次派发链路内消费，不入库）。 */
 interface ParsedInteractionPayload {
   interaction: Omit<PendingInteraction, 'status'>
@@ -198,6 +216,8 @@ async function parseInteractionEvent(
     options: normalizeOptions(inner.options),
     initialMessage: inner.initial_message as string,
     suggestions: inner.suggestions as string[],
+    artifacts: normalizeJudgmentArtifacts(inner.artifacts),
+    judgmentCriteria: (inner.judgment_criteria as string) || undefined,
     priority: inner.priority as PendingInteraction['priority'],
     progress: inner.progress as number | undefined,
     // 审批卡倒计时（BUG-14）：后端已收敛的等待上限 + 创建时刻
@@ -585,6 +605,8 @@ export function useInteractionHandler(sessionId: string | undefined) {
         console.warn('[InteractionHandler] respondChoice 中止: 交互无自身 sessionId/threadId!', requestId)
         return
       }
+      // 收尾闸（FP-TASK AC-21）：目标任务 completed/failed → 回复不投递，出站前拦住并引导走上级
+      if (blockReplyIfTaskFinished(interaction?.pipelineId)) return
       await globalWS.sendInteractionResponse(sid, requestId, {
         response_type: 'answered',
         selected_option: selectedOption,
@@ -606,6 +628,8 @@ export function useInteractionHandler(sessionId: string | undefined) {
         console.warn('[InteractionHandler] respondConversation 中止: 交互无自身 sessionId/threadId!', requestId)
         return
       }
+      // 收尾闸（FP-TASK AC-21）：同 respondChoice
+      if (blockReplyIfTaskFinished(interaction?.pipelineId)) return
       await globalWS.sendInteractionResponse(sid, requestId, {
         response_type: 'answered',
         feedback,
@@ -640,16 +664,9 @@ export function useInteractionHandler(sessionId: string | undefined) {
         return
       }
 
-      // 进入对话后管道挂起等待用户输入，清理当前活跃管道的流式状态以恢复发送按钮
-      const pipelineStore = usePipelineMessageStore.getState()
-      const activePid = pipelineStore.activePipelineId
-      if (activePid && pipelineStore.streamingState[activePid]?.isStreaming) {
-        pipelineStore.stopStreaming(activePid)
-      }
-
-      if (window.location.pathname !== ROUTES.HOME) {
-        navigate(ROUTES.HOME, { replace: true })
-      }
+      // 进入对话后管道挂起等待用户输入：收流式态并回到聊天主页
+      // （与审批浮窗「进入对话」共用同一准备步骤）
+      prepareConversationNavigation(navigate)
 
       // 解析 agentLevel
       let agentLevel: 1 | 2 | 3 = 2

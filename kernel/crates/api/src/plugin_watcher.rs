@@ -36,7 +36,7 @@ use agentos_invoker::verify::{
 };
 use agentos_plugin_loader::{
     output_schema_error, provides_methods_unbacked, CapabilityRegistryImpl, PluginEnablement,
-    PluginScopeRegistry, ServiceSurface,
+    PluginEnablementCache, PluginScopeRegistry, ServiceSurface,
 };
 use futures_util::stream::{self, StreamExt};
 use tokio::sync::mpsc::{self, UnboundedSender};
@@ -44,6 +44,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 use crate::plugin_lifecycle::register_new_plugins;
+use crate::plugin_verify_ledger::VerifyLedger;
 
 /// 热发现 manifest 共享存储：watcher 每轮 sync 后把新增插件 manifest 合并进
 /// `AppState.manifests`（按 id 去重的增量合并），保证 /api/v1/plugins 状态列表、
@@ -799,8 +800,10 @@ pub struct G2BootSummary {
     pub spawn_failed: usize,
     /// 观测失败清单（调用方 30s 后台复验）
     pub observe_incomplete: Vec<PluginManifest>,
-    /// 预烤发现缓存已验证（T4/R-2 层 2）：对账通过免 spawn 复验数——账本登记
-    /// cache_verified 契约态，不进 observe_incomplete（30s 复验链零产生）。
+    /// 免 spawn 复验数（两源同口径）：预烤发现缓存已验证（T4/R-2 层 2）+ 内容
+    /// 指纹账本命中（K1）。证据来源不同（打包期烘焙 / 上一轮 boot 实测），语义
+    /// 相同——字节未变、本 boot 未观测。两者都不进 observe_incomplete
+    /// （30s 复验链零产生）。
     pub cache_skipped: usize,
 }
 
@@ -813,7 +816,9 @@ pub struct G2BootSummary {
 /// 独立，per-host single-flight 锁防双 spawn）——boot 串行段 45.6s 主瓶颈并行化。
 /// 账本写入与注册表重注册收口在扇出后按原 manifest 序串行执行（与原循环同序）。
 /// `cache_skip_ids` = 预烤发现缓存已验证集（T4/R-2 层 2）：免 spawn/observe，
-/// 账本登记 cache_verified。
+/// 账本登记 cache_verified；内容指纹账本（K1，[`crate::plugin_verify_ledger`]）
+/// 命中同口径免 spawn——两源区别只在"已验证证据从哪来"（打包期烘焙 vs 上一轮
+/// boot 实测），账本契约态都记 `cache_verified`。
 #[allow(clippy::too_many_arguments)]
 pub async fn g2_boot_verify_all(
     invoker: Arc<dyn PluginInvoker>,
@@ -825,8 +830,14 @@ pub async fn g2_boot_verify_all(
     cache_skip_ids: &std::collections::HashSet<String>,
     concurrency: usize,
 ) -> G2BootSummary {
+    // K1 复验账本：上一轮 boot 判定 verified 且内容未变的插件免 spawn 复验
+    // （装机面每次启动省 5–9.5s 探测）。账本缺失/损坏/禁用 = 全量复验。
+    let mut verify_ledger = VerifyLedger::load();
     // 预处理（串行、原序）：非覆盖面即时登记缺省，覆盖面收集进探测集。
     let mut targets: Vec<(usize, PluginManifest)> = Vec::new();
+    // 探测集的内容指纹（idx → fingerprint）：只用于收口时台账，缺省 = 不进账本。
+    let mut boot_fingerprints: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
     let mut cache_skipped = 0usize;
     for (idx, manifest) in manifests.iter().enumerate() {
         let enabled = enablement.is_enabled(&manifest.id, manifest.enabled);
@@ -853,6 +864,26 @@ pub async fn g2_boot_verify_all(
                 manifest, enabled,
             ));
             continue;
+        }
+        // K1 账本命中：内容指纹与上一轮 verified 时一致 → 免 spawn/observe，
+        // 账本如实登记 cache_verified（与预烤缓存同口径：字节未变、本 boot 未观测）。
+        // 账本关闭（逃生门/无用户空间）时不付指纹 stat 成本。
+        let fingerprint = if verify_ledger.is_some() {
+            boot_verify_fingerprint(invoker.as_ref(), manifest)
+        } else {
+            None
+        };
+        if let (Some(ledger), Some(fp)) = (verify_ledger.as_mut(), fingerprint.as_ref()) {
+            if ledger.hit(&manifest.id, fp) {
+                contract_states.upsert(crate::contract::PluginContractState::cache_verified(
+                    manifest, enabled,
+                ));
+                cache_skipped += 1;
+                continue;
+            }
+        }
+        if let Some(fp) = fingerprint {
+            boot_fingerprints.insert(idx, fp);
         }
         targets.push((idx, manifest.clone()));
     }
@@ -886,6 +917,10 @@ pub async fn g2_boot_verify_all(
             // 观测失败：声明注册不动（启动注册循环已按声明注册），待复验。
             summary.spawn_failed += 1;
             summary.observe_incomplete.push(manifest.clone());
+            // K1：没验到 = 不留账本证据（下次 boot 必须重验）。
+            if let Some(ledger) = verify_ledger.as_mut() {
+                ledger.forget(&manifest.id);
+            }
             warn!(
                 target: "plugin-g2-boot",
                 plugin = %manifest.id,
@@ -896,9 +931,18 @@ pub async fn g2_boot_verify_all(
         }
         if !outcome.drift {
             summary.verified += 1;
+            // K1：判定 verified → 记下本轮内容指纹，下次 boot 同内容免 spawn 复验。
+            if let (Some(ledger), Some(fp)) = (verify_ledger.as_mut(), boot_fingerprints.get(&idx))
+            {
+                ledger.keep(&manifest.id, fp);
+            }
             continue;
         }
         summary.drifted += 1;
+        // K1：判定漂移 = 内容与声明不一致的既成事实，不进账本（下次必复验）。
+        if let Some(ledger) = verify_ledger.as_mut() {
+            ledger.forget(&manifest.id);
+        }
         // 判定失败：声明 schema 保留在工具面（失败桩）、调用时经账本显式失败
         // （ADR 2026-11-12）。仍按 outcome.manifest 重注册（声明原样 = 全量），
         // 保证 scope/http 路由与启用态一致。
@@ -918,6 +962,10 @@ pub async fn g2_boot_verify_all(
             http_routes,
             "注册闸 G2（boot）：插件声明与实现不一致，拒绝工具已按声明注册为失败桩（schema 保留在工具面、调用显式失败；需修改插件）"
         );
+    }
+    // K1：账本收口落盘（只保留本轮命中/判定 verified 的条目；best-effort）。
+    if let Some(ledger) = verify_ledger {
+        ledger.save();
     }
     summary
 }
@@ -943,6 +991,24 @@ where
         }
     }
     (kept, skipped)
+}
+
+/// boot G2 复验账本的内容指纹（K1 判据）：manifest 声明内容 ⊕ 插件目录源码面。
+///
+/// manifest 维度覆盖声明变化（工具清单/entry/args 等，[`manifest_fingerprint`]）；
+/// 源码维度由 invoker 给出（`plugin_content_fingerprint`，与其 respawn 判定同一
+/// 把指纹——"代码变更"两侧判据不分叉）。任一维度拿不到 → `None`：该插件不进
+/// 账本（每轮照常复验，fail-safe 方向）。
+fn boot_verify_fingerprint(
+    invoker: &dyn PluginInvoker,
+    manifest: &PluginManifest,
+) -> Option<String> {
+    let code = invoker.plugin_content_fingerprint(manifest)?;
+    Some(format!(
+        "{:016x}:{:016x}",
+        manifest_fingerprint(manifest),
+        code
+    ))
 }
 
 /// manifest 内容指纹（GAP-6 变更检测）：确定性序列化全文哈希。
@@ -1992,9 +2058,10 @@ impl PluginWatcher {
         self
     }
 
-    /// 注入 profile 重读根（生产装配）：每次 sync 前从
-    /// `<config_root>/kernel/default_profile.yaml` 重读 enablement，消除
-    /// boot 快照与运行期 PUT enabled 写盘的分歧（见字段注释）。
+    /// 注入 profile 重读根（生产装配）：每趟 sync 前按
+    /// `<config_root>/kernel/default_profile.yaml` 的文件戳（mtime+size）门控
+    /// 重读 enablement——未变复用上次结果（不重读不刷日志），写盘结果下一拍
+    /// 即时可见，消除 boot 快照与运行期 PUT enabled 写盘的分歧（见字段注释）。
     pub fn with_profile_reload(mut self, config_root: PathBuf) -> Self {
         self.profile_reload_root = Some(config_root);
         self
@@ -2133,6 +2200,9 @@ impl PluginWatcher {
                 // 1c 风暴降噪：上一轮 sync 完成时刻 + 连续无变化轮次（退避依据）。
                 let mut last_sync_done: Option<tokio::time::Instant> = None;
                 let mut idle_streak: u32 = 0;
+                // profile 逐趟取数的 mtime 门（KE-2 ③-a）：文件戳未变不重读，
+                // 写盘（PUT enabled/手工编辑）下一拍仍即时可见。
+                let mut enablement_cache = PluginEnablementCache::new();
 
                 loop {
                     // 等首个触发事件；所有 sender drop → 退出。
@@ -2155,13 +2225,13 @@ impl PluginWatcher {
                         }
                     }
                     // 执行一次同步（幂等：无新插件则 no-op）。
-                    // enablement 取数：配置了重读根 → 每次 sync 从盘上 profile 现读
-                    // （运行期 PUT enabled 的写盘结果即时可见，消除 boot 快照分歧）；
-                    // 否则用注入快照（测试路径）。
-                    let effective_enablement: Option<PluginEnablement> = match &profile_reload_root
+                    // enablement 取数：配置了重读根 → 每趟按 profile 文件戳
+                    // （mtime+size）门控重读（未变复用上次结果；写盘结果下一拍
+                    // 即时可见，消除 boot 快照分歧）；否则用注入快照（测试路径）。
+                    let effective_enablement: Option<&PluginEnablement> = match &profile_reload_root
                     {
-                        Some(root) => Some(PluginEnablement::load(root)),
-                        None => enablement.clone(),
+                        Some(root) => Some(enablement_cache.load_if_changed(root).0),
+                        None => enablement.as_ref(),
                     };
                     let report = match sync_once_with_store_hyst(
                         invoker.as_ref(),
@@ -2175,7 +2245,7 @@ impl PluginWatcher {
                         &mut known_obs_fail,
                         &mut code_fp_streaks,
                         code_dirs.as_ref(),
-                        effective_enablement.as_ref(),
+                        effective_enablement,
                         contract_states.as_deref(),
                     )
                     .await

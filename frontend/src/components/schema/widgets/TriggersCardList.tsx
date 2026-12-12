@@ -411,4 +411,3 @@ export function TriggersCardList(props: Record<string, unknown>) {
   )
 }
 
-export default TriggersCardList

@@ -1,4 +1,4 @@
-version: 2
+version: 3
 # 规范执法档位注册表（方案 AI辅助编程体系落地AgentOS_20261022 §3.6 件 4）
 # 执法器：scripts/check_rule_enforcement_tier.py —— 无档位的规范不得入库。
 #
@@ -42,13 +42,15 @@ rules:
       边界/行为测试/防拟合）。
   - path: testing_rules.md
     tier: mixed
-    gates: [plugins-heavy, plugins-coverage, sdk-test]
+    gates: [plugins-heavy, plugins-coverage, sdk-test, ac-judgment-coverage]
     metrics: [human_review]
     review_docs: [docs/working/规则语义档审查检查表.md]
     note: 测试规范 mixed 档（提案 P-05/E3-4）。机械子集=pytest 车道族（heavy 执行 /
-      coverage 棘轮 / sdk-test），承载「无测试提交/新代码带测试」；语义子集=断行为
-      不断实现/防拟合/金字塔层级/意图测试，执法面=审查 AI 法定检查（human_review +
-      检查表）。
+      coverage 棘轮 / sdk-test），承载「无测试提交/新代码带测试」+ AC 判断点覆盖与
+      测试质量机械判据（ac-judgment-coverage，gate-change ADR
+      2026-12-09-ac-judgment-coverage-gate：绑定四形态+质量四维全 warn 棘轮）；
+      语义子集=断行为不断实现/防拟合/金字塔层级/意图测试，执法面=审查 AI 法定检查
+      （human_review + 检查表）。
   - path: PRIORITY.md
     tier: mixed
     gates: [gate-wiring]
@@ -60,8 +62,9 @@ rules:
       （human_review + 检查表）。
   - path: dispatcher_rules_exec.md
     tier: review
-    note: 派发纪律 review 档（方法论 P3.2 流程接线，2026-11-30）。派发两问（这次
-      改动对应哪条 RQ / 断言落在哪个载体）是派发前的行为纪律——任务书为自由文本，
-      无机械判定面；执法面=派发方自查 + 审查 AI 法定检查（缺两问的任务书视为未过
-      两卡点，先回需求结构化流程补齐）。依据 docs/req/README.md 卡点1/卡点2 与
-      断言三元组口径。
+    note: 派发纪律 review 档（方法论 P3.2 流程接线，2026-11-30；两问口径随 P5 切
+      片 B 对齐 AC 体系，2026-12-11）。派发两问（这次改动对应哪个功能点的哪条 AC /
+      判定条件落在哪个载体）是派发前的行为纪律——任务书为自由文本，无机械判定面；
+      执法面=派发方自查 + 审查 AI 法定检查（缺两问的任务书视为未过两卡点，先回
+      需求结构化流程补齐）。依据 docs/req/README.md 卡点1/卡点2、M-ENGINE AC-2
+      （任务可追溯到功能点 AC）与 AC 判定条件表载体维度。

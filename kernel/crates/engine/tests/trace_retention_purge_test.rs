@@ -172,6 +172,8 @@ async fn purge_traces_older_than_keeps_boundary_and_fresh_drops_expired_across_t
 #[tokio::test]
 async fn purge_orphan_blobs_drops_unreferenced_keeps_slot_referenced_across_tenants() {
     let store = SqliteStore::open_memory().unwrap();
+    // 清扫面要求账本引用回填已完成（空库即时完成；第五面不完整时保守跳过）
+    assert!(store.backfill_trace_blob_refs().await.unwrap());
     insert_blob(&store, "blob-ref-default", b"referenced-default");
     insert_blob(&store, "blob-ref-tenant-b", b"referenced-tenant-b");
     insert_blob(&store, "blob-orphan", b"orphan");
@@ -214,6 +216,8 @@ async fn purge_orphan_blobs_drops_unreferenced_keeps_slot_referenced_across_tena
 #[tokio::test]
 async fn purge_orphan_blobs_keeps_segment_member_references() {
     let store = SqliteStore::open_memory().unwrap();
+    // 清扫面要求账本引用回填已完成（空库即时完成；第五面不完整时保守跳过）
+    assert!(store.backfill_trace_blob_refs().await.unwrap());
     insert_blob(
         &store,
         "blob-members",
@@ -258,6 +262,8 @@ async fn purge_orphan_blobs_keeps_segment_member_references() {
 #[tokio::test]
 async fn purge_orphan_blobs_deletes_across_batches() {
     let store = SqliteStore::open_memory().unwrap();
+    // 清扫面要求账本引用回填已完成（空库即时完成；第五面不完整时保守跳过）
+    assert!(store.backfill_trace_blob_refs().await.unwrap());
     insert_blob(&store, "blob-ref", b"referenced");
     insert_slot(&store, "default", "pipe-1", 0, Some("blob-ref"));
     // 超过单批上限（500）的候选孤儿，强制走多批循环

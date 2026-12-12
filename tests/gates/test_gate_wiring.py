@@ -1,8 +1,8 @@
 # @feature: FP-GATE-META 元门禁 gate-wiring | @ci: gate-wiring
-"""元门禁 V1–V8 校验函数回归 + 删值实验六件 + 活体冒烟。
+"""元门禁 V1–V9 校验函数回归 + 删值实验 + 活体冒烟。
 
 删值实验约定（执行方案批次 M）：故意制造违规形态必须红；活体 = 真实仓库
-八项全绿（gate-wiring 在 ci.yml 的接线被删除时，本文件活体用例与 CI job
+九项全绿（gate-wiring 在 ci.yml 的接线被删除时，本文件活体用例与 CI job
 双双变红——自举性质的测试面落点）。
 """
 
@@ -27,6 +27,7 @@ v5_fast_budget = _mod.v5_fast_budget
 v6_files = _mod.v6_files
 v7_orphan_baseline = _mod.v7_orphan_baseline
 v8_checklist = _mod.v8_checklist
+v9_commit_face = _mod.v9_commit_face
 parse_checklist = _mod.parse_checklist
 _ledger_files = _mod._ledger_files
 
@@ -173,7 +174,67 @@ def test_parse_checklist_tolerates_comments_and_malformed():
     assert all(r["status"] in ("covered", "missing", "exempt") for r in rows)
 
 
-# ── 活体：真实仓库八项全绿（自举——删 ci.yml 接线此处即红）──────────
+# ── V9：提交通道门禁提交面合规（FP-JUDGMENT AC-13）────────────────────
+def _face_world(staged_src: str = "if jg.staged_scope():\n    text = jg.read_index_doc(root, rel)"):
+    """最小全绿世界：一个判暂存面的门禁 + 一个判检查集的门禁。"""
+    gates = [
+        _gate("g-staged", command="python scripts/check_staged.py"),
+        _gate("g-subset", command="python scripts/check_subset.py"),
+    ]
+    commit_ids = frozenset({"g-staged", "g-subset"})
+    face = {"g-staged": "staged", "g-subset": "subset"}
+    sources = {"scripts/check_staged.py": staged_src, "scripts/check_subset.py": "check_set = gn.load_check_set()"}
+    return gates, commit_ids, face, sources.get
+
+
+def test_v9_green_world():
+    assert v9_commit_face(*_face_world()) == []
+
+
+def test_v9_unregistered_commit_channel_gate_is_red():
+    gates, commit_ids, face, get = _face_world()
+    face.pop("g-staged")
+    out = v9_commit_face(gates, commit_ids, face, get)
+    assert any("未登记提交面" in o and "g-staged" in o for o in out)
+
+
+def test_v9_stale_or_unknown_registration_is_red():
+    gates, commit_ids, face, get = _face_world()
+    face["g-gone"] = "staged"
+    out = v9_commit_face(gates, commit_ids, face, get)
+    assert any("游离于提交通道之外" in o and "g-gone" in o for o in out)
+    assert any("指向不存在的门禁" in o for o in out)
+
+
+def test_v9_worktree_full_gate_is_rejected():
+    """用户裁定 2026-12-10：提交时只跑相关的——整面扫工作区的门禁不得进提交通道，
+    登记成 worktree-full 即形态非法（判不了暂存面就移 FULL_ONLY_GATES）。"""
+    gates, commit_ids, face, get = _face_world()
+    face["g-subset"] = "worktree-full"
+    out = v9_commit_face(gates, commit_ids, face, get)
+    assert any("形态非法" in o and "worktree-full" in o and "FULL_ONLY_GATES" in o for o in out)
+
+
+def test_v9_declared_staged_must_touch_staged_api():
+    """名实相符：登记 staged 而脚本扫工作区 → 红；接上暂存面 API → 绿（随证据翻转）。"""
+    red = v9_commit_face(*_face_world(staged_src="text = (root / rel).read_text()"))
+    assert any("未接暂存面 API" in o and "check_staged.py" in o for o in red)
+    assert v9_commit_face(*_face_world()) == []
+
+
+def test_v9_declared_subset_must_read_check_set():
+    gates, commit_ids, face, _ = _face_world()
+    sources = {"scripts/check_subset.py": "print('整目录全量扫')"}
+    assert any("未接检查集 API" in o and "check_subset.py" in o for o in v9_commit_face(gates, commit_ids, face, sources.get))
+
+
+def test_v9_illegal_kind_is_red():
+    gates, commit_ids, face, get = _face_world()
+    face["g-staged"] = "maybe"
+    assert any("形态非法" in o and "maybe" in o for o in v9_commit_face(gates, commit_ids, face, get))
+
+
+# ── 活体：真实仓库九项全绿（自举——删 ci.yml 接线此处即红）──────────
 def test_live_repo_passes_meta_gate():
     proc = subprocess.run(
         [sys.executable, str(_SCRIPT)],

@@ -684,15 +684,19 @@ impl ChatSendHandler {
         };
         // 租户解析失败拒登记（K8 修订 ADR 2026-10-10）：no_dispatch 的 state
         // 落库带租户坐标，解析不出真租户就写 = 数据串入 default 租户。
+        // 登记属主 = 执行上下文注入身份，形参 user_id 仅外部调用面（无注入）生效——
+        // 与创建分支、派发分支同序（接口间调用身份由基础设施随行）。
+        let injected = injected_user();
+        let caller_uid = injected.as_deref().unwrap_or(p.user_id.as_str());
         let tenant_id =
-            match agentos_http::auth::resolve_tenant_id_by_user(self.store.as_ref(), &p.user_id)
+            match agentos_http::auth::resolve_tenant_id_by_user(self.store.as_ref(), caller_uid)
                 .await
             {
                 Ok(t) => t,
                 Err(e) => {
                     tracing::error!(
                         target: "capability:chat",
-                        user_id = %p.user_id,
+                        user_id = %caller_uid,
                         error = %e,
                         "chat.send_message no_dispatch 租户解析失败，拒绝登记（fail-closed）"
                     );

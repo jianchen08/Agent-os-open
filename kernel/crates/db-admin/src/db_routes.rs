@@ -1,3 +1,4 @@
+// @feature: FP-DB 统一数据接口 | @ci: rust-test
 //! 统一通用数据接口——DB Admin SQL 能力层（纯逻辑，无 HTTP 依赖）。
 //!
 //! 表驱动、动态枚举：表清单/列信息/主键由 `sqlite_master` + `PRAGMA table_info`
@@ -716,18 +717,21 @@ fn serde_json_to_sql(v: &Value) -> Box<dyn rusqlite::ToSql> {
 
 // ─── 全量执行数据清理（clear_execution_data） ────────────────────────
 
-/// 执行数据清理白名单（9 表；users 刻意保留——与 2026-08-22 手动清库同口径）。
+/// 执行数据清理白名单（11 表；users 刻意保留——与 2026-08-22 手动清库同口径）。
 /// runs/branches 已退役（ADR 2026-09-18），不在清单。
 ///
 /// 清理面与 engine store 的 `delete_pipelines_cascade` 删除面保持同集：
 /// `message_segments`（段行残留 = 孤儿内容留存）与 `pipeline_pending_inputs`
 /// （队列残留会在重启后被消费，令已清任务复活）必须同清；`blob_gc_candidates`
-/// 是 blobs 的派生清扫簿记，与 blobs 同清（清后不留指向已删 blob 的候选行）。
+/// 是 blobs 的派生清扫簿记，与 blobs 同清（清后不留指向已删 blob 的候选行）；
+/// `trace_blob_refs` 是 traces 的派生账本引用，与 traces 同清（残留引用行会让
+/// blob 活引用集第五面永久保活已清 blob，内容寻址下波及未来同内容 blob）。
 ///
 /// 走专用方法而非 SQL 执行器：execute 的"全表 DELETE 一律 403"是泛化防线，
 /// 本方法以白名单常量显式声明"清什么"，与 engine store.rs 的 DDL 同仓演进。
-pub const EXECUTION_DATA_TABLES: [&str; 10] = [
+pub const EXECUTION_DATA_TABLES: [&str; 11] = [
     "traces",
+    "trace_blob_refs",
     "blobs",
     "blob_gc_candidates",
     "sessions",
@@ -763,7 +767,7 @@ fn backup_before_clear(conn: &Connection) -> Result<Option<String>, ApiError> {
     Ok(Some(backup))
 }
 
-/// 全量执行数据清理：活跃防呆 → 快照备份 → 事务内清 9 表 → 内存 registry 同清。
+/// 全量执行数据清理：活跃防呆 → 快照备份 → 事务内清 11 表 → 内存 registry 同清。
 ///
 /// - **活跃防呆**（检查非锁，与删除之间的新启动竞态窗口毫秒级、可接受）：
 ///   DB running 且内存 registry 命中 = 真运行中 → 409 拒绝；DB 残留 running
@@ -855,6 +859,31 @@ mod tests {
                 // INSERT 已生效、回查 NotFound：回显负载（不报错——行确实写入过）
                 assert_eq!(out["row"]["v"], "hello");
                 assert_eq!(out["row_id"], "x1");
+                Ok::<(), String>(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn clear_execution_data_clears_trace_blob_refs_ledger() {
+        let _guard = crate::CLEAR_EXEC_REGISTRY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let store = agentos_engine::SqliteStore::open_memory().unwrap();
+        store
+            .with_conn(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO trace_blob_refs (trace_id, blob_id) VALUES ('t1','b1');
+                     INSERT INTO trace_blob_refs (trace_id, blob_id) VALUES ('t1','b2');",
+                )
+                .map_err(|e| e.to_string())?;
+                let out = clear_execution_data_inner(conn).map_err(|e| format!("{e:?}"))?;
+                // 第五面账本与 traces 同清：残留引用行会让 blob 活引用集永久保活
+                assert_eq!(out["cleared"]["trace_blob_refs"], 2);
+                let left: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM trace_blob_refs", [], |r| r.get(0))
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(left, 0);
                 Ok::<(), String>(())
             })
             .unwrap();

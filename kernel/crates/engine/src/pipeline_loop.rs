@@ -459,6 +459,17 @@ impl PipelineExecutor {
         }
         let mut state = initial_state;
         ensure_object(&mut state);
+        // A5：run 执行边界登记（RAII）——在飞期间空闲 GC 不卸载本 run 使用过的
+        // 宿主成员（invoker 侧按成员记录被哪些管道使用，用本表判定 run 未结束）；
+        // run 结束（含 Err 早退/取消）随 guard drop 自动撤销，无活跃 run 时 GC
+        // 卸载时机不变。pipeline_id 缺席（纯单测夹具）不登记，零行为变化。
+        let run_activity_pipeline = state
+            .get("pipeline_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let _run_activity = (!run_activity_pipeline.is_empty())
+            .then(|| agentos_core::run_activity::global().begin(&run_activity_pipeline));
         // run 触发消息锚点（轮边界注入前捕获）：轮边界注入会把队列 user 消息
         // append 到触发消息之后，round_end 的 user 认领回传必须仍指向触发
         // 消息（前端乐观气泡按其 cmid 认领）——注入发生前在此定格。

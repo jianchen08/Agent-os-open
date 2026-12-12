@@ -63,7 +63,7 @@ use axum::http::{header::AUTHORIZATION, HeaderMap, HeaderValue};
 use axum::response::{IntoResponse, Response};
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::{Value as SqlValue, ValueRef};
-use rusqlite::OpenFlags;
+use rusqlite::{OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use tokio::task::spawn_blocking;
 
@@ -132,6 +132,10 @@ pub struct DataFace {
     pub scope: FaceScope,
     /// 面表的租户列名（包装谓词列；装载期校验为安全标识符后拼 SQL）。
     pub tenant_column: String,
+    /// blob 引用重建列（FP-PSLIST，缺省空 = 不重建）：行 `value_kind` 标记列
+    /// 为 `blob_ref` 且声明列单元格为文本 blob_id 时，查询后由内核按 blobs 表
+    /// 取回内容原文替换该单元格（授权面不变：调用方 SQL 仍只能触声明面表）。
+    pub resolve_blob_columns: Vec<String>,
 }
 
 /// read_faces.yaml 文件形状（serde 宽松：未知字段忽略，前向兼容）。
@@ -147,6 +151,8 @@ struct FaceEntry {
     table: String,
     scope: String,
     tenant_column: String,
+    #[serde(default)]
+    resolve_blob_columns: Vec<String>,
 }
 
 /// face 注册表 + 内核库路径（装载一次，随请求只读）。
@@ -208,6 +214,14 @@ impl ReadFacesRegistry {
                     entry.id, entry.tenant_column
                 ));
             }
+            for col in &entry.resolve_blob_columns {
+                if !is_safe_identifier(col) {
+                    return Err(format!(
+                        "面 {:?} 的 blob 重建列非法（须为安全标识符）: {:?}",
+                        entry.id, col
+                    ));
+                }
+            }
             let scope = FaceScope::parse(&entry.scope).ok_or_else(|| {
                 format!(
                     "面 {:?} 的 scope 非法（词表 tenant|global）: {:?}",
@@ -219,6 +233,7 @@ impl ReadFacesRegistry {
                 table: entry.table,
                 scope,
                 tenant_column: entry.tenant_column,
+                resolve_blob_columns: entry.resolve_blob_columns,
             };
             let id = entry.id.clone();
             if faces.insert(id.clone(), face).is_some() {
@@ -525,10 +540,75 @@ pub fn query(
             ));
         }
     }
+    // face 声明的 blob 重建列（FP-PSLIST AC-3，加法式）：授权查询完成后的
+    // 内核侧富化，见 [`resolve_blob_ref_cells`]。
+    if !face.resolve_blob_columns.is_empty() {
+        resolve_blob_ref_cells(
+            registry.db_path(),
+            &columns,
+            &mut rows_out,
+            &face.resolve_blob_columns,
+        )?;
+    }
+
     Ok(DbReadResult {
         columns,
         rows: rows_out,
     })
+}
+
+/// face 声明的 blob 重建列（FP-PSLIST，加法式）：授权查询返回的行里，标记列
+/// `value_kind` 为 `blob_ref` 且声明列单元格为文本 blob_id 的，按 blobs 表取回
+/// 内容原文（UTF-8）替换该单元格——读回与写盘对称（blob 内容 = 写盘时编码
+/// 文本，字符串值存原文、JSON 文档存全文，KE-1 ④ 同口径）。悬空 id 原样保留
+/// 不造值；标记列或声明列未投影的行不动（无法判定形态/无处可放即不重建）。
+/// 内核侧富化在授权查询完成之后、经独立只读连接执行——调用方授权面不变
+/// （SQL 仍只能触声明面表，blobs 表不可 JOIN）。
+fn resolve_blob_ref_cells(
+    db_path: &str,
+    columns: &[String],
+    rows: &mut [Vec<Value>],
+    resolve_columns: &[String],
+) -> Result<(), DbReadError> {
+    let Some(kind_idx) = columns
+        .iter()
+        .position(|c| c.eq_ignore_ascii_case("value_kind"))
+    else {
+        return Ok(());
+    };
+    let targets: Vec<usize> = resolve_columns
+        .iter()
+        .filter_map(|col| columns.iter().position(|c| c.eq_ignore_ascii_case(col)))
+        .collect();
+    if targets.is_empty() {
+        return Ok(());
+    }
+    let conn = open_read_only_conn(db_path)?;
+    let mut lookup = conn
+        .prepare("SELECT data FROM blobs WHERE blob_id = ?1")
+        .map_err(|e| DbReadError::storage(500, format!("blob 重建查询准备失败: {e}")))?;
+    for row in rows.iter_mut() {
+        let is_blob_ref = matches!(
+            row.get(kind_idx),
+            Some(Value::String(ref s)) if s == "blob_ref"
+        );
+        if !is_blob_ref {
+            continue;
+        }
+        for &idx in &targets {
+            let Value::String(blob_id) = &row[idx] else {
+                continue;
+            };
+            let data: Option<Vec<u8>> = lookup
+                .query_row(rusqlite::params![blob_id], |r| r.get(0))
+                .optional()
+                .map_err(|e| DbReadError::storage(500, format!("blob 重建读取失败: {e}")))?;
+            if let Some(bytes) = data {
+                row[idx] = Value::String(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// prepare 期错误映射：authorizer DENY → 422（SQLite 报文自带被拒对象名）；

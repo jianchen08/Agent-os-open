@@ -47,7 +47,8 @@ def _load_plugin_module() -> Any:
     module_path = _PLUGIN_DIR / "plugin.py"
     assert module_path.exists(), f"plugin.py missing at {module_path}"
     spec = importlib.util.spec_from_file_location(mod_name, module_path)
-    assert spec is not None and spec.loader is not None, "Cannot load plugin.py"
+    assert spec is not None, "Cannot load plugin.py"
+    assert spec.loader is not None, "Cannot load plugin.py"
     module = importlib.util.module_from_spec(spec)
     sys.modules[mod_name] = module
     spec.loader.exec_module(module)
@@ -1305,11 +1306,15 @@ class TestCompressionFailureReason:
         assert "上游 502" in svc.last_failure_reason
 
     def test_all_batches_failed_counts_batches(self) -> None:
-        """context_window=800 → 批预算 400 → 三条待压消息切两批，两批都坏。"""
+        """context_window=800 → 批预算 400 → 三条待压消息切两批，两批都坏。
+
+        每批解析失败自动重试一次（compress_all 内，2026-12-10 裁定）：
+        两批 × 2 次 = 4 次 LLM 调用；失败计数仍按批计（2 批）。
+        """
         svc = self._svc("<l1>\n{}\n</l1>")
         out = _run(svc._do_compress_round(self._msgs(), 800, {"recent": 300}))
         assert out is None
-        assert len(svc._probe_calls) == 2
+        assert len(svc._probe_calls) == 4
         assert "2 批全部压缩失败" in svc.last_failure_reason
         assert "过程块 <l1> 内容为空" in svc.last_failure_reason
 
@@ -1336,11 +1341,12 @@ class TestCompressionFailureReason:
     def test_reason_reset_per_call(self) -> None:
         """每次 compress_messages 重新计：上一次失败的原因不串到这一次。
 
-        context_window=800 → 两批：前两次响应都坏（第一次调用两批全败），
-        之后都好（第二次调用成功）。
+        context_window=800 → 两批；每批失败自动重试一次（compress_all 内）。
+        前四个响应都坏（第一次调用两批全败，4 次 LLM 调用），之后都好
+        （第二次调用各批首次即成功）。
         """
         broken = "<l1>\n{}\n</l1>"
-        svc = self._svc(broken, broken, _valid_compress_json())
+        svc = self._svc(broken, broken, broken, broken, _valid_compress_json())
         assert _run(svc.compress_messages(self._msgs(), 800, 0.5)) is None
         assert "2 批全部压缩失败" in svc.last_failure_reason
         assert _run(svc.compress_messages(self._msgs(), 800, 0.5)) is not None

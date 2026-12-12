@@ -28,12 +28,19 @@ llm.complete_stream 流式协议翻译——DSH 8 事件形态（块索引化）
 """
 from __future__ import annotations
 
+import os
 import zlib
 from dataclasses import dataclass, field
 from typing import Any
 
-from simurg import CORRUPT, SUSPECT, Simurg, features as _simurg_features
-from simurg.core import REGISTRY
+# OpenBLAS 线程数须在 numpy 首次导入前定下（本模块经 simurg 引入 numpy，是进程内
+# 首个 numpy 导入点）：OpenBLAS 装载时按逻辑核数起工作线程，每个线程提交一块
+# 从不触碰的 32 MB 缓冲，只占提交额不占物理内存。流式退化检测是单线程运算，
+# 1 个线程足够；用户已显式设置时不覆盖。
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
+from simurg import CORRUPT, SUSPECT, Simurg, features as _simurg_features  # noqa: E402
+from simurg.core import REGISTRY  # noqa: E402
 
 # ── simurg 运行期补丁：装饰字符游程排除（2026-11-24 误杀根因）────────────
 # 上游 `_RUN_EXCLUDE` 只排单线制表符（─ U+2500 / │ U+2502）与少量 ASCII 装饰，

@@ -40,6 +40,12 @@ sha2 = "0.10"
 serde_yaml = "0.9"
 form_urlencoded.workspace = true
 axum = { version = "0.8", features = ["ws"] }
+# boot 门（bind 先行，WP-M 取舍 F）：util 的 ServiceExt 供 Router::oneshot
+# 透传；make 的 Shared 把 BootGateRouter 变 axum::serve 可消费的 make-service。
+tower = { version = "0.5", features = ["util", "make"] }
+# WS 出站零拷贝（KE-4 续 #6）：Arc<str> 经 Bytes::from_owner 进 Utf8Bytes
+# （帧字节共享扇出句柄），与 axum/tungstenite 同一 bytes 版本源。
+bytes = "1"
 futures-util = "0.3"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # 日志文件轮转（bin agentos-kernel）：daily 滚动写 logs/kernel.log.YYYY-MM-DD，
@@ -82,5 +88,4 @@ async-trait = "0.1"
 tokio = { workspace = true, features = ["full", "test-util"] }
 tokio-tungstenite = "0.29"
 futures-util = "0.3"
-tower = { version = "0.5", features = ["util"] }
 serial_test = "3"

@@ -91,11 +91,14 @@ const FILE_TOOLS = new Set([
   'enhanced_search',
 ])
 
+/** 命令执行类工具（终端同口径卡片；shell_tool 的 shell/write_stdin 同属终端） */
+const TERMINAL_TOOLS = new Set(['bash', 'shell', 'write_stdin'])
+
 /** 工具名 → 现场类别（见文件头映射表；未知工具落 other） */
 export function deriveSceneCategory(toolName: string): SceneToolCategory {
   const name = toolName.trim()
   if (name === '') return 'other'
-  if (name === 'bash') return 'terminal'
+  if (TERMINAL_TOOLS.has(name)) return 'terminal'
   if (name.startsWith('browser_')) return 'browser'
   if (name === 'phone_control') return 'phone'
   if (SOFTWARE_TOOLS.has(name)) return 'software'
@@ -321,7 +324,8 @@ export function describeToolAction(toolName: string, args: Record<string, unknow
     case 'software':
       return describeSoftwareAction(args)
     case 'terminal': {
-      const command = strOr(args.command)
+      if (toolName === 'write_stdin') return '终端会话'
+      const command = strOr(args.command) ?? strOr(args.cmd)
       return command ? clip(command) : '命令'
     }
     default:

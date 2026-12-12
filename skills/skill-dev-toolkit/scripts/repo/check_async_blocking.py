@@ -427,7 +427,9 @@ class _FuncScanner:
                     self._path_names.add(name_node)
         elif isinstance(node, (ast.With, ast.AsyncWith)):
             for item in node.items:
-                if (self._value_pathish(item.context_expr) or _is_open_call(item.context_expr, self._aliases)) and item.optional_vars is not None:
+                if (
+                    self._value_pathish(item.context_expr) or _is_open_call(item.context_expr, self._aliases)
+                ) and item.optional_vars is not None:
                     for name_node in _target_names(item.optional_vars):
                         self._handle_names.add(name_node)
                         self._path_names.add(name_node)
@@ -541,7 +543,9 @@ class _FuncScanner:
                 self._via_reported.add(helper)
                 via_call, via_line = self._sync_helpers[helper][0]
                 self._violations.append(
-                    Violation(self._file, self._qualname, f"via:{helper}", node.lineno, via_call=via_call, via_line=via_line)
+                    Violation(
+                        self._file, self._qualname, f"via:{helper}", node.lineno, via_call=via_call, via_line=via_line
+                    )
                 )
                 return
         # 方法调用形态：接收者必须路径形态（排除 dict.copy/str.replace 噪声）
@@ -811,10 +815,14 @@ def resolve_base(explicit: str | None) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="async 内同步阻塞调用检查器（AST 扫描 + 基线棘轮）")
     parser.add_argument("--generate", action="store_true", help="以当前扫描结果重写基线")
-    parser.add_argument("--baseline-monotonic", action="store_true", help="对照 base 提交执法账本棘轮（CI 用）+ 常规执法")
+    parser.add_argument(
+        "--baseline-monotonic", action="store_true", help="对照 base 提交执法账本棘轮（CI 用）+ 常规执法"
+    )
     parser.add_argument("--base", metavar="REF", help="账本对照参照（默认 GITHUB_BASE_REF > HEAD~1）")
     parser.add_argument("--root", metavar="DIR", help="仓库根覆盖（单测构造样本树用）")
-    parser.add_argument("--baseline", metavar="FILE", help="基线文件路径覆盖（默认 .github/async-blocking-baseline.txt）")
+    parser.add_argument(
+        "--baseline", metavar="FILE", help="基线文件路径覆盖（默认 .github/async-blocking-baseline.txt）"
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.root).resolve() if args.root else ROOT

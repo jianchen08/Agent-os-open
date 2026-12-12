@@ -64,9 +64,7 @@ def _node_check(body: str, *, is_module: bool) -> tuple[bool, str]:
         fh.write(body)
         tmp = Path(fh.name)
     try:
-        proc = subprocess.run(
-            ["node", "--check", str(tmp)], capture_output=True, text=True, check=False
-        )
+        proc = subprocess.run(["node", "--check", str(tmp)], capture_output=True, text=True, check=False)
     finally:
         tmp.unlink(missing_ok=True)
     if proc.returncode == 0:

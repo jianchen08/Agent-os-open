@@ -19,41 +19,17 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { FileTreeContextMenu } from '../FileTreeContextMenu'
+import {
+  makeMenuContext,
+  resetStoreTallies,
+  storeCalls,
+  storeResults,
+} from './helpers/fileTreeContextMenuTestMocks'
 import type { ContextMenuContext, ContextMenuTreeNode } from '../FileTreeContextMenu'
 
-const storeCalls: Record<string, unknown[]> = {
-  renameEntry: [],
-  createEntry: [],
-  deleteEntry: [],
-  moveEntry: [],
-}
-const storeResults: Record<string, boolean> = {
-  renameEntry: true,
-  createEntry: true,
-  deleteEntry: true,
-  moveEntry: true,
-}
-
-vi.mock('@/stores/workspaceStore', () => ({
-  useWorkspaceStore: () => ({
-    renameEntry: vi.fn(async (...args: unknown[]) => {
-      storeCalls.renameEntry.push(args)
-      return storeResults.renameEntry
-    }),
-    createEntry: vi.fn(async (...args: unknown[]) => {
-      storeCalls.createEntry.push(args)
-      return storeResults.createEntry
-    }),
-    deleteEntry: vi.fn(async (...args: unknown[]) => {
-      storeCalls.deleteEntry.push(args)
-      return storeResults.deleteEntry
-    }),
-    moveEntry: vi.fn(async (...args: unknown[]) => {
-      storeCalls.moveEntry.push(args)
-      return storeResults.moveEntry
-    }),
-  }),
-}))
+vi.mock('@/stores/workspaceStore', async () =>
+  (await import('./helpers/fileTreeContextMenuTestMocks')).workspaceStoreMock(),
+)
 
 const tree: ContextMenuTreeNode[] = [
   {
@@ -74,16 +50,7 @@ const tree: ContextMenuTreeNode[] = [
 ]
 
 function makeContext(overrides: Partial<ContextMenuContext> = {}): ContextMenuContext {
-  return {
-    containerTaskId: 'task-1',
-    targetPath: 'src/a.py',
-    targetName: 'a.py',
-    isDirectory: false,
-    parentDir: 'src',
-    treeData: tree,
-    onRefresh: vi.fn(),
-    ...overrides,
-  }
+  return makeMenuContext(tree, overrides)
 }
 
 function renderMenu(context: ContextMenuContext = makeContext(), onClose = vi.fn()) {
@@ -92,14 +59,7 @@ function renderMenu(context: ContextMenuContext = makeContext(), onClose = vi.fn
 
 beforeEach(() => {
   vi.clearAllMocks()
-  storeCalls.renameEntry = []
-  storeCalls.createEntry = []
-  storeCalls.deleteEntry = []
-  storeCalls.moveEntry = []
-  storeResults.renameEntry = true
-  storeResults.createEntry = true
-  storeResults.deleteEntry = true
-  storeResults.moveEntry = true
+  resetStoreTallies()
 })
 
 describe('Esc 分层语义', () => {

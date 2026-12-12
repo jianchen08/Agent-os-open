@@ -5,7 +5,7 @@
   ],
   "name": "Human Interaction Tool",
   "description": "用户交互插件（双角色：LLM 工具 + 交互服务。choice/conversation/notification 三模式）",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "plugin_type": "tool",
   "language": "python",
   "host_type": "sidecar",
@@ -29,7 +29,7 @@
     "tools": [
       {
         "name": "human_interaction",
-        "description": "与用户交互（LLM 工具，双态：带 options=交互卡（阻塞性按 category 派生：permission 阻塞、decision/generic 非阻塞入队），不带=非阻塞通知）",
+        "description": "与用户交互（双态）：带 options=交互卡（点选/自由回复/可进入对话），不带=只通知不等待。返回 status：sent=通知已送达；submitted=已入队，用户稍后在审批页决定（下一轮送达，别轮询）；completed=已答复，看 selected_option/answers/feedback；user_arrived=用户进了对话页，等他下一条消息；denied=被拒。一个回合至多调用一次，不要换措辞重发。",
         "render": {
           "card": "form",
           "title": "人工交互"
@@ -51,7 +51,8 @@
                 "options_detail",
                 "suggestions",
                 "navigate",
-                "text_input"
+                "text_input",
+                "artifacts"
               ]
             },
             {
@@ -132,19 +133,19 @@
                   }
                 }
               },
-              "description": "选项列表。必须是 JSON 数组，例如 [\"批准\",\"拒绝\"] 或 [{\"id\":\"1\",\"label\":\"批准\"},{\"id\":\"2\",\"label\":\"拒绝\"}]。禁止包一层对象（如 {\"item\":[...]})。有 options=交互卡（点选/自由回复/进入对话；阻塞性按 category 派生：permission 阻塞当场作答，decision/generic 提交即返回）；无 options=非阻塞通知"
+              "description": "候选答案，JSON 数组：[\"批准\",\"拒绝\"] 或 [{id,label}]，不要包成对象。有 options=交互卡（点选/自由回复/进入对话；阻塞性按 category 派生：permission 阻塞、其余提交即返回）；无 options=通知"
             },
             "timeout_seconds": {
               "type": "number",
               "default": 86400,
-              "description": "超时时间（秒）"
+              "description": "阻塞等待的超时秒数（默认 86400）"
             },
             "mode": {
               "type": "string",
               "enum": [
                 "async"
               ],
-              "description": "兼容保留：mode=\"async\" 显式强制非阻塞提交（status=submitted + ticket_id，用户稍后在审批页决定，决定内容下一轮经审批注入面送达）。缺省即按 category 派生（权限类阻塞、决策/generic 类非阻塞），通常无需传此参数"
+              "description": "兼容保留，勿传（阻塞性按 category 派生）"
             },
             "priority": {
               "type": "string",
@@ -166,7 +167,44 @@
               "items": {
                 "type": "string"
               },
-              "description": "需要展示给用户的文件路径列表。系统会自动读取文件内容并在交互面板中展示。以下两种情况都必须使用此参数：（1）主动展示——当你需要将文件内容、设计方案、代码变更等信息呈现给用户查看或审批时（如通知推送文件、选择卡展示文件变更）；（2）用户请求——当用户明确要求查看某个文件、某个结果，或要求省略/跳过某些内容并需要确认时。带 options 时展示于选择卡，不带 options 时必须改用带 options 的调用（通知不支持文件展示）。支持相对路径（基于工作空间）和绝对路径，单文件不超过10MB，最多10个文件。工作空间范围限制仅对子任务（L2+）生效；主 agent（L1）可展示项目内任意路径。"
+              "description": "展示给用户的文件路径列表（系统自动读取并展示在交互面板）。要呈现文件/方案/变更给用户看、或用户要求查看文件时必填；单文件≤10MB，最多 10 个；通知不支持文件展示（要展示文件就带 options）。"
+            },
+            "artifacts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "file",
+                      "code",
+                      "link",
+                      "page",
+                      "app",
+                      "screenshot"
+                    ]
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "target": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "target"
+                ]
+              },
+              "description": "产物入口（判断卡直点）：每项 {kind,label,target}，kind=file/code/link/page/app/screenshot；跑不起来时改用 kind=screenshot 并写 reason。"
+            },
+            "judgment_criteria": {
+              "type": "string",
+              "description": "判定条件原文（可 markdown）；需求描述走 description，别重复"
             }
           },
           "required": [
@@ -328,6 +366,43 @@
               ],
               "default": "generic",
               "description": "审批分类（decision=决策审批 / permission=权限审批 / generic=其余交互缺省；由发起方显式声明，不由后端按标题猜测，落 ticket 供审批收件箱分栏）"
+            },
+            "artifacts": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": [
+                      "file",
+                      "code",
+                      "link",
+                      "page",
+                      "app",
+                      "screenshot"
+                    ]
+                  },
+                  "label": {
+                    "type": "string"
+                  },
+                  "target": {
+                    "type": "string"
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "target"
+                ]
+              },
+              "description": "产物项列表（判断卡直点入口）：每项 {kind,label,target}；产物跑不起来时用 kind=screenshot 且带 reason（呈现降级链：能弹应用则弹应用，否则内嵌，否则截图）"
+            },
+            "judgment_criteria": {
+              "type": "string",
+              "description": "判定条件原文（判断页第二区展示，可 markdown）"
             }
           },
           "required": [

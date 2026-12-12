@@ -1,3 +1,4 @@
+// @feature: FP-0.2.一 插件协议 | @ci: rust-test
 //! 内核核心 Trait 定义
 //!
 //! 这是 0.2 架构的"宪法"层接口契约。所有内核组件和插件都围绕这些 trait 构建。
@@ -196,6 +197,17 @@ pub trait PluginInvoker: Send + Sync {
         ))
     }
 
+    /// 插件内容指纹（G2 boot 复验账本的"内容未变"判据）。
+    ///
+    /// `Some(fp)` = 实现能解析该插件目录并对运行语义字节（manifest + 源码面）
+    /// 取确定性指纹；`None` = 无该能力（默认实现 / MockInvoker）或插件目录不可
+    /// 解析（已移除）。消费方（boot G2 账本）只在 `Some` 时记账与命中——`None`
+    /// 恒回落全量复验（fail-safe 方向）。指纹语义须与实现自身的热重载判据同源
+    /// （两侧对"代码变更"的判定不得分叉）。
+    fn plugin_content_fingerprint(&self, _manifest: &PluginManifest) -> Option<u64> {
+        None
+    }
+
     /// 内核停机：best-effort 杀掉全部已缓存 sidecar（drain 客户端缓存 + 逐个
     /// kill，防孤儿进程）。
     ///
@@ -242,6 +254,21 @@ pub trait PluginInvoker: Send + Sync {
     /// 默认返回空快照——无宿主概念的实现（MockInvoker/测试桩）语义即「无盒子」。
     async fn host_boxes_snapshot(&self) -> HostBoxesSnapshot {
         HostBoxesSnapshot::default()
+    }
+
+    /// 全体成员最近一次调用距今秒数（取最小 elapsed = 最近使用的成员）。
+    ///
+    /// 排水活跃度门控读面（KE-5 修法 b4，ADR 2026-11-16 commit 保留闸的
+    /// 在飞侧缓解）：排水自愈延到空闲拍时，用「最近调用距今是否在静默窗内」
+    /// 判定空闲——覆盖 run 间空隙（多轮任务的 run 收束与下一轮发起之间
+    /// 在飞表已空、但任务仍在活跃）。工具/LLM 调用同走调用器成员记账
+    /// （get_or_create_mcp_client 命中/创建即 touch），本读面只读该记账，
+    /// 零 spawn、零探测。InProcess native 调用不进该记账（无宿主生命周期），
+    /// 其执行期由在飞 run 登记（`run_activity`）兜住——门控两条件是 OR。
+    /// 默认返回 None：无记账能力的实现（MockInvoker/测试桩）语义即
+    /// 「从未调用」，不构成缓期理由。
+    fn last_call_age_secs(&self) -> Option<u64> {
+        None
     }
 }
 
@@ -372,6 +399,16 @@ pub trait PluginLoader: Send + Sync {
     /// 默认返回空 `{}`，由具体实现覆盖。
     async fn load_config(&self) -> Result<serde_json::Value, PluginError> {
         Ok(serde_json::json!({}))
+    }
+
+    /// 共享装载（KE-4 零拷贝形态）：实现方持有解析缓存时返回缓存 Arc（命中
+    /// 零拷贝）；默认实现回退 [`Self::load_config`]（一次 Arc 包装，行为一致）。
+    ///
+    /// 热路径（每管道步骤/工具调用的 config 注入）经此取整树，避免缓存命中
+    /// 后再整树深拷（WP-C §4 #3）。新鲜度语义与 [`Self::load_config`] 相同：
+    /// 指纹（mtime+size）变化即重载，绝不缓存"指纹新于内容"的快照。
+    async fn load_config_shared(&self) -> Result<std::sync::Arc<serde_json::Value>, PluginError> {
+        Ok(std::sync::Arc::new(self.load_config().await?))
     }
 
     /// 获取插件的目录路径（包含 plugin.json/server.py 的目录）。

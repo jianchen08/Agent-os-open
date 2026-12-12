@@ -13,6 +13,13 @@ F9 收敛后 review 的 Hindsight 职责只剩「面向召回的抽取事实」�
 通过判据：文档可见、tag/metadata 定向键齐备、content 为事实文本而非报告
 全文 JSON。清理：adelete_bank（同时回归 hindsight_delete 修复的真实路径）。
 
+隔离（ISO-1，tests/_hindsight_test_isolation 单源）：真 spawn 注入
+HINDSIGHT_API_DATABASE_URL=pg0://<唯一实例>:<PG端口>（远离 8420/5432）+ 独立
+数据目录——旧注释「临时工作目录隔离 pg0 数据」的假设不成立（pg0 实例数据
+目录按名落 ~/.pg0/instances/<名>，与 cwd 无关），不注入即连装机生产记忆库。
+预检不过即 skip（可见原因），绝不回落默认坐标；清场（terminate API + pg0
+drop 自己的实例）在异常路径也执行。
+
 环境门槛（缺失即 skip，CI 无 .venv-hindsight 时不红）：
 - .venv-hindsight 解释器存在（hindsight-api 服务器栈）
 - 项目根 .env 有 ZHIPU_API_KEY / SILICONFLOW_API_KEY（LLM 抽取 + embedding）
@@ -41,6 +48,15 @@ _PROJECT_ROOT = _PLUGIN_DIR.parents[2]
 for _p in (_PLUGIN_DIR, _HINDSIGHT_DIR):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from tests._hindsight_test_isolation import (  # noqa: E402 —— 仓根入 path 后才能包导入
+    IsolationPrecheckError,
+    assert_env_injected,
+    cleanup_instance,
+    create_plan,
+)
 
 
 def _venv_python() -> str:
@@ -93,25 +109,45 @@ def _load_module(path: Path, name: str) -> Any:
     return module
 
 
-_E2E_PORT = 8422  # 独立端口（8420 为生产、probe 用过 8421）
+# 首选独立端口（8420 为生产 API 口、5432 为生产 PG 口，红线永不取）；被占用时
+# 预检自动换随机空闲口（create_plan 兜底），绝不静默复用生产坐标。
+_E2E_API_PORT_CANDIDATES = [8422]
+_E2E_PG_PORT_CANDIDATES = [55433]
 
 
 @pytest.fixture(scope="module")
 async def hindsight_stack(tmp_path_factory: Any) -> Any:
-    """起真实 hindsight-api（临时工作目录隔离 pg0 数据）+ 双插件模块栈。"""
+    """起真实 hindsight-api（隔离实例坐标）+ 双插件模块栈。"""
     hmod = _load_module(_HINDSIGHT_DIR / "server.py", "hindsight_server_e2e")
     hmod._apply_llm_env()  # 与 on_load 同款 env 装配（GLM + bge-m3 + rrf）
     workdir = tmp_path_factory.mktemp("hindsight_e2e_")
 
+    try:
+        plan = create_plan(
+            "review-e2e",
+            workdir / "hindsight_api_data",
+            api_port_candidates=_E2E_API_PORT_CANDIDATES,
+            pg_port_candidates=_E2E_PG_PORT_CANDIDATES,
+        )
+    except IsolationPrecheckError as exc:
+        pytest.skip(f"[hindsight 隔离] 预检未过，fail-closed skip（绝不回落默认坐标连生产）: {exc}")
+    # 隔离预检断言：全新实例（目录尚不存在），绝非复用任何既有实例
+    assert not plan.instance_data_dir.exists(), (
+        f"隔离实例目录 {plan.instance_data_dir} 已存在——实例名应全新随机，不得复用"
+    )
+    child_env = os.environ.copy()
+    child_env.update(plan.env_vars())
+    assert_env_injected(child_env, plan)
+
     proc = subprocess.Popen(
         [_VENV, "-m", "hindsight_api.main",
-         "--port", str(_E2E_PORT), "--host", "127.0.0.1"],
+         "--port", str(plan.api_port), "--host", "127.0.0.1"],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        env=os.environ.copy(),
+        env=child_env,
         cwd=str(workdir),
     )
-    base_url = f"http://127.0.0.1:{_E2E_PORT}"
+    base_url = f"http://127.0.0.1:{plan.api_port}"
     try:
         ready = False
         for _ in range(60):
@@ -127,6 +163,11 @@ async def hindsight_stack(tmp_path_factory: Any) -> Any:
                         f"hindsight-api 启动即退出 code={proc.returncode}"
                     )
         assert ready, "hindsight-api 60s 未就绪"
+        # 隔离生效的行为证据：连的是按名隔离实例，目录已由 pg0 创建
+        assert plan.instance_data_dir.is_dir(), (
+            f"隔离实例目录 {plan.instance_data_dir} 未创建——库 URL 未生效，"
+            "疑似连了默认坐标（红线：不得连生产实例 hindsight）"
+        )
 
         from hindsight_client import Hindsight  # sidecar venv 内 0.9.1
 
@@ -157,6 +198,8 @@ async def hindsight_stack(tmp_path_factory: Any) -> Any:
             proc.wait(timeout=10)
         except Exception:
             proc.kill()
+        # pg0 drop 只清自己的实例（guard 拒绝 hindsight；best-effort 不遮蔽本体结果）
+        cleanup_instance(plan, aux_python=_VENV)
 
 
 async def _wait_document_visible(

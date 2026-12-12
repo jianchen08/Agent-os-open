@@ -356,7 +356,9 @@ def baseline_notes(text: str) -> list[str]:
     return [line for raw in text.splitlines() if (line := raw.strip()).startswith("#") and line not in header]
 
 
-def render_baseline(violations: Iterable[Finding], previous: dict[str, dict[str, str]], notes: Iterable[str] = ()) -> str:
+def render_baseline(
+    violations: Iterable[Finding], previous: dict[str, dict[str, str]], notes: Iterable[str] = ()
+) -> str:
     """以实测重建基线文本：固定表头 + 手写注释 + 摘要行；条目按键排序、带显式身份段。
 
     已有条目保留原 owner/remove_when；新条目记「未指派」。
@@ -430,7 +432,11 @@ def evaluate(result: AnalysisResult, exemptions_text: str, baseline_text: str) -
             "pipeline-step-io 闸：发现基线外新增存储读取调用点（本管道 state 须经 state.reads 声明由引擎投喂，不得自行读存储）："
         )
         for key in new:
-            note = "（该位置已有基线条目但读取身份不符——旧条目已判失效，新读取按现状重新登记）" if key in attributions else ""
+            note = (
+                "（该位置已有基线条目但读取身份不符——旧条目已判失效，新读取按现状重新登记）"
+                if key in attributions
+                else ""
+            )
             lines.append(f"  + {key} {_describe(by_key[key])}{note}")
     if stale:
         lines.append("pipeline-step-io 闸：基线条目已失效（调用点已消除或读取身份不符——须同刀摘除/重建，防基线腐化）：")

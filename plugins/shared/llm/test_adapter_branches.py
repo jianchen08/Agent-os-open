@@ -16,8 +16,8 @@
   fallback、零槽位时 fallback 失败抛 fallback 异常本体、绑定 release 的
   aclose 超时/异常、worker 收到 close 停止迭代并关闭底层流
 
-外部依赖全桩（wire_client / KeyPool / router_factory 查表 / 文件系统经
-tmp_path / AGENTOS_LOG_DIR），绝不触网。
+外部依赖全桩（线材机器共享件 _llm_wire_stack / KeyPool / router_factory
+查表 / 文件系统经 tmp_path / AGENTOS_LOG_DIR），绝不触网。
 """
 
 from __future__ import annotations
@@ -44,6 +44,10 @@ _s = str(_PLUGIN_DIR)
 while _s in sys.path:
     sys.path.remove(_s)
 sys.path.insert(0, _s)
+# 共享根（_root_api 出口 / _llm_wire_stack 共享件可达）
+_SHARED_ROOT = _PLUGIN_DIR.parent
+if str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
 
 # 裸名逐出：exceptions/key_pool/router_factory 等平铺名遍布各插件（cost_control
 # 有自己的 exceptions.py），收集期若已被别的插件版本占位，本模块的
@@ -56,7 +60,7 @@ import adapter as adapter_mod  # noqa: E402  平铺 import，与生产代码一�
 import exceptions as _llm_exceptions  # noqa: E402
 import key_pool as _kp_mod  # noqa: E402
 import router_factory as _rf_mod  # noqa: E402
-import wire_client as _wire_mod  # noqa: E402
+from _root_api import _llm_wire_stack  # noqa: E402  线材机器共享件（批 4 单源）
 
 # ─────────────────────────── 隔离 / 防串扰 ───────────────────────────
 
@@ -74,10 +78,22 @@ class _NoHandlersLogger(logging.Logger):
 
 
 @pytest.fixture(autouse=True)
+def _gateway_diag_seam() -> Any:
+    """网关诊断面开关对齐切换前行为（批 4 单源后诊断调用点受进程开关门控）。
+
+    本文件测试消费共享件消费机/线材（切前为 llm 复制件、恒开）——逐用例
+    开启 + 收尾复位，payload 落盘仍受 SDK settings 旋钮二次门控（用例自管）。
+    """
+    _llm_wire_stack.enable_gateway_diagnostics()
+    yield
+    _llm_wire_stack.disable()
+
+
+@pytest.fixture(autouse=True)
 def _isolate_diag_logger(monkeypatch: pytest.MonkeyPatch) -> None:
     """诊断 logger 隔离为无 handler：chunk 流水诊断分支稳定跳过，与宿主解耦。"""
     monkeypatch.setattr(
-        adapter_mod, "_diag_logger", _NoHandlersLogger("adapter._diag.branches")
+        _llm_wire_stack.stream, "_diag_logger", _NoHandlersLogger("adapter._diag.branches")
     )
 
 
@@ -161,8 +177,8 @@ class _FakeStream:
         self.aclose_called = True
 
 
-class _StubAdapter(adapter_mod._BaseLLMAdapter):
-    """_do_completion 返回预设流并记录 kwargs 的桩适配器。"""
+class _StubAdapter(_llm_wire_stack.WireStreamAdapter):
+    """_do_completion 返回预设流并记录 kwargs 的桩适配器（继承共享件消费基类）。"""
 
     def __init__(self, stream: Any) -> None:
         self._stream = stream
@@ -206,19 +222,19 @@ async def test_await_with_escape_diag_reports_unfinished_task(
 ) -> None:
     """task 到点未完成 → 独立线程诊断日志必打（不依赖事件循环存活）；结果正常透传。"""
     monkeypatch.setattr(threading, "Timer", _ImmediateFakeTimer)
-    tasks_before = len(adapter_mod._background_tasks)
+    tasks_before = len(_llm_wire_stack.stream._background_tasks)  # noqa: SLF001
 
     async def _slow() -> str:
         await asyncio.sleep(0.05)
         return "done"
 
-    with caplog.at_level(logging.ERROR, logger="adapter"):
-        out = await adapter_mod._await_with_escape(_slow(), 5, what="diag-probe")
+    with caplog.at_level(logging.ERROR, logger="_llm_wire_stack.stream"):
+        out = await _llm_wire_stack.stream._await_with_escape(_slow(), 5, what="diag-probe")  # noqa: SLF001
 
     assert out == "done"  # 检查到点后 task 仍完成 → 结果透传，不误杀
     assert any("独立线程诊断" in r.getMessage() for r in caplog.records)
     await asyncio.sleep(0)  # 让 done 回调跑完
-    assert len(adapter_mod._background_tasks) == tasks_before  # 登记表已清理
+    assert len(_llm_wire_stack.stream._background_tasks) == tasks_before  # noqa: SLF001  登记表已清理
 
 
 # ─────────────────────────── _ThreadedStreamBridge ───────────────────────────
@@ -314,17 +330,17 @@ def test_sync_diag_handlers_inherits_parent_file_handler_and_is_idempotent(
     parent = logging.getLogger("adapter_branches.parent")
     fh = logging.FileHandler(tmp_path / "parent.log", delay=True)
     diag = logging.getLogger("adapter_branches.diag")
-    monkeypatch.setattr(adapter_mod, "logger", parent)
-    monkeypatch.setattr(adapter_mod, "_diag_logger", diag)
+    monkeypatch.setattr(_llm_wire_stack.stream, "logger", parent)
+    monkeypatch.setattr(_llm_wire_stack.stream, "_diag_logger", diag)
     monkeypatch.setattr(parent, "handlers", [fh])
     monkeypatch.setattr(diag, "handlers", [])
     monkeypatch.setattr(diag, "level", diag.level)
     try:
-        adapter_mod._sync_diag_handlers()
+        _llm_wire_stack.stream._sync_diag_handlers()  # noqa: SLF001
         assert diag.handlers == [fh]
         assert diag.level == logging.DEBUG
 
-        adapter_mod._sync_diag_handlers()  # 已挂 → 幂等不重复
+        _llm_wire_stack.stream._sync_diag_handlers()  # noqa: SLF001  已挂 → 幂等不重复
         assert diag.handlers == [fh]
     finally:
         fh.close()
@@ -334,12 +350,12 @@ def test_sync_diag_handlers_skips_non_file_handlers(monkeypatch: pytest.MonkeyPa
     """父 logger 只有非 FileHandler（如 NullHandler）→ diag 不挂任何 handler。"""
     parent = logging.getLogger("adapter_branches.parent_nofile")
     diag = logging.getLogger("adapter_branches.diag_nofile")
-    monkeypatch.setattr(adapter_mod, "logger", parent)
-    monkeypatch.setattr(adapter_mod, "_diag_logger", diag)
+    monkeypatch.setattr(_llm_wire_stack.stream, "logger", parent)
+    monkeypatch.setattr(_llm_wire_stack.stream, "_diag_logger", diag)
     monkeypatch.setattr(parent, "handlers", [logging.NullHandler()])
     monkeypatch.setattr(diag, "handlers", [])
 
-    adapter_mod._sync_diag_handlers()
+    _llm_wire_stack.stream._sync_diag_handlers()  # noqa: SLF001
 
     assert diag.handlers == []
 
@@ -412,7 +428,7 @@ async def test_stream_survives_hanging_aclose_via_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """半死连接 aclose 挂起 → 限时放弃关闭，响应照常返回（不永久阻塞 finally）。"""
-    monkeypatch.setattr(adapter_mod, "_ACLOSE_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(_llm_wire_stack.stream, "_ACLOSE_TIMEOUT_SECONDS", 0.1)  # noqa: SLF001
 
     class _HangingCloseStream(_FakeStream):
         async def aclose(self) -> None:
@@ -463,7 +479,7 @@ class _RecordingDiag:
 
 async def _run_with_recording_diag(monkeypatch: pytest.MonkeyPatch, chunks: list[Any]) -> tuple[Any, list[str]]:
     rec = _RecordingDiag()
-    monkeypatch.setattr(adapter_mod, "_diag_logger", rec)
+    monkeypatch.setattr(_llm_wire_stack.stream, "_diag_logger", rec)
     chunks_iter = iter(chunks)
 
     class _OneShot(_FakeStream):
@@ -767,6 +783,27 @@ class _DirectStub(adapter_mod.KeyPoolAdapter):
         return outcome
 
 
+async def test_pool_stream_success_prefetches_first_chunk(
+    fake_router_factory: dict[str, Any],
+) -> None:
+    """池内流式成功：首块预读挂流对象（L5——首块超时须在重试归属窗口内到点）。
+
+    _direct_call_with_slot 返回 async iterator → 预读首个 chunk 挂
+    ``_prefetched_first_chunk``，release 绑到 aclose（信号量覆盖整段传输）。
+    """
+    slot = FakeSlot("k1", "sk-1")
+    fake_router_factory["pool"] = FakePool([slot])
+    chunks = [_chunk([_choice(_delta(content="x"))])]
+    adapter = _DirectStub(router=None, script=[_FakeStream(chunks)])
+
+    out = await adapter._do_completion(model="minimax-m3.1", messages=[], stream=True)
+
+    assert slot.succeeded == 1
+    # 预读首块已挂流对象（消费层经 _open_and_first_chunk 直接取用，不再重读）
+    assert out._prefetched_first_chunk.choices[0].delta.content == "x"
+    assert slot.released == 0  # 流式 release 推迟到 aclose（_bind_release_to_stream）
+
+
 async def test_slot_api_base_forwarded_to_direct_call(fake_router_factory: dict[str, Any]) -> None:
     """slot 携带 api_base → 注入直连调用（与既有「无 api_base 不注入」互补）。"""
     slot = FakeSlot("k1", "sk-1", api_base="https://relay.example.com/v1")
@@ -856,7 +893,7 @@ async def test_key_success_after_retry_carries_no_degradation_notice(
 
 async def test_bound_aclose_timeout_abandons_but_releases(monkeypatch: pytest.MonkeyPatch) -> None:
     """底层 aclose 挂起（半死 socket）→ 限时放弃优雅关闭，release 已完成且不外抛。"""
-    monkeypatch.setattr(adapter_mod, "_ACLOSE_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(_llm_wire_stack.stream, "_ACLOSE_TIMEOUT_SECONDS", 0.1)  # noqa: SLF001
     slot = FakeSlot("k", "sk-1")
 
     class _HangingCloseStream:
@@ -907,10 +944,10 @@ def test_stream_tool_call_late_id_adopts_placeholder() -> None:
     chunk id 发流事件，最终结果必须同键——占位不覆盖会让同一工具调用以
     两个 id 分叉（前端双卡）。
     """
-    state = adapter_mod._StreamState()
-    acc = adapter_mod._BaseLLMAdapter._accumulate_tool_call_deltas
+    state = _llm_wire_stack.stream._StreamState()  # noqa: SLF001
+    acc = _llm_wire_stack.WireStreamAdapter._accumulate_tool_call_deltas
     # self 未被该方法使用；类型面仍传真实实例（None 裸调是 mypy arg-type 红）
-    noop = adapter_mod._BaseLLMAdapter()
+    noop = _llm_wire_stack.WireStreamAdapter()
 
     acc(noop, [_tc_chunk(0, None, name="f", arguments='{"a"')], state)
     placeholder = state.tool_calls_map[0]["id"]
@@ -926,10 +963,10 @@ def test_stream_tool_call_late_id_adopts_placeholder() -> None:
 def test_stream_tool_call_first_id_not_overwritten() -> None:
     """首个 chunk 已带真实 id → 后续 chunk 携带不同 id 不覆盖（首非空赢，
     与 translator 的 not state.id 语义一致）。"""
-    state = adapter_mod._StreamState()
-    acc = adapter_mod._BaseLLMAdapter._accumulate_tool_call_deltas
+    state = _llm_wire_stack.stream._StreamState()  # noqa: SLF001
+    acc = _llm_wire_stack.WireStreamAdapter._accumulate_tool_call_deltas
     # self 未被该方法使用；类型面仍传真实实例（None 裸调是 mypy arg-type 红）
-    noop = adapter_mod._BaseLLMAdapter()
+    noop = _llm_wire_stack.WireStreamAdapter()
 
     acc(noop, [_tc_chunk(0, "call-first", name="f")], state)
     acc(noop, [_tc_chunk(0, "call-second")], state)
@@ -940,9 +977,9 @@ def test_stream_tool_call_first_id_not_overwritten() -> None:
 
 def test_stream_tool_call_no_id_keeps_placeholder() -> None:
     """全程无 id → 占位保留（占位 id 即最终 id，流事件侧无 id 不建卡，无双卡面）。"""
-    state = adapter_mod._StreamState()
-    acc = adapter_mod._BaseLLMAdapter._accumulate_tool_call_deltas
-    noop = adapter_mod._BaseLLMAdapter()
+    state = _llm_wire_stack.stream._StreamState()  # noqa: SLF001
+    acc = _llm_wire_stack.WireStreamAdapter._accumulate_tool_call_deltas
+    noop = _llm_wire_stack.WireStreamAdapter()
 
     acc(noop, [_tc_chunk(0, None, name="f", arguments="{}")], state)
     acc(noop, [_tc_chunk(0, None, arguments="{}")], state)
@@ -976,7 +1013,7 @@ class _StallingAfterFirstStream:
         self.aclose_called = True
 
 
-class _HangingDoCompletionAdapter(adapter_mod._BaseLLMAdapter):
+class _HangingDoCompletionAdapter(_llm_wire_stack.WireStreamAdapter):
     """_do_completion 永久挂起的桩适配器（模拟建连后首字节不到达）。"""
 
     def __init__(self) -> None:
@@ -993,16 +1030,16 @@ def test_normalize_timeout_keys_maps_and_keeps_internal_precedence() -> None:
     键优先）；两组键绝不残留（残留即随请求体外发上游触发参数拒绝）。"""
     # 配置键映射
     kw: dict[str, Any] = {"stream_idle_timeout": 30, "first_token_timeout": 5}
-    adapter_mod._normalize_timeout_keys(kw)
+    _llm_wire_stack.stream._normalize_timeout_keys(kw)  # noqa: SLF001
     assert kw == {"inter_chunk_timeout": 30, "first_chunk_timeout": 5}
     # 内部键优先，配置键弹出
     kw = {"inter_chunk_timeout": 30, "stream_idle_timeout": 999,
           "first_chunk_timeout": 5, "first_token_timeout": 999}
-    adapter_mod._normalize_timeout_keys(kw)
+    _llm_wire_stack.stream._normalize_timeout_keys(kw)  # noqa: SLF001
     assert kw == {"inter_chunk_timeout": 30, "first_chunk_timeout": 5}
     # 两键皆缺 → 原样（默认值由调用点 pop 决定）
     kw = {"temperature": 0.7}
-    adapter_mod._normalize_timeout_keys(kw)
+    _llm_wire_stack.stream._normalize_timeout_keys(kw)  # noqa: SLF001
     assert kw == {"temperature": 0.7}
 
 
@@ -1016,7 +1053,7 @@ async def test_config_native_stream_idle_timeout_drives_watchdog() -> None:
     ad = _StubAdapter(stream)
 
     t0 = _time.monotonic()
-    with pytest.raises(_wire_mod.WireTimeoutError, match="inter-chunk"):
+    with pytest.raises(_llm_wire_stack.WireTimeoutError, match="inter-chunk"):
         await ad._call_streaming(
             "zai/glm-test", [{"role": "user", "content": "hi"}],
             stream_idle_timeout=0.3, first_token_timeout=5,
@@ -1031,7 +1068,7 @@ async def test_config_native_first_token_timeout_drives_connect_watchdog() -> No
     """显式 first_token_timeout（直连/测试容差路径）仍驱动首字节看门狗。"""
     ad = _HangingDoCompletionAdapter()
 
-    with pytest.raises(_wire_mod.WireTimeoutError, match="first chunk"):
+    with pytest.raises(_llm_wire_stack.WireTimeoutError, match="first chunk"):
         await ad._call_streaming(
             "zai/glm-test", [{"role": "user", "content": "hi"}],
             first_token_timeout=0.3, stream_idle_timeout=30,
@@ -1047,7 +1084,7 @@ async def test_stream_idle_timeout_also_governs_first_chunk_budget() -> None:
     ad = _HangingDoCompletionAdapter()
 
     t0 = _time.monotonic()
-    with pytest.raises(_wire_mod.WireTimeoutError, match="first chunk"):
+    with pytest.raises(_llm_wire_stack.WireTimeoutError, match="first chunk"):
         await ad._call_streaming(
             "zai/glm-test", [{"role": "user", "content": "hi"}],
             stream_idle_timeout=0.3,
@@ -1191,7 +1228,7 @@ def test_payload_diag_filename_and_content_match_reader_contract(
         {"role": "assistant", "content": "a"},
     ]
     body = {"model": "deepseek-v4-flash", "messages": msgs, "stream": True}
-    _wire_mod.capture_payload_diag("deepseek-v4-flash", body)
+    _llm_wire_stack.capture_payload_diag("deepseek-v4-flash", body)
 
     files = list(diag_dir.glob("*.json"))
     assert len(files) == 1
@@ -1217,7 +1254,7 @@ def test_payload_diag_model_special_chars_sanitized_in_filename_only(
 
     diag_dir = _set_payload_diag(monkeypatch, tmp_path, on=True)
     body = {"model": "glm-4.7/flash@x", "messages": [{"role": "user", "content": "hi"}]}
-    _wire_mod.capture_payload_diag("glm-4.7/flash@x", body)
+    _llm_wire_stack.capture_payload_diag("glm-4.7/flash@x", body)
 
     files = list(diag_dir.glob("*.json"))
     assert len(files) == 1
@@ -1234,7 +1271,7 @@ def test_payload_diag_disabled_writes_nothing(
 ) -> None:
     """开关关 → 不落盘不建目录（默认关语义由 DEFAULTS+settings.yaml 组合保证）。"""
     diag_dir = _set_payload_diag(monkeypatch, tmp_path, on=False)
-    _wire_mod.capture_payload_diag("m", {"model": "m", "messages": []})
+    _llm_wire_stack.capture_payload_diag("m", {"model": "m", "messages": []})
     assert not diag_dir.exists()
 
 
@@ -1259,10 +1296,159 @@ async def test_post_chat_also_captures_payload_diag(
         async def post(self, *args: Any, **kwargs: Any) -> _StubResp:
             return _StubResp()
 
-    monkeypatch.setattr(_wire_mod, "_get_client", lambda: _StubClient())
+    monkeypatch.setattr(_llm_wire_stack.wire, "_get_client", _StubClient)  # noqa: SLF001
     body = {"model": "deepseek-v4-flash", "messages": [{"role": "user", "content": "q"}]}
-    resp = await _wire_mod.post_chat("http://wire.test", "k", body, timeout=5.0)
+    resp = await _llm_wire_stack.post_chat("http://wire.test", "k", body, timeout=5.0)
     assert resp.choices[0].message.content == "ok"
     files = list(diag_dir.glob("*.json"))
     assert len(files) == 1
     assert _PAYLOAD_FNAME_RE.match(files[0].name) is not None
+
+# ─────────────── 输出完即清（内存定案 §8 条款 2；llm_core 侧同款回 port） ───────────────
+
+
+def test_stream_state_release_buffers_clears_everything() -> None:
+    """release_buffers：缓冲/映射/回调引用一并释放（与 llm_core 复制件同契约）。"""
+    state = _llm_wire_stack.stream._StreamState()  # noqa: SLF001
+    state.result_parts.append("正文")
+    state.thinking_parts.append("思考")
+    state.tool_calls_map[0] = {"id": "c", "name": "n", "arguments": "{}"}
+    state.stream_usage = {"total_tokens": 1}
+    state.on_chunk = lambda _evt: None
+    state.release_buffers()
+    assert state.result_parts == []
+    assert state.thinking_parts == []
+    assert state.tool_calls_map == {}
+    assert state.stream_usage is None
+    assert state.on_chunk is None
+
+
+def _record_stream_states(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """登记 _call_streaming 内部创建的 state 对象（只观测，不改行为）。"""
+    seen: list[Any] = []
+
+    class _RecordingState(_llm_wire_stack.stream._StreamState):  # noqa: SLF001
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            seen.append(self)
+
+    monkeypatch.setattr(_llm_wire_stack.stream, "_StreamState", _RecordingState)
+    return seen
+
+
+def _assert_state_released(state: Any) -> None:
+    assert state.result_parts == []
+    assert state.thinking_parts == []
+    assert state.tool_calls_map == {}
+    assert state.stream_usage is None
+    assert state.on_chunk is None
+
+
+async def test_call_streaming_releases_state_on_success(monkeypatch: pytest.MonkeyPatch) -> None:
+    """成功路径：响应已成对象，state 的缓冲与回调引用即清，结果不丢。"""
+    seen = _record_stream_states(monkeypatch)
+    chunks = [
+        _chunk([_choice(_delta(content="Hello"))]),
+        _chunk([_choice(_delta(content="<think>plan</think> world"))]),
+        _chunk(usage=_usage(completion=7)),
+    ]
+    ad = _StubAdapter(_FakeStream(chunks))
+
+    resp = await ad._call_streaming(
+        "m", [{"role": "user", "content": "x"}], on_chunk=lambda _evt: None,
+        inter_chunk_timeout=30, first_chunk_timeout=5,
+    )
+
+    assert resp.text == "Hello world"
+    assert resp.thinking_text == "plan"
+    assert resp.usage["completion_tokens"] == 7
+    assert len(seen) == 1
+    _assert_state_released(seen[0])
+
+
+class _BreakingStream(_FakeStream):
+    """吐出首个 chunk 后上游断流（第二次读即抛）的桩流。"""
+
+    def __init__(self, first: Any) -> None:
+        super().__init__([first])
+        self._first_served = False
+
+    async def __anext__(self) -> Any:
+        if self._first_served:
+            raise RuntimeError("upstream broke")
+        self._first_served = True
+        return await super().__anext__()
+
+
+async def test_call_streaming_releases_state_on_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """异常路径：消费中途上游断流，state 照样释放，异常原样上抛。"""
+    seen = _record_stream_states(monkeypatch)
+    ad = _StubAdapter(_BreakingStream(_chunk([_choice(_delta(content="half"))])))
+
+    with pytest.raises(RuntimeError, match="upstream broke"):
+        await ad._call_streaming(
+            "m", [{"role": "user", "content": "x"}], on_chunk=lambda _evt: None,
+            inter_chunk_timeout=30, first_chunk_timeout=5,
+        )
+
+    assert len(seen) == 1
+    _assert_state_released(seen[0])
+
+
+async def test_call_streaming_releases_state_on_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """取消路径：流静默期间停止信号置位，state 照样释放。"""
+    seen = _record_stream_states(monkeypatch)
+    ad = _StubAdapter(_StallingAfterFirstStream(_chunk([_choice(_delta(content="half"))])))
+    cancel_event = asyncio.Event()
+
+    async def _stop_soon() -> None:
+        await asyncio.sleep(0.05)
+        cancel_event.set()
+
+    stopper = asyncio.create_task(_stop_soon())
+    try:
+        with pytest.raises(_llm_wire_stack.StreamCancelledError):
+            await ad._call_streaming(
+                "m", [{"role": "user", "content": "x"}], on_chunk=lambda _evt: None,
+                cancel_event=cancel_event, inter_chunk_timeout=30, first_chunk_timeout=5,
+            )
+    finally:
+        await stopper
+
+    assert len(seen) == 1
+    _assert_state_released(seen[0])
+
+
+async def test_non_streaming_pooled_call_goes_through_post_chat(
+    fake_router_factory: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """非流式经池内路径：走 post_chat 并返回可解析的归一响应对象，槽位即还。
+
+    回归：非流式请求不带 stream 键时，_direct_call_with_slot 的薄客户端分支
+    缺省按流式发——返回流对象被当响应解析，池内非流式路径为死路。
+    """
+    slot = FakeSlot("k1", "sk-1", api_base="https://relay.example.com/v1")
+    fake_router_factory["pool"] = FakePool([slot])
+    wire_calls: list[str] = []
+
+    async def _fake_post(*_args: Any, **_kwargs: Any) -> Any:
+        wire_calls.append("post")
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=None), finish_reason="stop")],
+            usage=None,
+        )
+
+    async def _fake_stream(*_args: Any, **_kwargs: Any) -> Any:
+        wire_calls.append("stream")
+        return _FakeStream([])
+
+    monkeypatch.setattr(_llm_wire_stack, "post_chat", _fake_post)
+    monkeypatch.setattr(_llm_wire_stack, "stream_chat", _fake_stream)
+    monkeypatch.setattr(adapter_mod, "_log_prompt_body", lambda *_a, **_k: None)
+    adapter = adapter_mod.KeyPoolAdapter(router=None)
+
+    resp = await adapter._call_non_streaming("minimax-m3.1", [{"role": "user", "content": "hi"}])
+
+    assert wire_calls == ["post"]
+    assert resp.text == "ok"
+    assert slot.released == 1  # 非流式不等流关闭，槽位在 finally 即还

@@ -222,3 +222,79 @@ fn reconcile_rejects_non_scalar_or_oversized_identity_values() {
     );
     let _ = TenantContext::new("t1", "th");
 }
+
+/// 游标轮转续审（KE-1 ③）：存量 > 一批时逐启动推进窗口、两批互不重复，轮完
+/// 回卷复审；游标行随推进落库、随回卷删除。修复前每启动固定审键序同前
+/// 200 行，尾部存量永远审不到。
+#[test]
+fn reconcile_audit_cursor_rotates_and_wraps_through_legacy_backlog() {
+    let store = SqliteStore::open_memory().unwrap();
+    let total = STATE_TRUTH_AUDIT_BATCH + 5;
+    for i in 0..total {
+        let pid = format!("pipe_rot_{i:03}");
+        store
+            .upsert_state_field(&pid, "t1", "task.status", &json!("completed"))
+            .unwrap();
+        seed_legacy_checkpoint(&store, &pid, "t1", r#"{"system_message":"x"}"#);
+    }
+    let audited_of = |r: &StateTruthReconcileReport| -> Vec<String> {
+        let mut ids: Vec<String> = r
+            .drift_samples
+            .iter()
+            .filter_map(|s| s.split("::").next().map(str::to_string))
+            .collect();
+        ids.sort();
+        ids
+    };
+    let cursor_at = |store: &SqliteStore| -> Option<(String, String)> {
+        store
+            .conn
+            .lock()
+            .query_row(
+                "SELECT last_pipeline_id, last_tenant_id FROM boot_audit_cursor WHERE id = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .unwrap()
+    };
+
+    // 第一批：键序最前 200 个；其后仍有行 → 游标推进到本批末键。
+    let r1 = store.reconcile_state_truth_at_boot().unwrap();
+    assert_eq!(r1.legacy_scanned, STATE_TRUTH_AUDIT_BATCH, "每启动至多一批");
+    let a1 = audited_of(&r1);
+    assert_eq!(
+        a1.len(),
+        STATE_TRUTH_DRIFT_SAMPLE_MAX,
+        "样本按批内顺序截上限"
+    );
+    assert_eq!(a1[0], "pipe_rot_000", "从头起批");
+    assert_eq!(
+        cursor_at(&store),
+        Some(("pipe_rot_199".into(), "t1".into())),
+        "游标落库 = 本批末键"
+    );
+
+    // 第二批：只审余量（游标其后续审，不重复首批）；尾部扫尽 → 回卷删游标。
+    let r2 = store.reconcile_state_truth_at_boot().unwrap();
+    assert_eq!(r2.legacy_scanned, 5, "游标推进：第二批只审余量");
+    let a2 = audited_of(&r2);
+    assert_eq!(
+        a2,
+        (200..205)
+            .map(|i| format!("pipe_rot_{i:03}"))
+            .collect::<Vec<_>>(),
+        "第二批 = 键序末尾余量（修复前这 5 行永远审不到）"
+    );
+    assert_eq!(cursor_at(&store), None, "尾部扫尽回卷删游标");
+
+    // 第三批：回卷后从头复审（与第一批同窗口、游标同落点，幂等复审）。
+    let r3 = store.reconcile_state_truth_at_boot().unwrap();
+    assert_eq!(r3.legacy_scanned, STATE_TRUTH_AUDIT_BATCH);
+    assert_eq!(audited_of(&r3), a1, "回卷后复审窗口与首批一致");
+    assert_eq!(
+        cursor_at(&store),
+        Some(("pipe_rot_199".into(), "t1".into())),
+        "回卷首轮游标落点与首批一致"
+    );
+}

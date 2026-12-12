@@ -24,6 +24,7 @@ export type ApprovalItemStatus =
   | 'pending'
   | 'approved'
   | 'denied'
+  | 'replied'
   | 'expired'
   | 'withdrawn'
   | 'cancelled'
@@ -288,6 +289,7 @@ export function flattenPendingGroups(
 const STATUS_LABELS: Record<string, string> = {
   approved: '已批准',
   denied: '已拒绝',
+  replied: '已回复',
   expired: '已过期',
   withdrawn: '已撤回',
   cancelled: '已取消',

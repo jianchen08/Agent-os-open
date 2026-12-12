@@ -4,8 +4,6 @@
 //! 这些逻辑 sidecar / InProcess 都要用，独立成模块避免在 invoker.rs 里
 //! 堆叠，也确保三种插件拿到一致的配置和输入。
 
-use std::borrow::Cow;
-
 use agentos_core::traits::EnvConfigField;
 use agentos_core::traits::{PluginLoader, PluginManifest};
 use agentos_core::types::PluginError;
@@ -17,8 +15,12 @@ use tracing::warn;
 /// 用户层叠加。错误分级语义（PARSE 上抛 / 其余降级空对象）在此单点承载——
 /// 除 [`injected_config`] 外，合宿成员级注入映射（invoker 侧每成员
 /// `build_injected_config`）也走本入口，保证多消费方错误语义一致。
-pub async fn load_full_config(loader: &dyn PluginLoader) -> Result<Value, PluginError> {
-    match loader.load_config().await {
+/// KE-4：走 [`PluginLoader::load_config_shared`] 共享装载（缓存命中零拷贝，
+/// WP-C §4 #3），调用方按 `Arc<Value>` 借用整树。
+pub async fn load_full_config(
+    loader: &dyn PluginLoader,
+) -> Result<std::sync::Arc<Value>, PluginError> {
+    match loader.load_config_shared().await {
         Ok(c) => Ok(c),
         Err(e) => {
             if e.code
@@ -38,14 +40,14 @@ pub async fn load_full_config(loader: &dyn PluginLoader) -> Result<Value, Plugin
                 "Failed to load plugin config for injection, using empty: {}",
                 e
             );
-            Ok(serde_json::json!({}))
+            Ok(std::sync::Arc::new(serde_json::json!({})))
         }
     }
 }
 
 /// 加载 manifest 声明的 `config_files` 并按命名空间合并（与 sidecar spawn 同逻辑）。
 ///
-/// `load_config()` → `build_injected_config(full, manifest)`。
+/// `load_config_shared()`（KE-4：缓存命中零拷贝）→ `build_injected_config(full, manifest)`。
 /// 解析错误（YAML 语法）上抛；IO/缺文件降级为空对象（同 sidecar）。
 ///
 /// 原生/WASM 插件由此拿到与 sidecar 一致的配置，不再硬编码空 `{}`。
@@ -69,9 +71,17 @@ pub async fn injected_config(
 ///
 /// 注入键 = config_files[].id 命名空间（如 `context_window`）；步骤 config
 /// 键 = `inputs`/`_step_method`，置于后者、同名覆盖（当前两键集合不相交，
-/// 覆盖序只为语义确定）。
+/// 覆盖序只为语义确定）。KE-4：直接消费 `injected` 所有权（WP-C §4 #4）——
+/// `injected_config` 刚产出的 Owned 树不再 `as_object().cloned()` 再深拷一份，
+/// 仅步骤 config 小键（inputs/_step_method）照常克隆。
 pub fn merge_injected_with_step_config(injected: Value, step_config: &Value) -> Value {
-    let mut merged = injected.as_object().cloned().unwrap_or_default();
+    // injected 是调用方现算的独占 Value：按对象性直接接管所有权，不再
+    // as_object().cloned() 整表深拷（WP-C #4）；步骤 config 借用（键值小，
+    // inputs/_step_method 两键，逐键克隆保留）。
+    let mut merged = match injected {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
     if let Some(obj) = step_config.as_object() {
         for (k, v) in obj {
             merged.insert(k.clone(), v.clone());
@@ -232,59 +242,100 @@ pub fn declared_reads(manifest: &PluginManifest) -> Option<&[String]> {
         .filter(|r| !r.is_empty())
 }
 
-/// 投喂 state 载荷（sidecar/native 两路共用的单点）：声明非空 → 切片对象
-/// （Owned）；未声明 → 全量 state 借用（Borrowed，零拷贝——迁移期默认，
-/// 行为与开销零变化）。
-pub fn state_feed_payload<'a>(manifest: &PluginManifest, ctx_state: &'a Value) -> Cow<'a, Value> {
-    state_feed_payload_with_base(manifest, ctx_state, None)
+/// 借用切片条目（写面直序列化，值全程不克隆）：单值 / `messages_tail:N`
+/// 数组尾切片。
+enum BorrowedSliceEntry<'a> {
+    Single(&'a Value),
+    Tail(&'a [Value]),
 }
 
-/// 带迭代共享基座的投喂载荷（并行 for-each 写集克隆路径）。
-///
-/// 迭代 state 只含写集（只读大键在 [`PluginContext::base_state`]）；切片
-/// 组装时声明键在 state 缺失即从基座回填——插件视角与全量 state 一致，
-/// 但基座只克隆一次、N 个迭代共享。
-pub fn state_feed_payload_with_base<'a>(
+/// 投喂 state 序列化直写（WP-C #1/#2，sidecar fragments / native state_json
+/// 两路共用的单点）：声明非空 → 白名单控制键 ∪ 声明键切片（值借用直写，
+/// 不再组装 Value 深拷后二次序列化）；未声明 → 全量 state 直序列化（零拷贝，
+/// 迁移期默认字节不变）；未声明 + 迭代共享基座 → 基座 ∪ state 合并对象
+/// （state 覆盖基座）。序列化键序为 BTreeMap 键序，与 serde_json::Map 底座
+/// 一致，输出字节与既有组装路径逐字节相同。
+pub fn write_state_feed<W: ?Sized + std::io::Write>(
+    w: &mut W,
     manifest: &PluginManifest,
-    ctx_state: &'a Value,
-    base: Option<&'a serde_json::Map<String, Value>>,
-) -> Cow<'a, Value> {
+    ctx_state: &Value,
+    base: Option<&serde_json::Map<String, Value>>,
+) -> std::io::Result<()> {
     match declared_reads(manifest) {
-        Some(reads) => Cow::Owned(assemble_state_slice_with_base(ctx_state, base, reads)),
+        Some(reads) => write_state_slice(w, ctx_state, base, reads),
         None => match base {
             // 未声明读取的插件本应全量；共享启用前已校验 body 插件均有 reads，
             // 此分支仅为防御正确性（合并基座 + 迭代写集，语义等价全量）。
-            Some(base) if !base.is_empty() => {
-                let mut merged = base.clone();
-                if let Some(obj) = ctx_state.as_object() {
-                    for (k, v) in obj {
-                        merged.insert(k.clone(), v.clone());
-                    }
-                }
-                Cow::Owned(Value::Object(merged))
-            }
-            _ => Cow::Borrowed(ctx_state),
+            Some(base) if !base.is_empty() => write_merged_base_state(w, base, ctx_state),
+            _ => Ok(serde_json::to_writer(w, ctx_state)?),
         },
     }
 }
 
-/// native 路径的投喂 state JSON 串（PluginCtx.state_json）。
-pub fn pipeline_state_json(manifest: &PluginManifest, ctx_state: &Value) -> String {
-    match state_feed_payload(manifest, ctx_state) {
-        Cow::Owned(v) => serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()),
-        Cow::Borrowed(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+/// 基座 ∪ state 合并对象直写（[`write_state_feed`] 未声明 + 非空基座分支）：
+/// 同键 state 后插覆盖基座，BTreeMap 键序与既有合并 Map 序列化字节一致。
+fn write_merged_base_state<W: ?Sized + std::io::Write>(
+    w: &mut W,
+    base: &serde_json::Map<String, Value>,
+    ctx_state: &Value,
+) -> std::io::Result<()> {
+    let mut merged = std::collections::BTreeMap::new();
+    for (k, v) in base {
+        merged.insert(k.as_str(), BorrowedSliceEntry::Single(v));
     }
+    if let Some(obj) = ctx_state.as_object() {
+        for (k, v) in obj {
+            merged.insert(k.as_str(), BorrowedSliceEntry::Single(v));
+        }
+    }
+    write_borrowed_object(w, &merged)
 }
 
-/// 带迭代共享基座的 native 投喂串（同上回填语义）。
+/// 借用条目对象直写：键用 serde_json 字符串序列化（转义同 Map 键），
+/// 尾切片写数组字面量。
+fn write_borrowed_object<W: ?Sized + std::io::Write>(
+    w: &mut W,
+    entries: &std::collections::BTreeMap<&str, BorrowedSliceEntry<'_>>,
+) -> std::io::Result<()> {
+    w.write_all(b"{")?;
+    for (idx, (key, entry)) in entries.iter().enumerate() {
+        if idx > 0 {
+            w.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut *w, key)?;
+        w.write_all(b":")?;
+        match entry {
+            BorrowedSliceEntry::Single(v) => serde_json::to_writer(&mut *w, v)?,
+            BorrowedSliceEntry::Tail(items) => {
+                w.write_all(b"[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        w.write_all(b",")?;
+                    }
+                    serde_json::to_writer(&mut *w, item)?;
+                }
+                w.write_all(b"]")?;
+            }
+        }
+    }
+    w.write_all(b"}")
+}
+
+/// native 路径的投喂 state JSON 串（PluginCtx.state_json）。
+pub fn pipeline_state_json(manifest: &PluginManifest, ctx_state: &Value) -> String {
+    pipeline_state_json_with_base(manifest, ctx_state, None)
+}
+
+/// 带迭代共享基座的 native 投喂串（同 [`write_state_feed`] 回填语义）。
 pub fn pipeline_state_json_with_base(
     manifest: &PluginManifest,
     ctx_state: &Value,
     base: Option<&serde_json::Map<String, Value>>,
 ) -> String {
-    match state_feed_payload_with_base(manifest, ctx_state, base) {
-        Cow::Owned(v) => serde_json::to_string(&v).unwrap_or_else(|_| "{}".into()),
-        Cow::Borrowed(v) => serde_json::to_string(v).unwrap_or_else(|_| "{}".into()),
+    let mut buf = Vec::new();
+    match write_state_feed(&mut buf, manifest, ctx_state, base) {
+        Ok(()) => String::from_utf8(buf).unwrap_or_else(|_| "{}".into()),
+        Err(_) => "{}".into(),
     }
 }
 
@@ -302,7 +353,8 @@ fn resolve_state_key<'a>(state: &'a Value, key: &str) -> Option<&'a Value> {
     Some(cur)
 }
 
-/// 按目标插件 `state.reads` 声明组装投喂 state 切片（sidecar/native 两路共用）。
+/// 按 manifest 的 `state.reads` 声明把投喂 state 切片直写进缓冲（sidecar/native
+/// 两路共用单点）。
 ///
 /// 投喂 state = 控制键白名单（恒带，[`STATE_SLICE_CONTROL_KEYS`]）∪ 声明键切片。
 /// 声明条目四形态：
@@ -320,23 +372,22 @@ fn resolve_state_key<'a>(state: &'a Value, key: &str) -> Option<&'a Value> {
 ///   `system_message` / `tool_schemas` / `raw_tool_calls`）不含点，任何通配都拉不
 ///   进切片。
 ///
-/// 同键重复声明后者覆盖前者（声明序确定，无歧义）。
+/// 同键重复声明后者覆盖前者（声明序确定，无歧义）。state 命中优先（迭代写集），
+/// 缺失回填基座。值全部借用引用直写，不克隆。
 ///
 /// [`state_reads_wildcard_head`]: agentos_core::traits::state_reads_wildcard_head
-pub fn assemble_state_slice(full_state: &Value, reads: &[String]) -> Value {
-    assemble_state_slice_with_base(full_state, None, reads)
-}
-
-/// 带共享基座的切片组装：state 命中优先（迭代写集），缺失回填基座。
-pub fn assemble_state_slice_with_base(
+fn write_state_slice<W: ?Sized + std::io::Write>(
+    w: &mut W,
     full_state: &Value,
     base: Option<&serde_json::Map<String, Value>>,
     reads: &[String],
-) -> Value {
-    let mut out = serde_json::Map::new();
+) -> std::io::Result<()> {
+    // 借用条目收进 BTreeMap：键序与 serde_json::Map（BTreeMap 底座）序列化键序
+    // 一致，同键后插覆盖前插（控制键先入、声明键后入 = 声明覆盖，同旧组装）。
+    let mut out = std::collections::BTreeMap::new();
     for key in STATE_SLICE_CONTROL_KEYS {
         if let Some(v) = resolve_state_key_with_base(full_state, base, key) {
-            out.insert((*key).to_string(), v.clone());
+            out.insert(*key, BorrowedSliceEntry::Single(v));
         }
     }
     for entry in reads {
@@ -344,14 +395,14 @@ pub fn assemble_state_slice_with_base(
         // 通配，按精确键解析（工作态无此键 → 省略）。loader 装载期已对含 `*`
         // 的畸形条目告警忽略，这里是不依赖装载路径的兜底。
         if let Some(head) = agentos_core::traits::state_reads_wildcard_head(entry) {
-            expand_wildcard(&mut out, full_state, base, head);
+            expand_wildcard_borrowed(&mut out, full_state, base, head);
             continue;
         }
-        if let Some((key, value)) = resolve_read_entry_with_base(full_state, base, entry) {
+        if let Some((key, value)) = resolve_read_entry_borrowed(full_state, base, entry) {
             out.insert(key, value);
         }
     }
-    Value::Object(out)
+    write_borrowed_object(w, &out)
 }
 
 /// 单条前缀通配展开进切片的键数告警阈值。
@@ -377,19 +428,20 @@ fn under_wildcard_head(key: &str, head: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('.'))
 }
 
-/// 前缀通配展开：基座命中先入、state 命中覆盖（与单键条目「state 命中优先、
-/// 缺失回填基座」同一取值序）；只看顶层平键。
-fn expand_wildcard(
-    out: &mut serde_json::Map<String, Value>,
-    state: &Value,
-    base: Option<&serde_json::Map<String, Value>>,
-    head: &str,
+/// 前缀通配展开（借用版，值不克隆）：基座命中先入、state 命中覆盖（与单键
+/// 条目「state 命中优先、缺失回填基座」同一取值序）；只看顶层平键。告警口径
+/// 不变。
+fn expand_wildcard_borrowed<'a>(
+    out: &mut std::collections::BTreeMap<&'a str, BorrowedSliceEntry<'a>>,
+    state: &'a Value,
+    base: Option<&'a serde_json::Map<String, Value>>,
+    head: &'a str,
 ) {
     let mut keys = 0usize;
     if let Some(base) = base {
         for (key, value) in base {
             if under_wildcard_head(key, head) {
-                out.insert(key.clone(), value.clone());
+                out.insert(key.as_str(), BorrowedSliceEntry::Single(value));
                 keys += 1;
             }
         }
@@ -397,10 +449,10 @@ fn expand_wildcard(
     if let Some(obj) = state.as_object() {
         for (key, value) in obj {
             if under_wildcard_head(key, head) {
-                if base.is_none_or(|b| !b.contains_key(key)) {
+                if base.is_none_or(|b| !b.contains_key(key.as_str())) {
                     keys += 1;
                 }
-                out.insert(key.clone(), value.clone());
+                out.insert(key.as_str(), BorrowedSliceEntry::Single(value));
             }
         }
     }
@@ -437,12 +489,13 @@ fn resolve_in_map<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Opt
     Some(cur)
 }
 
-/// 带共享基座的单条 reads 解析：`messages_tail:N` / 键名均支持基座回填。
-fn resolve_read_entry_with_base(
-    state: &Value,
-    base: Option<&serde_json::Map<String, Value>>,
-    entry: &str,
-) -> Option<(String, Value)> {
+/// 带共享基座的单条 reads 解析（借用版，值不克隆）：`messages_tail:N` / 键名
+/// 均支持基座回填；尾切片是数组区段引用。
+fn resolve_read_entry_borrowed<'a>(
+    state: &'a Value,
+    base: Option<&'a serde_json::Map<String, Value>>,
+    entry: &'a str,
+) -> Option<(&'a str, BorrowedSliceEntry<'a>)> {
     if let Some(n) = entry.strip_prefix("messages_tail:") {
         let n: usize = n.parse().ok()?;
         let arr = state
@@ -450,10 +503,10 @@ fn resolve_read_entry_with_base(
             .or_else(|| base.and_then(|b| b.get("messages")))?
             .as_array()?;
         let start = arr.len().saturating_sub(n);
-        return Some(("messages".to_string(), Value::Array(arr[start..].to_vec())));
+        return Some(("messages", BorrowedSliceEntry::Tail(&arr[start..])));
     }
     // 键名形态（含 "messages" 全量——键名直取本身就是数组全量语义）。
-    resolve_state_key_with_base(state, base, entry).map(|v| (entry.to_string(), v.clone()))
+    resolve_state_key_with_base(state, base, entry).map(|v| (entry, BorrowedSliceEntry::Single(v)))
 }
 
 /// 构造步骤服务调用的额外 config：在既有 config 对象上设置约定字段
@@ -830,20 +883,24 @@ mod tests {
         );
     }
 
-    /// 载荷借用契约：未声明 → Borrowed（零拷贝，指针同一）；声明 → Owned 切片。
-    #[test]
-    fn state_feed_payload_borrowed_when_undeclared_owned_when_declared() {
-        let full = json!({"a": 1, "messages": [1]});
-        let undeclared = manifest_with_id("p", vec![]);
-        match state_feed_payload(&undeclared, &full) {
-            Cow::Borrowed(v) => assert!(std::ptr::eq(v, &full), "未声明必须借用全量"),
-            Cow::Owned(_) => panic!("未声明不得拷贝"),
-        }
-        let declared = manifest_with_reads(vec!["a"]);
-        match state_feed_payload(&declared, &full) {
-            Cow::Owned(v) => assert_eq!(v["a"], 1, "声明 → 切片对象"),
-            Cow::Borrowed(_) => panic!("声明必须组装切片"),
-        }
+    /// 测试侧组装助手：write_state_slice 直写缓冲后解析回 Value（切片语义断言
+    /// 继续按 Value 表达；未声明零拷贝契约由 pipeline_state_json 字节等价测试
+    /// 承载，Cow 变体断言随组装路径退役）。
+    fn assembled_slice(state: &Value, reads: &[String]) -> Value {
+        let mut buf = Vec::new();
+        write_state_slice(&mut buf, state, None, reads).unwrap();
+        serde_json::from_slice(&buf).unwrap()
+    }
+
+    /// 带基座变体（基座回填断言用）。
+    fn assembled_slice_with_base(
+        state: &Value,
+        base: Option<&serde_json::Map<String, Value>>,
+        reads: &[String],
+    ) -> Value {
+        let mut buf = Vec::new();
+        write_state_slice(&mut buf, state, base, reads).unwrap();
+        serde_json::from_slice(&buf).unwrap()
     }
 
     /// 切片命中（两组区分度输入）：声明键 + 白名单控制键进切片、未声明且
@@ -860,7 +917,7 @@ mod tests {
             "raw_tool_calls": [{"name": "bash_execute"}],
             "huge_undeclared": {"blob": "x".repeat(100)},
         });
-        let fed1 = assemble_state_slice(
+        let fed1 = assembled_slice(
             &state1,
             &["task.status".to_string(), "raw_tool_calls".to_string()],
         );
@@ -898,7 +955,7 @@ mod tests {
             "model_tier": "heavy",
             "task.owned.depth": 2,
         });
-        let fed2 = assemble_state_slice(
+        let fed2 = assembled_slice(
             &state2,
             &["messages".to_string(), "task.owned.depth".to_string()],
         );
@@ -922,11 +979,11 @@ mod tests {
         let state = json!({"messages": [0, 1, 2, 3, 4]});
 
         // 命中：末尾 2 条，键名仍为 messages。
-        let fed_tail2 = assemble_state_slice(&state, &["messages_tail:2".to_string()]);
+        let fed_tail2 = assembled_slice(&state, &["messages_tail:2".to_string()]);
         assert_eq!(fed_tail2["messages"], json!([3, 4]));
 
         // N 大于数组长度 = 全尾（不报错、不缺省略）。
-        let fed_tail99 = assemble_state_slice(&state, &["messages_tail:99".to_string()]);
+        let fed_tail99 = assembled_slice(&state, &["messages_tail:99".to_string()]);
         assert_eq!(fed_tail99["messages"], json!([0, 1, 2, 3, 4]));
 
         // 性质断言（tail 单调性 + 长度律）：k 从 0 到 len，
@@ -936,7 +993,7 @@ mod tests {
         let len = full_arr.len();
         let mut prev: Option<Vec<Value>> = None;
         for k in 1..=(len + 2) {
-            let fed = assemble_state_slice(&state, &[format!("messages_tail:{k}")]);
+            let fed = assembled_slice(&state, &[format!("messages_tail:{k}")]);
             let got = fed["messages"].as_array().unwrap().clone();
             assert_eq!(got.len(), k.min(len), "len(tail:{k}) == min(k, len)");
             assert_eq!(
@@ -963,7 +1020,7 @@ mod tests {
             "pipeline_id": "pipe-9",
             "messages": "not-an-array",
         });
-        let fed = assemble_state_slice(
+        let fed = assembled_slice(
             &state,
             &[
                 "ghost.key".to_string(),
@@ -981,7 +1038,7 @@ mod tests {
 
         // 区分度输入 2：messages 整键缺席时 messages 全量声明同样省略。
         let state2 = json!({"pipeline_id": "pipe-10"});
-        let fed2 = assemble_state_slice(&state2, &["messages".to_string()]);
+        let fed2 = assembled_slice(&state2, &["messages".to_string()]);
         assert!(fed2.get("messages").is_none());
         assert_eq!(fed2["pipeline_id"], "pipe-10");
     }
@@ -995,17 +1052,17 @@ mod tests {
             "task.status": "flat-wins",
             "task": {"status": "nested-loses", "extra": "only-nested"},
         });
-        let fed = assemble_state_slice(&state, &["task.status".to_string()]);
+        let fed = assembled_slice(&state, &["task.status".to_string()]);
         assert_eq!(fed["task.status"], "flat-wins", "平键优先");
 
         // 平键缺失 → 点链嵌套解析兜底（平键形态投喂，插件侧平键可读）。
         let state2 = json!({"agent": {"id": "nested-agent"}});
-        let fed2 = assemble_state_slice(&state2, &["agent.id".to_string()]);
+        let fed2 = assembled_slice(&state2, &["agent.id".to_string()]);
         assert_eq!(fed2["agent.id"], "nested-agent", "嵌套兜底解析");
 
         // 两处都无 → 省略。
         let state3 = json!({"task": {"other": 1}});
-        let fed3 = assemble_state_slice(&state3, &["task.status".to_string()]);
+        let fed3 = assembled_slice(&state3, &["task.status".to_string()]);
         assert!(fed3.get("task.status").is_none());
     }
 
@@ -1026,7 +1083,7 @@ mod tests {
             "approval.tickets_extra": "边界外",
             "task.status": "running",
         });
-        let fed = assemble_state_slice(
+        let fed = assembled_slice(
             &state,
             &[
                 "approval.tickets.*".to_string(),
@@ -1071,7 +1128,7 @@ mod tests {
     #[test]
     fn assemble_state_slice_prefix_wildcard_without_matches_feeds_nothing() {
         let state = json!({"pipeline_id": "pipe-e", "approval": {"tickets": {"nested": 1}}});
-        let fed = assemble_state_slice(&state, &["approval.tickets.*".to_string()]);
+        let fed = assembled_slice(&state, &["approval.tickets.*".to_string()]);
         assert_eq!(
             fed,
             json!({"pipeline_id": "pipe-e"}),
@@ -1079,8 +1136,7 @@ mod tests {
         );
 
         // state 非对象：同样零产出、不 panic。
-        let fed_odd =
-            assemble_state_slice(&json!("not-an-object"), &["approval.tickets.*".to_string()]);
+        let fed_odd = assembled_slice(&json!("not-an-object"), &["approval.tickets.*".to_string()]);
         assert_eq!(fed_odd, json!({}));
     }
 
@@ -1097,7 +1153,7 @@ mod tests {
             "a..*": "odd-literal",
         });
         for entry in [".*", "task.*.status", ".a.*", "a*b.*", "a.*.b"] {
-            let fed = assemble_state_slice(&state, &[entry.to_string()]);
+            let fed = assembled_slice(&state, &[entry.to_string()]);
             assert_eq!(
                 fed,
                 json!({"pipeline_id": "pipe-s"}),
@@ -1105,7 +1161,7 @@ mod tests {
             );
         }
         for (entry, literal) in [("*", "literal"), ("a..*", "odd-literal")] {
-            let fed = assemble_state_slice(&state, &[entry.to_string()]);
+            let fed = assembled_slice(&state, &[entry.to_string()]);
             assert_eq!(
                 fed,
                 json!({"pipeline_id": "pipe-s", entry: literal}),
@@ -1126,7 +1182,7 @@ mod tests {
             "task.owned.a1.title": "t",
         });
         for entry in ["task.owned.*", "task.*", "t.*"] {
-            let fed = assemble_state_slice(&state, &[entry.to_string()]);
+            let fed = assembled_slice(&state, &[entry.to_string()]);
             for bulk in [
                 "messages",
                 "system_message",
@@ -1136,7 +1192,7 @@ mod tests {
                 assert!(fed.get(bulk).is_none(), "{entry} 不得把 {bulk} 拉进切片");
             }
         }
-        let fed = assemble_state_slice(&state, &["task.owned.*".to_string()]);
+        let fed = assembled_slice(&state, &["task.owned.*".to_string()]);
         assert_eq!(fed, json!({"task.owned.a1.title": "t"}));
     }
 
@@ -1221,7 +1277,7 @@ mod tests {
                 let warnings = std::sync::Arc::clone(&log.0);
                 let fed = tracing::subscriber::with_default(log.clone(), || {
                     warnings.lock().unwrap().clear();
-                    assemble_state_slice_with_base(
+                    assembled_slice_with_base(
                         &state,
                         base.as_ref(),
                         &["approval.tickets.*".to_string()],
@@ -1283,11 +1339,8 @@ mod tests {
         );
         base.insert("approval.inbox_rev".to_string(), json!(3));
         let state = json!({"approval.tickets.ap-s": {"status": "approved"}});
-        let fed = assemble_state_slice_with_base(
-            &state,
-            Some(&base),
-            &["approval.tickets.*".to_string()],
-        );
+        let fed =
+            assembled_slice_with_base(&state, Some(&base), &["approval.tickets.*".to_string()]);
         assert_eq!(
             fed["approval.tickets.ap-b"]["status"], "pending",
             "基座回填"

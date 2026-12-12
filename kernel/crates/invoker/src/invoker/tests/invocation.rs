@@ -112,6 +112,99 @@ fn test_parse_entry_empty() {
     let invoker = PluginInvokerImpl::new(loader);
     assert!(invoker.parse_entry("").is_err());
 }
+
+// @feature: FP-EXEC 二进制边车入口 | @ci: rust-test
+#[test]
+fn test_binary_entry_resolved_from_plugin_dir() {
+    let mock = Arc::new(MockLoader::new());
+    let loader: Arc<dyn agentos_core::traits::PluginLoader> = Arc::clone(&mock) as _;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+    let binary = dir.path().join("bin").join("shell_tool");
+    std::fs::write(&binary, b"stub").unwrap();
+    mock.plugin_dirs.write().insert(
+        "shell_tool".to_string(),
+        dir.path().to_string_lossy().into_owned(),
+    );
+    let manifest = make_sidecar_manifest("shell_tool", "bin/shell_tool");
+    let invoker = PluginInvokerImpl::new(Arc::clone(&loader));
+    mock.add_manifest(manifest.clone());
+    let (command, args) = invoker.resolve_sidecar_command(&manifest).unwrap();
+    assert_eq!(
+        std::path::Path::new(&command),
+        binary.as_path(),
+        "相对二进制入口必须按插件目录解析成绝对路径"
+    );
+    assert!(args.is_empty());
+}
+
+#[test]
+fn test_binary_entry_missing_from_plugin_dir_fails_closed() {
+    let mock = Arc::new(MockLoader::new());
+    let loader: Arc<dyn agentos_core::traits::PluginLoader> = Arc::clone(&mock) as _;
+    let dir = tempfile::tempdir().unwrap();
+    mock.plugin_dirs.write().insert(
+        "shell_tool".to_string(),
+        dir.path().to_string_lossy().into_owned(),
+    );
+    let manifest = make_sidecar_manifest("shell_tool", "bin/not_built");
+    let invoker = PluginInvokerImpl::new(Arc::clone(&loader));
+    mock.add_manifest(manifest.clone());
+    let error = invoker.resolve_sidecar_command(&manifest).unwrap_err();
+    assert_eq!(error.code.as_deref(), Some("SIDECAR_BINARY_NOT_FOUND"));
+}
+
+#[test]
+fn test_binary_entry_absolute_and_bare_commands_pass_through() {
+    let mock = Arc::new(MockLoader::new());
+    let loader: Arc<dyn agentos_core::traits::PluginLoader> = Arc::clone(&mock) as _;
+    let dir = tempfile::tempdir().unwrap();
+    mock.plugin_dirs.write().insert(
+        "shell_tool".to_string(),
+        dir.path().to_string_lossy().into_owned(),
+    );
+    let invoker = PluginInvokerImpl::new(Arc::clone(&loader));
+
+    let absolute = dir.path().join("bin").join("shell_tool");
+    let absolute_manifest = make_sidecar_manifest("shell_tool", &absolute.to_string_lossy());
+    mock.add_manifest(absolute_manifest.clone());
+    let (command, _) = invoker.resolve_sidecar_command(&absolute_manifest).unwrap();
+    assert_eq!(command, absolute.to_string_lossy(), "绝对入口不被改写");
+
+    let bare_manifest = make_sidecar_manifest("shell_tool", "node server.js");
+    mock.add_manifest(bare_manifest.clone());
+    let (command, args) = invoker.resolve_sidecar_command(&bare_manifest).unwrap();
+    assert_eq!(command, "node", "裸命令保持 PATH 语义");
+    assert_eq!(args, vec!["server.js"]);
+}
+
+// @feature: FP-EXEC 二进制边车结果形状 | @ci: rust-test
+#[test]
+fn test_binary_sidecar_result_shape() {
+    // 二进制边车与 Python 边车共用同一条 MCP 信封归一：成功信封 → success+data，
+    // 协议层失败 → success=false + error（AC-7 能力等价）。
+    let ok_inner = extract_mcp_content(&json!({
+        "content": [{"type": "text", "text": serde_json::to_string(&json!({
+            "success": true,
+            "data": {"exit_code": 0, "output": "hello"},
+            "metadata": {"session_id": 3}
+        })).unwrap()}],
+        "isError": false
+    }));
+    let ok = normalize_mcp_tool_result(ok_inner, "shell").expect("成功信封可解析");
+    assert!(ok.success);
+    assert_eq!(ok.data["exit_code"], 0);
+    assert_eq!(ok.data["output"], "hello");
+    assert!(ok.error.is_none());
+
+    let failed_inner = extract_mcp_content(&json!({
+        "content": [{"type": "text", "text": "SESSION_NOT_FOUND"}],
+        "isError": true
+    }));
+    let failed = normalize_mcp_tool_result(failed_inner, "write_stdin").expect("失败信封可解析");
+    assert!(!failed.success);
+    assert_eq!(failed.error.as_deref(), Some("SESSION_NOT_FOUND"));
+}
 #[tokio::test]
 async fn test_invoke_inprocess_without_loader_errors() {
     // InProcess 插件路径已接通 NativePluginLoader：未注入 loader 时应返回

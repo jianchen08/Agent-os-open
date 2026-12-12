@@ -1,4 +1,6 @@
 /**
+ * @feature FP-T12 前端组件补测 | FP-MSGLIST-VIRT 契约重签 | @ci: frontend-test
+ *
  * MessageList 压缩段归组渲染测试（消息段模型 §5.1 展示层口径）
  *
  * 验证 2026-10-17 用户裁定的列表级行为：
@@ -14,6 +16,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { getMessageSegmentDetail } from '@/services/api/messageSegments'
 import { MessageList } from '../MessageList'
+import { withVirtuosoMock } from './helpers/virtuosoTest'
 import type { ExtendedMessageListProps } from '../MessageList'
 import type { SegmentDetail } from '@/services/api/messageSegments'
 import type { Message } from '@/types/models'
@@ -102,7 +105,7 @@ function makeDetail(): SegmentDetail {
 }
 
 function renderList(messages: Message[], props: Partial<ExtendedMessageListProps> = {}) {
-  return render(<MessageList messages={messages} {...props} />)
+  return render(withVirtuosoMock(<MessageList messages={messages} {...props} />))
 }
 
 beforeEach(() => {

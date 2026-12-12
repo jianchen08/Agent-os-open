@@ -20,8 +20,13 @@ import pytest
 _PLUGIN_DIR = Path(__file__).resolve().parent
 if str(_PLUGIN_DIR) not in sys.path:
     sys.path.insert(0, str(_PLUGIN_DIR))
+# 共享根（_root_api 出口 / _llm_wire_stack 共享件可达）
+_SHARED_ROOT = _PLUGIN_DIR.parent
+if str(_SHARED_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SHARED_ROOT))
 
-import wire_client  # noqa: E402
+
+from _root_api import _llm_wire_stack  # noqa: E402  线材机器共享件（批 4 单源）
 
 
 def _sse(payload: dict[str, Any]) -> str:
@@ -92,7 +97,7 @@ def test_tool_call_chunks_iterate_after_first_chunk() -> None:
         "",
         "data: [DONE]",
     ])
-    stream = wire_client._WireStream(cast(Any, source), "stub-llm")  # noqa: SLF001
+    stream = _llm_wire_stack.wire._WireStream(cast(Any, source), "stub-llm")  # noqa: SLF001
     chunks = _collect(stream)
     # 首 chunk（tool_call）+ 两段正文，共 3 个产出；[DONE] 正常终止不抛
     assert len(chunks) == 3
@@ -109,7 +114,7 @@ def test_empty_choices_without_usage_are_skipped() -> None:
         "data: [NOT-JSON]",
         "data: [DONE]",
     ])
-    stream = wire_client._WireStream(cast(Any, source), "stub-llm")  # noqa: SLF001
+    stream = _llm_wire_stack.wire._WireStream(cast(Any, source), "stub-llm")  # noqa: SLF001
     chunks = _collect(stream)
     assert [c.choices[0].delta.content for c in chunks if c.choices] == ["only"]
     assert chunks[-1].usage.total_tokens == 3
@@ -119,7 +124,7 @@ def test_empty_choices_without_usage_are_skipped() -> None:
 def test_anext_after_aclose_stops() -> None:
     """aclose 后 __anext__ 立即 StopAsyncIteration（关闭态守卫）。"""
     source = _StatefulLineSource([_sse(_chunk(content="late"))])
-    stream = wire_client._WireStream(cast(Any, source), "stub-llm")  # noqa: SLF001
+    stream = _llm_wire_stack.wire._WireStream(cast(Any, source), "stub-llm")  # noqa: SLF001
     asyncio.run(stream.aclose())
     assert source.closed is True
     with pytest.raises(StopAsyncIteration):
@@ -158,11 +163,11 @@ def test_stream_chat_delivers_chunks_before_body_ends(monkeypatch: pytest.Monkey
     """stream_chat 必须真流式：响应对象先于响应体 EOF 可用，chunk 分批交付。"""
     transport = _GatedSseTransport()
     client = httpx.AsyncClient(transport=transport)
-    monkeypatch.setattr(wire_client, "_shared_client", client)
+    monkeypatch.setattr(_llm_wire_stack.wire, "_shared_client", client)  # noqa: SLF001
 
     async def _run() -> None:
         ws = await asyncio.wait_for(
-            wire_client.stream_chat(
+            _llm_wire_stack.stream_chat(
                 "http://gateway.test/v1", "sk-test",
                 {"model": "m", "stream": True,
                  "messages": [{"role": "user", "content": "hi"}]},
@@ -188,3 +193,62 @@ def test_stream_chat_delivers_chunks_before_body_ends(monkeypatch: pytest.Monkey
         asyncio.run(asyncio.wait_for(_run(), timeout=5.0))
     finally:
         asyncio.run(client.aclose())
+
+# ─────────────────────────── 输出完即清（内存定案 §8 条款 2） ───────────────────────────
+
+
+class _CloseCountingSource(_StatefulLineSource):
+    """同步 close 的响应替身：计次，供「重复关闭不重复执行」判定。"""
+
+    def __init__(self, lines: list[str]) -> None:
+        super().__init__(lines)
+        self.close_count = 0
+
+    def close(self) -> None:
+        self.close_count += 1
+
+
+class _CloseFailingSource(_StatefulLineSource):
+    """aclose 必抛的响应替身（半死 socket 关闭异常形态）。"""
+
+    async def aclose(self) -> None:
+        raise RuntimeError("aclose broke")
+
+
+def test_aclose_releases_response_and_line_iterator() -> None:
+    """aclose 后不再持有响应与行迭代器引用；重复 aclose 不重复关闭底层连接。"""
+    source = _CloseCountingSource([_sse(_chunk(content="x")), "data: [DONE]"])
+    stream = _llm_wire_stack.wire._WireStream(cast(Any, source), "stub-llm")  # noqa: SLF001
+    _collect(stream)
+    assert stream._lines is not None  # noqa: SLF001  行迭代器已建立
+
+    asyncio.run(stream.aclose())
+    asyncio.run(stream.aclose())
+
+    assert source.close_count == 1
+    assert stream._response is None  # noqa: SLF001
+    assert stream._lines is None  # noqa: SLF001
+
+
+def test_aclose_failure_still_releases_references() -> None:
+    """关闭异常照常上抛，引用照样释放（不因关闭失败滞留响应缓冲）。"""
+    source = _CloseFailingSource([_sse(_chunk(content="x"))])
+    stream = _llm_wire_stack.wire._WireStream(cast(Any, source), "stub-llm")  # noqa: SLF001
+    _collect(stream)
+
+    with pytest.raises(RuntimeError, match="aclose broke"):
+        asyncio.run(stream.aclose())
+
+    assert stream._response is None  # noqa: SLF001
+    assert stream._lines is None  # noqa: SLF001
+
+
+def test_line_iter_after_aclose_is_guarded() -> None:
+    """关闭态下不得再建行迭代器（关态 assert 拦截违规读取）。"""
+    source = _StatefulLineSource([_sse(_chunk(content="late"))])
+    stream = _llm_wire_stack.wire._WireStream(cast(Any, source), "stub-llm")  # noqa: SLF001
+    asyncio.run(stream.aclose())
+
+    with pytest.raises(AssertionError):
+        stream._line_iter()  # noqa: SLF001
+    assert source.create_count == 0

@@ -14,45 +14,29 @@ use agentos_mcp::McpError;
 impl KernelCapabilityRouter {
     /// pipeline-executor 域：runs 表状态簿记（审批挂起/恢复、复盘轮询、
     /// 任务删除）；新引擎执行流由 state.suspended 插件机制控制，此处仅
-    /// 同步 runs 表状态供查询/恢复语义。None = 未命中（落兜底）。
+    /// 同步 runs 表状态供查询/恢复语义。Err(params) = 未命中（params
+    /// 原样交还调用方落兜底，保 _plugin_id 归因）。
     pub(super) async fn dispatch_pipeline_executor(
         &self,
         method: &str,
-        params: &Value,
-    ) -> Option<Result<Value, McpError>> {
+        params: Value,
+    ) -> Result<Result<Value, McpError>, Value> {
         match method {
-            "suspend" => Some(self.handle_pipeline_executor_suspend(params.clone()).await),
-            "resume" => Some(self.handle_pipeline_executor_resume(params.clone()).await),
+            "suspend" => Ok(self.handle_pipeline_executor_suspend(params).await),
+            "resume" => Ok(self.handle_pipeline_executor_resume(params).await),
             // GAP-1 统一：按管道挂起/恢复（task_manage stop/resume 映射）
-            "suspend_pipeline" => Some(
-                self.handle_pipeline_executor_suspend_pipeline(params.clone())
-                    .await,
-            ),
-            "resume_pipeline" => Some(
-                self.handle_pipeline_executor_resume_pipeline(params.clone())
-                    .await,
-            ),
-            "get_run_status" => Some(
-                self.handle_pipeline_executor_get_run_status(params.clone())
-                    .await,
-            ),
-            "wait_run_stop" => Some(
-                self.handle_pipeline_executor_wait_run_stop(params.clone())
-                    .await,
-            ),
-            "is_pipeline_viewed" => Some(
-                self.handle_pipeline_executor_is_pipeline_viewed(params.clone())
-                    .await,
-            ),
-            "is_pipeline_active" => Some(
-                self.handle_pipeline_executor_is_pipeline_active(params.clone())
-                    .await,
-            ),
-            "delete_pipeline" => Some(
-                self.handle_pipeline_executor_delete_pipeline(params.clone())
-                    .await,
-            ),
-            _ => None,
+            "suspend_pipeline" => Ok(self.handle_pipeline_executor_suspend_pipeline(params).await),
+            "resume_pipeline" => Ok(self.handle_pipeline_executor_resume_pipeline(params).await),
+            "get_run_status" => Ok(self.handle_pipeline_executor_get_run_status(params).await),
+            "wait_run_stop" => Ok(self.handle_pipeline_executor_wait_run_stop(params).await),
+            "is_pipeline_viewed" => Ok(self
+                .handle_pipeline_executor_is_pipeline_viewed(params)
+                .await),
+            "is_pipeline_active" => Ok(self
+                .handle_pipeline_executor_is_pipeline_active(params)
+                .await),
+            "delete_pipeline" => Ok(self.handle_pipeline_executor_delete_pipeline(params).await),
+            _ => Err(params),
         }
     }
 

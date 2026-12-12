@@ -13,6 +13,9 @@
 //! 同范式：LangGraph interrupt 恢复合成 ToolMessage("rejected by user")；
 //! LibreChat v0.8.8 #15517 Forward Run Abort Signal to Foreground Tool Calls。
 
+#[macro_use]
+mod common;
+
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -616,8 +619,7 @@ struct MessagesOpFailStore {
     ops_failed: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-#[async_trait]
-impl agentos_core::traits::StorageBackend for MessagesOpFailStore {
+storage_noop_boilerplate!(MessagesOpFailStore, {
     async fn apply_messages_ops_to_table(
         &self,
         _pipeline_id: &str,
@@ -661,94 +663,7 @@ impl agentos_core::traits::StorageBackend for MessagesOpFailStore {
     ) -> Result<(), agentos_core::types::StorageError> {
         Ok(())
     }
-    async fn store_blob(
-        &self,
-        _data: &[u8],
-        _mime_type: &str,
-    ) -> Result<String, agentos_core::types::StorageError> {
-        Ok("null".to_string())
-    }
-    async fn create_session(
-        &self,
-        _session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn get_session(
-        &self,
-        _thread_id: &str,
-    ) -> Result<Option<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn list_sessions(
-        &self,
-        _filter: agentos_core::traits::SessionListFilter,
-    ) -> Result<Vec<agentos_core::types::SessionRecord>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn update_session(
-        &self,
-        _session: &agentos_core::types::SessionRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn delete_session(
-        &self,
-        _thread_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        Ok(Vec::new())
-    }
-    async fn link_pipeline_session(
-        &self,
-        _pipeline_id: &str,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn list_pipeline_ids_by_thread(
-        &self,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Vec<String>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn get_step_traces_by_thread(
-        &self,
-        _thread_id: &str,
-        _tenant_id: &str,
-    ) -> Result<Vec<agentos_core::types::TraceEntry>, agentos_core::types::StorageError> {
-        Ok(vec![])
-    }
-    async fn create_user(
-        &self,
-        _user: &agentos_core::types::UserRecord,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
-    async fn get_user_by_id(
-        &self,
-        _user_id: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn get_user_by_username(
-        &self,
-        _username: &str,
-    ) -> Result<Option<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(None)
-    }
-    async fn list_users(
-        &self,
-    ) -> Result<Vec<agentos_core::types::UserRecord>, agentos_core::types::StorageError> {
-        Ok(Vec::new())
-    }
-    async fn update_last_login(
-        &self,
-        _user_id: &str,
-    ) -> Result<(), agentos_core::types::StorageError> {
-        Ok(())
-    }
+
     async fn update_user_password(
         &self,
         _user_id: &str,
@@ -757,10 +672,7 @@ impl agentos_core::traits::StorageBackend for MessagesOpFailStore {
     ) -> Result<bool, agentos_core::types::StorageError> {
         Ok(false)
     }
-    async fn delete_user(&self, _user_id: &str) -> Result<bool, agentos_core::types::StorageError> {
-        Ok(false)
-    }
-}
+});
 
 /// 软降级分支：合成消息落库失败只 warn + 计 persist 失败指标，不改写终态
 /// ——Cancelled 终局照常收尾（终局点不因合成失败掩盖原始终态）。

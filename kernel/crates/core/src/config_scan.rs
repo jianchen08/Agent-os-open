@@ -45,14 +45,37 @@ pub struct YamlFileStamp {
 /// ](fn@is_selected_yaml_file) 单点共享）：`.` 前缀隐藏文件跳过、仅
 /// yaml/yml、递归全部子目录。供 mtime 缓存在不读内容的前提下做变更检测。
 ///
+/// 类型判定用目录项自带的 [`std::fs::DirEntry::file_type`]（Windows/常规 Unix
+/// 文件系统零额外 stat；本函数在每次带配置的插件调用路径上执行，逐条目两次
+/// 显式 stat 的开销按目录项数量线性放大）。`file_type()` 不跟符号链接：链接
+/// 项回退 [`std::fs::metadata`]（跟链）判定，与跟链语义一致；判定失败的项
+/// （如断链）按非目录非文件跳过，不报错。
+///
 /// 目录不可读 → `io::Error` 原样传播；单文件 `metadata` 失败同样传播
 /// （文件在扫描窗口内消失，与内容读取期失败的传播语义一致）。
 pub fn collect_yaml_stamps(dir: &Path, out: &mut Vec<YamlFileStamp>) -> std::io::Result<()> {
     for entry in std::fs::read_dir(dir)?.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        let is_dir = if file_type.is_symlink() {
+            std::fs::metadata(&path)
+                .map(|m| m.is_dir())
+                .unwrap_or(false)
+        } else {
+            file_type.is_dir()
+        };
+        let is_file = if file_type.is_symlink() {
+            std::fs::metadata(&path)
+                .map(|m| m.is_file())
+                .unwrap_or(false)
+        } else {
+            file_type.is_file()
+        };
+        if is_dir {
             collect_yaml_stamps(&path, out)?;
-        } else if path.is_file() && is_selected_yaml_file(&path) {
+        } else if is_file && is_selected_yaml_file(&path) {
             let meta = entry.metadata()?;
             out.push(YamlFileStamp {
                 path,
@@ -317,5 +340,108 @@ mod tests {
         let mut out = Vec::new();
         assert!(collect_yaml_stamps(&missing, &mut out).is_err());
         assert!(out.is_empty());
+    }
+
+    /// 修复前实现（逐条目 `path.is_dir()` + `path.is_file()` 两次显式 stat），
+    /// 留作等价性对照与修复前后计时的"修复前"载体——语义单源在 git 历史。
+    fn collect_yaml_stamps_reference(
+        dir: &Path,
+        out: &mut Vec<YamlFileStamp>,
+    ) -> std::io::Result<()> {
+        for entry in std::fs::read_dir(dir)?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_yaml_stamps_reference(&path, out)?;
+            } else if path.is_file() && is_selected_yaml_file(&path) {
+                let meta = entry.metadata()?;
+                out.push(YamlFileStamp {
+                    path,
+                    modified: meta.modified()?,
+                    size: meta.len(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// 等价性（基础树）：嵌套子目录 / 空子目录 / 隐藏文件 / 非 yaml 文件 /
+    /// yaml+yml 混合——新旧采集的指纹集完全相等（路径、mtime、size 逐项）。
+    #[test]
+    fn stamps_match_reference_on_plain_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(root, "a.yaml", "A");
+        write(root, "b.yml", "B");
+        write(root, "sub/c.yaml", "C");
+        write(root, "sub/deep/d.yaml", "D");
+        write(root, "empty/.keep", "x");
+        write(root, ".hidden.yaml", "H");
+        write(root, "notes.txt", "T");
+
+        let mut got = Vec::new();
+        collect_yaml_stamps(root, &mut got).unwrap();
+        let mut want = Vec::new();
+        collect_yaml_stamps_reference(root, &mut want).unwrap();
+        got.sort_by(|x, y| x.path.cmp(&y.path));
+        want.sort_by(|x, y| x.path.cmp(&y.path));
+        assert_eq!(got, want, "新采集必须与修复前实现逐项相等");
+        assert_eq!(got.len(), 4, "收录面 = 4 个 yaml/yml: {got:?}");
+    }
+
+    /// 等价性（链接树，平台允许时）：目录符号链接递归进入、指向 yaml 文件的
+    /// 链接按跟链语义收录、断链静默跳过——与修复前实现逐项相等。
+    #[test]
+    #[cfg(unix)]
+    fn stamps_match_reference_on_symlink_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(root, "a.yaml", "A");
+        write(root, "sub/b.yaml", "B");
+        std::os::unix::fs::symlink(root.join("sub"), root.join("dir_link")).unwrap();
+        std::os::unix::fs::symlink(root.join("a.yaml"), root.join("file_link.yaml")).unwrap();
+        std::os::unix::fs::symlink(root.join("gone-target"), root.join("broken.yaml")).unwrap();
+
+        let mut got = Vec::new();
+        collect_yaml_stamps(root, &mut got).unwrap();
+        let mut want = Vec::new();
+        collect_yaml_stamps_reference(root, &mut want).unwrap();
+        got.sort_by(|x, y| x.path.cmp(&y.path));
+        want.sort_by(|x, y| x.path.cmp(&y.path));
+        assert_eq!(got, want, "链接树上新采集必须与修复前实现逐项相等");
+    }
+
+    /// 修复前后单遍耗时对照（`cargo test -- --ignored --nocapture` 手跑，不进
+    /// CI——墙钟断言不进自动车道）。对开发仓 config/ 树各扫 N 遍取 p50，
+    /// 输出新旧实测值供提交说明/交付说明引用。
+    #[test]
+    #[ignore = "timing probe: run manually with --ignored --nocapture"]
+    fn stamps_timing_probe_on_repo_config_tree() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../config");
+        let passes = 60;
+        let p50 = |mut ms: Vec<f64>| -> f64 {
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            ms[ms.len() / 2]
+        };
+        let (mut new_ms, mut old_ms) = (Vec::new(), Vec::new());
+        for _ in 0..passes {
+            let t0 = std::time::Instant::now();
+            let mut out = Vec::new();
+            collect_yaml_stamps(&root, &mut out).unwrap();
+            new_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let t1 = std::time::Instant::now();
+            let mut out = Vec::new();
+            collect_yaml_stamps_reference(&root, &mut out).unwrap();
+            old_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        let files = {
+            let mut out = Vec::new();
+            collect_yaml_stamps(&root, &mut out).unwrap();
+            out.len()
+        };
+        eprintln!(
+            "KE1TIMING files={files} passes={passes} old_p50={:.2}ms new_p50={:.2}ms",
+            p50(old_ms),
+            p50(new_ms)
+        );
     }
 }

@@ -48,17 +48,43 @@ if str(_LLM_DIR) not in sys.path:
 
 _MOD_NAME = "llm_core_model_binding_under_test"
 
+# 装载面双向防污染（唯一致毒名 = "adapter"）：plugin.py:49 的平铺
+# `from adapter import LLMResponse` 按装载时 sys.modules/sys.path 解析——
+# 插桩车道共跑时 llm 包测试先收集，模块级 import adapter 已把 llm 版
+# adapter.py 缓存进 sys.modules["adapter"]（模块 import 成功、名字绑定失败
+# 也缓存），不逐出则命中 llm 版（批 4 后仅 llm_core 版定义 LLMResponse）→
+# 收集期 ImportError。装载前快照逐出、装载后恢复原对象：本文件按本目录
+# 解析正确，llm 版缓存还原后不毒化同会话后续文件（llm 包测试等）。
+# 其余平铺名（llm_adapter/llm_dialects/track_stats/_config_models）均为唯一
+# 文件名，缓存复用 = 同实例正确语义，禁逐出（plugin.py 与本文件必须共享
+# 同一 llm_adapter 实例——逐出重装会造成身份分裂）。
+_PLUGIN_LOAD_EVICT_NAMES = ("adapter",)
+
 
 def _load_plugin() -> Any:
-    """加载 llm_core/plugin.py（唯一模块名，进程内缓存）。"""
+    """加载 llm_core/plugin.py（唯一模块名，进程内缓存；装载面双向防污染）。"""
     if _MOD_NAME in sys.modules:
         return sys.modules[_MOD_NAME]
-    spec = importlib.util.spec_from_file_location(_MOD_NAME, _LLM_CORE_DIR / "plugin.py")
-    assert spec is not None, "cannot load llm_core plugin.py"
-    assert spec.loader is not None, "cannot load llm_core plugin.py"
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules[_MOD_NAME] = mod
-    spec.loader.exec_module(mod)
+    saved_bare = {name: sys.modules.get(name) for name in _PLUGIN_LOAD_EVICT_NAMES}
+    for name in _PLUGIN_LOAD_EVICT_NAMES:
+        sys.modules.pop(name, None)
+    try:
+        spec = importlib.util.spec_from_file_location(_MOD_NAME, _LLM_CORE_DIR / "plugin.py")
+        assert spec is not None, "cannot load llm_core plugin.py"
+        assert spec.loader is not None, "cannot load llm_core plugin.py"
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[_MOD_NAME] = mod
+        spec.loader.exec_module(mod)
+    finally:
+        # 恢复装载前快照：逐出的裸名还原原对象（原无则清槽）。llm_core 版
+        # adapter 模块对象不回填 sys.modules（只活在 plugin.py 属性绑定内，
+        # 无跨测试泄漏面）；plugin.py 属性绑定在 exec 时已完成，槽位恢复
+        # 不影响其可用性。
+        for name, orig in saved_bare.items():
+            if orig is not None:
+                sys.modules[name] = orig
+            else:
+                sys.modules.pop(name, None)
     return mod
 
 

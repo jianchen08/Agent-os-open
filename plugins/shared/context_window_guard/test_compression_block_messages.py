@@ -22,13 +22,13 @@ fake llm_call_fn；断言不 mock 内部函数。
 
 from __future__ import annotations
 
-import asyncio
 import importlib.util
 import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from test_compression_common import _run, _valid_compress_json  # noqa: E402 —— pytest prepend 同目录可达
 
 pytestmark = pytest.mark.unit
 
@@ -87,56 +87,6 @@ def _load_llm_core_module() -> Any:
     sys.modules[mod_name] = module
     spec.loader.exec_module(module)
     return module
-
-
-def _run(coro: Any) -> Any:
-    """同步执行协程（新建事件循环，避免 pytest-asyncio 冲突）。"""
-    loop = asyncio.new_event_loop()
-    try:
-        return loop.run_until_complete(coro)
-    finally:
-        loop.close()
-
-
-def _valid_compress_json() -> str:
-    """合法的标签分块压缩响应（五段各在一个同名标签里，段内 JSON）。"""
-    return """<l1>
-{
-  "session_title": "测试会话",
-  "workflow": "完成了 X 任务",
-  "errors_and_corrections": null,
-  "decisions": null,
-  "key_results": null
-}
-</l1>
-<l2>
-{
-  "intent": "做 X",
-  "process": "步骤 A 然后 B",
-  "results": "产出 X | 待办 Y"
-}
-</l2>
-<keywords>
-["关键词1", "关键词2"]
-</keywords>
-<state_snapshot>
-{
-  "current_state": "进行中",
-  "task_specification": "测试任务",
-  "pending": "收尾",
-  "key_entities": "entity_a",
-  "domain_knowledge": "约束 Z",
-  "user_feedback": "",
-  "attention_hints": "注意 Q"
-}
-</state_snapshot>
-<memory_items>
-{
-  "user_profile_updates": "偏好 P",
-  "project_knowledge_updates": "决策 D",
-  "experience_updates": null
-}
-</memory_items>"""
 
 
 class FakeBackend:

@@ -128,9 +128,13 @@ def check_large_files(scan_dir: Path, baseline_file: Path) -> bool:
                 print(f"❌ 冻结文件行数增长超硬拆线：{rel} {frozen[rel]} → {lines}（+{lines - frozen[rel]}）——强制拆分")
             failed = True
         elif rel not in frozen:
-            print(f"⚠️ 新增 >{LINE_LIMIT} 行文件（警告，不拦截）：{rel}（{lines} 行）——超硬拆线 {LINE_HARD_LIMIT} 才强制拆")
+            print(
+                f"⚠️ 新增 >{LINE_LIMIT} 行文件（警告，不拦截）：{rel}（{lines} 行）——超硬拆线 {LINE_HARD_LIMIT} 才强制拆"
+            )
         elif lines > frozen[rel]:
-            print(f"⚠️ 冻结文件行数增长（警告，不拦截）：{rel} {frozen[rel]} → {lines}（+{lines - frozen[rel]}）——超硬拆线 {LINE_HARD_LIMIT} 才强制拆")
+            print(
+                f"⚠️ 冻结文件行数增长（警告，不拦截）：{rel} {frozen[rel]} → {lines}（+{lines - frozen[rel]}）——超硬拆线 {LINE_HARD_LIMIT} 才强制拆"
+            )
 
     shrunk = []
     for rel, cap in frozen.items():
@@ -143,7 +147,9 @@ def check_large_files(scan_dir: Path, baseline_file: Path) -> bool:
         for rel, cap, now in shrunk:
             print(f"  {rel} {cap} → {now}")
     if not failed and not shrunk:
-        print(f"\n[大文件分档] 清单 {len(frozen)} 项全部受控（警告带 {LINE_LIMIT}-{LINE_HARD_LIMIT}，硬拆线 {LINE_HARD_LIMIT}）")
+        print(
+            f"\n[大文件分档] 清单 {len(frozen)} 项全部受控（警告带 {LINE_LIMIT}-{LINE_HARD_LIMIT}，硬拆线 {LINE_HARD_LIMIT}）"
+        )
     return failed
 
 

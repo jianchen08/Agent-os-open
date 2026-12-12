@@ -11,14 +11,16 @@ parse_frontmatter（零 PyYAML）。存量不回填（方案已裁）：新增�
 graph_check.frontmatter_findings，不另写第二套）。
 
 ``docs/decisions/`` 自 2026-11-14（文档治理方案 D3 部分解除）起**不再豁免**：
-新增 ADR 必带三字段且 ``type`` 必须为 ``adr``——否则 supersede 链与 status 无从
+新增决策件必带三字段且 ``type`` 必须为 ``record``——否则 supersede 链与 status 无从
 机械审计。存量 479 件无 fm 按季度窗口收敛（每年 ≥30%），不设硬期限、不批量回填，
 故缺 fm 红面仍只对新增件，存量红面恒为 0。
 
 变更集口径：暂存区新增（git diff --cached --diff-filter=A）∪ 暂存区修改（
 --diff-filter=M，V-D-12）∪ 基线范围新增（--base 或 GITHUB_BASE_REF 的
 merge-base..HEAD，PR CI 复核）。提交通道子集模式（``AGENTOS_GATE_CHECK_SET_FILE``）
-下，新增与修改都再交检查集过滤——集外的他人在途文档不拦任何人的提交。刻意
+下，新增与修改都再交检查集过滤——集外的他人在途文档不拦任何人的提交；正文同样
+取暂存 blob（``git show :<path>``）——文件集换了 index、正文却读磁盘，别人未暂存的
+半成品改动照样进判定（ADR 2026-12-10-commit-channel-staged-scope）。刻意
 **不做 HEAD^..HEAD 兜底**：多会话并行仓里会把他人上一笔提交的无 fm 文档
 false red 到当前提交者头上。退出码 0=绿 / 1=红。
 """
@@ -38,7 +40,7 @@ import graph_model as gm  # noqa: E402 —— 枚举真值单源
 
 ROOT = Path(__file__).resolve().parent.parent
 SCOPE_PREFIX = "docs/"
-#: ADR 层目录：不豁免，但要求 type 恒为 adr（D3「新件 100% 必带 + type 必为 adr」）。
+#: 决策层目录：不豁免，但要求 type 恒为 record（ADR 在新体系下归记录类）。
 DECISIONS_PREFIX = "docs/decisions/"
 #: 模板件不是文档实例（它自身演示三字段），不参与 type 归属执法。
 TEMPLATE_FILES = frozenset({"docs/decisions/_TEMPLATE.md"})
@@ -86,14 +88,25 @@ def in_scope(rel: str) -> bool:
     return posix.startswith(SCOPE_PREFIX) and posix.endswith(".md")
 
 
-def check(rel: str, *, new: bool = True) -> str | None:
+def _read_doc(rel: str, *, staged_face: bool) -> str:
+    """文档内容，取当前执法面：提交通道（检查集在位）读暂存 blob；CI / 手动读磁盘。"""
+    if staged_face:
+        proc = subprocess.run(
+            ["git", "show", f":{rel}"], cwd=str(ROOT), capture_output=True, timeout=60, check=False
+        )
+        if proc.returncode != 0:
+            raise OSError(f"暂存内容读取失败（git show 退出码 {proc.returncode}）")
+        return proc.stdout.decode("utf-8", "replace")
+    return (ROOT / rel).read_text(encoding="utf-8", errors="replace")
+
+
+def check(rel: str, *, new: bool = True, staged_face: bool = False) -> str | None:
     """单文件校验：新增件三字段必带；被修改件按全景图同一口径（无 fm = 渐进补齐不拦）。
 
-    返回错误描述（None=合法/豁免）。
+    ``staged_face``：正文取暂存 blob（提交通道）。返回错误描述（None=合法/豁免）。
     """
-    path = ROOT / rel
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        text = _read_doc(rel, staged_face=staged_face)
     except OSError as exc:
         return f"{rel}: 不可读: {exc}"
     fields, _ = gm.parse_frontmatter(text)
@@ -112,8 +125,8 @@ def check(rel: str, *, new: bool = True) -> str | None:
     if fields.get("status", "") not in gm.DOC_STATUSES:
         problems.append(f"status 非法或缺失: {fields.get('status', '')!r}（允许 {sorted(gm.DOC_STATUSES)}）")
     posix = rel.replace("\\", "/")
-    if posix.startswith(DECISIONS_PREFIX) and posix not in TEMPLATE_FILES and fields.get("type") != "adr":
-        problems.append(f"docs/decisions/ 下新增件 type 必为 adr，现 {fields.get('type', '')!r}（D3/§二）")
+    if posix.startswith(DECISIONS_PREFIX) and posix not in TEMPLATE_FILES and fields.get("type") != "record":
+        problems.append(f"docs/decisions/ 下新增件 type 必为 record，现 {fields.get('type', '')!r}（ADR 归记录类）")
     problems.extend(_structural(rel, fields))
     return f"{rel}: {'；'.join(problems)}" if problems else None
 
@@ -147,6 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     except gn.CheckSetError as exc:
         print(f"doc-frontmatter: {exc}", file=sys.stderr)
         return 2
+    staged_face = check_set is not None
     new_files = staged_new() if check_set is None else staged_new() & check_set
     modified_files = staged_modified() if check_set is None else staged_modified() & check_set
     range_files = range_new(args.base) if check_set is None else set()
@@ -154,7 +168,11 @@ def main(argv: list[str] | None = None) -> int:
     if not candidates:
         print("doc-frontmatter: 变更集无新增/修改的 docs 文档，绿")
         return 0
-    errors = [e for rel in sorted(candidates) if (e := check(rel, new=rel not in modified_files))]
+    errors = [
+        e
+        for rel in sorted(candidates)
+        if (e := check(rel, new=rel not in modified_files, staged_face=staged_face))
+    ]
     for line in errors:
         print(line)
     print(

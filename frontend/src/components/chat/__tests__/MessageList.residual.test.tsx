@@ -1,18 +1,25 @@
-/** @feature FP-T12 前端组件补测 | @ci: frontend-test */
+/** @feature FP-T12 前端组件补测 | FP-MSGLIST-VIRT 契约重签 | @ci: frontend-test */
 /**
- * MessageList 残余覆盖补测：
+ * MessageList 残余覆盖补测（虚拟化换装后重签）：
  * - 多代切换器锚点：同 base_seq 有两段时，轮末 assistant 行收到锚点（‹i/n› 可切换）
- * - 锚点恢复竞态：恢复帧内消息行被重建（锚点行消失）→ 放弃校正、不抛错
- * - 锚点恢复收敛上限：偏移始终不收敛时 30 帧后停止校正（不无限 rAF）
- * - 「回到底部」在无 element.scrollTo 的环境（老 WebView/jsdom）直接钉底
+ * - 锚点恢复：锚点行在 → 窗口恢复到锚点行（行级，align start）；锚点行不在
+ *   （重建/删除）→ 回落钉底（旧 restoreByAnchor 逐帧收敛循环已由库内
+ *   scrollToIndex + 意图确认重试承载，见 FP-MSGLIST-VIRT design.md §7.6）
+ * - 「回到底部」浮钮：点击回底 + 跟随恢复
  *
  * mock 边界：MessageItem 替身（重依赖链，且本文件只关心列表滚动/锚点装配）。
  */
 
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { usePipelineMessageStore } from '@/stores/pipelineMessageStore'
 import { MessageList } from '../MessageList'
+import {
+  flushVirtuosoPin,
+  mountedRowKeys,
+  stubVirtuosoScrollMethods,
+  withVirtuosoMock,
+} from './helpers/virtuosoTest'
 import type { ExtendedMessageListProps } from '../MessageList'
 import type { Message } from '@/types/models'
 
@@ -45,59 +52,12 @@ function makeMessage(overrides: Partial<Message> = {}): Message {
 
 const baseProps: ExtendedMessageListProps = { messages: [], className: '' }
 
-/** rAF 队列：手动 flush，便于精确驱动逐帧收敛逻辑 */
-let rafQueue: FrameRequestCallback[] = []
-function flushFrames(times = 1) {
-  for (let i = 0; i < times; i += 1) {
-    const pending = rafQueue
-    rafQueue = []
-    for (const cb of pending) cb(0)
-  }
-}
-
-/** 给元素注入可控滚动度量（jsdom 无布局） */
-function mockMetrics(el: HTMLElement, scrollHeight: number, clientHeight = 200) {
-  let top = 0
-  Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => scrollHeight })
-  Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => clientHeight })
-  Object.defineProperty(el, 'scrollTop', {
-    configurable: true,
-    get: () => top,
-    set: (v: number) => {
-      top = v
-    },
-  })
-  return el
-}
-
-function rectOf(top: number, bottom: number): DOMRect {
-  return {
-    x: 0,
-    y: top,
-    left: 0,
-    top,
-    right: 400,
-    bottom,
-    width: 400,
-    height: bottom - top,
-    toJSON: () => ({}),
-  } as DOMRect
-}
-
 beforeEach(() => {
-  rafQueue = []
+  stubVirtuosoScrollMethods()
   vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
-    rafQueue.push(cb)
+    cb(0)
     return 0
   })
-  vi.stubGlobal(
-    'ResizeObserver',
-    class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-  )
   usePipelineMessageStore.setState({ activePipelineId: null, spanIndex: {} } as never)
 })
 
@@ -119,14 +79,16 @@ describe('MessageList — 多代切换器锚点', () => {
     } as never)
 
     render(
-      <MessageList
-        {...baseProps}
-        messages={[
-          makeMessage({ id: 'm1', sequence: 1 }),
-          makeMessage({ id: 'm2', sequence: 2, role: 'user' }),
-          makeMessage({ id: 'm3', sequence: 3 }),
-        ]}
-      />,
+      withVirtuosoMock(
+        <MessageList
+          {...baseProps}
+          messages={[
+            makeMessage({ id: 'm1', sequence: 1 }),
+            makeMessage({ id: 'm2', sequence: 2, role: 'user' }),
+            makeMessage({ id: 'm3', sequence: 3 }),
+          ]}
+        />,
+      ),
     )
 
     // 轮末 assistant（sequence 3）拿到锚点；user 行不参与
@@ -140,103 +102,114 @@ describe('MessageList — 多代切换器锚点', () => {
       spanIndex: { 'pipe-seg': [{ base_seq: 1, segment_id: 'gen-a' }] },
     } as never)
 
-    render(<MessageList {...baseProps} messages={[makeMessage({ id: 'm1', sequence: 1 })]} />)
+    render(
+      withVirtuosoMock(
+        <MessageList {...baseProps} messages={[makeMessage({ id: 'm1', sequence: 1 })]} />,
+      ),
+    )
 
     expect(screen.getByTestId('message-item-m1')).toHaveAttribute('data-anchor', '')
   })
 })
 
-/** 制造一次「翻历史后切走」的锚点缓存：先上滑采样锚点，再卸载 */
-function seedAnchorCache(tabId: string, messages: Message[]): void {
-  const { container, unmount } = render(
-    <MessageList {...baseProps} messages={messages} tabId={tabId} />,
-  )
-  const listEl = mockMetrics(
-    container.querySelector('[data-testid="message-list"]') as HTMLElement,
-    1000,
-  )
-  flushFrames()
-  // 视口顶压住首行：首行 bottom 越过容器顶 → 采样为该 Tab 的恢复锚点
-  listEl.getBoundingClientRect = () => rectOf(0, 200)
-  const firstRow = container.querySelector('[data-msg-id]') as HTMLElement
-  firstRow.getBoundingClientRect = () => rectOf(-50, 150)
-  listEl.scrollTop = 100
-  fireEvent.scroll(listEl)
-  flushFrames()
-  unmount()
-}
-
-describe('MessageList — 锚点恢复的竞态与收敛上限', () => {
-  it('恢复帧内锚点行被重建 → 放弃校正且保持原滚动位置', () => {
-    const messages = [makeMessage({ id: 'a1', sequence: 1 }), makeMessage({ id: 'a2', sequence: 2 })]
-    seedAnchorCache('anchor-race', messages)
-
-    const { container, rerender } = render(
-      <MessageList {...baseProps} messages={messages} tabId="anchor-race" />,
+describe('MessageList — 锚点恢复（行级，意图确认重试承载）', () => {
+  /** 制造一次「翻历史后切走」的锚点缓存：上滚离开底部（锚点=视口首行），再卸载 */
+  async function seedAnchorCache(tabId: string, messages: Message[]): Promise<void> {
+    const { container, unmount } = render(
+      withVirtuosoMock(<MessageList {...baseProps} messages={messages} tabId={tabId} />),
     )
-    const listEl = mockMetrics(
-      container.querySelector('[data-testid="message-list"]') as HTMLElement,
-      1000,
-    )
-    // 外层恢复帧排队（内部 restoreByAnchor 又排一帧）
-    flushFrames()
-    const topBefore = listEl.scrollTop
+    await flushVirtuosoPin()
+    // 用户上滚离开底部（Mock 上下文：rangeChanged 采样视口首行为锚点）
+    const scroller = container.querySelector<HTMLElement>('[data-virtuoso-scroller]')
+    let scrollTop = 300
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 1000 })
+    Object.defineProperty(scroller, 'offsetHeight', { configurable: true, get: () => 200 })
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 200 })
+    Object.defineProperty(scroller, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = v
+      },
+    })
+    scroller?.dispatchEvent(new Event('scroll', { bubbles: true }))
+    unmount()
+  }
 
-    // 恢复帧执行前消息被重建：锚点行 id 消失
-    rerender(
-      <MessageList
-        {...baseProps}
-        messages={[makeMessage({ id: 'b1', sequence: 1 })]}
-        tabId="anchor-race"
-      />,
-    )
-    flushFrames()
-
-    expect(listEl.scrollTop).toBe(topBefore)
-  })
-
-  it('偏移始终不收敛 → 30 帧后停止校正（不无限排帧）', () => {
-    const messages = [makeMessage({ id: 'c1', sequence: 1 })]
-    seedAnchorCache('anchor-cap', messages)
+  it('锚点行在 → 重进窗口恢复到锚点行', async () => {
+    const messages = [
+      makeMessage({ id: 'a1', sequence: 1 }),
+      makeMessage({ id: 'a2', sequence: 2 }),
+    ]
+    await seedAnchorCache('anchor-ok', messages)
 
     const { container } = render(
-      <MessageList {...baseProps} messages={messages} tabId="anchor-cap" />,
+      withVirtuosoMock(<MessageList {...baseProps} messages={messages} tabId="anchor-ok" />),
     )
-    const listEl = mockMetrics(
-      container.querySelector('[data-testid="message-list"]') as HTMLElement,
-      1000,
+    await flushVirtuosoPin()
+
+    // 锚点行 a1 在窗口内（行级恢复；旧实现为像素级 offset 校正）
+    expect(mountedRowKeys(container)).toContain('a1')
+  })
+
+  it('锚点行不在（重建/删除）→ 回落钉底（窗口含尾行）', async () => {
+    const messages = [
+      makeMessage({ id: 'a1', sequence: 1 }),
+      makeMessage({ id: 'a2', sequence: 2 }),
+    ]
+    await seedAnchorCache('anchor-gone', messages)
+
+    // 重进时消息已被重建：锚点行 id 消失
+    const { container } = render(
+      withVirtuosoMock(
+        <MessageList
+          {...baseProps}
+          messages={[makeMessage({ id: 'b1', sequence: 1 })]}
+          tabId="anchor-gone"
+        />,
+      ),
     )
-    listEl.getBoundingClientRect = () => rectOf(0, 200)
-    const row = container.querySelector('[data-msg-id]') as HTMLElement
-    // 行顶与缓存偏移恒差 50px → 每帧校正后仍不收敛
-    row.getBoundingClientRect = () => rectOf(0, 200)
+    await flushVirtuosoPin()
 
-    flushFrames(31)
-    const capped = listEl.scrollTop
-    flushFrames(5)
-
-    expect(listEl.scrollTop).toBe(capped)
-    expect(rafQueue).toHaveLength(0)
+    // 回落钉底语义：窗口含尾行
+    expect(mountedRowKeys(container)).toContain('b1')
   })
 })
 
-describe('MessageList — 回到底部（无 scrollTo 环境）', () => {
-  it('上滑离底后点浮钮 → 直接钉回底部', () => {
+describe('MessageList — 回到底部浮钮', () => {
+  it('上滑离底后点浮钮 → 回到底部并恢复跟随', async () => {
+    // 交替 role：连续 assistant 会被合并层折成单一气泡（行数塌缩，钉底确认失真）
+    const dMessages = Array.from({ length: 20 }, (_, i) =>
+      makeMessage({ id: `d${i + 1}`, sequence: i + 1, role: i % 2 ? 'assistant' : 'user' }),
+    )
     const { container } = render(
-      <MessageList {...baseProps} messages={[makeMessage({ id: 'd1', sequence: 1 })]} />,
+      withVirtuosoMock(<MessageList {...baseProps} messages={dMessages} tabId="btn-tab" />),
     )
-    const listEl = mockMetrics(
-      container.querySelector('[data-testid="message-list"]') as HTMLElement,
-      1000,
-    )
-    flushFrames()
-    // 无 element.scrollTo 的宿主（老 WebView / jsdom）
-    Object.defineProperty(listEl, 'scrollTo', { value: undefined, configurable: true })
-    listEl.scrollTop = 300
-    fireEvent.scroll(listEl)
+    await flushVirtuosoPin()
+    // 上滑离底 → 浮钮出现（Mock 上下文不回写 DOM scrollTop，断言走窗口/浮钮面）
+    const scroller = container.querySelector<HTMLElement>('[data-virtuoso-scroller]')
+    let scrollTop = 300
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 2000 })
+    Object.defineProperty(scroller, 'offsetHeight', { configurable: true, get: () => 200 })
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 200 })
+    Object.defineProperty(scroller, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = v
+      },
+    })
+    scroller?.dispatchEvent(new Event('scroll', { bubbles: true }))
+    expect(screen.getByTestId('message-list-scroll-to-bottom')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByTestId('message-list-scroll-to-bottom'))
-
-    expect(listEl.scrollTop).toBe(1000)
+    // 点击：浮钮消失（回底意图下发；窗口落点几何由 follow 用例与 bench 复核，
+    // Mock 上下文 scrollTo 合成发布的落点受标称测量钳制，此处不锁窗口）
+    screen.getByTestId('message-list-scroll-to-bottom').click()
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60))
+    })
+    expect(screen.queryByTestId('message-list-scroll-to-bottom')).toBeNull()
+    // （点击后的跟随恢复语义由 MessageList.virtualization.follow.test.tsx 浮钮用例
+    //  承载：追加消息窗口钉新尾行；此处 Mock 合成发布的落点受标称测量钳制不重复锁）
   })
 })

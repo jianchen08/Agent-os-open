@@ -6,6 +6,8 @@ status: active
 
 # 主题规则（Theme）
 
+> 产物文档（体系外）：面向使用方的操作说明，不参与文档体系门禁。
+
 > 返回 [开发指南索引](README.md)。横切协议规则（供注入遵守）：主题与皮肤的权威契约。
 > 模式/角色私有主题（卡内 theme 段、动态档）权威载体在模式包物料，本篇只写跨模式协议约束。
 > 已落地不标；（规划中 Wave 2）= 已定稿未建成，不得按其编写集成。
@@ -29,7 +31,7 @@ status: active
 - 任何插件可在 manifest 声明主题包——纯 CSS 变量键值对，无 JS 执行：`{id, name, base(dark/light 打底), variables(CSS 变量覆盖，后写者胜), backgrounds}`；随插件启用自动出现在主题列表。批量样例 `plugins/shared/dsh_adapter/plugin.json`（16 款）。
 - 皮肤（`themes[].skin`）：皮肤资产目录（推荐 `styles/skins/<skin-id>/`：`skin.css` 全部圈在 `html[data-skin="<plugin>:<skin>"]` 下；可选 `hooks.mjs`；`assets/` 经插件端点同源递送）。hooks 契约：default 导出工厂 `defineSkinHooks()` 返回 `{apply(ctx)}`；模块零顶层副作用；所有 DOM 写入经 `ctx.onCleanup` 可回滚，apply 抛错按已注册清理回滚。
 - 皮肤运行时（平台，`frontend/src/services/skinRuntime.ts`）：scope 打标 → 拉 `/ext/<pluginId>/styles/skin/<skin>/merged.css` 消毒注入 → 执行 `hooks.mjs` → 切换即摘（标记/style/hooks 清理逆序）。递送三路由：`merged.css` / `hooks.mjs` / `skin-assets/{file}`（http_endpoints 声明 + 读文件返回信封；参考 `dsh_adapter/server.py`）。
-- 补充通道：动态 JSON 主题 `frontend/public/themes/*.json`（构建期扫描）；用户自定义存浏览器 localStorage（隐私模式/清缓存/换设备丢失，恢复默认 = 选 dark 主题 + dark 模式）。
+- 补充通道：动态 JSON 主题 `frontend/src/themes/*.json`（构建期扫描，Vite 模块图内 glob）；用户自定义存浏览器 localStorage（隐私模式/清缓存/换设备丢失，恢复默认 = 选 dark 主题 + dark 模式）。
 
 用户侧操作：设置页 `/settings/theme` 切显示模式（light/dark/system）与主题卡；顶部 `ThemeButton` 快捷面板。主题选择随切换立即生效。
 

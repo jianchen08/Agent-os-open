@@ -535,6 +535,13 @@ impl EnvVarGuard {
         std::env::set_var(key, value);
         Self { key, original }
     }
+
+    /// 用例期间移除该变量（验证「父进程未设置」分支），结束恢复原值。
+    fn remove(key: &'static str) -> Self {
+        let original = std::env::var(key).ok();
+        std::env::remove_var(key);
+        Self { key, original }
+    }
 }
 
 impl Drop for EnvVarGuard {
@@ -777,6 +784,34 @@ fn fake_registered_venv(user_root: &std::path::Path, key: &str) -> PathBuf {
         std::fs::create_dir_all(interp.parent().unwrap()).unwrap();
         std::fs::write(&interp, b"").unwrap();
     }
+    find_registered_venv_interpreter(&venv_dir).expect("双布局占位必命中其一")
+}
+
+/// 造登记处 active 位托管 venv（`<registry>/<key>/.venv`）+ 供给指纹 marker。
+///
+/// `current=true` → marker = `dep_dir` 当前 pyproject.toml+uv.lock 指纹
+/// （uv_provision 已按当前锁备好依赖的现役形态）；`false` → marker 失配
+/// （供给过期/旧版落位）。
+fn fake_managed_venv(
+    dep_dir: &std::path::Path,
+    user_root: &std::path::Path,
+    key: &str,
+    current: bool,
+) -> PathBuf {
+    let venv_dir = user_root.join("plugin-venvs").join(key).join(".venv");
+    for interp in [
+        venv_dir.join("Scripts").join("python.exe"),
+        venv_dir.join("bin").join("python"),
+    ] {
+        std::fs::create_dir_all(interp.parent().unwrap()).unwrap();
+        std::fs::write(&interp, b"").unwrap();
+    }
+    let marker = if current {
+        crate::invoker::venv::provision_fingerprint(dep_dir)
+    } else {
+        "deadbeef".to_string()
+    };
+    std::fs::write(venv_dir.join(".provision-fingerprint"), marker).unwrap();
     find_registered_venv_interpreter(&venv_dir).expect("双布局占位必命中其一")
 }
 
@@ -1992,11 +2027,13 @@ async fn native_bridge_identity_scope_carries_inherited_user() {
     );
 }
 
+mod call_finish_log;
 mod cohost_members;
 mod e2e_group;
 mod e2e_invoke;
 mod fingerprint_venv;
 mod invocation;
 mod light_pool_freeze;
+mod plugin_stdio_env;
 mod router_packing;
 mod unload_gc;

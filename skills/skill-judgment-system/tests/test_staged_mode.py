@@ -172,3 +172,25 @@ def test_staged_index_gate_and_write(tmp_path):
     assert run_seed_checker(root, "gen_doc_index.py", "--write").returncode == 0
     assert run_git(root, "add", "-A").returncode == 0  # 重生成后重新暂存
     assert run_seed_checker(root, "gen_doc_index.py", "--staged").returncode == 0
+
+
+def test_staged_index_compares_staged_blob_not_worktree(tmp_path):
+    """源与比对对象同为暂存面（共享工作树口径）：别人改脏了工作区 INDEX 但没暂存，
+    不阻断本次提交；只在工作区重生成、没暂存 → 仍红（提交里的 INDEX 确实过期）。"""
+    root = tmp_path / "idxwt"
+    root.mkdir()
+    assert run_init("--new", "--type", "coding", cwd=root).returncode == 0
+    commit(root, "seed")
+    (root / "docs" / "INDEX.md").write_text("别人的未暂存改动\n", encoding="utf-8")
+    proc = run_seed_checker(root, "gen_doc_index.py", "--staged")
+    assert proc.returncode == 0, f"工作区 INDEX 的未暂存改动不应进判定：{proc.stdout}{proc.stderr}"
+    # 对照：全树档读工作区 INDEX，同一场景红——判定源确实换成了暂存 blob
+    assert run_seed_checker(root, "gen_doc_index.py").returncode == 1
+    rec = root / "docs" / "records" / "2026-08" / "late.md"
+    rec.parent.mkdir(parents=True, exist_ok=True)
+    rec.write_text("---\ndoc_id: late2\ntype: record\nstatus: draft\n---\n\n# 迟到二\n", encoding="utf-8")
+    assert run_git(root, "add", str(rec)).returncode == 0
+    assert run_seed_checker(root, "gen_doc_index.py", "--write").returncode == 0  # 只写工作区
+    assert run_seed_checker(root, "gen_doc_index.py", "--staged").returncode == 1  # 没暂存 = 提交里仍过期
+    assert run_git(root, "add", "docs/INDEX.md").returncode == 0
+    assert run_seed_checker(root, "gen_doc_index.py", "--staged").returncode == 0

@@ -40,7 +40,7 @@ sys.path.insert(0, str(_LLM_CORE_DIR))
 
 import llm_adapter  # noqa: E402
 import llm_dialects  # noqa: E402
-import llm_wire  # noqa: E402
+from _llm_wire_stack import wire as wire_mod  # noqa: E402
 
 _LLM_DATA: dict[str, Any] = {
     "providers": {
@@ -100,16 +100,16 @@ def _face(data: dict[str, Any] | None = None) -> llm_adapter.LLMAdapterFace:
 @pytest.fixture(autouse=True)
 def _isolated_pool(monkeypatch: pytest.MonkeyPatch) -> Any:
     """每用例独立连接池槽位（关旧池），池语义自身在 wire 测试里单测。"""
-    monkeypatch.setattr(llm_wire, "_shared_client", None)
+    monkeypatch.setattr(wire_mod, "_shared_client", None)
     yield
-    client = llm_wire._shared_client
+    client = wire_mod._shared_client
     if client is not None:
         asyncio.run(client.aclose())
-    llm_wire._shared_client = None
+    wire_mod._shared_client = None
 
 
 def _install_transport(monkeypatch: pytest.MonkeyPatch, handler: Any) -> None:
-    monkeypatch.setattr(llm_wire, "_shared_client", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(wire_mod, "_shared_client", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
 
 
 # ─────────────────────────── 流式聚合 ───────────────────────────
@@ -440,9 +440,9 @@ def test_face_holds_no_per_request_state_and_reuses_pool(monkeypatch: pytest.Mon
     adapter_attrs = set(vars(face._adapter))  # noqa: SLF001 —— 内部适配器无 per-request 槽位
 
     asyncio.run(face.execute(model="chat-model", messages=[{"role": "user", "content": "a"}]))
-    pool_before = llm_wire._shared_client
+    pool_before = wire_mod._shared_client
     asyncio.run(face.execute(model="chat-model", messages=[{"role": "user", "content": "b"}]))
-    pool_after = llm_wire._shared_client
+    pool_after = wire_mod._shared_client
 
     assert set(vars(face)) == face_attrs
     assert set(vars(face._adapter)) == adapter_attrs  # noqa: SLF001
@@ -533,9 +533,9 @@ def test_on_unload_resets_face_and_closes_wire_pool(monkeypatch: pytest.MonkeyPa
         async def aclose(self) -> None:
             closed.append(True)
 
-    monkeypatch.setattr(llm_wire, "_shared_client", _FakeClient())
+    monkeypatch.setattr(wire_mod, "_shared_client", _FakeClient())
     asyncio.run(module._on_unload({}))
 
     assert llm_adapter.get_face.cache_info().currsize == 0
     assert closed == [True]
-    assert llm_wire._shared_client is None
+    assert wire_mod._shared_client is None

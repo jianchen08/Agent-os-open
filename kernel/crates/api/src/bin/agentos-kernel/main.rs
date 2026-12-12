@@ -83,7 +83,7 @@ use std::sync::Arc;
 
 use agentos_api::metrics::{Labels, MetricType};
 use agentos_api::{
-    load_pipeline_config, load_step_library, routes::AppState, start_server,
+    load_pipeline_config, load_step_library, routes::AppState, spawn_boot_gate_server,
     validate_no_name_conflicts, KernelCapabilityRouter,
 };
 use agentos_core::traits::{CapabilityRegistry, ToolDescriptor};
@@ -99,14 +99,15 @@ pub mod plugin_boot;
 use agentos_core::device_profile::{detect_device_tier, probe_cores, DeviceTier};
 use agentos_memory::{BlockingPoolConfig, PoolTier};
 use boot_env::{
-    attach_self_job_memory_limit, budget_exceeded, collect_fast_triggered,
+    attach_self_job_memory_limit, budget_exceeded, collect_fast_triggered, drain_activity_busy,
     effective_sample_threshold_mb, load_user_root_env_file, migrate_plaintext_passwords,
     resolve_bind_host, resolve_collect_fast_secs, resolve_commit_retention_ratio,
-    resolve_commit_rss_warn_ratio, resolve_host_est_commit_mb, resolve_log_dir,
-    resolve_mem_budget_mb, resolve_mem_hard_limit_mb, resolve_retention_floor_mb,
+    resolve_commit_rss_warn_ratio, resolve_drain_quiet_secs, resolve_host_est_commit_mb,
+    resolve_log_dir, resolve_mem_budget_mb, resolve_mem_hard_limit_mb, resolve_retention_floor_mb,
     resolve_user_plugins_dir, resolve_watermark_config, resolve_worker_threads, retention_breach,
     run_boot_stage, run_boot_stage_async, sample_private_bytes, sample_working_set_bytes,
-    seed_admin_user, watermark_breach, PressureAlertEdge, RetentionAction, RetentionGuardState,
+    seed_admin_user, spawn_boot_stage, watermark_breach, PressureAlertEdge, RetentionAction,
+    RetentionGuardState,
 };
 use plugin_boot::{
     build_plugin_loader, collect_boot_plugin_roots, commit_seed_reconciliation_at_boot,
@@ -282,6 +283,11 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
     // 循环同源共用，不重复读 env。
     let mem_commit_ratio = resolve_commit_retention_ratio();
     let mem_retention_floor_mb = resolve_retention_floor_mb();
+    // 排水活跃度门控静默窗（KE-5 修法 b4，2026-12-10 用户默认裁定排入）：
+    // 保留闸达排水判据时在飞 run>0 或静默窗内有插件调用 → 缓期延到空闲拍。
+    // 0 = 门控关闭（回 b4 前到达判据即排水）。此处解析一份供自证行与
+    // watch 循环同源共用，不重复读 env。
+    let mem_drain_quiet_secs = resolve_drain_quiet_secs();
     // commit/RSS 比 WARN 阈值（KPI 契约②）：常量默认 + env 覆盖
     // （AGENTOS_MEM_COMMIT_RATIO_WARN，默认 1.5）。此处解析一份供自证行与
     // 采样循环同源共用，不重复读 env（env 只在启动读，重启生效）。
@@ -334,6 +340,8 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
         // 一致）；floor 为闸启用时的绝对下限（防小工作集倍率噪声）。
         mem_commit_ratio = mem_commit_ratio.unwrap_or(0.0),
         mem_retention_floor_mb = mem_retention_floor_mb,
+        // 排水活跃度门控静默窗（KE-5 b4）：0 = 门控关闭（b4 前行为）。
+        mem_drain_quiet_secs = mem_drain_quiet_secs,
         // commit/RSS 比 WARN 阈值生效值（KPI 契约②，env 可覆盖，默认 1.5）。
         commit_rss_warn_ratio = commit_rss_warn_ratio,
         // 宿主保活池（D1/B6+B8）：keepwarm 0 = 池关闭（旧行为）；ttl/轮换
@@ -361,6 +369,19 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
         );
     }
 
+    // ㊱ bind 先行（WP-M 取舍 F，用户裁定 2026-12-11）：boot 序列首步即 bind
+    // 并先 serve「boot 门」——就绪前任何请求一律 503 + Retry-After（不给半
+    // 初始化结果；壳侧就绪探测只认 200，非 200 继续轮询，语义兼容）。
+    // 监听就绪不再等尾段串行（G2 复验等，装机最长 9.5s）；boot 完成点经
+    // promote 原子换入真路由（同 socket 无缝，无端口释放窗口）。bind 失败
+    // （端口占用）保持带错退出的 fail-fast 语义，暴露时点提前到启动首步。
+    let boot_server = spawn_boot_gate_server(addr).await?;
+    info!(
+        target: "agentos-kernel",
+        bind = %addr,
+        "boot gate listening: 503+Retry-After until boot completes"
+    );
+
     info!(target: "agentos-kernel", "========================================");
     info!(target: "agentos-kernel", "  AgentOS 0.2 内核启动");
     info!(target: "agentos-kernel", "  监听地址: http://{}", addr);
@@ -370,13 +391,30 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
     info!(target: "agentos-kernel", "========================================");
 
     // 设备档位启动观测（原则 P2 合宿数=f(设备档案)）：合宿装箱（invoker）按
-    // 此档取槽容量与装箱域——手机全成员装入 1-2 宿主 / 桌面收敛 4 宿主。
+    // 此档取槽容量与装箱域——手机全成员装入 1-2 宿主 / 桌面按组收敛装箱。
     // 显式钉档 AGENTOS_DEVICE_TIER 优先，未钉档按 cores+内存自动探测。
     info!(
         target: "agentos-kernel",
         "Device tier: {}（合宿装箱按档取值；钉档环境变量 AGENTOS_DEVICE_TIER）",
         agentos_core::device_profile::detect_device_tier().as_str()
     );
+    // 生效槽容量观测（与装箱调用面同源，invoker `resolve_light_slot_capacity`）：
+    // env AGENTOS_LIGHT_HOST_MAX_MEMBERS 合法钉值优先于档位派生。钉值 ≠ 档位
+    // 默认即告警——部署面钉值会静默压制档位常量。
+    let slot = agentos_invoker::resolve_light_slot_capacity();
+    info!(
+        target: "agentos-kernel",
+        "Light host slot capacity: {}（来源: {}；档位派生默认 {}）",
+        slot.effective, slot.source, slot.tier_default
+    );
+    if slot.pin_diverges_from_tier() {
+        warn!(
+            target: "agentos-kernel",
+            "AGENTOS_LIGHT_HOST_MAX_MEMBERS 钉值 {} ≠ 档位派生槽容量 {}——\
+             装箱按钉值执行；若非有意运维回退，请撤除该环境变量",
+            slot.effective, slot.tier_default
+        );
+    }
 
     // 资源参数档观测（原则 P2：tokio worker、限流阈值同律自适应）：紧随档位行
     // 汇总本进程按档生效的资源参数。worker=None 表示未设 worker_threads（桌面/
@@ -890,6 +928,9 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
     // running，历史/会话状态悬空）。已结束的 run 不受影响。
     // B2 清扫是 SQLite 专有路径（reap_orphan_runs 固有方法）——非 SQLite driver
     // 跳过（孤儿 run 清扫属启动家政，跳过不影响正确性，仅留状态悬空到下次 sqlite 起时清）。
+    // state 真值面启动对账句柄（下方在 SQLite 分支内发起，G2 扇出后收口）：
+    // 非 SQLite driver 无对账路径 → 保持 None。
+    let mut state_truth_reconcile = None;
     if let Some(sqlite) = sqlite_db.as_ref() {
         match run_boot_stage("reap_orphan_runs", || sqlite.reap_orphan_runs()) {
             Ok(victims) if !victims.is_empty() => {
@@ -910,24 +951,24 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
         }
 
         // state 真值面启动对账（ADR 2026-12-04-state-single-truth-checkpoint-demote）：
-        // 存量行身份键补齐 + legacy 快照漂移审计（漂移明细由对账本体 error! 留痕，
-        // 此处只拦启动失败——对账属启动家政，失败留待下次启动重试，不阻断）。
-        if let Err(e) = run_boot_stage("state_truth_reconcile", || {
-            sqlite.reconcile_state_truth_at_boot()
-        }) {
-            warn!(
-                target: "agentos-kernel",
-                error = %e,
-                "启动对账（身份键补齐/legacy 漂移审计）失败（留待下次启动重试）"
-            );
-        }
+        // 存量行身份键补齐 + legacy 快照漂移审计（漂移明细由对账本体 error! 留痕）。
+        // 与后续插件装载/G2 探测无数据依赖（对账只补身份键 + 只读审计；G2 期间
+        // 唯一即时读 state 的 on_load = triggers_ext 的 trigger.registry.* 重灌，
+        // 键域与身份键不相交），故移入阻塞池并发执行——收口点在 G2 扇出之后
+        // （见下方 join），首个 state 消费面前必已完成。失败不阻断内核。
+        let reconcile_db = sqlite.clone();
+        state_truth_reconcile = Some(spawn_boot_stage("state_truth_reconcile", move || {
+            reconcile_db.reconcile_state_truth_at_boot()
+        }));
     }
 
     // traces/blobs 保留清扫（ADR 2026-09-11）：traces 按
     // AGENTOS_TRACE_RETENTION_DAYS（默认 90，0 = 禁用）保留窗口滚动清除，
-    // 孤儿 blob（不被 message_slots 引用）同步回收——无保留机制两表无界增长。
-    // purge SQL 与保留期解析在 engine store 侧，此处只接线：首 tick 延迟 2 分钟
-    // （家政不上启动路径）+ 之后每 6h；关停随 runtime drop 自然退出。
+    // 孤儿 blob（不被活引用集持有）同步回收——无保留机制两表无界增长。
+    // 每 tick 先跑候选对账（周期全量对账只登记不直删，ADR 2026-11-24
+    // 2026-12-11 修订）再跑候选复核清扫；purge SQL 与保留期解析在 engine
+    // store 侧，此处只接线：首 tick 延迟 2 分钟（家政不上启动路径）+ 之后每
+    // 6h；关停随 runtime drop 自然退出。
     // 单轮失败 warn 留痕、下周期重试（家政失败不阻断内核）。
     if let Some(sqlite) = sqlite_db.clone() {
         let retention_days = agentos_engine::store::trace_retention_days();
@@ -961,6 +1002,28 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                         agentos_core::task_activity::set_current_label(
                             "sweeping traces/orphan blobs",
                         );
+                        // 账本 blob 引用回填先于清扫：回填完成前清扫/对账保守
+                        // 跳过（第五面不完整时删存量 blob 有误删账本引用风险）。
+                        match run_boot_stage_async(
+                            "trace_blob_refs_backfill",
+                            sqlite.backfill_trace_blob_refs(),
+                        )
+                        .await
+                        {
+                            Ok(true) => info!(
+                                target: "agentos-kernel",
+                                "trace 账本 blob 引用回填完成"
+                            ),
+                            Ok(false) => info!(
+                                target: "agentos-kernel",
+                                "trace 账本 blob 引用回填未完成（下周期续扫）"
+                            ),
+                            Err(e) => warn!(
+                                target: "agentos-kernel",
+                                error = %e,
+                                "trace 账本 blob 引用回填失败（下周期重试）"
+                            ),
+                        }
                         // retention_days 经 trace_retention_days 钳制（≤36_500 天），
                         // cutoff 必在 DateTime 值域内。
                         let cutoff = chrono::Utc::now()
@@ -981,6 +1044,22 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                                 "trace 保留清扫失败（下周期重试）"
                             ),
                         }
+                        match run_boot_stage_async(
+                            "blob_gc_reconcile",
+                            sqlite.reconcile_blob_gc_candidates(),
+                        )
+                        .await
+                        {
+                            Ok(0) => {}
+                            Ok(registered) => {
+                                info!(target: "agentos-kernel", registered, "孤儿 blob 对账收编完成")
+                            }
+                            Err(e) => warn!(
+                                target: "agentos-kernel",
+                                error = %e,
+                                "孤儿 blob 对账失败（下周期重试）"
+                            ),
+                        }
                         match run_boot_stage_async("orphan_blob_purge", sqlite.purge_orphan_blobs())
                             .await
                         {
@@ -999,6 +1078,57 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                 },
             ));
         }
+    }
+
+    // 查询计划统计刷新：优化器统计随数据增长陈旧后，规划器会再次选错索引（单管道
+    // 点查退化成按租户全扫——pipeline-state.list 冷聚合读风暴的源头）。建库/迁移
+    // 路径启动时已刷新一次，此处只接线周期家政：首 tick 延迟 2 分钟（家政不上
+    // 启动路径）+ 之后每 1h；统计有变化时读池连接随 schema 重载。单轮失败 warn
+    // 留痕、下周期重试（家政失败不阻断内核）；无变化的 tick 不留日志。
+    if let Some(sqlite) = sqlite_db.clone() {
+        // 堆栈级诊断插桩：任务槽 + 等待点标签（tick await = 空闲等待）。
+        let stats_activity =
+            agentos_core::task_activity::global_registry().register("query-planner-stats-refresh");
+        tokio::spawn(agentos_core::task_activity::scope(
+            stats_activity,
+            async move {
+                let mut ticker = tokio::time::interval_at(
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(120),
+                    std::time::Duration::from_secs(60 * 60),
+                );
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                agentos_core::task_activity::set_current_label("idle: next tick 1h");
+                loop {
+                    ticker.tick().await;
+                    agentos_core::task_activity::set_current_label(
+                        "refreshing query planner statistics",
+                    );
+                    let started = std::time::Instant::now();
+                    let db = sqlite.clone();
+                    match tokio::task::spawn_blocking(move || db.refresh_query_planner_statistics())
+                        .await
+                    {
+                        Ok(Ok(true)) => info!(
+                            target: "agentos-kernel",
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "查询计划统计已刷新（有表被重新分析，读连接随 schema 重载）"
+                        ),
+                        Ok(Ok(false)) => {}
+                        Ok(Err(e)) => warn!(
+                            target: "agentos-kernel",
+                            error = %e,
+                            "查询计划统计刷新失败（下周期重试）"
+                        ),
+                        Err(e) => warn!(
+                            target: "agentos-kernel",
+                            error = %e,
+                            "查询计划统计刷新任务异常退出（下周期重试）"
+                        ),
+                    }
+                    agentos_core::task_activity::set_current_label("idle: next tick 1h");
+                }
+            },
+        ));
     }
 
     // 创建真实插件调用器——按 host_type 透明分发：
@@ -1171,6 +1301,25 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                 }
             };
             agentos_core::task_activity::spawn_named("g2-boot-reverify", reverify_fut);
+        }
+    }
+
+    // 启动对账收口（与上方插件装载/G2 校验并行）：对账属启动家政——失败/任务
+    // 异常退出只告警（留待下次启动重试），不阻断内核；收口点置于 G2 扇出之后，
+    // 保证 AppState 装配与运行期身份解析（接口间调用属主等）见到补齐后的身份键。
+    if let Some(handle) = state_truth_reconcile {
+        match handle.await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => warn!(
+                target: "agentos-kernel",
+                error = %e,
+                "启动对账（身份键补齐/legacy 漂移审计）失败（留待下次启动重试）"
+            ),
+            Err(e) => warn!(
+                target: "agentos-kernel",
+                error = %e,
+                "启动对账任务异常退出（留待下次启动重试）"
+            ),
         }
     }
 
@@ -2502,6 +2651,10 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                 // + 命中期 commit 序列（升级排空 WARN 携带，定性 purge 可回收
                 // vs 真泄漏/碎片）。
                 let mut retention_guard = RetentionGuardState::default();
+                // 排水活跃度门控缓期状态（KE-5 b4）：本 episode 已缓期标记 +
+                // 累计缓期拍数（首个缓期拍 WARN 一次防刷屏；排水或回落时带上）。
+                let mut drain_deferred = false;
+                let mut deferred_ticks: u64 = 0;
                 let mut tick =
                     tokio::time::interval(std::time::Duration::from_secs(SAMPLE_INTERVAL_SECS));
                 agentos_core::task_activity::set_current_label("idle: next tick 60s");
@@ -2584,7 +2737,21 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                                     mem_retention_floor_mb,
                                 );
                                 match retention_guard.observe(breach, guard_commit_mb) {
-                                    RetentionAction::Idle => {}
+                                    RetentionAction::Idle => {
+                                        // 缓期期间 commit 回落到倍率线下：排水
+                                        // episode 解除（未排水即自愈，INFO 一条
+                                        // 供装机复核「缓期后回落」读数）。
+                                        if drain_deferred {
+                                            info!(
+                                                target: "agentos-kernel",
+                                                deferred_ticks,
+                                                "排水缓期期间保留闸回落（commit 降到倍率\
+                                                 线下），未排水即解除"
+                                            );
+                                            drain_deferred = false;
+                                            deferred_ticks = 0;
+                                        }
+                                    }
                                     RetentionAction::Purge => {
                                         // 强制回收链：abandoned 认领探针（v3
                                         // mi_collect 不收死线程 abandoned 页，装机
@@ -2626,33 +2793,84 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
                                              full mi_collect purge 已触发（delta>0=分配器滞留\
                                              可回收；delta≈0=真泄漏/碎片嫌疑，连续 3 次升级排水）"
                                         );
+                                        // Purge 只在 streak<3 时出现——能到这里说明
+                                        // 上一排水 episode 已因回落断开，缓期标记
+                                        // 随 episode 边界重置。
+                                        drain_deferred = false;
+                                        deferred_ticks = 0;
                                     }
                                     RetentionAction::Drain => {
-                                        warn!(
-                                            target: "agentos-kernel",
-                                            ratio = commit_ratio,
-                                            floor_mb = mem_retention_floor_mb,
-                                            hit_commits_mb = ?retention_guard.hit_commits_mb(),
-                                            "commit retention guard: purge 后 commit 仍连续 3 次\
-                                             超工作集倍率（滞留非可清扫），排空在途 runs 后 exit 75"
+                                        // 排水活跃度门控（KE-5 修法 b4，2026-12-10
+                                        // 用户默认裁定排入）：在飞 run>0（engine
+                                        // RAII 在飞表）或静默窗内有插件调用 → 本拍
+                                        // 缓期，延到空闲拍重判——自愈重启不再打断
+                                        // 活跃任务（装机两天 14 次打断全为本保留闸
+                                        // 路径；commit 常态带本身无害，硬限 Job
+                                        // Object 兜底）。busy 期间观察与 streak 照常
+                                        // （空闲拍重判；purge 照常），commit 随之
+                                        // 回落则自然免排（Idle 臂解除）。静默窗=0
+                                        // 时门控关闭（回 b4 前行为）。水位自愈分支
+                                        // **不门控**：那是显式配置的硬限危机兜底
+                                        // （默认关闭），缓期反增大 Job 硬杀风险——
+                                        // 硬杀无 suspend、在飞全丢，比打断更差。
+                                        let busy = drain_activity_busy(
+                                            &agentos_core::run_activity::global()
+                                                .active_pipelines(),
+                                            watermark_invoker
+                                                .as_ref()
+                                                .and_then(|inv| inv.last_call_age_secs()),
+                                            mem_drain_quiet_secs,
                                         );
-                                        // 先落现场快照再排空（与水位突破同路径）。
-                                        agentos_api::system_diagnostics::dump_memory_snapshot(
-                                            &watermark_state,
-                                            &watermark_log_dir,
-                                            RETENTION_DRAIN_REASON,
-                                        )
-                                        .await;
-                                        agentos_api::routes::drain_and_exit75(
-                                            watermark_db.as_ref(),
-                                            watermark_invoker.clone(),
-                                            RETENTION_DRAIN_REASON,
-                                        )
-                                        .await;
-                                        // 逃生门（AGENTOS_DISABLE_SELF_EXIT=1）下
-                                        // drain 只排空不退出：停止本监控，避免每
-                                        // 60s 重复排空；进程交人工处置。
-                                        break;
+                                        match busy {
+                                            Some(reason) => {
+                                                deferred_ticks += 1;
+                                                if !drain_deferred {
+                                                    drain_deferred = true;
+                                                    warn!(
+                                                        target: "agentos-kernel",
+                                                        ratio = commit_ratio,
+                                                        floor_mb = mem_retention_floor_mb,
+                                                        hit_commits_mb =
+                                                            ?retention_guard.hit_commits_mb(),
+                                                        quiet_secs = mem_drain_quiet_secs,
+                                                        busy = %reason,
+                                                        "commit retention guard 达排水判据\
+                                                         但检测到活跃任务：本拍缓期（延到\
+                                                         空闲拍重判，活跃期间不打断）"
+                                                    );
+                                                }
+                                            }
+                                            None => {
+                                                warn!(
+                                                    target: "agentos-kernel",
+                                                    ratio = commit_ratio,
+                                                    floor_mb = mem_retention_floor_mb,
+                                                    hit_commits_mb =
+                                                        ?retention_guard.hit_commits_mb(),
+                                                    deferred_ticks,
+                                                    "commit retention guard: purge 后 commit \
+                                                     仍连续 3 次超工作集倍率（滞留非可清扫），\
+                                                     排空在途 runs 后 exit 75"
+                                                );
+                                                // 先落现场快照再排空（与水位突破同路径）。
+                                                agentos_api::system_diagnostics::dump_memory_snapshot(
+                                                    &watermark_state,
+                                                    &watermark_log_dir,
+                                                    RETENTION_DRAIN_REASON,
+                                                )
+                                                .await;
+                                                agentos_api::routes::drain_and_exit75(
+                                                    watermark_db.as_ref(),
+                                                    watermark_invoker.clone(),
+                                                    RETENTION_DRAIN_REASON,
+                                                )
+                                                .await;
+                                                // 逃生门（AGENTOS_DISABLE_SELF_EXIT=1）下
+                                                // drain 只排空不退出：停止本监控，避免每
+                                                // 60s 重复排空；进程交人工处置。
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2664,15 +2882,16 @@ async fn async_main(pool: BlockingPoolConfig) -> Result<(), Box<dyn std::error::
         ));
     }
 
-    // boot 航点日志（2026-11-01 真机 boot 回归排查插桩）：本行与下方
-    // 「API server starting」之间的任何静默 = 卡在 start_server 内部
-    // （build_router/bind）；本行缺失 = 卡在上方启动序列。两侧锚点把
-    // boot 尾段一分为二，设备日志单轮即可定位卡段。
+    // boot 航点日志（2026-11-01 真机 boot 回归排查插桩）：本行缺失 = 卡在
+    // 上方启动序列；本行即真路由 promote 点（build_router + 原子换入，无
+    // 静默段）。早于本行的 HTTP 请求由 boot 门以 503+Retry-After 应答
+    // （㊱ bind 先行；监听锚点见启动首步的 boot gate listening 行）。
+    boot_server.promote(state);
     info!(
         target: "agentos-kernel",
         "boot sequence complete; starting HTTP server (bind {addr})"
     );
-    start_server(addr, state).await?;
+    boot_server.join().await?;
 
     Ok(())
 }

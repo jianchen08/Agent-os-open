@@ -1,3 +1,4 @@
+// @feature: FP-0.2.八 多租户 | @ci: rust-test
 use super::*;
 
 use super::support::{seed_three_slot_history, CapturingSink};
@@ -170,7 +171,7 @@ async fn regenerate_edit_resend_old_user_text_restorable_via_segment() {
 
 /// 预置激活场景：u@0 + gen1 代（A/B，已冻结为段 seg_gen1）+ 当前代
 /// （新A/新B/新C，比 gen1 长）。run 簿记不落（无 running run，激活不设防）。
-async fn seed_activate_history(store: &Arc<dyn StorageBackend>, pid: &str) {
+pub(super) async fn seed_activate_history(store: &Arc<dyn StorageBackend>, pid: &str) {
     let a = json!({"role": "assistant", "content": "旧A"});
     let b = json!({"role": "assistant", "content": "旧B"});
     store
@@ -214,7 +215,7 @@ async fn seed_activate_history(store: &Arc<dyn StorageBackend>, pid: &str) {
 }
 
 /// 接线 dispatcher + 捕获 sink（segment_activate 测试共用：ack 事件直达断言）。
-fn segment_dispatcher(
+pub(super) fn segment_dispatcher(
     store: &Arc<dyn StorageBackend>,
     frames: &Arc<Mutex<Vec<String>>>,
 ) -> EngineDispatcher {
@@ -227,7 +228,7 @@ fn segment_dispatcher(
     EngineDispatcher::new(state)
 }
 
-fn frames_of_type(frames: &[String], event_type: &str) -> Vec<serde_json::Value> {
+pub(super) fn frames_of_type(frames: &[String], event_type: &str) -> Vec<serde_json::Value> {
     frames
         .iter()
         .filter(|f| f.contains(&format!("\"{event_type}\"")))
@@ -237,6 +238,10 @@ fn frames_of_type(frames: &[String], event_type: &str) -> Vec<serde_json::Value>
 
 #[tokio::test]
 async fn segment_activate_freezes_suffix_writes_back_and_clears_extra_slots() {
+    case_segment_activate_freezes_suffix_writes_back_and_clears_extra_slots().await;
+}
+
+pub(super) async fn case_segment_activate_freezes_suffix_writes_back_and_clears_extra_slots() {
     // 后缀整段替换（§2.5）：当前 [base_seq..末尾]（3 条 > 目标 2 条）先冻结
     // 为新段（无损，切换不变量），目标段成员逐槽写回，多余槽 set null。
     let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
@@ -312,6 +317,10 @@ async fn segment_activate_freezes_suffix_writes_back_and_clears_extra_slots() {
 
 #[tokio::test]
 async fn segment_activate_target_longer_appends_new_slots() {
+    case_segment_activate_target_longer_appends_new_slots().await;
+}
+
+pub(super) async fn case_segment_activate_target_longer_appends_new_slots() {
     // 目标段比当前后缀长：不足槽位新增（写回按目标段内容）
     let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
     let store: Arc<dyn StorageBackend> = sqlite.clone();
@@ -382,6 +391,10 @@ async fn segment_activate_target_longer_appends_new_slots() {
 
 #[tokio::test]
 async fn segment_activate_repeat_delivery_is_zero_change() {
+    case_segment_activate_repeat_delivery_is_zero_change().await;
+}
+
+pub(super) async fn case_segment_activate_repeat_delivery_is_zero_change() {
     // 幂等（§7.3-2）：已激活态重复投递 → 零变化（不建新段、不落 trace、
     // 槽位不动），仅 ack 照发（多端对账）。
     let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
@@ -625,6 +638,10 @@ async fn regenerate_after_segment_activation_not_rejected_for_missing_run_id() {
 
 #[tokio::test]
 async fn segment_activate_rejected_while_run_running() {
+    case_segment_activate_rejected_while_run_running().await;
+}
+
+pub(super) async fn case_segment_activate_rejected_while_run_running() {
     // 运行态守卫（§7.3-1）：run 活跃期间拒绝激活（后缀替换会与引擎 append
     // 竞争），段表与槽位原样。
     let sqlite = Arc::new(agentos_engine::SqliteStore::open_memory().unwrap());
@@ -670,6 +687,10 @@ async fn segment_activate_rejected_while_run_running() {
 
 #[tokio::test]
 async fn list_error_returns_frontend_value_not_main_pipeline() {
+    case_list_error_returns_frontend_value_not_main_pipeline().await;
+}
+
+pub(super) async fn case_list_error_returns_frontend_value_not_main_pipeline() {
     // 存储故障（Err）与"前端值不属于该 thread"（校验失败）同属拒绝路径：
     // 不回落 session.active_pipeline_id、不改写为主管道（2026-08-22 裁决，
     // 写错桶 = 子管道消息记到主管道）。
@@ -682,6 +703,10 @@ async fn list_error_returns_frontend_value_not_main_pipeline() {
 
 #[tokio::test]
 async fn frontend_not_member_rejected_not_snapped_to_main() {
+    case_frontend_not_member_rejected_not_snapped_to_main().await;
+}
+
+pub(super) async fn case_frontend_not_member_rejected_not_snapped_to_main() {
     // 前端值不属于该 thread（校验失败）→ 空串由调用方显式拒绝，
     // 绝不静默换管道写进主管道（2026-08-30 管道身份裁定：拿别的管道当回退=写错桶）。
     let mock = ResolveMock::new(
@@ -693,6 +718,10 @@ async fn frontend_not_member_rejected_not_snapped_to_main() {
 
 #[tokio::test]
 async fn frontend_member_trusted() {
+    case_frontend_member_trusted().await;
+}
+
+pub(super) async fn case_frontend_member_trusted() {
     let mock = ResolveMock::new(
         Ok(vec!["P-sub".to_string(), "P-main".to_string()]),
         Some(session_record(Some("P-main"))),
@@ -702,12 +731,20 @@ async fn frontend_member_trusted() {
 
 #[tokio::test]
 async fn empty_frontend_uses_main_pipeline() {
+    case_empty_frontend_uses_main_pipeline().await;
+}
+
+pub(super) async fn case_empty_frontend_uses_main_pipeline() {
     let mock = ResolveMock::new(Ok(vec![]), Some(session_record(Some("P-main"))));
     assert_eq!(resolve(mock, "T1", "").await, "P-main");
 }
 
 #[tokio::test]
 async fn no_session_yields_empty_not_thread_id() {
+    case_no_session_yields_empty_not_thread_id().await;
+}
+
+pub(super) async fn case_no_session_yields_empty_not_thread_id() {
     // 会话 id 是组织集合 id，绝不充当管道执行坐标回填（2026-08-30 管道身份裁定）。
     // 解析不出真实管道 → 空串，由调用方显式报错/幂等跳过。
     let mock = ResolveMock::new(Ok(vec![]), None);

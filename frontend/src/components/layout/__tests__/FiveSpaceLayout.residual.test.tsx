@@ -14,194 +14,82 @@
  * 的编辑器/预览器、预算告警网络源）。
  */
 
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, screen, waitFor } from '@testing-library/react'
 import { act } from 'react'
-import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { loadFileViewers } from '@/services/fileViewerRegistry'
 import { navigateToPipeline } from '@/services/pipelineNavigator'
-import { widgetRegistry } from '@/services/schema/WidgetRegistry'
-import {
-  registerFileEditor,
-  removeFileEditorData,
-} from '@/stores/fileEditorRegistry'
 import { useLayoutModeStore } from '@/stores/layoutModeStore'
-import { useSessionStore } from '@/stores/sessionStore'
 import { useUIStore } from '@/stores/uiStore'
-import { FiveSpaceLayout } from '../FiveSpaceLayout'
-import type * as costControlMod from '@/services/api/costControl'
-import type { WorkspaceTab } from '@/types/layout'
+import {
+  ResizeObserverStub,
+  setViewportWidth,
+  renderLayout,
+  resetStores,
+  seedTab,
+  registerTestWidget,
+  cleanupRegisteredWidgets,
+  registerEditorData,
+  cleanupRegisteredEditorData,
+} from './helpers/fiveSpaceLayoutTestHarness'
+import { layoutApiClientDouble as apiMock } from './helpers/fiveSpaceLayoutTestMocks'
 
-// CodeEditor 依赖链含 @lobehub/ui（vitest 不解析）：以带「保存 / 加载更多」两个
-// 动作按钮的替身承接，onSave/onLoadMore 契约由组件 props 真实驱动
-vi.mock('@/components/workspace/CodeEditor', async () => {
-  const { useState } = await import('react')
-  return {
-    CodeEditor: ({
-      onSave,
-      onLoadMore,
-      content,
-      filePath,
-      tabId,
-    }: {
-      onSave?: (c: string) => Promise<boolean>
-      onLoadMore?: (all: boolean) => Promise<boolean>
-      content: string
-      filePath: string
-      tabId: string
-    }) => {
-      const [saved, setSaved] = useState('')
-      const [loaded, setLoaded] = useState('')
-      return (
-        <div data-testid="mock-code-editor" data-file={filePath} data-tab={tabId}>
-          <button
-            data-testid="mock-save-btn"
-            onClick={async () => setSaved((await onSave?.(content)) ? 'save-ok' : 'save-fail')}
-          >
-            mock-save
-          </button>
-          <button
-            data-testid="mock-load-more-btn"
-            onClick={async () => setLoaded((await onLoadMore?.(false)) ? 'more' : 'done')}
-          >
-            mock-load-more
-          </button>
-          {saved && <span data-testid="mock-save-result">{saved}</span>}
-          {loaded && <span data-testid="mock-load-result">{loaded}</span>}
-        </div>
-      )
-    },
-  }
-})
+// CodeEditor / FilePreview / 预算告警源 / apiClient / 管道导航替身共用
+// fiveSpaceLayoutTestMocks；本文件独有替身：WebviewWidget（webview 沙箱查看器）
+vi.mock('@/components/workspace/CodeEditor', async () =>
+  (await import('./helpers/fiveSpaceLayoutTestMocks')).codeEditorDoubleMock(),
+)
 
-// 插件查看器（webview 沙箱）与文件预览：仅断言「挂载了哪个查看器」，替身化重依赖
 vi.mock('@/components/schema/widgets/WebviewWidget', () => ({
   WebviewWidget: (props: { widgetId?: string }) => (
     <div data-testid="mock-webview" data-widget={String(props.widgetId ?? '')} />
   ),
 }))
 
-vi.mock('@/components/workspace/FilePreview', () => ({
-  FilePreview: (props: { filePath?: string }) => (
-    <div data-testid="mock-file-preview" data-file={props.filePath ?? ''} />
-  ),
-}))
+vi.mock('@/components/workspace/FilePreview', async () =>
+  (await import('./helpers/fiveSpaceLayoutTestMocks')).filePreviewMock(),
+)
 
-// 预算告警源（useLayoutAlerts → cost_control）：默认无告警，避免真实网络
-vi.mock('@/services/api/costControl', () => ({
-  getBudgetStatus: async () => null as costControlMod.BudgetStatusResponse | null,
-}))
+vi.mock('@/services/api/costControl', async () =>
+  (await import('./helpers/fiveSpaceLayoutTestMocks')).costControlNullMock(),
+)
 
 // 管道导航：仅替换跳转动作（跨会话跳转的落点由 pipelineNavigator 自身测试覆盖）
-vi.mock('@/services/pipelineNavigator', () => ({
-  navigateToPipeline: vi.fn().mockResolvedValue(true),
-}))
+vi.mock('@/services/pipelineNavigator', async () =>
+  (await import('./helpers/fiveSpaceLayoutTestMocks')).pipelineNavigatorMock(true),
+)
 
-// apiClient 网络层打桩（外部依赖：HTTP）。fileOpener 走命名导入、组件走默认导入——
-// 两条绑定都指向同一打桩实例
-const apiMock = vi.hoisted(() => ({ get: vi.fn(), put: vi.fn(), post: vi.fn() }))
-vi.mock('@/services/api/client', () => ({ default: apiMock, apiClient: apiMock }))
+vi.mock('@/services/api/client', async () =>
+  (await import('./helpers/fiveSpaceLayoutTestMocks')).apiClientModuleMock(),
+)
 
 // ────────────────────────── 基建 ──────────────────────────
 
-class ResizeObserverStub {
-  observe() {}
-  unobserve() {}
-  disconnect() {}
-}
-
-function setViewportWidth(width: number) {
-  Object.defineProperty(window, 'innerWidth', { value: width, writable: true, configurable: true })
-}
-
-const chatContent = <div data-testid="chat-content">对话内容</div>
-const sidebarContent = <div data-testid="sidebar-content">侧栏导航</div>
-
-function renderLayout() {
-  return render(
-    <MemoryRouter>
-      <FiveSpaceLayout chatContent={chatContent} sidebarContent={sidebarContent} />
-    </MemoryRouter>,
-  )
-}
-
-function resetStores() {
-  useLayoutModeStore.setState({
-    workspaceTabs: [],
-    floatingWindows: [],
-    fullscreenActive: false,
-    fullscreenTitle: null,
-    fullscreenContent: null,
-    workspaceDataVersion: 0,
-    connectionStatus: {
-      state: 'connected',
-      latencyMs: 5,
-      reconnectAttempt: 0,
-      lastConnectedAt: null,
-      queuedMessages: 0,
-    },
-    pendingInteractions: [],
-  })
-  useUIStore.setState({
-    sidebarCollapsed: false,
-    workspaceCollapsed: false,
-    workspaceFullscreen: false,
-    mobileWorkspaceOpen: false,
-    sidebarRatio: null,
-    workspacePanelRatio: null,
-  })
-  useSessionStore.setState({ activeSessionId: null })
-}
-
-function seedTab(tab: Partial<WorkspaceTab> & { id: string }) {
-  const full: WorkspaceTab = {
-    title: tab.id,
-    moduleId: '__dynamic__',
-    isActive: true,
-    isPinned: false,
-    ...tab,
-  }
-  useLayoutModeStore.setState({ workspaceTabs: [full], visitedTabIds: [full.id] })
-  return full
-}
-
-// widget 注册表测试桩（file_tree 捕获 onFileClick 供用例触发）
-const registeredWidgetTypes: string[] = []
+// file_tree 测试桩捕获 onFileClick/onNodeClick 供用例触发
 let capturedOnFileClick: ((filePath: string, fileName: string) => Promise<void>) | undefined
 let capturedOnNodeClick: ((node: Record<string, unknown>) => void) | undefined
 
 function registerFileTreeWidget() {
-  widgetRegistry.register(
-    'residual_file_tree',
-    (props) => {
-      capturedOnFileClick = props.onFileClick as typeof capturedOnFileClick
-      capturedOnNodeClick = props.onNodeClick as typeof capturedOnNodeClick
-      return (
-        <div data-testid="residual-file-tree">
-          <button
-            data-testid="residual-file-btn"
-            onClick={() => void props.onFileClick?.('data/sample.csv', 'sample.csv')}
-          >
-            file
-          </button>
-          <button
-            data-testid="residual-node-btn"
-            onClick={() => props.onNodeClick?.({ id: 'task-1', pipeline_run_id: 'run-1' })}
-          >
-            node
-          </button>
-        </div>
-      )
-    },
-    { supportedSpaces: ['workspace'] },
-  )
-  registeredWidgetTypes.push('residual_file_tree')
-}
-
-const registeredEditorTabIds: string[] = []
-function registerEditorData(tabId: string, data: Parameters<typeof registerFileEditor>[1]) {
-  registerFileEditor(tabId, data)
-  if (!registeredEditorTabIds.includes(tabId)) registeredEditorTabIds.push(tabId)
+  registerTestWidget('residual_file_tree', (props) => {
+    capturedOnFileClick = props.onFileClick as typeof capturedOnFileClick
+    capturedOnNodeClick = props.onNodeClick as typeof capturedOnNodeClick
+    return (
+      <div data-testid="residual-file-tree">
+        <button
+          data-testid="residual-file-btn"
+          onClick={() => void props.onFileClick?.('data/sample.csv', 'sample.csv')}
+        >
+          file
+        </button>
+        <button
+          data-testid="residual-node-btn"
+          onClick={() => props.onNodeClick?.({ id: 'task-1', pipeline_run_id: 'run-1' })}
+        >
+          node
+        </button>
+      </div>
+    )
+  })
 }
 
 beforeEach(() => {
@@ -219,8 +107,8 @@ beforeEach(() => {
 })
 
 afterEach(() => {
-  registeredWidgetTypes.splice(0).forEach((t) => widgetRegistry.unregister(t))
-  registeredEditorTabIds.splice(0).forEach((id) => removeFileEditorData(id))
+  cleanupRegisteredWidgets()
+  cleanupRegisteredEditorData()
   loadFileViewers([])
   vi.restoreAllMocks()
 })

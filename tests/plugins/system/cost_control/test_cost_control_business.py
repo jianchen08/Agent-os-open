@@ -8,7 +8,8 @@
    503 未初始化守卫；
 3. _reshape_usage_statistics / _flatten_cost_config / _build_cost_report
    形状契约（插件内形状 → 前端期望形状）；
-4. _trace_stats_dict 聚合（今日/本月/按模型）与 sqlite 故障降级全 0。
+4. traces 用量读面（_trace_usage_stats 聚合 + _trace_usage_records 明细）：
+   今日/本月/按模型分桶与故障降级（统计全 0、明细空）。
 
 BudgetManager 以最小替身注入模块级 _budget_manager（外部服务依赖）；
 traces 聚合走真 sqlite 临时库 + 替身行源。
@@ -332,19 +333,29 @@ class TestHttpBusinessRoutes:
 
 
 # ──────────────────────────────────────────────
-# _trace_stats_dict 聚合与降级
+# traces 用量读面（_trace_usage_stats / _trace_usage_records）聚合与降级
 # ──────────────────────────────────────────────
 
 
 class TestTraceStats:
+    """traces 用量读面契约（统计 = _trace_usage_stats 聚合单点，明细 =
+    _trace_usage_records，经 db-read 契约替身落真 sqlite）：缺库/故障 →
+    统计全 0 + 明细空；租户身份缺失 → fail-closed，绝不跨租户兜底。"""
+
     def test_db_missing_returns_zero_stats(self, server: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        # 库未就绪（空库无 traces 表）→ 聚合与明细双降级：统计全 0、records 空
+        monkeypatch.setattr(server, "plugin", _SqliteDbRead())  # db-read 契约替身（真 sqlite 背书）
         monkeypatch.setenv("AGENTOS_DB_PATH", str(tmp_path / "nope.db"))
-        stats = _run(server._trace_stats_dict("tenant-a"))
-        assert stats == {"daily": 0, "monthly": 0, "total": 0, "by_model": {}, "records": []}
+        stats = _run(server._trace_usage_stats("tenant-a"))
+        records = _run(server._trace_usage_records("tenant-a"))
+        assert stats == {"daily": 0, "monthly": 0, "total": 0, "by_model": {}}
+        assert records == []
 
     def test_missing_tenant_fail_closed_zero(self, server: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         # 请求方身份缺失（X-AgentOS-Tenant 头为空）→ fail-closed 全 0，
-        # 绝不跨租户兜底（成本页不得退化为全租户消耗泄露）
+        # 绝不跨租户兜底（成本页不得退化为全租户消耗泄露）：
+        # 库里有 tenant-a 数据，空身份也不得读出
+        monkeypatch.setattr(server, "plugin", _SqliteDbRead())  # db-read 契约替身（真 sqlite 背书）
         db = tmp_path / "k.db"
         conn = sqlite3.connect(str(db))
         try:
@@ -362,14 +373,15 @@ class TestTraceStats:
         finally:
             conn.close()
         monkeypatch.setenv("AGENTOS_DB_PATH", str(db))
-        assert _run(server._trace_stats_dict("")) == {
-            "daily": 0, "monthly": 0, "total": 0, "by_model": {}, "records": [],
-        }
+        stats = _run(server._trace_usage_stats(""))
+        records = _run(server._trace_usage_records(""))
+        assert stats == {"daily": 0, "monthly": 0, "total": 0, "by_model": {}}
+        assert records == []
 
     def test_aggregation_buckets_today_and_month(self, server: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setattr(server, "plugin", _SqliteDbRead())  # db-read 契约替身（真 sqlite 背书）
-        # 真 traces 表多行：窗口语义 = kernel_db 契约视图（UTC 日/月窗，F10
-        # 单点统一口径）；期望值由播种时间戳按 UTC 现算，不硬编码。
+        # 真 traces 表多行：窗口语义 = kernel_db 契约视图（UTC 日/月窗，聚合
+        # SQL 单点统一口径）；期望值由播种时间戳按 UTC 现算，不硬编码。
         now = datetime.now(UTC)
         fmt = lambda dt: dt.isoformat().replace("+00:00", "Z")  # noqa: E731
         yesterday = now - timedelta(days=1)
@@ -401,18 +413,25 @@ class TestTraceStats:
         finally:
             conn.close()
         monkeypatch.setenv("AGENTOS_DB_PATH", str(db))
-        stats = _run(server._trace_stats_dict("tenant-a"))
+        stats = _run(server._trace_usage_stats("tenant-a"))
+        records = _run(server._trace_usage_records("tenant-a"))
         assert stats["total"] == 35
         assert stats["daily"] == 15
         expected_monthly = 15 + (20 if yesterday.strftime("%Y-%m") == now.strftime("%Y-%m") else 0)
         assert stats["monthly"] == expected_monthly  # 2020 行不进本月；昨日行跨月边界现算
         assert stats["monthly"] <= stats["total"]
         assert stats["by_model"] == {"m1": 15, "m2": 20, "unknown": 0}
-        assert len(stats["records"]) == 3
+        assert len(records) == 3
 
     def test_sqlite_error_degrades_to_zero(self, server: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        # 非 sqlite 文件 → 聚合与明细双降级：统计全 0、records 空
+        monkeypatch.setattr(server, "plugin", _SqliteDbRead())  # db-read 契约替身（真 sqlite 背书）
         db = tmp_path / "not_a_db.db"
         db.write_text("this is not sqlite", encoding="utf-8")
         monkeypatch.setenv("AGENTOS_DB_PATH", str(db))
-        stats = _run(server._trace_stats_dict("tenant-a"))
-        assert stats["total"] == 0 and stats["records"] == []
+        stats = _run(server._trace_usage_stats("tenant-a"))
+        records = _run(server._trace_usage_records("tenant-a"))
+        assert stats["total"] == 0
+        assert stats["daily"] == 0
+        assert stats["monthly"] == 0
+        assert records == []

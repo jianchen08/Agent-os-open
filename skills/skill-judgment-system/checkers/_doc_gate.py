@@ -149,11 +149,14 @@ def index_files(root: Path, prefix: str = "docs/") -> list[str]:
 
     pre-commit hook 场景的执法面：只看提交后状态——未跟踪散件不进面
     （不阻断与 docs 无关的提交），已暂存删除的文件随之离面。检查器
-    ``--staged`` 模式统一经此取面。git 不可用抛 RuntimeError（调用方
-    翻译为环境错 2，fail-closed）。
+    ``--staged`` 模式统一经此取面。prefix 为空 = 不限前缀（全 index）。
+    git 不可用抛 RuntimeError（调用方翻译为环境错 2，fail-closed）。
     """
+    cmd = ["git", "-c", "core.quotepath=off", "ls-files", "--cached"]
+    if prefix:
+        cmd += ["--", prefix]
     proc = subprocess.run(
-        ["git", "-c", "core.quotepath=off", "ls-files", "--cached", "--", prefix],
+        cmd,
         cwd=str(root), capture_output=True, text=True,
         encoding="utf-8", errors="replace", check=False, timeout=60,
     )
@@ -173,6 +176,12 @@ def read_index_doc(root: Path, rel: str) -> str:
     if proc.returncode != 0:
         raise RuntimeError(f"index blob 不可读: {rel}: {proc.stderr.strip()}")
     return proc.stdout
+
+
+def index_has(root: Path, rel: str) -> bool:
+    """路径是否在 git index（暂存面）内——「首次生成、尚未入库」与「读失败」的
+    分界：前者是合法的空面，后者由 read_index_doc 抛 RuntimeError。"""
+    return rel in set(index_files(root, ""))
 
 
 def now_epoch() -> int:

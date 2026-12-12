@@ -71,17 +71,22 @@ MANAGED_ROOTS = (
 MANAGED_SUFFIXES = (".yaml", ".yml", ".md")
 #: 受管面单文件（同目录含用户数据配置，不能整目录纳入；如 isolation_config.yaml
 #: 是硬件/工作区用户配置，isolation_policy.yaml 才是出厂安全策略）。
-MANAGED_FILES = (
-    CONFIG_ROOT / "plugins" / "isolation" / "isolation_policy.yaml",
-)
+MANAGED_FILES = (CONFIG_ROOT / "plugins" / "isolation" / "isolation_policy.yaml",)
 
 #: 模式种子包前缀；内容变更必须抬 plugin.json version。
 MODE_PACKAGE_PREFIX = "mode_"
 #: 不算"种子内容"的路径段/文件名（测试与缓存不随种子语义生效）。
-MODE_SEED_EXCLUDED_DIRS = frozenset({
-    "__pycache__", ".mypy_cache", ".pytest_cache", ".ruff_cache", "tests",
-    "node_modules", "target",
-})
+MODE_SEED_EXCLUDED_DIRS = frozenset(
+    {
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "tests",
+        "node_modules",
+        "target",
+    }
+)
 MODE_SEED_EXCLUDED_FILE_SUFFIXES = (".pyc",)
 
 #: 与 electron seedConfigTree.topLevelVersion 同口径（列首 + 点分整数 +
@@ -153,11 +158,7 @@ def managed_files() -> list[Path]:
                 seen.add(path)
                 files.append(path)
     for path in MANAGED_FILES:
-        if (
-            path.is_file()
-            and path.suffix.lower() in MANAGED_SUFFIXES
-            and path not in seen
-        ):
+        if path.is_file() and path.suffix.lower() in MANAGED_SUFFIXES and path not in seen:
             seen.add(path)
             files.append(path)
     return files
@@ -381,10 +382,7 @@ def main() -> int:
             print(f"  - {e}", file=sys.stderr)
         return 1
     tail = "，range 内变更均已抬版本" if range_checked else ""
-    print(
-        f"seed-ver: 通过（受管区 {len(managed)} 个资产全部声明版本；"
-        f"config 自声明 {len(disk_versions)} 个{tail}）。"
-    )
+    print(f"seed-ver: 通过（受管区 {len(managed)} 个资产全部声明版本；config 自声明 {len(disk_versions)} 个{tail}）。")
     return 0
 
 

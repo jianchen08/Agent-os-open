@@ -477,7 +477,7 @@ class TestListTasksFromStateDedup:
             async def call(self, _name: str, _params: dict) -> list:
                 return rows
 
-        monkeypatch.setattr(http_api, "_capability", lambda _name: FakeState())
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: FakeState())
         out = await http_api._list_tasks_from_state()
         assert out is not None, "capability 可用时聚合不得降级为 None"
         by_id = {str(t["id"]): t for t in out}
@@ -546,7 +546,7 @@ class TestSubmitterPipelineIsNotATaskRow:
             async def call(self, _name: str, _params: dict) -> list:
                 return rows
 
-        monkeypatch.setattr(http_api, "_capability", lambda _name: FakeState())
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: FakeState())
         return http_api._list_tasks_from_state()
 
     async def test_submitter_bookkeeping_keys_produce_no_pseudo_task_row(
@@ -620,7 +620,7 @@ class TestAgentNameExposure:
                     }
                 ]
 
-        monkeypatch.setattr(http_api, "_capability", lambda _name: FakeState())
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: FakeState())
         out = await http_api._list_tasks_from_state()
         assert out is not None
         assert len(out) == 1
@@ -646,7 +646,7 @@ class TestAgentNameExposure:
                     }
                 ]
 
-        monkeypatch.setattr(http_api, "_capability", lambda _name: FakeState())
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: FakeState())
         out = await http_api._list_tasks_from_state()
         assert out is not None
         assert out[0]["agent_name"] is None
@@ -673,7 +673,7 @@ class TestAgentNameExposure:
                     }
                 ]
 
-        monkeypatch.setattr(http_api, "_capability", lambda _name: FakeState())
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: FakeState())
         out = await http_api._list_tasks_from_state()
         assert out is not None
         by_id = {str(t["id"]): t for t in out}
@@ -726,7 +726,7 @@ class TestOwnershipSessionFlow:
                 calls.append(params)
                 return {"pipeline_id": params.get("pipeline_id", "")}
 
-        monkeypatch.setattr(http_api, "_capability", lambda _name: FakeChat())
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: FakeChat())
 
         pid = await http_api._submit_task_event(title="任务", task_id="pipe-9")
         assert pid == "pipe-9"
@@ -744,7 +744,7 @@ class TestOwnershipSessionFlow:
             async def call(self, name: str, params: dict) -> dict:
                 return {"status": "dispatched"}
 
-        monkeypatch.setattr(http_api, "_capability", lambda _name: FakeChat())
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: FakeChat())
 
         assert await http_api._submit_task_event(title="任务", task_id="pipe-9") == ""
 
@@ -758,7 +758,7 @@ class TestOwnershipSessionFlow:
         def _missing(name: str):
             raise KeyError(name)
 
-        monkeypatch.setattr(http_api, "_capability", _missing)
+        monkeypatch.setattr(http_api._caps, "get_capability", _missing)
         with pytest.raises(TaskBirthError, match="chat capability 未注入"):
             await http_api._submit_task_event(title="任务", task_id="pipe-9", user_id="u1")
 
@@ -784,9 +784,9 @@ class TestOwnershipSessionFlow:
             )()
 
         monkeypatch.setitem(sys.modules, "__main__", FakeMain)
-        assert http_api._capability("pipeline-state") is fake
+        assert http_api._caps.get_capability("pipeline-state") is fake
         with pytest.raises(KeyError):
-            http_api._capability("chat")
+            http_api._caps.get_capability("chat")
 
 
 class TestPanelCreateViaTaskSubmitTool:
@@ -820,9 +820,7 @@ class TestPanelCreateViaTaskSubmitTool:
         import http_api
 
         calls: list[dict] = []
-        monkeypatch.setattr(
-            http_api,
-            "_capability",
+        monkeypatch.setattr(http_api._caps, "get_capability",
             self._fake_executor(
                 calls,
                 {
@@ -856,9 +854,7 @@ class TestPanelCreateViaTaskSubmitTool:
         """工具拒绝信封 → APIError 400，error_code/message 原样透传。"""
         import http_api
 
-        monkeypatch.setattr(
-            http_api,
-            "_capability",
+        monkeypatch.setattr(http_api._caps, "get_capability",
             self._fake_executor(
                 [],
                 {
@@ -883,9 +879,7 @@ class TestPanelCreateViaTaskSubmitTool:
         """派发失败（管道未出生）= 服务端故障面，映射 500 而非 400。"""
         import http_api
 
-        monkeypatch.setattr(
-            http_api,
-            "_capability",
+        monkeypatch.setattr(http_api._caps, "get_capability",
             self._fake_executor(
                 [],
                 {"success": False, "error": "执行管道未能创建", "error_code": "DISPATCH_FAILED"},
@@ -909,7 +903,7 @@ class TestPanelCreateViaTaskSubmitTool:
         def _missing(name: str) -> Any:
             raise KeyError(name)
 
-        monkeypatch.setattr(http_api, "_capability", _missing)
+        monkeypatch.setattr(http_api._caps, "get_capability", _missing)
 
         from http_api import APIError
 
@@ -926,9 +920,7 @@ class TestPanelCreateViaTaskSubmitTool:
         import http_api
 
         calls: list[dict] = []
-        monkeypatch.setattr(
-            http_api,
-            "_capability",
+        monkeypatch.setattr(http_api._caps, "get_capability",
             self._fake_executor(
                 calls,
                 {"success": True, "output": {"task_id": "def456abc123", "title": "R"}},
@@ -963,9 +955,7 @@ class TestPanelCreateViaTaskSubmitTool:
         import http_api
 
         calls: list[dict] = []
-        monkeypatch.setattr(
-            http_api,
-            "_capability",
+        monkeypatch.setattr(http_api._caps, "get_capability",
             self._fake_executor(
                 calls, {"success": True, "output": {"task_id": "abc123def456"}}
             ),
@@ -1048,7 +1038,7 @@ class TestGetTaskStateRead:
                 calls.append(params)
                 return {"pipeline_id": params.get("pipeline_id", "")}
 
-        monkeypatch.setattr(http_api, "_capability", lambda _name: FakeChat())
+        monkeypatch.setattr(http_api._caps, "get_capability", lambda _name: FakeChat())
 
         # 身份门行读（ADR 2026-11-06 N7）：本测聚焦状态门，行身份恒任务管道
         async def _task_row(task_id: str) -> dict[str, Any] | None:

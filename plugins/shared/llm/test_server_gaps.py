@@ -550,3 +550,97 @@ def test_outbound_repetition_without_publisher_still_returns_stop() -> None:
     ]
 
     assert results[-1] == "stop"
+
+# ─────────────────────────── 输出完即清（内存定案 §8 条款 2） ───────────────────────────
+
+
+def test_accumulator_reset_releases_partial_buffers() -> None:
+    """reset：累积缓冲全清，快照回到空形态（跨请求零保留）。"""
+    mod = _load_server()
+    acc = mod._PartialAccumulator()
+    acc.accumulate(_text("body"))
+    acc.accumulate({"type": "thinking", "content": "plan"})
+    acc.accumulate({"type": "tool_call", "tool_calls": [
+        SimpleNamespace(index=0, id="call_1", function=SimpleNamespace(name="f", arguments="{}")),
+    ]})
+    assert acc.has_content() is True
+
+    acc.reset()
+
+    assert acc.has_content() is False
+    assert acc.build_snapshot() == {"text": None, "thinking_text": None, "tool_calls": [], "usage": None}
+
+
+class _HalfwayAdapter(FakeAdapter):
+    """先经 on_chunk 吐一段正文，再抛预设异常退出的伪 adapter（半截快照来源）。"""
+
+    def __init__(self, exc: BaseException) -> None:
+        super().__init__()
+        self._exit_exc = exc
+
+    async def completion(self, **kwargs: Any) -> Any:
+        self.calls.append(kwargs)
+        on_chunk = kwargs.get("on_chunk")
+        if on_chunk is not None:
+            on_chunk(_text("half-way"))
+        raise self._exit_exc
+
+
+_EMPTY_SNAPSHOT: dict[str, Any] = {"text": None, "thinking_text": None, "tool_calls": [], "usage": None}
+
+
+def _assert_accumulator_cleared(adapter: FakeAdapter) -> None:
+    """请求结束后，服务层经 on_chunk 绑定的出站管道不再持有累积内容。"""
+    outbound = adapter.calls[0]["on_chunk"].__self__
+    assert outbound.has_content() is False
+    assert outbound.snapshot() == _EMPTY_SNAPSHOT
+
+
+@pytest.mark.parametrize(
+    ("outcome", "expected_status"),
+    [
+        (None, "streamed"),
+        (RuntimeError("upstream broke"), "error"),
+        ("cancelled", "interrupted"),
+    ],
+)
+def test_complete_stream_clears_partial_accumulator_on_every_exit(
+    outcome: Any, expected_status: str
+) -> None:
+    """输出完即清：正常 / 断流 / 取消三条退出路径，请求结束后累积缓冲一律清空。
+
+    半截快照在返回值里（partial 字段）交付，不依赖累积器继续存活——先成快照
+    后清缓冲，结果不丢。
+    """
+    mod = _load_server()
+    _inject_caps(mod, {"event-bus": FakeBus()})
+    exc = mod.StreamCancelledError("run suspended") if outcome == "cancelled" else outcome
+    adapter: FakeAdapter = (
+        FakeAdapter(chunks=[_text("half-way")])
+        if outcome is None
+        else _HalfwayAdapter(exc)
+    )
+    mod._adapter = adapter
+
+    result = _run(mod.llm_complete_stream(model="glm-5.2", messages=[{"role": "user", "content": "hi"}]))
+
+    assert result["status"] == expected_status
+    if expected_status == "streamed":
+        assert result["text"] == "ok"
+        assert result["partial"] is None
+    else:
+        assert result["partial"]["text"] == "half-way"
+    _assert_accumulator_cleared(adapter)
+
+
+def test_complete_stream_clears_partial_accumulator_on_task_cancellation() -> None:
+    """任务级取消（CancelledError）原样传播，累积缓冲照样清空。"""
+    mod = _load_server()
+    _inject_caps(mod, {"event-bus": FakeBus()})
+    adapter = _HalfwayAdapter(asyncio.CancelledError())
+    mod._adapter = adapter
+
+    with pytest.raises(asyncio.CancelledError):
+        _run(mod.llm_complete_stream(model="glm-5.2", messages=[{"role": "user", "content": "hi"}]))
+
+    _assert_accumulator_cleared(adapter)

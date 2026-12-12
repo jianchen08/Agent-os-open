@@ -104,8 +104,8 @@ async def _on_domain_event(params: dict[str, Any]) -> None:
     schema={
         "type": "object",
         "properties": {
-            "user_id": {"type": "integer", "description": "QQ user number"},
-            "content": {"type": "string", "description": "Message content text"},
+            "user_id": {"type": "integer", "description": "QQ 号（私聊目标；群消息缺 group_id 时当群号用）"},
+            "content": {"type": "string", "description": "消息文本"},
             "message_type": {
                 "type": "string",
                 "enum": ["private", "group"],
@@ -113,12 +113,12 @@ async def _on_domain_event(params: dict[str, Any]) -> None:
             },
             "group_id": {
                 "type": "integer",
-                "description": "Group ID (required for group messages)",
+                "description": "群号（message_type=group 时用，缺省取 user_id）",
             },
         },
         "required": ["user_id", "content"],
     },
-    description="Send a message to a QQ user or group via OneBot HTTP API",
+    description="给 QQ 用户或群发消息（OneBot）",
 )
 async def qq_send_message(
     user_id: int,

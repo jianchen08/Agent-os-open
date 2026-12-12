@@ -16,7 +16,7 @@
     "tools": [
       {
         "name": "dsh.tool.list",
-        "description": "List tools registered by installed DSH plugins in the DSH host (name/description/parameters). Call dsh.tool.call to execute one.",
+        "description": "列出 DSH 宿主里已装 DSH 插件注册的工具（name/description/parameters）；用 dsh.tool.call 执行。",
         "input_schema": {
           "type": "object",
           "properties": {}
@@ -48,7 +48,7 @@
       },
       {
         "name": "dsh.tool.call",
-        "description": "Execute a tool registered by an installed DSH plugin (bridge tool/call). Discover names with dsh.tool.list first.",
+        "description": "执行 DSH 宿主里已装 DSH 插件注册的工具（桥接 tool/call）；工具名先用 dsh.tool.list 查。",
         "input_schema": {
           "type": "object",
           "properties": {

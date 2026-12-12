@@ -4,7 +4,7 @@
 设计原则（task_spill_guard.md 任务 2）：read_file 不再"大文件（>2MB）直接拒绝"
 ——大输出兜底由 pipeline 的 spill_guard 统一负责（原文存档 + 提取 + 定位符），
 工具只负责"读文件 + 返回内容"。行范围/tail 是用户显式指定的查询窗口
-（与 start_line/end_line 同类），不属于静默截断，保留。
+（与 offset/limit 同类），不属于静默截断，保留。
 
 验证：
 1. test_large_file_no_longer_rejected —— 超过旧 2MB 上限的文件正常读回全文

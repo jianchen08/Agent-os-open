@@ -6,6 +6,8 @@ status: active
 
 # 排障 FAQ / Troubleshooting 知识库
 
+> 产物文档（体系外）：面向使用方的操作说明，不参与文档体系门禁。
+
 > 返回 [开发指南索引](README.md)。
 > 定位：高频问题沉淀，三段式（**症状 / 根因 / 解法**），每条标注来源，不臆造。
 > 维护口径：引用旧诊断时按 HEAD 复核——已修复的按「已修复（commit xxx）」标注；无法复核到依据的按 `[未验证]` 标注。
@@ -27,15 +29,15 @@ status: active
 - **症状**：编辑 sidecar 插件 `.py` 后调用工具，行为还是旧的；有时过一会儿又"自己好了"。
 - **根因**：sidecar 代码走 **pull 模型**——invoker 在**下次调用**时检测目录 mtime 指纹变化才 kill + respawn；若编辑后**零调用**（空窗期），机制无事可做，感知为"不生效"。B15 诊断实证：conversation_mode 的编辑落在调用空窗期，重启后才"生效"。
 - **解法**：编辑后**调用一次**触发 respawn；确认没在 stdout print（破坏 JSON-RPC，日志走 stderr）；确认日志出现 `Plugin code/config changed, reloading sidecar`。
-- **来源**：[来源: docs/working/B15_watcher热重载失灵根因_20260906.md（根因实证）；docs/working/hot_reload_e2e_report.md:66（pull 模型生效）]
+- **来源**：[来源: 根因实证（B15 诊断）与 pull 模型生效实证（hot_reload_e2e_report）原文档已于 2026-09-24 工作文档清理删除（commit e7a9e9f5e）；pull 模型机制口径现载于 docs/guides/plugin-protocol.md §五]
 
 ### A3. 改了 plugin.json 不生效
 
 - **症状**：改 manifest（工具声明/能力/配置）后行为不变。
 - **根因**：watcher 推送路径只认**目录创建**与 **plugin.json 增/改**（`plugin_watcher.rs:1331-1339` 附近），其余源码变更不触发；兜底是 60s 轮询（`plugin_watcher.rs:58`）。声明与实现不一致的工具会被 G2 判拒（声明 schema 保留在工具面、调用显式失败，ADR 2026-11-12；日志 warn）；`enabled_plugin_ids` 是启动期快照，被显式禁用的插件改 manifest 也不会启用。
 - **解法**：查内核日志有无 G2 漂移 warn；确认插件未被 `config/kernel/default_profile.yaml` 禁用；必要时 reenable 重注册；前端 schema 变化需**刷新页面**。
-- **来源**：[来源: docs/working/B15_watcher热重载失灵根因_20260906.md（watcher 机制）；AGENTS.md:57-60；.project/widget_contracts.md §九（reenable/刷新口径）]
-- **注**：旧报告 `docs/working/hot_reload_e2e_report.md:59-60` 的「改插件代码/配置后必须重启 kernel 才生效」为 0.2 早期状态（当时 reload 端点未实现）；HEAD 现状以 AGENTS.md 口径为准（watcher 自动处理）。另：`server.rs:148` 注释显示 `history/reload*` 死端点已删除。
+- **来源**：[来源: watcher 机制实证原载 docs/working/B15_watcher热重载失灵根因_20260906.md（已于 2026-09-24 清理删除，commit e7a9e9f5e）；AGENTS.md:57-60；.project/widget_contracts.md §九（reenable/刷新口径）]
+- **注**：旧报告 hot_reload_e2e_report.md（已删除，commit e7a9e9f5e）的「改插件代码/配置后必须重启 kernel 才生效」为 0.2 早期状态（当时 reload 端点未实现）；HEAD 现状以 AGENTS.md 口径为准（watcher 自动处理）。另：`server.rs:148` 注释显示 `history/reload*` 死端点已删除。
 
 ### A4. 前端插件表单/页面没更新
 
@@ -102,14 +104,14 @@ status: active
 - **症状**：WSL 里跑 `pnpm exec knip` / vite 报 `oxc-parser` native binding 错。
 - **根因**：`node_modules` 是 Windows 侧安装的，WSL 侧 native binding 不匹配（与 vite 同口径）。
 - **解法**：经 `cmd.exe /c` 转发到 Windows 侧跑，或直接在 Windows 侧跑（工具链口径：Windows 侧 pnpm 11.7.0）。
-- **来源**：[来源: report.md（R6v2 段「工具链口径」与「未验证」）；docs/working/knip_jscpd_基线_20260913.md]
+- **来源**：[来源: docs/working/knip_jscpd_基线_20260913.md（工具链口径；R6v2 报告原文档已清理）]
 
 ### B3. sidecar 起不来：PYPROJECT_MISSING / VENV_INTERPRETER_MISSING
 
 - **症状**：插件加载报缺 `pyproject.toml` 或 `.venv`。
 - **根因**：插件目录缺 `pyproject.toml` 或 `.venv`；内核不回退 PATH 裸 python（fail-closed）。
 - **解法**：`uv sync --project <插件目录>` 重建。
-- **来源**：[来源: 既有条目（commit 930e56507 迁移）；docs/working/插件venv去重方案_20260907.md、docs/decisions/2026-09-07-plugin-venv-dedup.md]
+- **来源**：[来源: 既有条目（commit 930e56507 迁移）；docs/decisions/2026-09-07-plugin-venv-dedup.md（方案文档 插件venv去重方案_20260907.md 已清理，决策以该 ADR 为准）]
 
 ### B4. native 插件报产物缺失
 
@@ -134,21 +136,21 @@ status: active
 - **症状**：enhanced_search 全仓扫描（`path=仓库根`、`max_depth=8`）单次分钟级；极端案例 **15m13s**（D1 诊断：16:18:27 发起 → 16:33:40 返回，期间 run 已于 16:24:45 被标 failed）。
 - **根因**：扫描范围含 `.venv`/`.git`/`target`/`node_modules` 等重目录（plugins 下 77 个 venv）；Windows 文件系统慢；无时限护栏时不可中断。
 - **解法**（**已修复**）：三护栏齐装——`max_results` 早停 + 重目录剪枝（commit `d9d1f71c4`）+ **墙钟预算护栏**（`timeout_seconds` 缺省 30s + 每目录 deadline 检查，超时返回部分结果并标注 truncated，commit `b88aed617`，已复核在 HEAD）。规避建议：收窄 `path`、排除重目录、避免对仓库根做深扫。
-- **来源**：[来源: docs/working/batch_20260913/D1_stuck_diag_fix.md:5,16；commit b88aed617（护栏，已复核在 HEAD）；commit d9d1f71c4（剪枝）；本任务实测（`find plugins` 因 `.venv` 卡顿被终止）]
+- **来源**：[来源: docs/working/archive/工作文档归档_20260923.zip（_archive_legacy/batch_20260913/D1_stuck_diag_fix.md，2026-09-23 归档）；commit b88aed617（护栏，已复核在 HEAD）；commit d9d1f71c4（剪枝）；本任务实测（`find plugins` 因 `.venv` 卡顿被终止）]
 
 ### C2. 覆盖率/门禁"红"≠代码坏——基线口径
 
 - **症状**：本地跑门禁红一片，以为代码坏了；或修好既有红后门禁仍按旧数。
 - **根因**：门禁是**棘轮基线锁**（只减不增）：失败数/发现数超基线才红；低于基线不红但应**收紧**基线文件。且「门禁绿」≠「测试全绿」（需如实区分）。
-- **解法**：对基线值核对——pytest 失败数 `.github/pytest-failure-baseline.txt`；mypy `.github/mypy-baseline.txt`（337）；eslint 74 / vitest 73；knip 118 / jscpd 558（`.github/knip-jscpd-baseline.txt`）。**整体覆盖率基线自 2026-09-01 起挂起观察（`--skip`，插桩照跑）**。修好既有红 → 收紧对应基线。
-- **来源**：[来源: docs/working/机械门禁统一入口与覆盖率豁免.md:48,164-181；docs/guides/ci-cd-guide.md:87；commit d821072f8（knip/jscpd 基线收口）]
+- **解法**：对基线值核对（括号内为 2026-12-10 实测值，随棘轮只减不增，以基线文件现值为准）——pytest 失败数 plugins-coverage 0 / plugins-heavy 0（`.github/pytest-failure-baseline.txt`）；mypy 0（`.github/mypy-baseline.txt`）；eslint_errors 684 / vitest_failures 0（`.github/frontend-baseline.txt`）；knip 98 / jscpd 547（`.github/knip-jscpd-baseline.txt`）。**整体覆盖率基线 90.0 已恢复执法**（2026-09-24 D1 拍板：基线 100.00→90.0 并摘除 `--skip`，出处 `scripts/run_gates.py` 内 D1 拍板注释行）。修好既有红 → 收紧对应基线。
+- **来源**：[来源: docs/working/archive/工作文档归档_20261014.zip（机械门禁统一入口与覆盖率豁免.md，2026-10-14 归档）；docs/guides/ci-cd-guide.md:87；commit d821072f8（knip/jscpd 基线收口）；括号内现值 = 2026-12-10 实测 .github/*baseline*.txt 与 scripts/run_gates.py D1 拍板注释]
 
 ### C3. 审批/交互等待像"卡死"，其实是合法挂起
 
 - **症状**：任务停在等待审批/交互状态很久，看着像卡死；run 状态 suspended。
 - **根因**：审批等待 = **run suspended**（正规链路：create_choice 成功 → 审批创建 + `pipeline-executor.suspend` → 用户交互 → 恢复），**零轮次零 token**，不是卡死。超时沿用 approval 插件既有决策（超时 → `rejected/timeout`；`wait_for_choice` 默认 86400s；approval 宿主 `idle_timeout_secs: 0` 豁免 idle GC，宿主被回收即断审批等待链）。注意区分：**「创建失败 ≠ 等待中」**——通道死透（MCP response channel closed）场景由工具失败熔断兜底（同工具连败 ≥5 摘工具面、≥8 终止）。
 - **解法**：确认 run 是 suspended 且审批请求已创建（前端审批卡片）；等待即可，或按超时机制处理；若审批通道连败（日志 human sidecar respawn 循环）按失败处理。
-- **来源**：[来源: docs/decisions/2026-09-09-approval-lifecycle-invariants.md；docs/working/孤儿治理落地终验_20260909.md:52；docs/working/D7批1落地_20260906.md:45]
+- **来源**：[来源: docs/decisions/2026-09-09-approval-lifecycle-invariants.md；docs/working/孤儿治理落地终验_20260909.md:52 与 docs/working/D7批1落地_20260906.md:45（两份落地实证件已于 2026-09-24 工作文档清理删除，commit e7a9e9f5e）]
 
 ### C4. 任务/子任务找不到文件（隔离与工作空间）
 
@@ -180,7 +182,7 @@ status: active
 - **症状**：内核进程没了（崩溃 exit_code=1），任务在飞被腰斩。
 - **根因**：内核崩溃（历史案例：巡检#9 内核 19:53:35 崩溃，监督者复活）。
 - **解法**：用监督脚本 `run_kernel_supervised.bat` 启动（意外死亡复活）；查 `.kernel_02.log` 取证。
-- **来源**：[来源: docs/working/内核监督与意外死亡恢复审计_20260910.md；run_kernel_supervised.bat；commit 9ba07feb4（巡检#9 记录）]
+- **来源**：[来源: docs/working/archive/工作文档归档_20260923.zip（_archive_legacy/内核监督与意外死亡恢复审计_20260910.md，2026-09-23 归档）；run_kernel_supervised.bat；commit 9ba07feb4（巡检#9 记录）]
 
 ### D4. 忘记 admin 口令
 
@@ -199,7 +201,7 @@ status: active
 | 插件协议/开发 | `docs/guides/plugin-protocol.md`、`plugin-native-rust.md`、`streaming-protocol.md` |
 | 部署/环境变量 | `docs/guides/deployment.md` |
 | 执行语义（Agent/管道） | `docs/guides/execution-semantics.md` |
-| CI/门禁 | `docs/guides/ci-cd-guide.md`、`docs/working/机械门禁统一入口与覆盖率豁免.md` |
+| CI/门禁 | `docs/guides/ci-cd-guide.md`、`docs/working/archive/工作文档归档_20261014.zip`（机械门禁统一入口与覆盖率豁免.md，归档件） |
 | 关键 ADR | `docs/decisions/2026-09-09-approval-lifecycle-invariants.md`、`2026-08-18-plugin-dependency-package.md`、`2026-09-11-corrupt-db-fail-closed.md`、`2026-09-07-plugin-venv-dedup.md`、`2026-09-03-subtask-inherit-parent-workspace.md` |
-| 诊断实证 | `docs/working/B15_watcher热重载失灵根因_20260906.md`、`docs/working/`（20260913 批次档案）、`docs/working/test_traceability.md` |
+| 诊断实证 | `docs/working/archive/工作文档归档_20260923.zip`（20260913 批次档案等归档件）、`docs/working/test_traceability.md`（B15 / hot_reload_e2e 等其余实证件已于 2026-09-24 清理删除，commit e7a9e9f5e） |
 | 组件契约 | `.project/widget_contracts.md` |

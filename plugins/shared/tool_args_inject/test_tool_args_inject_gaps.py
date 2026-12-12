@@ -19,42 +19,20 @@ capability caller / 仓库锚点解析是外部依赖（内核能力面 / env+�
 
 from __future__ import annotations
 
-import importlib.util
-import sys
 from pathlib import Path
 from typing import Any
 
 import pytest
+from test_tool_args_inject_common import (  # noqa: E402 —— pytest prepend 同目录可达
+    _calls,
+    _ctx,
+    _make_plugin,
+    _run,
+    _state,
+    mod,
+)
 
 pytestmark = pytest.mark.unit
-
-_PLUGIN_DIR = Path(__file__).resolve().parent
-_SHARED_ROOT = _PLUGIN_DIR.parents[0]  # plugins/shared（pipeline 包）
-for _p in (str(_SHARED_ROOT),):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
-
-_MOD_NAME = "tool_args_inject_plugin_gaps_test"
-
-
-def _load_module() -> Any:
-    if _MOD_NAME in sys.modules:
-        return sys.modules[_MOD_NAME]
-    spec = importlib.util.spec_from_file_location(_MOD_NAME, _PLUGIN_DIR / "plugin.py")
-    assert spec is not None
-    assert spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[_MOD_NAME] = module
-    try:
-        spec.loader.exec_module(module)
-    except BaseException:
-        del sys.modules[_MOD_NAME]
-        raise
-    return module
-
-
-mod = _load_module()
-ToolArgsInjectPlugin = mod.ToolArgsInjectPlugin
 
 # 完整 _state 下服务端注入 keys（非 dict arguments 丢弃后 args 应恰好只剩这些）
 _INJECTED_KEYS = {
@@ -69,42 +47,6 @@ _INJECTED_KEYS = {
     "isolation_level",
     "project_root",
 }
-
-
-def _make_plugin(config: dict | None = None) -> Any:
-    return ToolArgsInjectPlugin(config=config)
-
-
-def _state(**overrides: Any) -> dict[str, Any]:
-    state: dict[str, Any] = {
-        "core_type": "tool_execute",
-        "raw_tool_calls": [{"name": "memory", "args": {}}],
-        "session_id": "s-1",
-        "user_id": "u-1",
-        "task.id": "t-1",
-        "pipeline_id": "t-1",
-        "agent_level": "L2",
-        "agent_config_id": "cfg-9",
-        "workspace": "/ws/root",
-        "isolation_level": "isolated",
-        "project_root": "/pr/root",
-    }
-    state.update(overrides)
-    return state
-
-
-def _ctx(state: dict[str, Any]) -> Any:
-    from _libs.pipeline_base.plugin import PluginContext
-
-    return PluginContext(state=state)
-
-
-def _calls(result: dict[str, Any]) -> list[dict[str, Any]]:
-    return result["raw_tool_calls"]
-
-
-async def _run(state: dict[str, Any], config: dict | None = None) -> dict[str, Any]:
-    return await _make_plugin(config)._do_work(_ctx(state))
 
 
 @pytest.fixture

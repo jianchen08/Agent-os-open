@@ -15,6 +15,7 @@
  * API 权威版（不并存不重复）。游标（top/bottom）仍只按 API 权威消息计算。
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { compareMessages } from '@/utils/messageOrder'
 import type * as pipelineMessageStoreMod from '@/stores/pipelineMessageStore'
 import type { Message } from '@/types/models'
 
@@ -109,9 +110,10 @@ describe('initFromAPI 飞行中消息保留', () => {
     expect(msgs.find((m) => m.id === 'a_38c5e8cbe88f')?.content).toBe('任务状态还是 running，让我再等一下')
     // 性质断言：终态无重复（每条消息 id 唯一）
     expect(new Set(msgs.map((m) => m.id)).size).toBe(msgs.length)
-    // 性质断言：排序稳定非降（sequence 升序，无 seq 的飞行消息排末尾）
-    const seqs = msgs.map((m) => m.sequence ?? Number.MAX_SAFE_INTEGER)
-    expect([...seqs].sort((a, b) => a - b)).toEqual(seqs)
+    // 性质断言：返回序 = 排序键序（@/utils/messageOrder 单一真值：双方有 seq
+    // 按 seq；混合域按 timestamp，tie 时无 seq 在后）。不钉具体毫秒差——
+    // 乐观 user 与迟到的查询快照构造时刻不同，混合域按时间判序是契约本身。
+    expect([...msgs].sort(compareMessages)).toEqual(msgs)
   })
 
   it('流式中的占位（带新鲜 _lastUpdated）在迟到 init 后保留——输出途中不被抹掉', () => {

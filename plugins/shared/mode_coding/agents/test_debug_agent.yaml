@@ -151,6 +151,8 @@ tool_ids:
 - create_directory
 - enhanced_search
 - bash
+- shell
+- write_stdin
 - log
 - input
 - kill

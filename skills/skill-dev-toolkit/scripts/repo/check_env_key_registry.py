@@ -135,7 +135,9 @@ def _parse_registry(text: str) -> tuple[dict[str, dict[str, str]], dict[str, dic
         if indent == 0:
             m = re.match(r"(production|test_only|dynamic_prefixes):\s*$", stripped)
             if not m:
-                raise SystemExit(f"env_keys.yaml:{lineno}: 未知顶层节（合法：production/test_only/dynamic_prefixes）: {stripped}")
+                raise SystemExit(
+                    f"env_keys.yaml:{lineno}: 未知顶层节（合法：production/test_only/dynamic_prefixes）: {stripped}"
+                )
             section = m.group(1)
             current_key = ""
             continue
@@ -172,7 +174,9 @@ def check(kernel_dir: Path = KERNEL_DIR, registry_path: Path = REGISTRY_PATH) ->
     for key, sites in sorted(literal_keys.items()):
         if key not in registered:
             first = sites[0]
-            violations.append(f"未登记 env 键 {key}（读取面如 {first[0]}:{first[1]}）→ 请登记 config/kernel/env_keys.yaml")
+            violations.append(
+                f"未登记 env 键 {key}（读取面如 {first[0]}:{first[1]}）→ 请登记 config/kernel/env_keys.yaml"
+            )
     for prefix, sites in sorted(dynamic_prefixes.items()):
         if prefix not in prefixes:
             first = sites[0]

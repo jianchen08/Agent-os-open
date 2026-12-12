@@ -131,10 +131,11 @@ impl PluginLoaderImpl {
         self.sync_external_mcp_plugins();
         match self.gather_candidates_via_cache(root_paths) {
             Ok(candidates) => {
-                let (manifests, verified) = self.finalize_discovery(candidates)?;
+                let (manifests, verified, duplicates) = self.finalize_discovery(candidates)?;
                 info!(
                     target: "plugin-loader",
                     plugins = manifests.len(),
+                    duplicates,
                     cache_verified_winners = verified.len(),
                     "discovery cache hit: boot scan + dual-source re-resolve bypassed (prebaked face digests all matched)"
                 );

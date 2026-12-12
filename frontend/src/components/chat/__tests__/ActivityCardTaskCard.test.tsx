@@ -9,8 +9,8 @@
  * 导航参数契约：pipelineId + 任务标题（子标签名）+ taskId + 当前活跃会话
  * （血缘提示，自环子任务管道三级查找必落空，main.tsx 注册形态同源）。
  *
- * 声明直接读 plugins/shared/task_submit/plugin.json（与生产 schema 同源），
- * 防止测试 fixture 与插件声明镜像漂移。
+ * 声明直接读 plugins/shared/tasks/plugin.json 的 task_submit 工具条目（三插件合并
+ * 后由 tasks 承载；与生产 schema 同源），防止测试 fixture 与插件声明镜像漂移。
  */
 import { readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
@@ -40,7 +40,7 @@ vi.mock('@/components/shared/markdown/MarkdownRenderer', () => ({
 // ── 声明装载：直读真实 plugin.json（生产 /api/v1/schema 的源头）──
 const PLUGIN_JSON_PATH = resolve(
   dirname(fileURLToPath(import.meta.url)),
-  '../../../../../plugins/shared/task_submit/plugin.json',
+  '../../../../../plugins/shared/tasks/plugin.json',
 )
 const taskSubmitPlugin = JSON.parse(readFileSync(PLUGIN_JSON_PATH, 'utf-8')) as {
   capabilities: { tools: Array<Record<string, unknown>> }
