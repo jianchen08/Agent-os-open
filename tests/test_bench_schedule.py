@@ -180,3 +180,24 @@ def test_run_tag_roundtrip() -> None:
 def test_workload_spec_rejects_inconsistent_values(kwargs: dict[str, object], field: str) -> None:
     with pytest.raises(ValueError, match=field):
         sched.WorkloadSpec(**kwargs)  # type: ignore[arg-type]
+
+
+def test_stress_scenarios_and_timing_are_registered() -> None:
+    shapes = {s.id: (s.pipelines, s.query_clients) for s in sched.STRESS_SCENARIOS}
+    assert shapes == {"S5": (8, 0), "S6": (16, 4)}
+    assert sched.STRESS_TIMING.warmup_s == 180.0
+    assert sched.STRESS_TIMING.measure_s == 420.0
+    assert sched.STRESS_RECOVERY_S == 120.0
+    # 标准集不被压力场景污染：S0–S4 仍是 5 个（规程 §1 与 §12 分表）
+    assert [s.id for s in sched.STANDARD_SCENARIOS] == ["S0", "S1", "S2", "S3", "S4"]
+    assert sched.find_stress_scenario("S6").query_clients == 4
+
+
+def test_stress_plan_builds_with_expected_source_counts() -> None:
+    s5 = sched.build_plan(sched.find_stress_scenario("S5"), sched.STRESS_TIMING)
+    assert len(s5.pipeline_issues) == 8
+    assert len(s5.query_issues) == 0
+    s6 = sched.build_plan(sched.find_stress_scenario("S6"), sched.STRESS_TIMING)
+    assert len(s6.pipeline_issues) == 16
+    assert len(s6.query_issues) == 4
+    assert s6.pipeline_issue_count > 0 and s6.query_issue_count > 0

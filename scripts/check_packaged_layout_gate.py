@@ -63,6 +63,33 @@ def _check_mxc_runtime(root: Path) -> list[str]:
     return problems
 
 
+def _check_native_sidecars(root: Path) -> list[str]:
+    """Windows 产物必须随包携带 Rust 二进制边车（2026-12-12 装机轮实证）。
+
+    判据 = Windows 产物根（kernel/agentos-kernel.exe 在位）下
+    ``plugins/shared/shell_tool/bin/shell_tool.exe`` 与
+    ``plugins/shared/sandbox_service/bin/sandbox_service.exe`` 同时存在。
+    两者均从 ``plugins/shared/<id>/rust/`` 源码构建、产物被 .gitignore——
+    HEAD-worktree 打包必丢，打包链须先跑 ensure_*_binary.py 补齐。
+    """
+    if not (root / "kernel" / "agentos-kernel.exe").is_file():
+        return []
+    problems: list[str] = []
+    sidecars = {
+        "SHELL_TOOL_SIDECAR_MISSING": root / "plugins" / "shared" / "shell_tool" / "bin" / "shell_tool.exe",
+        "SANDBOX_SERVICE_SIDECAR_MISSING": root
+        / "plugins"
+        / "shared"
+        / "sandbox_service"
+        / "bin"
+        / "sandbox_service.exe",
+    }
+    for code, path in sidecars.items():
+        if not path.is_file():
+            problems.append(f"{code}: {path}")
+    return problems
+
+
 def check_one_root(root: Path) -> int:
     """对单个产物根实跑检查器，返回其 error 数。
 
@@ -77,20 +104,21 @@ def check_one_root(root: Path) -> int:
     warns = [f for f in findings if f.level == "warn"]
     infos = [f for f in findings if f.level == "info"]
     mxc_errors = _check_mxc_runtime(root)
+    sidecar_errors = _check_native_sidecars(root)
     print(f"[门禁] 产物根 {root}")
     if not findings:
         print("  结构合格：无 junction/symlink 形态 .venv（venv 本体落用户空间登记处）")
     for f in errors:
         print(f"  [ERROR] {f.code}: {f.path}")
         print(f"          {f.detail}")
-    for problem in mxc_errors:
+    for problem in [*mxc_errors, *sidecar_errors]:
         print(f"  [ERROR] {problem}")
     for f in warns:
         print(f"  [WARN ] {f.code}: {f.path}")
         print(f"          {f.detail}")
     if infos:
         print(f"  [info ] {len(infos)} 条（现役设计缺席/合法形态备案，不阻断）")
-    error_count = len(errors) + len(mxc_errors)
+    error_count = len(errors) + len(mxc_errors) + len(sidecar_errors)
     print(
         f"  结论：{'不合格' if error_count else '合格'}"
         f"（error={error_count} warn={len(warns)} info={len(infos)}）"

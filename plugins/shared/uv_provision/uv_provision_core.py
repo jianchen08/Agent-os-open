@@ -278,9 +278,17 @@ def enumerate_provision_targets(
             has_uv_lock=(pdir / "uv.lock").is_file(),
             is_host=(name == HOST_DIR_NAME),
         )
-        targets.append((name, pdir, decl))
+        # 供给键 = manifest id（登记处 `<registry>/<id>/.venv` 的消费面是内核
+        # spawn 期按 manifest id 查；目录名与 id 不一致的插件——如 llm/ →
+        # llm_service——按目录名建键会让内核永远查不到 venv）。
+        plugin_id = name
+        if manifest is not None:
+            declared_id = manifest.get("id")
+            if isinstance(declared_id, str) and declared_id:
+                plugin_id = declared_id
+        targets.append((plugin_id, pdir, decl))
     # `_host` 恒首位（合宿全体 spawn 的前置）；其余按目录名稳定排序
-    targets.sort(key=lambda t: (t[0] != HOST_DIR_NAME, t[0]))
+    targets.sort(key=lambda t: (t[0] != HOST_DIR_NAME, t[1].name))
     return targets
 
 

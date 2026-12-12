@@ -194,6 +194,12 @@ log "preflight: 发布前置条件机械断言（node_modules/exe 因果序/carg
 log "plugin-contract: 插件契约静态预检（manifest 卫生面）…"
 "$PYTHON_BIN" "$(win_path "$REPO_ROOT/scripts/check_tool_schema_contracts.py")" \
     || die "插件契约静态闸红（见上 VIOLATION 行）"
+# plugin_check 全量静态契约（打包 CI 钩子统一入口：manifest/entry/native 产物/
+# output_schema/provides/服务声明闭包；与内核注册闸共用语义）。--deny 任一违约
+# 即拦出包。
+log "plugin-check: 全量插件静态契约校验（plugin_check --deny）…"
+"$PYTHON_BIN" "$(win_path "$REPO_ROOT/scripts/run_plugin_check.py")" \
+    || die "plugin_check 契约违约红（见上报告）——修复后再打包"
 log "g2check: 内核检测模块全量预检（spawn 逐插件 tools/list 真对照，约数分钟）…"
 cargo build --release -p agentos-invoker --bin g2check \
     --manifest-path "$(win_path "$REPO_ROOT/kernel/Cargo.toml")" \

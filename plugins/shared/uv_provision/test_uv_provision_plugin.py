@@ -1156,6 +1156,16 @@ class TestEnumerateProvisionTargets:
         targets = enumerate_provision_targets(tmp_path)
         assert targets == [("declared", tmp_path / "declared", "uv")]
 
+    def test_provision_key_is_manifest_id_not_dir_name(self, tmp_path: Path) -> None:
+        """目录名 ≠ manifest id 时，登记处键必须用 id（内核 spawn 按 id 查）。"""
+        pdir = make_plugin(tmp_path, "llm", provision="uv", lock_content=LOCK_V1)
+        manifest = json.loads((pdir / "plugin.json").read_text(encoding="utf-8"))
+        manifest["id"] = "llm_service"
+        (pdir / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        targets = enumerate_provision_targets(tmp_path)
+        assert targets == [("llm_service", pdir, "uv")]
+
 
 class TestHostWithoutManifestProvision:
     """_host 无 plugin.json 的服务面供给（刀5 屏障的构造性前置）。"""

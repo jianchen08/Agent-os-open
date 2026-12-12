@@ -206,11 +206,32 @@ STANDARD_SCENARIOS: tuple[Scenario, ...] = (
 )
 
 
+#: 高负载压力场景（发布前车道专用，规程 §12）：标准集之外的阶梯组合。
+#: 时序与标准场景不同——热身 180 s + 取数 420 s + 停载恢复 120 s（见下）。
+STRESS_SCENARIOS: tuple[Scenario, ...] = (
+    Scenario("S5", 8, 0, "高负载：8 管道 + 0 查询端"),
+    Scenario("S6", 16, 4, "高负载：16 管道 + 4 查询端"),
+)
+
+#: 压力场景时序（具名常量；恢复窗从负载停止后另计）。
+STRESS_TIMING = Timing(warmup_s=180.0, measure_s=420.0)
+
+#: 压力场景停载恢复观察窗（秒）。
+STRESS_RECOVERY_S: float = 120.0
+
+
 def find_scenario(scenario_id: str) -> Scenario:
     for scenario in STANDARD_SCENARIOS:
         if scenario.id == scenario_id:
             return scenario
     raise KeyError(f"未登记的标准场景：{scenario_id}")
+
+
+def find_stress_scenario(scenario_id: str) -> Scenario:
+    for scenario in STRESS_SCENARIOS:
+        if scenario.id == scenario_id:
+            return scenario
+    raise KeyError(f"未登记的压力场景：{scenario_id}")
 
 
 @dataclass(frozen=True)

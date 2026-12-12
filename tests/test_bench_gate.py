@@ -4,6 +4,7 @@
 
 输入用手工构造的 baseline.json 与 bench_report stdout 样本，不读真实采集产物；
 判定线样本取 Q11 C 构建读数（478.8 / 528.0）配同源容差公式，防硬编码期望值刷绿。
+`TestRepoBaseline` 例外：读仓内 baseline.json 审计每条阈值的来源指针，防无源条目入库。
 """
 
 from __future__ import annotations
@@ -255,3 +256,26 @@ class TestCliContract:
         assert bg.limit_of({"value": 100.0, "direction": "max", "tolerance_pct": 15}) == pytest.approx(115.0)
         assert bg.limit_of({"value": 100.0, "direction": "min", "tolerance_pct": 15}) == pytest.approx(85.0)
         assert bg.limit_of({"value": 100.0, "direction": "max", "tolerance_pct": 0}) == pytest.approx(100.0)
+
+
+class TestRepoBaseline:
+    """仓内基线文件的来源审计：每条阈值必须指到三份 final 报告之一的节/表。"""
+
+    _SOURCES = (
+        "docs/working/perf_20261209/Q11_基准测量报告.md",
+        "docs/working/perf_20261209/内核前端实际场景分账.md",
+        "docs/working/perf_20261209/FE-11_消息列表虚拟化.md",
+    )
+
+    def test_repo_baseline_entries_point_to_final_reports(self) -> None:
+        repo = Path(__file__).resolve().parents[1]
+        data = json.loads((_BENCH_DIR / "baseline.json").read_text(encoding="utf-8"))
+        metrics = data["metrics"]
+        assert metrics
+        for key, item in metrics.items():
+            source = str(item["source"])
+            matched = [rel for rel in self._SOURCES if source.startswith(rel)]
+            assert matched, f"{key} 来源不在三份 final 报告内: {source}"
+            text = (repo / matched[0]).read_text(encoding="utf-8")
+            assert "status: final" in text, f"{key} 来源报告非 final: {matched[0]}"
+            assert "§" in source or "表" in source, f"{key} 来源未指到节/表: {source}"

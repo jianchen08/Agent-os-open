@@ -126,3 +126,25 @@ def test_layout_gate_requires_executor_and_manifest(tmp_path: Path) -> None:
 def test_layout_gate_skips_non_windows_products(tmp_path: Path) -> None:
     gate = _load_layout_gate()
     assert gate._check_mxc_runtime(tmp_path) == []
+
+
+def test_layout_gate_requires_native_sidecars(tmp_path: Path) -> None:
+    """Rust 二进制边车缺失即红（2026-12-12 装机轮：包内 bin/ 整个缺失）。"""
+    gate = _load_layout_gate()
+    (tmp_path / "kernel").mkdir()
+    (tmp_path / "kernel" / "agentos-kernel.exe").write_bytes(b"")
+    problems = gate._check_native_sidecars(tmp_path)
+    assert any("SHELL_TOOL_SIDECAR_MISSING" in item for item in problems)
+    assert any("SANDBOX_SERVICE_SIDECAR_MISSING" in item for item in problems)
+    shell_bin = tmp_path / "plugins" / "shared" / "shell_tool" / "bin"
+    sandbox_bin = tmp_path / "plugins" / "shared" / "sandbox_service" / "bin"
+    shell_bin.mkdir(parents=True)
+    sandbox_bin.mkdir(parents=True)
+    (shell_bin / "shell_tool.exe").write_bytes(b"")
+    (sandbox_bin / "sandbox_service.exe").write_bytes(b"")
+    assert gate._check_native_sidecars(tmp_path) == []
+
+
+def test_layout_gate_sidecars_skip_non_windows_products(tmp_path: Path) -> None:
+    gate = _load_layout_gate()
+    assert gate._check_native_sidecars(tmp_path) == []
