@@ -65,6 +65,7 @@ from memory_backend import (  # noqa: E402 — 同插件单源（tag/bank 前缀
     SESSION_TAG_PREFIX as _SESSION_TAG_PREFIX,  # noqa: F401 —— 测试符号面保留（re-export；tag 归一已平移 server_support）
     THREAD_BANK_PREFIX as _THREAD_BANK_PREFIX,
 )
+from patch_bootstrap import ensure_upstream_patch_for  # noqa: E402 — 同插件平铺（预烤 venv patch 自愈）
 
 # server.py 无状态助手平移件（retain 重试/tag 投影/响应投影/llm.yaml 端点解析/
 # spawn 子进程支撑，文件长度闸触碰即拆，win_job 同款纪律）；re-import 保持符号面
@@ -1593,6 +1594,9 @@ def _start_api_server(port: int, data_dir: str) -> tuple[subprocess.Popen[bytes]
             _venv_python,
         )
         raise RuntimeError("hindsight venv 未初始化")
+    # 预烤 aux venv 绕过「重建 venv」供给流 → patch 卫生步不会执行；spawn 前
+    # 幂等补打（已应用零成本跳过）。失败只降级为现状 eager 语义，不阻断启动。
+    ensure_upstream_patch_for(_venv_python, _THIS_DIR, logger)
     # 子进程 stdout/stderr 落盘不 DEVNULL：进 DEVNULL 会令崩溃原因与服务端
     # traceback（如抽取 500 的后端栈）完全不可诊断。PIPE → 父侧排空线程各写
     # 轮转日志，崩溃时带 tail 进错误消息（handler 逐条 flush，tail 读取无延迟窗口）。
